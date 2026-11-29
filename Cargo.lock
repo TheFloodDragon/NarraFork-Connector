@@ -115,6 +115,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "connector-policy"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+]
+
+[[package]]
 name = "connector-probe-core"
 version = "0.1.0"
 dependencies = [

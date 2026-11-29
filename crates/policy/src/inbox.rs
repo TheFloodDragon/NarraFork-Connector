@@ -1,0 +1,638 @@
+use super::*;
+use std::time::Instant;
+
+const AUTH_TTL: Duration = Duration::from_secs(60);
+struct Ticket {
+    server: String,
+    aid: String,
+    issued: Instant,
+}
+struct Confirm {
+    ticket: Ticket,
+    verb: String,
+    business: String,
+    target: String,
+    watermark: Option<u64>,
+}
+#[derive(Default)]
+pub(super) struct Actions {
+    candidates: BTreeMap<String, (String, String, Instant)>,
+    challenges: BTreeMap<String, Ticket>,
+    confirmations: BTreeMap<String, Confirm>,
+    receipts: BTreeMap<String, Confirm>,
+}
+impl Actions {
+    pub(super) fn clear_all(&mut self) {
+        *self = Self::default();
+    }
+    pub(super) fn clear_scope(&mut self, s: &str) {
+        self.candidates.retain(|_, v| v.0 != s);
+        self.challenges.retain(|_, t| t.server != s);
+        self.confirmations.retain(|_, c| c.ticket.server != s);
+        self.receipts.retain(|_, c| c.ticket.server != s);
+    }
+    fn expire(&mut self) {
+        self.candidates.retain(|_, v| v.2.elapsed() <= AUTH_TTL);
+        self.challenges
+            .retain(|_, t| t.issued.elapsed() <= AUTH_TTL);
+        self.confirmations
+            .retain(|_, c| c.ticket.issued.elapsed() <= AUTH_TTL);
+        self.receipts
+            .retain(|_, c| c.ticket.issued.elapsed() <= Duration::from_secs(300));
+    }
+    fn drop_aid(&mut self, aid: &str) {
+        self.candidates.remove(aid);
+        self.challenges.retain(|_, t| t.aid != aid);
+        self.confirmations.retain(|_, c| c.ticket.aid != aid);
+        self.receipts.retain(|_, c| c.ticket.aid != aid);
+    }
+}
+struct Notice {
+    server: String,
+    subject: Vec<u8>,
+    epoch: u64,
+    kind: String,
+    business: Vec<u8>,
+    target: Vec<u8>,
+    detail: String,
+    watermark: Option<u64>,
+    read: bool,
+    resolved: bool,
+    presented: bool,
+    write: String,
+}
+fn notice(db: &Connection, aid: &str) -> PResult<Option<Notice>> {
+    db.query_row("SELECT server,subject,epoch,kind,business,target,detail,watermark,seen,resolved,presented,write_state FROM notices WHERE aid=?",[aid],|r|Ok(Notice{server:r.get(0)?,subject:r.get(1)?,epoch:r.get(2)?,kind:r.get(3)?,business:r.get(4)?,target:r.get(5)?,detail:r.get(6)?,watermark:r.get(7)?,read:r.get(8)?,resolved:r.get(9)?,presented:r.get(10)?,write:r.get(11)?})).optional().map_err(db_err)
+}
+fn valid_type(k: &str, d: &str) -> bool {
+    matches!(
+        (k, d),
+        ("done", "done")
+            | (
+                "waiting",
+                "waiting" | "permission" | "question" | "plan" | "reflection"
+            )
+            | ("chat", "chat")
+            | ("review", "review")
+    )
+}
+fn water(r: &Value) -> PResult<Option<u64>> {
+    r.get("watermark")
+        .filter(|v| !v.is_null())
+        .map(|_| num(r, "watermark"))
+        .transpose()
+}
+fn disabled() -> Value {
+    json!({"status":"disabled","refresh":true})
+}
+impl PolicyStore {
+    fn belongs(&self, n: &Notice) -> bool {
+        self.identity(&n.server).is_ok_and(|(u, e)| {
+            e == n.epoch && self.digest(&["subject", &n.server, u]) == n.subject
+        })
+    }
+    fn matched(&self, n: &Notice, user: &str, b: &str, target: &str) -> bool {
+        n.business == self.digest(&["business", &n.server, user, b])
+            && n.target == self.digest(&["target", &n.server, user, target])
+    }
+    fn can_present(&self, s: &str, u: &str, kind: &str, detail: &str, target: &str) -> bool {
+        let key = match kind {
+            "done" => "notifyDone",
+            "waiting" => "notifyWaiting",
+            "chat" => "notifyChat",
+            "review" => "notifyReview",
+            _ => return false,
+        };
+        self.device.notification_permission
+            && !self.device.locked
+            && !self.cfg.quiet(self.device.minute)
+            && detail != "reflection"
+            && self.cfg.b(s, key)
+            && !self.has_interest(s, u, "mute", target)
+            && (self.foreground(s)
+                || self.allowed(s, "status")
+                || (kind == "chat" && self.allowed(s, "chat"))
+                || (kind == "review" && self.allowed(s, "review")))
+    }
+    pub(super) fn list_notices(&self, s: &str) -> PResult<Value> {
+        let Ok((u, e)) = self.identity(s) else {
+            return Ok(json!({"items":[],"locked":true,"truncated":false}));
+        };
+        let h = self.digest(&["subject", s, u]);
+        let mut stmt=self.db.prepare("SELECT aid,kind,seen,resolved,presented,write_state FROM notices WHERE server=?1 AND subject=?2 AND epoch=?3 ORDER BY row_id DESC LIMIT 129").map_err(db_err)?;
+        let mut q = stmt.query(params![s, h, e]).map_err(db_err)?;
+        let mut items = vec![];
+        while let Some(r) = q.next().map_err(db_err)? {
+            items.push(json!({"actionId":r.get::<_,String>(0).map_err(db_err)?,"kind":r.get::<_,String>(1).map_err(db_err)?,"read":r.get::<_,bool>(2).map_err(db_err)?,"resolved":r.get::<_,bool>(3).map_err(db_err)?,"presentationClaimed":r.get::<_,bool>(4).map_err(db_err)?,"writeState":r.get::<_,String>(5).map_err(db_err)?}));
+        }
+        let truncated = items.len() > 128;
+        items.truncate(128);
+        Ok(json!({"locked":false,"items":items,"truncated":truncated}))
+    }
+    pub(super) fn view_notice(&mut self, aid: &str) -> PResult<Value> {
+        self.actions.expire();
+        let Some(n) = notice(&self.db, aid)? else {
+            return Ok(disabled());
+        };
+        if !self.belongs(&n) {
+            return Ok(disabled());
+        }
+        if self.actions.challenges.len() >= 64 {
+            return Err(bad("actionBudget"));
+        }
+        let challenge = random_id(&self.db)?;
+        self.actions.challenges.retain(|_, t| t.aid != aid);
+        self.actions.challenges.insert(
+            challenge.clone(),
+            Ticket {
+                server: n.server.clone(),
+                aid: aid.into(),
+                issued: Instant::now(),
+            },
+        );
+        Ok(
+            json!({"status":"revalidate","actionId":aid,"serverId":n.server,"authEpoch":n.epoch,"kind":n.kind,"challengeId":challenge}),
+        )
+    }
+    pub(super) fn inbox_op(&mut self, r: &Value) -> PResult<Value> {
+        self.actions.expire();
+        let s = self.check_actor(r)?;
+        let op = text(r, "op")?;
+        match op {
+            // Cold activation: match the opaque row against candidates from a new, bounded
+            // authorized inbox read. No route, raw target, or write is restored from disk.
+            "inbox.match" => {
+                keys(
+                    r,
+                    &[
+                        "op",
+                        "serverId",
+                        "userId",
+                        "authEpoch",
+                        "actionId",
+                        "kind",
+                        "businessId",
+                        "targetId",
+                    ],
+                )?;
+                let aid = opaque(text(r, "actionId")?)?;
+                let b = id(text(r, "businessId")?)?;
+                let target = id(text(r, "targetId")?)?;
+                let kind = text(r, "kind")?;
+                let user = text(r, "userId")?;
+                let matched = notice(&self.db, aid)?.is_some_and(|n| {
+                    n.server == s
+                        && n.kind == kind
+                        && self.belongs(&n)
+                        && self.matched(&n, user, b, target)
+                });
+                Ok(json!({"matched":matched}))
+            }
+            "inbox.ingest" => self.ingest(&s, r),
+            "inbox.presentable" => self.present(&s, r),
+            "inbox.revalidate" => self.revalidate(&s, r),
+            "inbox.confirm" => self.confirm(&s, r),
+            "inbox.receipt" => self.receipt(&s, r),
+            "inbox.invalidate" => {
+                keys(r, &["op", "serverId", "userId", "authEpoch", "actionId"])?;
+                let aid = opaque(text(r, "actionId")?)?;
+                let Some(n) = notice(&self.db, aid)? else {
+                    return Ok(disabled());
+                };
+                if n.server != s || !self.belongs(&n) {
+                    return Ok(disabled());
+                }
+                self.withdraw(aid)?;
+                Ok(json!({"withdraw":aid,"refresh":true}))
+            }
+            _ => Err(bad("unsupportedNativeOperation")),
+        }
+    }
+    fn ingest(&mut self, s: &str, r: &Value) -> PResult<Value> {
+        keys(
+            r,
+            &[
+                "op",
+                "serverId",
+                "userId",
+                "authEpoch",
+                "kind",
+                "businessId",
+                "targetId",
+                "detail",
+                "source",
+                "belongsToMe",
+                "resolved",
+                "visible",
+                "backgroundTask",
+                "parked",
+                "watermark",
+            ],
+        )?;
+        let user = text(r, "userId")?;
+        let epoch = num(r, "authEpoch")?;
+        let kind = text(r, "kind")?;
+        let detail = text(r, "detail")?;
+        let b = id(text(r, "businessId")?)?;
+        let target = id(text(r, "targetId")?)?;
+        let source = text(r, "source")?;
+        if !valid_type(kind, detail)
+            || !matches!(source, "inbox" | "attention" | "chat" | "activity")
+        {
+            return Err(bad("invalidNotification"));
+        }
+        let mine = flag(r, "belongsToMe")?;
+        let resolved = flag(r, "resolved")?;
+        let visible = flag(r, "visible")?;
+        let unrelated = r
+            .get("backgroundTask")
+            .map(|_| flag(r, "backgroundTask"))
+            .transpose()?
+            .unwrap_or(false)
+            || r.get("parked")
+                .map(|_| flag(r, "parked"))
+                .transpose()?
+                .unwrap_or(false);
+        let watermark = water(r)?;
+        if kind != "chat" && watermark.is_some() {
+            return Err(bad("unexpectedWatermark"));
+        }
+        let h = self.digest(&["subject", s, user]);
+        let business = self.digest(&["business", s, user, b]);
+        let th = self.digest(&["target", s, user, target]);
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let old=tx.query_row("SELECT aid,epoch,target,detail,watermark,resolved FROM notices WHERE server=?1 AND subject=?2 AND kind=?3 AND business=?4",params![s,h,kind,business],|row|Ok((row.get::<_,String>(0)?,row.get::<_,u64>(1)?,row.get::<_,Vec<u8>>(2)?,row.get::<_,String>(3)?,row.get::<_,Option<u64>>(4)?,row.get::<_,bool>(5)?))).optional().map_err(db_err)?;
+        if !mine {
+            let withdrawn = old.as_ref().map(|v| v.0.clone());
+            if let Some(a) = &withdrawn {
+                tx.execute("DELETE FROM notices WHERE aid=?", [a])
+                    .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)?;
+            if let Some(a) = &withdrawn {
+                self.actions.drop_aid(a);
+            }
+            return Ok(json!({"status":"outOfScope","notify":false,"withdraw":withdrawn}));
+        }
+        let prior = old.is_some();
+        let mut withdrawn = None;
+        let mut done = resolved;
+        let aid;
+        if let Some((old_id, old_epoch, old_target, old_detail, old_water, old_done)) = old {
+            if th != old_target || old_detail != detail || watermark != old_water {
+                return Err(bad("notificationTargetChanged"));
+            }
+            aid = if old_epoch == epoch {
+                old_id.clone()
+            } else {
+                withdrawn = Some(old_id.clone());
+                random_id(&tx)?
+            };
+            done |= old_done;
+            tx.execute(
+                "UPDATE notices SET aid=?1,epoch=?2,resolved=?3 WHERE aid=?4",
+                params![aid, epoch, done, old_id],
+            )
+            .map_err(db_err)?;
+        } else {
+            // At capacity reject new entries instead of forgetting deduplication and ringing old requests again.
+            let count: u64 = tx
+                .query_row(
+                    "SELECT count(*) FROM notices WHERE server=?1 AND subject=?2",
+                    params![s, h],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if count >= 2048 {
+                return Err(bad("inboxLimit"));
+            }
+            aid = random_id(&tx)?;
+            tx.execute("INSERT INTO notices(aid,server,subject,epoch,kind,business,target,detail,watermark,resolved) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![aid,s,h,epoch,kind,business,th,detail,watermark,done]).map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        if let Some(a) = &withdrawn {
+            self.actions.drop_aid(a);
+        }
+        let silent =
+            visible || done || unrelated || !self.can_present(s, user, kind, detail, target);
+        if silent {
+            self.actions.candidates.remove(&aid);
+        }
+        let notify = !prior && !silent && self.actions.candidates.len() < 128;
+        if notify {
+            self.actions
+                .candidates
+                .insert(aid.clone(), (s.into(), target.into(), Instant::now()));
+        }
+        if done {
+            self.actions.drop_aid(&aid);
+            withdrawn = Some(aid.clone());
+        }
+        Ok(
+            json!({"status":if prior{"updated"}else{"added"},"actionId":aid,"notify":notify,"withdraw":withdrawn}),
+        )
+    }
+    fn present(&mut self, s: &str, r: &Value) -> PResult<Value> {
+        keys(
+            r,
+            &[
+                "op",
+                "serverId",
+                "userId",
+                "authEpoch",
+                "actionId",
+                "visible",
+            ],
+        )?;
+        let aid = opaque(text(r, "actionId")?)?;
+        let no = || json!({"presentable":false,"sound":false,"notification":null});
+        if !self.actions.candidates.get(aid).is_some_and(|v| v.0 == s) {
+            return Ok(no());
+        }
+        if r.get("visible")
+            .map(|_| flag(r, "visible"))
+            .transpose()?
+            .unwrap_or(false)
+        {
+            self.actions.candidates.remove(aid);
+            return Ok(no());
+        }
+        let Some((scope, target, _)) = self.actions.candidates.remove(aid) else {
+            return Ok(no());
+        };
+        if scope != s {
+            return Ok(no());
+        }
+        let Some(n) = notice(&self.db, aid)? else {
+            return Ok(no());
+        };
+        if n.server != s
+            || !self.belongs(&n)
+            || n.read
+            || n.resolved
+            || n.presented
+            || !self.can_present(s, text(r, "userId")?, &n.kind, &n.detail, &target)
+        {
+            return Ok(no());
+        }
+        let claimed=self.db.execute("UPDATE notices SET presented=1 WHERE aid=? AND presented=0 AND resolved=0 AND seen=0",[aid]).map_err(db_err)?==1;
+        Ok(
+            json!({"presentable":claimed,"sound":claimed&&self.cfg.b(s,"sound"),"notification":if claimed{json!({"actionId":aid})}else{Value::Null}}),
+        )
+    }
+    fn withdraw(&mut self, aid: &str) -> PResult<()> {
+        self.db
+            .execute("DELETE FROM notices WHERE aid=?", [aid])
+            .map_err(db_err)?;
+        self.actions.drop_aid(aid);
+        Ok(())
+    }
+    fn permits_verb(&self, s: &str, n: &Notice, verb: &str) -> bool {
+        n.write.is_empty()
+            && !n.resolved
+            && match verb {
+                "deny" => n.detail == "permission",
+                "approve" => n.detail == "permission" && self.cfg.b(s, "allowApprove"),
+                "reply" | "markRead" => n.kind == "chat" && n.watermark.is_some(),
+                _ => false,
+            }
+    }
+    fn revalidate(&mut self, s: &str, r: &Value) -> PResult<Value> {
+        keys(
+            r,
+            &[
+                "op",
+                "serverId",
+                "userId",
+                "authEpoch",
+                "actionId",
+                "challengeId",
+                "kind",
+                "businessId",
+                "targetId",
+                "detail",
+                "belongsToMe",
+                "accessible",
+                "pending",
+                "canAct",
+                "verb",
+                "watermark",
+            ],
+        )?;
+        let aid = opaque(text(r, "actionId")?)?;
+        let ck = opaque(text(r, "challengeId")?)?;
+        let b = id(text(r, "businessId")?)?;
+        let target = id(text(r, "targetId")?)?;
+        let verb = text(r, "verb")?;
+        let user = text(r, "userId")?;
+        let accessible = flag(r, "accessible")? && flag(r, "belongsToMe")?;
+        let pending = flag(r, "pending")?;
+        let can_act = flag(r, "canAct")?;
+        if !self
+            .actions
+            .challenges
+            .get(ck)
+            .is_some_and(|t| t.server == s && t.aid == aid)
+        {
+            return Ok(disabled());
+        }
+        let Some(t) = self.actions.challenges.remove(ck) else {
+            return Ok(disabled());
+        };
+        if t.server != s || t.aid != aid {
+            return Ok(disabled());
+        }
+        let Some(n) = notice(&self.db, aid)? else {
+            return Ok(disabled());
+        };
+        if n.server != s || !self.belongs(&n) {
+            return Ok(disabled());
+        }
+        if !accessible {
+            self.withdraw(aid)?;
+            return Ok(json!({"status":"disabled","withdraw":aid,"refresh":true}));
+        }
+        if !self.matched(&n, user, b, target)
+            || n.kind != text(r, "kind")?
+            || n.detail != text(r, "detail")?
+            || n.watermark != water(r)?
+        {
+            return Ok(disabled());
+        }
+        if verb == "view" {
+            self.db
+                .execute(
+                    "UPDATE notices SET seen=1,resolved=max(resolved,?1) WHERE aid=?2",
+                    params![!pending, aid],
+                )
+                .map_err(db_err)?;
+            self.actions.candidates.remove(aid);
+            return Ok(
+                json!({"status":"open","serverId":s,"authEpoch":n.epoch,"kind":n.kind,"targetId":target,"businessId":b}),
+            );
+        }
+        if !pending || !can_act || !self.foreground(s) || !self.permits_verb(s, &n, verb) {
+            return Ok(disabled());
+        }
+        if self.actions.confirmations.len() >= 32 {
+            return Err(bad("actionBudget"));
+        }
+        let token = random_id(&self.db)?;
+        self.actions.confirmations.insert(
+            token.clone(),
+            Confirm {
+                ticket: t,
+                verb: verb.into(),
+                business: b.into(),
+                target: target.into(),
+                watermark: n.watermark,
+            },
+        );
+        Ok(
+            json!({"status":"confirm","confirmationId":token,"verb":verb,"targetId":target,"businessId":b,"watermark":n.watermark}),
+        )
+    }
+    fn confirm(&mut self, s: &str, r: &Value) -> PResult<Value> {
+        keys(
+            r,
+            &[
+                "op",
+                "serverId",
+                "userId",
+                "authEpoch",
+                "confirmationId",
+                "confirmed",
+                "businessId",
+                "targetId",
+                "accessible",
+                "canAct",
+                "pending",
+                "watermark",
+            ],
+        )?;
+        let ck = opaque(text(r, "confirmationId")?)?;
+        if !self
+            .actions
+            .confirmations
+            .get(ck)
+            .is_some_and(|c| c.ticket.server == s)
+        {
+            return Ok(disabled());
+        }
+        let Some(c) = self.actions.confirmations.remove(ck) else {
+            return Ok(disabled());
+        };
+        let user = text(r, "userId")?;
+        if c.ticket.server != s
+            || !self.foreground(s)
+            || !flag(r, "confirmed")?
+            || !flag(r, "accessible")?
+            || !flag(r, "canAct")?
+            || !flag(r, "pending")?
+            || c.business != id(text(r, "businessId")?)?
+            || c.target != id(text(r, "targetId")?)?
+            || c.watermark != water(r)?
+        {
+            return Ok(disabled());
+        }
+        let aid = &c.ticket.aid;
+        let Some(n) = notice(&self.db, aid)? else {
+            return Ok(disabled());
+        };
+        if n.server != s
+            || !self.belongs(&n)
+            || !self.matched(&n, user, &c.business, &c.target)
+            || !self.permits_verb(s, &n, &c.verb)
+        {
+            return Ok(disabled());
+        }
+        if self.actions.receipts.len() >= 32 {
+            return Err(bad("actionBudget"));
+        }
+        let receipt = random_id(&self.db)?;
+        // The durable state is a prohibition, not a write outbox. A lost response or process
+        // crash after this CAS will never send again, even after a stale notification is clicked.
+        let claimed=self.db.execute("UPDATE notices SET write_state='uncertain' WHERE aid=? AND write_state='' AND resolved=0",[aid]).map_err(db_err)?;
+        if claimed != 1 {
+            return Ok(disabled());
+        }
+        let result = json!({"status":"sendOnce","receiptId":receipt,"serverId":s,"authEpoch":n.epoch,"verb":c.verb,"businessId":c.business,"targetId":c.target,"watermark":c.watermark});
+        self.actions.receipts.insert(receipt, c);
+        Ok(result)
+    }
+    fn receipt(&mut self, s: &str, r: &Value) -> PResult<Value> {
+        keys(
+            r,
+            &[
+                "op",
+                "serverId",
+                "userId",
+                "authEpoch",
+                "receiptId",
+                "outcome",
+            ],
+        )?;
+        let key = opaque(text(r, "receiptId")?)?;
+        let outcome = text(r, "outcome")?;
+        if !matches!(
+            outcome,
+            "success" | "denied" | "gone" | "handled" | "unknown"
+        ) {
+            return Err(bad("invalidReceipt"));
+        }
+        if !self
+            .actions
+            .receipts
+            .get(key)
+            .is_some_and(|c| c.ticket.server == s)
+        {
+            return Ok(disabled());
+        }
+        let Some(c) = self.actions.receipts.remove(key) else {
+            return Ok(disabled());
+        };
+        let aid = &c.ticket.aid;
+        if c.ticket.server != s {
+            return Ok(disabled());
+        }
+        let Some(n) = notice(&self.db, aid)? else {
+            return Ok(disabled());
+        };
+        if n.server != s || !self.belongs(&n) || n.write != "uncertain" {
+            return Ok(disabled());
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        if outcome == "success" && c.verb == "markRead" {
+            tx.execute("INSERT INTO read_watermarks VALUES(?1,?2,?3,?4) ON CONFLICT(server,subject,target) DO UPDATE SET watermark=max(watermark,excluded.watermark)",params![s,n.subject,n.target,c.watermark]).map_err(db_err)?;
+        }
+        if matches!(outcome, "gone" | "denied") {
+            tx.execute("DELETE FROM notices WHERE aid=?", [aid])
+                .map_err(db_err)?;
+        } else {
+            tx.execute(
+                "UPDATE notices SET write_state=?1,resolved=max(resolved,?2) WHERE aid=?3",
+                params![
+                    if outcome == "unknown" {
+                        "uncertain"
+                    } else {
+                        outcome
+                    },
+                    matches!(outcome, "success" | "handled"),
+                    aid
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        self.actions.drop_aid(aid);
+        Ok(
+            json!({"status":outcome,"refresh":true,"retry":false,"withdraw":if outcome!="unknown"{Some(aid)}else{None}}),
+        )
+    }
+}
