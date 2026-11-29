@@ -1,0 +1,8 @@
+{
+  "identifier": "manager",
+  "description": "Only the bundled management document may use the connector command.",
+  "platforms": ["windows"],
+  "local": true,
+  "webviews": ["manager"],
+  "permissions": ["allow-connector"]
+}

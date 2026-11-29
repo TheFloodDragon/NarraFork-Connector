@@ -1,0 +1,38 @@
+[package]
+name = "connector-windows"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = "build.rs"
+
+# Keep the desktop UI/runtime out of shared and mobile dependency graphs.
+[workspace]
+resolver = "3"
+
+[dependencies]
+connector-app = { path = "../../../crates/connector-app" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "=2.13.0", default-features = false, features = ["wry", "unstable", "compression", "common-controls-v6", "dynamic-acl"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"
+windows = { version = "=0.62.2", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_Foundation", "Win32_Networking_NetworkListManager", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Notifications", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+zeroize = "1.8"
+
+[build-dependencies]
+serde_json = "1"
+tauri-build = "=2.8.0"
+sha2 = "0.11"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

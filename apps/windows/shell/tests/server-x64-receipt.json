@@ -1,0 +1,86 @@
+{
+  "schema": 1,
+  "kind": "unsigned-development-host-test-not-release-acceptance",
+  "environment": {
+    "os": "Windows Server 2022 Datacenter 20348.2700",
+    "architecture": "AMD64",
+    "privilege": "elevated",
+    "session": "interactive RDP",
+    "evergreen": "158.0.4370.45",
+    "target": "x86_64-pc-windows-gnu",
+    "rust": "1.100.1",
+    "tauri": "2.13.0",
+    "webview2Com": "0.39.1"
+  },
+  "build": {
+    "commandFromWorkspaceRoot": "powershell -NoProfile -File apps/windows/shell/build-gnu.ps1 -RustBin .m0-tools/rust-gnu-1.100.1/toolchain/bin -LlvmBin .m0-tools/llvm-mingw-20261117/toolchain/bin -CargoHome .m0-tools/rust-gnu-1.100.1/cargo-home -TargetDir .m0-tools/rust-gnu-1.100.1/target-windows-shell -Offline -RunNativeTests",
+    "cargoLock": "apps/windows/shell/Cargo.lock",
+    "cargoLockSha256": "dce90d58680f4202bc3362564e9c8964c5b76a92f31306cb1fa9f6b36e12deb7",
+    "exitCode": 0,
+    "authenticodeApplication": "NotSigned",
+    "files": [
+      {"path":"artifacts/windows/shell-gnu-x64/connector-windows.exe","bytes":13241344,"sha256":"b0ca6793a946efc39e0ecda2f06143adbd0e2bd4caf8c0c1bc5768e3e1aa9ae2"},
+      {"path":"artifacts/windows/shell-gnu-x64/WebView2Loader.dll","bytes":160880,"sha256":"86545b66cdb0603bc26b626fb9ad610cb6e71f28d468f5ea66df23b03dda96d5"}
+    ],
+    "peImportAudit": {
+      "tool": "llvm-readobj 23.1.6",
+      "commandFromWorkspaceRoot": ".m0-tools/llvm-mingw-20261117/toolchain/bin/llvm-readobj.exe --file-headers --coff-imports artifacts/windows/shell-gnu-x64/connector-windows.exe artifacts/windows/shell-gnu-x64/WebView2Loader.dll",
+      "images": {
+        "connector-windows.exe": {
+          "sha256": "b0ca6793a946efc39e0ecda2f06143adbd0e2bd4caf8c0c1bc5768e3e1aa9ae2",
+          "machine": "AMD64", "normalDescriptorCount": 28, "normalUniqueCaseInsensitive": 26,
+          "normal": ["ADVAPI32.dll","KERNEL32.dll","msvcrt.dll","ntdll.dll","bcryptprimitives.dll","kernel32.dll","user32.dll","oleaut32.dll","gdi32.dll","advapi32.dll","dwmapi.dll","msimg32.dll","propsys.dll","ole32.dll","combase.dll","api-ms-win-core-synch-l1-2-0.dll","api-ms-win-core-winrt-error-l1-1-0.dll","api-ms-win-core-winrt-l1-1-0.dll","comctl32.dll","imm32.dll","shell32.dll","shlwapi.dll","ws2_32.dll","credui.dll","bcrypt.dll","crypt32.dll","wtsapi32.dll","WebView2Loader.dll"],
+          "delay": []
+        },
+        "WebView2Loader.dll": {
+          "sha256": "86545b66cdb0603bc26b626fb9ad610cb6e71f28d468f5ea66df23b03dda96d5",
+          "machine": "AMD64", "normalDescriptorCount": 1, "normalUniqueCaseInsensitive": 1,
+          "normal": ["KERNEL32.dll"], "delay": ["ADVAPI32.dll","ole32.dll"],
+          "authenticodeOnMeasuredHost": "Valid: Microsoft Corporation"
+        }
+      },
+      "applicationLocalImports": ["WebView2Loader.dll"],
+      "missingApplicationLocalImports": [],
+      "mingwRuntimeImports": [], "visualCppRedistributableImports": [],
+      "physicalMicrosoftLibrariesInSystem32": 22,
+      "apiSetResolutionOnMeasuredHost": {
+        "api-ms-win-core-synch-l1-2-0.dll": "kernelbase.dll",
+        "api-ms-win-core-winrt-error-l1-1-0.dll": "combase.dll",
+        "api-ms-win-core-winrt-l1-1-0.dll": "combase.dll"
+      },
+      "classification": "msvcrt.dll is the Windows operating-system component observed in System32, not a private MinGW or VC redistributable DLL. The three API-set contracts were resolved with LOAD_LIBRARY_SEARCH_SYSTEM32.",
+      "remainingPrerequisites": ["Install a compatible Microsoft Evergreen WebView2 Runtime; the adjacent loader is not the engine.", "Developer build only. Full third-party notices and approved installer inputs are not included."],
+      "scope": "These are the ordinary and delay imports of these exact two files. This is not an inventory of every dynamic LoadLibrary/COM or browser-process dependency, nor a clean Windows 11 launch test."
+    },
+    "distributionSize": null,
+    "installationSize": null
+  },
+  "nativeReleaseTests": {
+    "passed": 34,
+    "failed": 0,
+    "ignored": 0,
+    "seconds": 20.97,
+    "scope": [
+      "Real WebView2 instance pair on one HWND; independent PID/UDF, physical bounds and blank pre-navigation gate; cross-mount navigation denied",
+      "Two native A windows on one UDF plus isolated B on the identical synthetic HTTPS URL; A shares a harmless localStorage marker, remains usable after one closes and retains its updated value after A browser exit and UDF reopen",
+      "Real Windows process lease, disk-backed bookkeeping, exclusive writer, pending recovery and targeted deletion",
+      "Real WinCred roundtrip/deletion, cache key, WTS/power monitor registration, device-fact snapshot",
+      "WinRT toast object and callback filtering, cross-thread COM activation, temporary shortcut property persistence and readback; not actual installed notification delivery",
+      "Actual embedded Tauri asset table contains the approved management files and SVG icons, not development tests or Python scripts"
+    ]
+  },
+  "ordinaryUserManagerSmoke": {
+    "command": "tests/manager-smoke.ps1 -PreflightOnly -ExePath <measured-exe> -ExpectedSha256 <measured-sha256>",
+    "status": "blocked-before-launch",
+    "exitCode": 2,
+    "applicationStarted": false,
+    "formalNativeAmd64ExeAndShaVerified": true,
+    "blockers": ["standardLocalUser", "disposableUserConfirmed", "disconnectedNonLoopbackAdapters"]
+  },
+  "notEstablished": [
+    "Ordinary Windows 11 x64/ARM64 installation, UI automation and user-visible notification delivery/cold activation",
+    "Signed NSIS/complete offline media, installation size, upgrades and rollbacks; no approved bootstrapper and full notice input",
+    "Real account cold-start login, passkey/SSO, source-role route parity, physical lock/unlock, real file chooser/large transfer and DPI matrix",
+    "An online /me binding of a privileged native login to an embedded web identity; those modes are intentionally mutually exclusive"
+  ]
+}

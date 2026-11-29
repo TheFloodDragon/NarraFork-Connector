@@ -1,0 +1,24 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NarraFork Connector",
+  "version": "0.1.0",
+  "identifier": "app.narrafork.connector",
+  "build": { "frontendDist": "../../ui" },
+  "app": {
+    "windows": [],
+    "withGlobalTauri": true,
+    "security": {
+      "capabilities": ["manager"],
+      "csp": "default-src 'none'; base-uri 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost https://ipc.localhost; worker-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"],
+    "windows": {
+      "webviewInstallMode": { "type": "skip" },
+      "nsis": { "installMode": "currentUser", "installerHooks": "installer/hooks.nsh", "languages": ["English", "SimpChinese"], "displayLanguageSelector": true }
+    }
+  }
+}

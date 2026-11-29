@@ -1,0 +1,333 @@
+use super::desktop::{DesktopState, current_desktop};
+use serde::Serialize;
+use std::mem::size_of;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::ptr::null_mut;
+use std::{
+    io,
+    sync::atomic::{AtomicU8, Ordering},
+};
+use windows::Data::Xml::Dom::XmlDocument;
+use windows::UI::Notifications::{
+    NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotifier,
+};
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::System::WinRT::{
+    RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize,
+};
+use windows::core::{GUID, HSTRING};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::Shell::*;
+
+#[path = "notifications/activation.rs"]
+mod activation;
+#[path = "notifications/identity.rs"]
+mod identity;
+pub use activation::NotificationRuntime;
+const AUMID: &str = "app.narrafork.connector";
+const CLASS_TEXT: &str = "{6DAFD726-F00D-4025-8A44-C4D8C5FD7449}";
+const CLSID: GUID = GUID::from_u128(0x6dafd726_f00d_4025_8a44_c4d8c5fd7449);
+static READY: AtomicU8 = AtomicU8::new(0); // absent -> registering -> class registered
+
+fn denied() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "notification identity or platform unavailable",
+    )
+}
+fn platform(e: windows::core::Error) -> io::Error {
+    io::Error::other(format!(
+        "Windows notification error 0x{:08x}",
+        e.code().0 as u32
+    ))
+}
+
+struct RtApartment(std::marker::PhantomData<std::rc::Rc<()>>);
+impl RtApartment {
+    fn enter() -> io::Result<Self> {
+        match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            Ok(()) => Ok(Self(std::marker::PhantomData)),
+            Err(e) if e.code() == RPC_E_CHANGED_MODE => {
+                unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }
+                    .map(|_| Self(std::marker::PhantomData))
+                    .map_err(platform)
+            }
+            Err(e) => Err(platform(e)),
+        }
+    }
+}
+impl Drop for RtApartment {
+    fn drop(&mut self) {
+        unsafe {
+            RoUninitialize();
+        }
+    }
+}
+
+fn valid_action(v: &str) -> bool {
+    v.len() == 32
+        && v.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn tags(v: &str) -> io::Result<(&str, &str)> {
+    if !valid_action(v) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid local action",
+        ));
+    }
+    Ok(v.split_at(16)) // Tag and Group are each limited to 16 characters on older Windows.
+}
+fn system_advice() -> Option<bool> {
+    let mut state = 0;
+    let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+    shell_advice(hr, state)
+}
+
+fn notifier() -> io::Result<ToastNotifier> {
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID)).map_err(platform)
+}
+fn permission(n: &ToastNotifier) -> Option<bool> {
+    setting(n.Setting().ok()?)
+}
+fn setting(value: NotificationSetting) -> Option<bool> {
+    match value {
+        NotificationSetting::Enabled => Some(true),
+        NotificationSetting::DisabledForApplication
+        | NotificationSetting::DisabledForUser
+        | NotificationSetting::DisabledByGroupPolicy
+        | NotificationSetting::DisabledByManifest => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationFacts {
+    pub elevated: Option<bool>,
+    /// Shell interruption advice, not the per-app notification permission or DND setting.
+    pub system_interruptible: Option<bool>,
+    pub app_permission: Option<bool>,
+    pub native_delivery_enabled: bool,
+    pub cold_activation_registered: bool,
+}
+
+fn elevated() -> Option<bool> {
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return None;
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut end = 0;
+    let len = size_of::<TOKEN_ELEVATION>() as u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            len,
+            &mut end,
+        )
+    };
+    (ok != 0 && end == len).then_some(elevation.TokenIsElevated != 0)
+}
+
+fn shell_advice(hr: i32, state: QUERY_USER_NOTIFICATION_STATE) -> Option<bool> {
+    if hr != 0 {
+        return None;
+    }
+    match state {
+        QUNS_ACCEPTS_NOTIFICATIONS => Some(true),
+        QUNS_NOT_PRESENT
+        | QUNS_BUSY
+        | QUNS_RUNNING_D3D_FULL_SCREEN
+        | QUNS_PRESENTATION_MODE
+        | QUNS_QUIET_TIME
+        | QUNS_APP => Some(false),
+        _ => None,
+    }
+}
+
+pub fn notification_facts() -> NotificationFacts {
+    let elevated = elevated();
+    let (registered, app_permission) =
+        if READY.load(Ordering::Acquire) == 2 && elevated == Some(false) {
+            RtApartment::enter()
+                .ok()
+                .filter(|_| identity::verify(false).is_ok())
+                .map_or((false, None), |_rt| {
+                    (true, notifier().ok().and_then(|n| permission(&n)))
+                })
+        } else {
+            (false, None)
+        };
+    NotificationFacts {
+        elevated,
+        system_interruptible: system_advice(),
+        app_permission,
+        native_delivery_enabled: registered
+            && elevated == Some(false)
+            && app_permission == Some(true),
+        cold_activation_registered: registered,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToastSubmission {
+    Submitted,
+    Suppressed,
+}
+
+fn content(id: &str, sound: bool) -> io::Result<String> {
+    tags(id)?;
+    let audio = if sound {
+        ""
+    } else {
+        r#"<audio silent="true"/>"#
+    };
+    Ok(format!(
+        r#"<toast activationType="foreground" launch="{id}"><visual><binding template="ToastGeneric"><text>NarraFork Connector</text><text>Open your inbox.</text></binding></visual>{audio}</toast>"#
+    ))
+}
+
+/// Submitted only means Show returned success. Windows can still defer or suppress display.
+pub fn present_notification(action_id: &str, sound: bool) -> io::Result<ToastSubmission> {
+    let (tag, group) = tags(action_id)?;
+    if READY.load(Ordering::Acquire) != 2 || elevated() != Some(false) {
+        return Ok(ToastSubmission::Suppressed);
+    }
+    let _rt = RtApartment::enter()?;
+    if identity::verify(false).is_err() {
+        return Ok(ToastSubmission::Suppressed);
+    }
+    let notifier = notifier()?;
+    if permission(&notifier) != Some(true)
+        || system_advice() != Some(true)
+        || current_desktop() != DesktopState::Unlocked
+    {
+        return Ok(ToastSubmission::Suppressed);
+    }
+    let doc = XmlDocument::new().map_err(platform)?;
+    doc.LoadXml(&HSTRING::from(content(action_id, sound)?))
+        .map_err(platform)?;
+    let toast = ToastNotification::CreateToastNotification(&doc).map_err(platform)?;
+    toast.SetTag(&HSTRING::from(tag)).map_err(platform)?;
+    toast.SetGroup(&HSTRING::from(group)).map_err(platform)?;
+    notifier.Show(&toast).map_err(platform)?;
+    Ok(ToastSubmission::Submitted)
+}
+/// Withdrawal is not gated by permission, visibility, focus or desktop lock.
+pub fn withdraw_notification(action_id: &str) -> io::Result<()> {
+    let (tag, group) = tags(action_id)?;
+    identity::registered_exe()?;
+    let _rt = RtApartment::enter()?;
+    ToastNotificationManager::History()
+        .and_then(|h| {
+            h.RemoveGroupedTagWithId(
+                &HSTRING::from(tag),
+                &HSTRING::from(group),
+                &HSTRING::from(AUMID),
+            )
+        })
+        .map_err(platform)
+}
+pub fn withdraw_all_notifications() -> io::Result<()> {
+    identity::registered_exe()?;
+    let _rt = RtApartment::enter()?;
+    ToastNotificationManager::History()
+        .and_then(|h| h.ClearWithId(&HSTRING::from(AUMID)))
+        .map_err(platform)
+}
+
+/// Only two fixed installer modes. Never accepts a path, URL, activation ID or notice payload.
+pub fn notification_installer_mode() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next()?;
+    if mode != "--nf-prepare-toast" && mode != "--nf-clear-toasts" {
+        return None;
+    }
+    if args.next().is_some() {
+        return Some(2);
+    }
+    let result = if mode == "--nf-clear-toasts" {
+        withdraw_all_notifications()
+    } else {
+        RtApartment::enter().and_then(|_rt| identity::verify(true))
+    };
+    Some(if result.is_ok() { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shell_and_token_facts_do_not_enable_delivery() {
+        assert_eq!(shell_advice(0, QUNS_ACCEPTS_NOTIFICATIONS), Some(true));
+        assert_eq!(shell_advice(0, QUNS_PRESENTATION_MODE), Some(false));
+        assert_eq!(shell_advice(-1, QUNS_ACCEPTS_NOTIFICATIONS), None);
+        assert_eq!(shell_advice(0, 999), None);
+        let f = notification_facts();
+        assert!(
+            f.app_permission.is_none()
+                && !f.native_delivery_enabled
+                && !f.cold_activation_registered
+        );
+    }
+
+    #[test]
+    fn every_os_denial_and_unknown_setting_remains_blocked() {
+        assert_eq!(setting(NotificationSetting::Enabled), Some(true));
+        for setting_code in [
+            NotificationSetting::DisabledForApplication,
+            NotificationSetting::DisabledForUser,
+            NotificationSetting::DisabledByGroupPolicy,
+            NotificationSetting::DisabledByManifest,
+        ] {
+            assert_eq!(setting(setting_code), Some(false));
+        }
+        assert_eq!(setting(NotificationSetting(20)), None);
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            present_notification(id, false).unwrap(),
+            ToastSubmission::Suppressed
+        );
+        assert!(present_notification("https://example.org", true).is_err());
+    }
+
+    #[test]
+    fn real_winrt_toast_has_fixed_text_and_only_an_opaque_identifier() {
+        let _rt = RtApartment::enter().unwrap();
+        let id = "0123456789abcdefedcba98765432100";
+        let (tag, group) = tags(id).unwrap();
+        assert_eq!((tag.len(), group.len()), (16, 16));
+        assert_eq!(format!("{tag}{group}"), id);
+        let xml = content(id, false).unwrap();
+        let doc = XmlDocument::new().unwrap();
+        doc.LoadXml(&HSTRING::from(&xml)).unwrap();
+        let toast = ToastNotification::CreateToastNotification(&doc).unwrap();
+        toast.SetTag(&HSTRING::from(tag)).unwrap();
+        toast.SetGroup(&HSTRING::from(group)).unwrap();
+        assert_eq!(toast.Tag().unwrap().to_string(), tag);
+        assert_eq!(toast.Group().unwrap().to_string(), group);
+        assert!(xml.contains(r#"activationType="foreground""#) && xml.contains(r#"silent="true""#));
+        assert!(!xml.contains("protocol") && !xml.contains("http") && !xml.contains("<actions"));
+        assert!(!content(id, true).unwrap().contains("<audio"));
+        for bad in [
+            "a",
+            "0123456789ABCDEFedcba98765432100",
+            "https://example.org/x",
+            "<action/>",
+            "0123456789abcdefedcba98765432100 extra",
+        ] {
+            assert!(content(bad, false).is_err());
+        }
+        // Deliberately do not call Show here: creating a toast is not delivery evidence.
+    }
+}

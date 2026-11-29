@@ -1,0 +1,420 @@
+//! UI-STA only. Tauri owns the HWND, not the remote WebView2 controller.
+#[path = "native/guard.rs"]
+mod guard;
+#[path = "native/platform.rs"]
+mod platform;
+#[path = "native/policy.rs"]
+mod policy;
+#[path = "native/save.rs"]
+mod save;
+#[cfg(test)]
+#[path = "native/tests.rs"]
+mod tests;
+
+use platform::{BrowserHandle, Result};
+use policy::Mount;
+use std::{
+    cell::{Cell, RefCell},
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+use url::Url;
+use webview2_com::{
+    BrowserProcessExitedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    Microsoft::Web::WebView2::Win32::*,
+};
+use windows::{
+    Win32::Foundation::{HWND, RECT},
+    core::{BOOL, Interface, PCWSTR},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub enum NativeEvent {
+    BrowserStarted(u32),
+    Ready,
+    Failed(&'static str),
+    CloseRequested,
+    BrowserExited,
+}
+
+pub fn runtime_allowed() -> bool {
+    platform::runtime_allowed()
+}
+
+pub struct NativePane(Rc<State>);
+
+struct State {
+    notify: Box<dyn Fn(NativeEvent) -> bool>,
+    mount: Mount,
+    expected: PathBuf,
+    parent: Cell<HWND>,
+    bounds: Cell<RECT>,
+    closed: Cell<bool>,
+    allowed: Cell<bool>,
+    secured: Cell<bool>,
+    navigated: Cell<bool>,
+    controller: RefCell<Option<ICoreWebView2Controller>>,
+    downloads: RefCell<Vec<ICoreWebView2DownloadOperation>>,
+    browser: RefCell<Option<BrowserHandle>>,
+    picker: RefCell<Option<windows::Win32::UI::Shell::IFileSaveDialog>>,
+    picking: Cell<bool>,
+    timer: Cell<Option<usize>>,
+    doc: Cell<u64>,
+    // The environment, not the closed controller, delivers the final process-group exit.
+    exit: RefCell<Option<(ICoreWebView2Environment5, i64)>>,
+}
+
+impl NativePane {
+    pub fn create(
+        window: &tauri::Window,
+        data_path: &Path,
+        endpoint: &Url,
+        on_event: impl Fn(NativeEvent) -> bool + 'static,
+    ) -> Result<Self> {
+        Self::create_in(platform::parent(window)?, data_path, endpoint, on_event)
+    }
+    fn create_in(
+        parent: HWND,
+        data_path: &Path,
+        endpoint: &Url,
+        on_event: impl Fn(NativeEvent) -> bool + 'static,
+    ) -> Result<Self> {
+        if !runtime_allowed() {
+            return Err("WEBVIEW_RUNTIME_OVERRIDE");
+        }
+        let mount = Mount::new(endpoint).ok_or("INVALID_REMOTE_MOUNT")?;
+        let expected = platform::folder(data_path)?;
+        let data: Vec<u16> = data_path.as_os_str().encode_wide().chain(Some(0)).collect();
+        if data[..data.len() - 1].contains(&0) {
+            return Err("PROFILE_DIRECTORY_UNSAFE");
+        }
+        let state = Rc::new(State {
+            notify: Box::new(on_event),
+            mount,
+            expected,
+            parent: Cell::new(parent),
+            bounds: Cell::default(),
+            closed: Cell::new(false),
+            allowed: Cell::new(false),
+            secured: Cell::new(false),
+            navigated: Cell::new(false),
+            controller: RefCell::default(),
+            downloads: RefCell::default(),
+            browser: RefCell::default(),
+            exit: RefCell::default(),
+            picker: RefCell::default(),
+            picking: Cell::new(false),
+            timer: Cell::new(None),
+            doc: Cell::new(0),
+        });
+        let pending = state.clone();
+        let done =
+            CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |status, env| {
+                if let Some(env) = status.ok().and(env) {
+                    if let Err(e) = pending.environment(env) {
+                        pending.fail(e);
+                    }
+                } else {
+                    pending.fail("RUNTIME_ENVIRONMENT_FAILED");
+                }
+                Ok(())
+            }));
+        let options = CoreWebView2EnvironmentOptions::default();
+        unsafe {
+            options.set_exclusive_user_data_folder_access(true);
+            options.set_release_channels(COREWEBVIEW2_RELEASE_CHANNELS_STABLE);
+            options.set_allow_single_sign_on_using_os_primary_account(false);
+            options.set_are_browser_extensions_enabled(false);
+            let options: ICoreWebView2EnvironmentOptions = options.into();
+            CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                PCWSTR(data.as_ptr()),
+                &options,
+                &done,
+            )
+        }
+        .map_err(|_| "RUNTIME_ENVIRONMENT_UNAVAILABLE")?;
+        Ok(Self(state))
+    }
+}
+
+impl Drop for NativePane {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+impl State {
+    fn environment(self: &Rc<Self>, env: ICoreWebView2Environment) -> Result<()> {
+        if platform::user_data(&env)? != self.expected {
+            return Err("RUNTIME_PROFILE_MISMATCH");
+        }
+        let env5: ICoreWebView2Environment5 = env.cast().map_err(|_| "RUNTIME_EXIT_UNSUPPORTED")?;
+        let ticket = self.clone();
+        let mut token = 0;
+        unsafe {
+            env5.add_BrowserProcessExited(
+                &BrowserProcessExitedEventHandler::create(Box::new(move |_, args| {
+                    let mut pid = 0;
+                    let mut kind = COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND::default();
+                    let normal = args.as_ref().is_some_and(|a| {
+                        a.BrowserProcessId(&mut pid).is_ok()
+                            && a.BrowserProcessExitKind(&mut kind).is_ok()
+                            && kind == COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_NORMAL
+                    });
+                    let verified = normal
+                        && ticket
+                            .browser
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|p| p.pid == pid && p.exited());
+                    let registration = ticket.exit.borrow_mut().take();
+                    if let Some((e, t)) = registration {
+                        let _ = e.remove_BrowserProcessExited(t);
+                    }
+                    if !ticket.closed.get() {
+                        ticket.fail("RUNTIME_PROCESS_EXITED");
+                    }
+                    if verified {
+                        (ticket.notify)(NativeEvent::BrowserExited);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        }
+        .map_err(|_| "RUNTIME_EXIT_UNSUPPORTED")?;
+        self.exit.replace(Some((env5, token)));
+        if let Some(pid) = platform::browser_in(&env)? {
+            self.announce(pid)?;
+        }
+        if self.closed.get() {
+            if self.browser.borrow().is_none() {
+                self.release_unstarted_exit();
+            }
+            return Ok(());
+        }
+        let pending = self.clone();
+        let environment = env.clone();
+        let then = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |hr, controller| {
+                if let Some(controller) = hr.ok().and(controller) {
+                    pending.controller.replace(Some(controller.clone()));
+                    if let Err(e) = pending.configure(&environment, &controller) {
+                        pending.fail(e);
+                    }
+                } else {
+                    pending.fail("RUNTIME_CONTROLLER_FAILED");
+                }
+                Ok(())
+            },
+        ));
+        unsafe { env.CreateCoreWebView2Controller(self.parent.get(), &then) }
+            .map_err(|_| "RUNTIME_CONTROLLER_FAILED")
+    }
+    fn release_unstarted_exit(&self) {
+        if let Some((e, t)) = self.exit.borrow_mut().take() {
+            unsafe {
+                let _ = e.remove_BrowserProcessExited(t);
+            }
+        }
+    }
+    fn configure(
+        self: &Rc<Self>,
+        env: &ICoreWebView2Environment,
+        c: &ICoreWebView2Controller,
+    ) -> Result<()> {
+        unsafe { c.SetIsVisible(false) }.map_err(|_| "RUNTIME_CONTROLLER_FAILED")?;
+        let core = unsafe { c.CoreWebView2() }.map_err(|_| "RUNTIME_CONTROLLER_FAILED")?;
+        let mut pid = 0;
+        unsafe { core.BrowserProcessId(&mut pid) }.map_err(|_| "RUNTIME_PROCESS_UNVERIFIED")?;
+        self.announce(pid)?;
+        self.live()?;
+        platform::profile(&core, &self.expected)?;
+        guard::install(self, c, &core, env).map_err(|_| "RUNTIME_SECURITY_UNSUPPORTED")?;
+        // The host can move this pane while asynchronous controller creation is in flight.
+        unsafe { c.SetParentWindow(self.parent.get()) }.map_err(|_| "NATIVE_REPARENT_FAILED")?;
+        self.secured.set(true);
+        self.apply_bounds()?;
+        self.navigate_if_ready()
+    }
+    fn navigate_if_ready(&self) -> Result<()> {
+        self.live()?;
+        if !self.allowed.get() || !self.secured.get() || self.navigated.get() {
+            return Ok(());
+        }
+        if self.browser.borrow().as_ref().is_none_or(|p| p.exited()) {
+            return Err("RUNTIME_PROCESS_NOT_ALIVE");
+        }
+        let c = self.current().ok_or("NATIVE_NOT_READY")?;
+        let core = unsafe { c.CoreWebView2() }.map_err(|_| "NATIVE_NOT_READY")?;
+        // A final owner generation/lock check before any remote navigation. No URL leaves the STA.
+        if !(self.notify)(NativeEvent::Ready) {
+            return Err("BROWSER_OWNER_REJECTED");
+        }
+        self.live()?;
+        self.navigated.set(true);
+        let entry: Vec<u16> = self.mount.entry().encode_utf16().chain(Some(0)).collect();
+        unsafe { core.Navigate(PCWSTR(entry.as_ptr())) }.map_err(|_| "NATIVE_NAVIGATION_FAILED")?;
+        self.apply_bounds()
+    }
+}
+
+impl NativePane {
+    /// Called by the trusted owner only after durable PID recording.
+    pub fn allow_navigation(&self) -> Result<()> {
+        self.0.live()?;
+        if self.0.browser.borrow().is_none() {
+            return Err("BROWSER_NOT_RECORDED");
+        }
+        self.0.allowed.set(true);
+        let result = self.0.navigate_if_ready();
+        if let Err(e) = result {
+            self.0.fail(e);
+        }
+        result
+    }
+    pub fn set_bounds(&self, x: i32, y: i32, w: u32, h: u32) -> Result<()> {
+        self.0.live()?;
+        let right = x
+            .checked_add_unsigned(w)
+            .filter(|_| x >= 0)
+            .ok_or("INVALID_NATIVE_BOUNDS")?;
+        let bottom = y
+            .checked_add_unsigned(h)
+            .filter(|_| y >= 0)
+            .ok_or("INVALID_NATIVE_BOUNDS")?;
+        self.0.bounds.set(RECT {
+            left: x,
+            top: y,
+            right,
+            bottom,
+        });
+        self.0.apply_bounds()
+    }
+    pub fn set_parent(&self, window: &tauri::Window) -> Result<()> {
+        self.0.live()?;
+        let parent = platform::parent(window)?;
+        save::cancel(&self.0);
+        if let Some(c) = self.0.current() {
+            unsafe {
+                c.SetIsVisible(false)
+                    .and_then(|_| c.SetParentWindow(parent))
+            }
+            .map_err(|_| "NATIVE_REPARENT_FAILED")?;
+        }
+        self.0.parent.set(parent);
+        self.0.bounds.set(RECT::default());
+        self.parent_moved()
+    }
+    pub fn parent_moved(&self) -> Result<()> {
+        self.0.live()?;
+        if let Some(c) = self.0.current() {
+            unsafe { c.NotifyParentWindowPositionChanged() }
+                .map_err(|_| "NATIVE_POSITION_FAILED")?;
+        }
+        Ok(())
+    }
+    pub fn focus(&self) -> Result<()> {
+        self.0.live()?;
+        if !self.0.navigated.get() || !self.0.visible_bounds() {
+            return Err("NATIVE_NOT_VISIBLE");
+        }
+        let c = self.0.current().ok_or("NATIVE_NOT_READY")?;
+        unsafe { c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) }
+            .map_err(|_| "NATIVE_FOCUS_FAILED")
+    }
+    pub fn go_back(&self) -> Result<()> {
+        self.0.live()?;
+        if !self.0.navigated.get() {
+            return Err("NATIVE_NOT_READY");
+        }
+        let c = self.0.current().ok_or("NATIVE_NOT_READY")?;
+        unsafe {
+            let view = c.CoreWebView2().map_err(|_| "NATIVE_NOT_READY")?;
+            let mut can = BOOL::default();
+            view.CanGoBack(&mut can)
+                .map_err(|_| "NATIVE_HISTORY_UNAVAILABLE")?;
+            if !can.as_bool() {
+                return Err("NO_PREVIOUS_PAGE");
+            }
+            view.GoBack().map_err(|_| "NATIVE_HISTORY_UNAVAILABLE")
+        }
+    }
+}
+
+impl State {
+    fn live(&self) -> Result<()> {
+        if self.closed.get() {
+            Err("NATIVE_PANE_CLOSED")
+        } else {
+            Ok(())
+        }
+    }
+    fn current(&self) -> Option<ICoreWebView2Controller> {
+        self.controller.borrow().clone()
+    }
+    fn visible_bounds(&self) -> bool {
+        let r = self.bounds.get();
+        r.right > r.left && r.bottom > r.top
+    }
+    fn apply_bounds(&self) -> Result<()> {
+        if let Some(c) = self.current() {
+            unsafe {
+                c.SetBounds(self.bounds.get()).and_then(|_| {
+                    c.SetIsVisible(
+                        self.navigated.get() && !self.closed.get() && self.visible_bounds(),
+                    )
+                })
+            }
+            .map_err(|_| "NATIVE_BOUNDS_FAILED")?;
+        }
+        Ok(())
+    }
+    fn close(&self) {
+        self.closed.set(true);
+        save::cancel(self);
+        let downloads = std::mem::take(&mut *self.downloads.borrow_mut());
+        for operation in downloads {
+            unsafe {
+                let _ = operation.Cancel();
+            }
+        }
+        let controller = self.controller.borrow_mut().take();
+        if let Some(controller) = controller {
+            unsafe {
+                let _ = controller.SetIsVisible(false);
+                if let Ok(view) = controller.CoreWebView2() {
+                    let _ = view.Stop();
+                }
+                let _ = controller.Close();
+            }
+        }
+    }
+    fn fail(&self, why: &'static str) {
+        let was_live = !self.closed.get();
+        self.close();
+        if self.browser.borrow().is_none() {
+            self.release_unstarted_exit();
+        }
+        if was_live {
+            (self.notify)(NativeEvent::Failed(why));
+        }
+    }
+    fn announce(&self, pid: u32) -> Result<()> {
+        if let Some(existing) = self.browser.borrow().as_ref() {
+            return if existing.pid == pid && !existing.exited() {
+                Ok(())
+            } else {
+                Err("RUNTIME_PROCESS_CHANGED")
+            };
+        }
+        self.browser.replace(Some(BrowserHandle::open(pid)?));
+        if !(self.notify)(NativeEvent::BrowserStarted(pid)) {
+            return Err("BROWSER_OWNER_REJECTED");
+        }
+        Ok(())
+    }
+}
