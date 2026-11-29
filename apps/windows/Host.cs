@@ -18,16 +18,29 @@ using Microsoft.Web.WebView2.WinForms;
 namespace NarraFork.Connector.M0 {
     internal static class Program {
         [STAThread] private static int Main(string[] args) {
-            string report = null;
+            // Chromium's CacheStorage keys create deep directories, including on a default .NET Framework install.
+            AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
+            AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
+            string report = null, phase = "single", runId = Guid.NewGuid().ToString("N");
             if (args.Length != 0) {
-                if (args.Length != 2 || args[0] != "--self-test" || !Path.IsPathRooted(args[1]) ||
+                if ((args.Length != 2 && args.Length != 4) || args[0] != "--self-test" || !Path.IsPathRooted(args[1]) ||
                     !String.Equals(Path.GetExtension(args[1]), ".json", StringComparison.OrdinalIgnoreCase)) return 2;
                 report = Path.GetFullPath(args[1]);
                 if (!Directory.Exists(Path.GetDirectoryName(report)) || File.Exists(report)) return 2;
+                if (args.Length == 4) {
+#if EMPTY
+                    return 2;
+#else
+                    Guid id;
+                    if ((args[2] != "seed" && args[2] != "cold" && args[2] != "verify") ||
+                        !Guid.TryParseExact(args[3], "N", out id) || id.ToString("N") != args[3]) return 2;
+                    phase = args[2]; runId = args[3];
+#endif
+                }
             }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            using (var host = new Host(report)) {
+            using (var host = new Host(report, phase, runId)) {
                 Application.Run(host);
                 return host.Passed ? 0 : 1;
             }
@@ -40,7 +53,8 @@ namespace NarraFork.Connector.M0 {
         internal CoreWebView2 Core;
         internal CoreWebView2Environment Env;
         internal uint Pid;
-        internal readonly TaskCompletionSource<CoreWebView2BrowserProcessExitKind> Exited =
+        internal Form Window;
+        internal TaskCompletionSource<CoreWebView2BrowserProcessExitKind> Exited =
             new TaskCompletionSource<CoreWebView2BrowserProcessExitKind>(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
@@ -48,7 +62,10 @@ namespace NarraFork.Connector.M0 {
         internal const string Origin = "https://m0.connector.invalid";
         internal static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
         private readonly string reportPath;
-        private readonly string runId = Guid.NewGuid().ToString("N");
+        internal readonly string Phase, RunId;
+        private FileStream runLock;
+        private string ownerText;
+        private Slot mirror;
         private readonly Panel[] panes = new Panel[Experiment.PaneCount];
         private readonly Slot[] slots = new Slot[Experiment.PaneCount];
         private readonly Label status = new Label();
@@ -59,8 +76,8 @@ namespace NarraFork.Connector.M0 {
         private int documents, scripts, deniedResources, deniedNavigations, processFailures;
         internal bool Passed { get; private set; }
 
-        internal Host(string path) {
-            reportPath = path;
+        internal Host(string path, string phase, string runId) {
+            reportPath = path; Phase = phase; RunId = runId;
             Text = Experiment.WindowTitle;
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(Experiment.PaneCount == 1 ? 580 : 900, 410);
@@ -92,7 +109,8 @@ namespace NarraFork.Connector.M0 {
         }
 
         private async Task Start() {
-            record["schemaVersion"] = 1; record["variant"] = Experiment.Variant; record["runId"] = runId;
+            record["schemaVersion"] = 2; record["variant"] = Experiment.Variant; record["phase"] = Phase; record["runId"] = RunId;
+            using (var self = Process.GetCurrentProcess()) { record["hostProcessId"] = self.Id; record["hostStartUtc"] = self.StartTime.ToUniversalTime().ToString("o"); }
             record["startedUtc"] = DateTime.UtcNow.ToString("o"); record["origin"] = Origin;
             record["checks"] = checks; record["environments"] = environments; record["browserExits"] = exits; record["captures"] = captures;
             try {
@@ -108,23 +126,58 @@ namespace NarraFork.Connector.M0 {
                 record["sdkAssembly"] = typeof(CoreWebView2Environment).Assembly.GetName().Version.ToString();
                 Stage("profile-override-preflight", "核对临时分区…");
                 RejectEnvironmentOverrides();
-                var temp = Path.GetFullPath(Path.GetTempPath());
-                for (var dir = new DirectoryInfo(temp); dir != null; dir = dir.Parent)
-                    if ((dir.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Temporary path contains a reparse point.");
-                root = Path.Combine(temp, "NarraFork-Connector-M0-" + runId);
-                if (Directory.Exists(root) || File.Exists(root)) throw new IOException("Temporary path already exists.");
-                Directory.CreateDirectory(root); owned = true;
+                PrepareOwnedRun();
                 CoreWebView2Environment.SetLoaderDllFolderPath(AppDomain.CurrentDomain.BaseDirectory);
                 await Experiment.Run(this);
                 Check("native-window-and-synthetic-document", IsHandleCreated && Visible && documents >= Experiment.PaneCount && processFailures == 0,
                     new { nativeWindowVisible = Visible, documents, processFailures });
-                if (reportPath != null) await Capture();
+                if (reportPath != null) await CaptureViews();
                 tested = true; status.Text = Experiment.PassedLabel;
             } catch (Exception ex) { Fail(ex); }
             experimentDone = true;
             if (reportPath != null || closeRequested) await Finish();
         }
 
+        // Prefix only paths we constructed and anchored; WebView2 still receives ordinary absolute paths.
+        private static string Extended(string path) {
+            if (path.StartsWith(@"\\?\", StringComparison.Ordinal)) return path;
+            if (path.StartsWith(@"\\", StringComparison.Ordinal)) return @"\\?\UNC\" + path.Substring(2);
+            return @"\\?\" + path;
+        }
+        private static void RejectLinks(string dir) {
+            if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) throw new IOException("Reparse point in test tree.");
+            foreach (var entry in Directory.EnumerateFileSystemEntries(dir)) {
+                var flags = File.GetAttributes(entry);
+                if ((flags & FileAttributes.ReparsePoint) != 0) throw new IOException("Reparse point in test tree.");
+                if ((flags & FileAttributes.Directory) != 0) RejectLinks(entry);
+            }
+        }
+        private static void WriteExclusive(string path, string text) {
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(stream, new UTF8Encoding(false))) writer.Write(text);
+        }
+        private void PrepareOwnedRun() {
+            var temp = Path.GetFullPath(Path.GetTempPath());
+            for (var dir = new DirectoryInfo(temp); dir != null; dir = dir.Parent)
+                if ((dir.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Temporary path contains a reparse point.");
+            root = Path.Combine(temp, "NarraFork-Connector-M0-" + RunId);
+            var fresh = Phase == "single" || Phase == "seed";
+            ownerText = "nf-synthetic-webview-m0/v2:" + RunId + ":" + Hash(Application.ExecutablePath);
+            if (fresh) {
+                if (File.Exists(root) || Directory.Exists(root)) throw new IOException("Test directory already exists.");
+                Directory.CreateDirectory(root);
+            } else if (!Directory.Exists(root)) throw new IOException("Previous test profile unavailable.");
+            RejectLinks(Extended(root));
+            runLock = new FileStream(Path.Combine(root, "m0-lock"), fresh ? FileMode.CreateNew : FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            var owner = Path.Combine(root, "m0-owner");
+            if (fresh) WriteExclusive(owner, ownerText);
+            else {
+                if (File.ReadAllText(owner) != ownerText) throw new IOException("Not this executable's dedicated test folder.");
+                var previous = Phase == "cold" ? "seed" : "cold";
+                if (File.ReadAllText(Path.Combine(root, "completed-" + previous)) != ownerText) throw new IOException("Previous phase was not verified.");
+            }
+            WriteExclusive(Path.Combine(root, "started-" + Phase), ownerText); owned = true;
+        }
         private static object Os(string name) { return Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", name, null); }
         internal static string Hash(string path) {
             using (var input = File.OpenRead(path)) using (var sha = SHA256.Create())
@@ -162,7 +215,7 @@ namespace NarraFork.Connector.M0 {
             if (await Task.WhenAny(task, Task.Delay(ms)) != task) throw new TimeoutException(operation + " timed out.");
             return await task;
         }
-        private static async Task Within(Task task, string operation, int ms) {
+        internal static async Task Within(Task task, string operation, int ms) {
             if (await Task.WhenAny(task, Task.Delay(ms)) != task) throw new TimeoutException(operation + " timed out.");
             await task;
         }
@@ -177,8 +230,22 @@ namespace NarraFork.Connector.M0 {
             env.BrowserProcessExited += delegate(object s, CoreWebView2BrowserProcessExitedEventArgs e) { slot.Exited.TrySetResult(e.BrowserProcessExitKind); };
             if (!String.Equals(Path.GetFullPath(env.UserDataFolder), slot.Folder, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Runtime selected a different profile root; initialization stopped.");
+            await AttachView(slot, panes[index]); return slot;
+        }
+        internal async Task<Slot> OpenMirror(Slot source) {
+            if (mirror != null || source != slots[0] || source.Name != "A") throw new IOException("Invalid shared-window control.");
+            mirror = new Slot { Name = source.Name, Folder = source.Folder, Env = source.Env, Exited = source.Exited,
+                Window = new Form { Text = "本地分区 A：第二个测试窗", ClientSize = new Size(460, 340), ShowInTaskbar = false } };
+            mirror.Window.Show(this); await AttachView(mirror, mirror.Window);
+            Check("two-native-a-windows-share-profile", mirror.Window.Visible && mirror.Window.IsHandleCreated && !Object.ReferenceEquals(source.View, mirror.View) &&
+                source.View.Handle != mirror.View.Handle && mirror.Pid == source.Pid && mirror.Core.Profile.ProfilePath == source.Core.Profile.ProfilePath,
+                new { separateNativeWindows = true, sameRuntimeProcess = mirror.Pid == source.Pid, sameProfile = mirror.Core.Profile.ProfilePath == source.Core.Profile.ProfilePath });
+            return mirror;
+        }
+        private async Task AttachView(Slot slot, Control parent) {
+            var env = slot.Env; var name = slot.Name;
             slot.View = new WebView2 { Dock = DockStyle.Fill };
-            panes[index].Controls.Add(slot.View);
+            parent.Controls.Add(slot.View);
             await Within(slot.View.EnsureCoreWebView2Async(env), "EnsureCoreWebView2Async " + name, 30000);
             var core = slot.Core = slot.View.CoreWebView2; slot.Pid = core.BrowserProcessId;
             var profile = Path.GetFullPath(core.Profile.ProfilePath);
@@ -207,11 +274,10 @@ namespace NarraFork.Connector.M0 {
                 var bytes = e.Request.Method == "GET" ? Experiment.Resource(e.Request.Uri, out type) : null;
                 bool ok = bytes != null;
                 if (!ok) deniedResources++; else if (Experiment.IsDocument(e.Request.Uri)) documents++; else scripts++;
-                const string policy = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; worker-src 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'; object-src 'none'";
+                const string policy = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; worker-src 'self'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'; object-src 'none'";
                 var headers = "Content-Type: " + type + "\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: " + policy;
                 e.Response = env.CreateWebResourceResponse(new MemoryStream(bytes ?? new byte[0], false), ok ? 200 : 403, ok ? "OK" : "Forbidden", headers);
             };
-            return slot;
         }
         internal async Task Navigate(Slot slot, string url) {
             Stage("navigate-" + slot.Name, "分区 " + slot.Name + "：" + url);
@@ -232,23 +298,57 @@ namespace NarraFork.Connector.M0 {
                 if (slot.Core.Source != url) throw new IOException("Unexpected top-level source after navigation.");
             } finally { slot.Core.NavigationStarting -= starting; slot.Core.NavigationCompleted -= complete; }
         }
+        private static void DisposeWindow(Slot slot) {
+            if (slot.View != null) { if (slot.View.Parent != null) slot.View.Parent.Controls.Remove(slot.View); slot.View.Dispose(); }
+            if (slot.Window != null) slot.Window.Dispose();
+        }
+        internal void CloseFirstOfPair(Slot slot) {
+            if (slot != slots[0] || mirror == null || mirror.Env != slot.Env) throw new IOException("Not the shared-window control.");
+            slots[0] = null; DisposeWindow(slot);
+        }
+        internal async Task CloseLastMirror() {
+            if (slots[0] != null || mirror == null) throw new IOException("Not the last A window.");
+            var last = mirror; mirror = null; await CloseLastView(last);
+        }
+        private async Task CloseLastView(Slot slot) {
+            var observed = new List<Process>();
+            try {
+                if (slot.Core == null) throw new IOException("Unconfirmed WebView initialization; retaining the test tree.");
+                bool sawBrowser = false;
+                foreach (var info in slot.Env.GetProcessInfos()) {
+                    Process p = null;
+                    try {
+                        p = Process.GetProcessById(info.ProcessId);
+                        // Hold a kernel handle to this specific process, not a numeric PID that Windows could recycle.
+                        if (p.Handle == IntPtr.Zero) throw new IOException("Cannot retain process handle.");
+                        observed.Add(p); if ((uint)info.ProcessId == slot.Pid) sawBrowser = true; p = null;
+                    } catch (ArgumentException) { /* A renderer already exited between snapshot and OpenProcess. */ }
+                    catch (InvalidOperationException) { /* Process was already gone. */ }
+                    finally { if (p != null) p.Dispose(); }
+                }
+                if (!sawBrowser) throw new IOException("Missing the browser process in its live environment.");
+                DisposeWindow(slot);
+                var exit = await Within(slot.Exited.Task, "BrowserProcessExited " + slot.Name, 25000);
+                bool gone = await Task.Run(delegate {
+                    var clock = Stopwatch.StartNew();
+                    foreach (var p in observed) if (!p.WaitForExit(Math.Max(0, 20000 - (int)clock.ElapsedMilliseconds))) return false;
+                    return true;
+                });
+                exits.Add(new { slot = slot.Name, browserProcessId = slot.Pid, kind = exit.ToString(), observedProcessCount = observed.Count, allObservedExited = gone });
+                if (!gone || exit != CoreWebView2BrowserProcessExitKind.Normal) throw new IOException("Unconfirmed normal WebView shutdown: " + slot.Name);
+            } catch { canDelete = false; throw; }
+            finally { foreach (var p in observed) p.Dispose(); if (slot.View != null && !slot.View.IsDisposed) DisposeWindow(slot); }
+        }
         internal async Task CloseSlots() {
-            var pending = new List<Slot>();
+            // A failure during the two-window experiment must still dispose both users of A before waiting on it.
+            if (mirror != null && slots[0] != null) CloseFirstOfPair(slots[0]);
+            if (mirror != null) await CloseLastMirror();
             for (int i = 0; i < slots.Length; i++) {
                 var slot = slots[i]; if (slot == null) continue;
-                slots[i] = null; pending.Add(slot);
-                if (slot.View != null) { panes[i].Controls.Remove(slot.View); slot.View.Dispose(); }
-            }
-            foreach (var slot in pending) {
-                if (slot.Core == null) { canDelete = false; continue; }
-                try {
-                    var exit = await Within(slot.Exited.Task, "BrowserProcessExited " + slot.Name, 20000);
-                    exits.Add(new { slot = slot.Name, browserProcessId = slot.Pid, kind = exit.ToString() });
-                    if (exit != CoreWebView2BrowserProcessExitKind.Normal) throw new IOException("Browser process failed for " + slot.Name);
-                } catch { canDelete = false; throw; }
+                slots[i] = null; await CloseLastView(slot);
             }
         }
-        private async Task Capture() {
+        private async Task CaptureViews() {
             foreach (var slot in slots) {
                 if (slot == null || slot.Core == null) throw new IOException("Missing live view for capture.");
                 string name = Experiment.Variant + "-" + slot.Name + ".png";
@@ -272,17 +372,23 @@ namespace NarraFork.Connector.M0 {
         private async Task Finish() {
             if (closing) return; closing = true;
             try { await CloseSlots(); } catch (Exception ex) { Fail(ex); }
-            bool cleaned = false;
-            if (owned && canDelete) try {
-                record["profileLogicalBytesAfterShutdown"] = RemoveOwnedTree(root); cleaned = true;
+            bool cleaned = false, retained = false;
+            if (owned && canDelete && tested && (Phase == "seed" || Phase == "cold")) try {
+                WriteExclusive(Path.Combine(root, "completed-" + Phase), ownerText); retained = true;
             } catch (Exception ex) { Fail(ex); }
-            if (owned && !cleaned) {
+            if (runLock != null) runLock.Dispose();
+            if (owned && canDelete && (Phase == "single" || (Phase == "verify" && tested))) try {
+                if (File.ReadAllText(Path.Combine(root, "m0-owner")) != ownerText) throw new IOException("Test ownership changed.");
+                record["profileLogicalBytesAfterShutdown"] = RemoveOwnedTree(Extended(root)); cleaned = true;
+            } catch (Exception ex) { Fail(ex); }
+            if (owned && !cleaned && !retained) {
                 record["retainedTemporaryFolder"] = Path.GetFileName(root);
-                Fail(new IOException("Temporary profile removal was not confirmed."));
+                Fail(new IOException("Test directory was not advanced or safely removed."));
             }
-            record["profilesRemoved"] = cleaned; record["resources"] = new { documents, scripts, deniedResources, deniedNavigations, processFailures };
-            record["result"] = tested && cleaned ? "pass" : "fail"; record["finishedUtc"] = DateTime.UtcNow.ToString("o");
-            Passed = tested && cleaned;
+            record["profilesRemoved"] = cleaned; record["profilesRetainedForNextPhase"] = retained;
+            record["resources"] = new { documents, scripts, deniedResources, deniedNavigations, processFailures };
+            Passed = tested && (cleaned || retained);
+            record["result"] = Passed ? "pass" : "fail"; record["finishedUtc"] = DateTime.UtcNow.ToString("o");
             if (reportPath != null) try {
                 using (var fs = new FileStream(reportPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     using (var writer = new StreamWriter(fs, new UTF8Encoding(false))) writer.WriteLine(Json.Serialize(record));
