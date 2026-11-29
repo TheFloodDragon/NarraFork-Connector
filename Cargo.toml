@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/profile-scope", "crates/probe-core", "crates/connector-app"]
+members = ["crates/*"]
 exclude = ["apps/windows/shell", "apps/android", "apps/harmony"]
 
 [workspace.dependencies]
