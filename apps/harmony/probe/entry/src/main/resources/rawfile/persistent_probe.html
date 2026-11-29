@@ -1,0 +1,75 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__DOC__'; worker-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>waiting</title></head><body><script nonce="__DOC__">
+'use strict';
+(async function () {
+  const run = '__RUN__', side = '__SIDE__', ticket = '__DOC__', op = '__OP__';
+  const origin = 'https://nf-persistent.invalid', key = 'nf_p1_' + run;
+  const scope = origin + '/__nfcheck__/' + run + '/', entry = origin + '/__nfcheck__/cell';
+  const done = (before, after) => { document.title = 'nf1:' + ticket + ':' + before + '|' + after; };
+  if (window.top !== window || !isSecureContext || location.href !== origin + '/mount-' + side.toLowerCase() + '/index.html' ||
+      !/^[a-f0-9]{32}$/.test(run) || !/^[a-f0-9]{32}$/.test(ticket) || !['A','B'].includes(side) || !['read','seed'].includes(op)) {
+    done('!!!!!', '!!!!!'); return;
+  }
+  function cell(value) { return value == null ? '-' : (value === 'A' || value === 'B' ? value : '?'); }
+  function cookie(write) {
+    if (write) document.cookie = key + '=' + side + '; Path=/; Max-Age=604800; Secure; SameSite=Strict';
+    const part = document.cookie.split(';').map(s => s.trim()).find(s => s.startsWith(key + '='));
+    return cell(part ? part.slice(key.length + 1) : null);
+  }
+  function local(write) {
+    if (write) localStorage.setItem(key, side);
+    return cell(localStorage.getItem(key));
+  }
+  function idb(write) {
+    return new Promise((resolve, reject) => {
+      // Abort database creation on an empty read; measuring absence must not leave an empty DB.
+      let absent = false;
+      const req = indexedDB.open(key);
+      req.onupgradeneeded = () => { if (write) req.result.createObjectStore('cells'); else { absent = true; req.transaction.abort(); } };
+      req.onerror = () => absent && req.error.name === 'AbortError' ? resolve('-') : reject();
+      req.onsuccess = () => {
+        const db = req.result;
+        try {
+          const tx = db.transaction('cells', write ? 'readwrite' : 'readonly');
+          const store = tx.objectStore('cells');
+          if (write) store.put(side, 'cell');
+          const read = store.get('cell');
+          tx.oncomplete = () => { db.close(); resolve(cell(read.result)); };
+          tx.onabort = () => { db.close(); reject(); };
+        } catch (e) { db.close(); reject(e); }
+      };
+    });
+  }
+  async function cache(write) {
+    if (!write && !(await caches.has(key))) return '-';
+    const box = await caches.open(key);
+    if (write) await box.put(entry, new Response(side));
+    const result = await box.match(entry);
+    return cell(result ? await result.text() : null);
+  }
+  async function worker(write) {
+    if (write) {
+      const reg = await navigator.serviceWorker.register(scope + side + '.js', {scope});
+      for (let i = 0; i < 100 && (!reg.active || reg.active.state !== 'activated'); i++) {
+        await new Promise(resolve => setTimeout(resolve, 40));
+      }
+      if (!reg.active || reg.active.state !== 'activated') return '!';
+    }
+    const reg = await navigator.serviceWorker.getRegistration(scope);
+    if (!reg) return '-';
+    if (reg.scope !== scope || !reg.active) return '?';
+    return reg.active.scriptURL === scope + 'A.js' ? 'A' : reg.active.scriptURL === scope + 'B.js' ? 'B' : '?';
+  }
+  async function sample(write) {
+    return (await Promise.all([cookie, local, idb, cache, worker].map(async fn => {
+      try { return await fn(write); } catch { return '!'; }
+    }))).join('');
+  }
+  const before = await sample(false);
+  if (op === 'seed' && before === '-----') {
+    const wrote = await sample(true), check = await sample(false);
+    done(before, [...check].map((v,i) => wrote[i] === side ? v : wrote[i]).join(''));
+  } else { done(before, await sample(false)); }
+})();
+</script></body></html>
