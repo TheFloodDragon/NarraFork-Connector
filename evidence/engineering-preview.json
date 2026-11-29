@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "kind": "development-checks-not-release-acceptance",
+  "version": "0.1.0",
+  "windowsShell": {"details": "apps/windows/shell/tests/server-x64-receipt.json", "nativeTestsPassed":34, "failed":0, "ignored":0, "unsignedAmd64ExeBytes":13241344, "loaderBytes":160880, "ordinaryUserManagerSmoke":"blocked-before-launch"},
+  "rust": {
+    "sourceCommit": "68254f6",
+    "compiler": "1.100.1",
+    "host": "x86_64-pc-windows-gnu",
+    "command": "cargo test --locked --offline --workspace --all-features --no-fail-fast",
+    "passed": 206,
+    "failed": 0,
+    "counts": {"connector-app": 22, "connector-assets": 12, "connector-layout": 15, "connector-net": 43, "connector-policy": 18, "connector-probe-core": 20, "connector-profile-scope": 9, "connector-service": 33, "connector-sync": 34},
+    "counting": "Includes one doc test; excludes nested child-process harness output already counted by its parent. Local synthetic servers only."
+  },
+  "localManagementUi": {"nodePassed": 61, "failed": 0, "browser": "Edge 158.0.4370.45", "scope": "offline preview and synthetic host; not a real NF login or installed Windows desktop activation"},
+  "android": {"kotlinSourcesCompiledIncludingTests": 14, "jvmTestsPassed": 23, "probeToolTestsPassed": 16, "wrapperHashesVerified": 3, "apk": null, "device": null},
+  "harmony": {"details": "apps/harmony/host-evidence.json", "hap": null, "device": null, "productionRemoteWeb": "blocked-no-qualified-persistent-partition"},
+  "windowsEngine": {"details": "evidence/windows-m0-server-x64.json", "scope": "unsigned probe on Windows Server 2022 x64; not a shipping installer"},
+  "deliveryToolTests": {"total": 66, "passed": 64, "skipped": 2, "failed": 0, "missingTools": ["makensis/7z", "zipalign"]},
+  "githubActions": {"workflowCount": 3, "lint": "actionlint 1.7.12", "remoteRuns": null},
+  "release": {"accepted": false, "signedStandardWindows": null, "signedOfflineWindows": null, "signedAndroid": null, "signedHarmony": null},
+  "openGates": [
+    "Authorized isolated A/B deployments: real /me, active multi-session browser comparison, access revocation, certificate rotation and role-by-route parity. A=148 and B=158 are inventories, not observed successes.",
+    "No proven web/native credential handoff for original web login; modes are mutually exclusive. Private layout is withheld without an online same-identity proof.",
+    "Real samples lack evidence of an ordinary, owned, unshared object. The encrypted offline store is tested, but A/B adapters do not grant offline body access.",
+    "No platform has warm-cache or SW ownership evidence supporting native response replacement. Background Git and scheduled-task fetches without safe read-only protocol evidence are not activated.",
+    "Windows ordinary user x64 and ARM64 cold activation, real system delivery, OS/CPU support, signed install, upgrade, rollback and size reports. Android and commercial HarmonyOS device suites deferred.",
+    "Commercial ArkWeb per-server site data isolation and exclusive erasure. Plain WebView or external browser fallback is deliberately not used.",
+    "V2/V4/V6/V7/V9/V10/V12 device/role walkthrough and resource benchmarks including 10 minutes of background network silence."
+  ]
+}

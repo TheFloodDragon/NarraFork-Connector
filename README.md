@@ -1,0 +1,118 @@
+# NarraFork Connector
+
+在一台设备上连接多台 NarraFork，每台服务器保留一个账号。在线工作仍在服务器自己的网页里完成；连接器负责选服、隔离网站数据、组织窗口，以及在获得授权时提供只读历史和提醒。不需要在 NF 上装插件，也不需要再部署一套服务器。
+
+**当前是开发预览，不是三端签名正式版。** Windows、Android、商业 HarmonyOS 使用各自的原生工程和同一套 Rust 核心。能编译、能在某台设备运行、通过完整产品验收，是三件不同的事。见下方[支持范围](#支持范围)和[验收入口](#验证与发布)。
+
+本轮共享 Rust 测试 **206/206**、Windows 原生壳测试 **34/34**、管理界面测试 **61/61**。工作区的 Windows x64 开发产物在 `artifacts/windows/shell-gnu-x64/`：`connector-windows.exe` 和 `WebView2Loader.dll` 需放在同一目录；运行前需要兼容的 WebView2。文件不在 Git 中；从干净检出重建见[桌面构建回执](apps/windows/shell/tests/server-x64-receipt.json)。这个 EXE 不是签名安装器，普通用户净机安装及通知冷启动尚未验收。
+
+桌面「全局设置 → 导出诊断摘要」仅在本人点击后读取固定计数，不会上传。摘要不含服务器地址、显示名、账号、路径、凭据或消息。详细结果见[开发验证清单](evidence/engineering-preview.json)。
+
+## 第一次连接
+
+1. 打开「连接管理」，点「添加」，填写名称和 **HTTPS 挂载地址**。例如：`https://nf.example/work/`。如果服务器部署在子目录，不要只填域名；不要粘贴含密码、分享密钥、回调参数的地址。
+2. 保存只会新增本地记录，不会立即登录。选中这台 NF，再选「打开在线原页」。名称不属于服务器身份，改名不会丢登录；重复添加等价地址会定位到同一条记录。
+3. 在原站完成登录、MFA、通行密钥或组织的身份验证。具体流程取决于站点和系统 Web 引擎。首次使用先核对证书、站点名称和挂载目录；内网私有 CA 应由管理员按平台信任流程配置。
+4. 再添加另一台服务器时，可只连接其中一台，也可同时连接。在支持的桌面宿主里，可把两台 NF 放到不同窗格。当前窗格所属实例与地址是判断操作目标的依据。
+
+**原页登录和原生只读验证有什么不同？** 前者用于编辑、终端、Git、插件等完整业务；后者用该 NF 自己的 `/me` 核实账号，再取得允许的只读窗口。没有经过验证的顶层文档交接时，二者不会共享 token，也不能在同一 NF 上分别登录两个不同的人。看到“正在使用另一种登录方式”，请继续用原方式，或先**明确退出本服**再切换。不要用清缓存代替退出。记住密码必须是当前登录者的单独决定，不会因为打开了后台同步而自动开启。
+
+### 我关掉窗口后会怎样？
+
+| 操作 | 留下什么 | 需要注意 |
+| --- | --- | --- |
+| 关最后一个窗格、断开或退出应用 | 服务器记录、原有持久分区、网站已经落盘的 Cookie 和 `localStorage` | 不主动登出。服务器仍认可原会话时才能免登录；网页内存、`sessionStorage` 和未提交草稿不保证跨进程恢复。 |
+| 清公共资源，或清私有阅读记录 | 服务器、网页登录和网站存储 | 两个缓存分别管理。另一个 NF 的数据不受影响。 |
+| 退出本服账号 | 本服地址、显示名和实例设置 | 本机先记录退出并停用旧身份，再清网站分区、凭证、私有数据、通知及旧布局。没有网络也能开始本地清理，不等于已在服务器撤销所有设备会话。 |
+| 移除服务器 | 其他服务器保持不变 | 完成本服退出清理后才移除记录。重新添加得到新身份和新分区。 |
+
+如果显示「待清理」，先关闭这个 NF 的所有窗口，再重试或重新启动应用。**不要手工复制 profile、复制 token 或删除整个配置目录**。清理回执不匹配时，旧分区会一直保持不可用。
+
+## 同步、通知和设置
+
+- **首装后台关闭。** 在「全局设置」设默认值，在「此 NF 的设置」可选继承、开启或关闭。恢复继承会跟随后续全局设置。「暂停全部后台」会盖过实例例外，但不删除它们；回到前台的原网页是单独的业务入口。
+- **阅读器只读。** 缓存条目附上次确认时间；临时流不当作完整历史。401 冻结当前身份，403/404 或拒订阅遮住相应对象。没有消息与尚未获得授权不是同一个状态。收到 `TOKEN_EXPIRED` 不会在后台猜测原因或反复提交密码。
+- **离线不是永久权限。** 加密仓支持系统密钥、租期、配额和撤权。已核对的 A/B 样本无法证明某会话既属本人、又是允许离线保存的普通非共享会话，因此实际适配器保持 `OnlineOnly`。断网后看不到这类正文是预期行为。
+- **提醒随进程能力工作。** 无系统权限时仍可用本机收件箱。提醒中只带不透明的本地标识；点击先重新核对服务端目标，无法确认时回收件箱。完全退出、系统回收或系统不允许后台运行时，不承诺即时送达。连接器不会以后台观察代替用户批准、发消息或标记已读。
+- **原站负责前端更新。** 本机资源仓能识别同一提交重建的不同前端，并保留旧窗仍在用的版本。目前不接管 WebView/SW 响应，也不为了计算命中率重复预取；没有经过测量的暖缓存收益不作承诺。
+- **旧式实时连接默认需另行同意。** 某些部署要求在 WSS 握手查询中传递令牌。连接器不记录握手查询，但部署方的服务或反向代理可能记录；不接受这种风险时保留授权的只读历史或原页，不启用此增强。
+- **打开域开关不代表服务端具备该能力。** 当前没有能证明不触发副作用的后台 Git 或计划任务读路径时，这些域不发业务请求；详情继续在原页由用户主动查看。通知操作默认查看，没有在线权限回执不会执行写操作。
+
+## 支持范围
+
+| 平台 | 工程与前提 | 已知边界 |
+| --- | --- | --- |
+| Windows x64 / ARM64 | Tauri 2 本地管理界面 + 原生 WebView2；每个 NF 有独立持久用户数据目录。正式安装按 CPU 分包。 | x64 的 Server/RDP 合成引擎试验不代表普通用户 Win11；ARM64、真实 A/B 会话、安装升级及系统通知须各自验收。原页未经在线身份交接时，不会恢复私人布局。 |
+| Android arm64-v8a | Kotlin + AndroidX WebKit + JNI；minSdk 26；需要 WebView provider 真正支持 `MULTI_PROFILE`，不要求 GMS。 | 不支持分区的 provider 不会回退到共享存储。安全交付不了的 Blob 或下载不会通过第二次请求“补取”票据。APK、不同 provider 及真机前后台验收待做。 |
+| 商业 HarmonyOS 7 arm64 | ArkUI、N-API、系统安全存储和通知适配；匹配商业 SDK 26、OHOS Rust 目标。 | 缺商业 SDK、正式 profile 和真机证据。**正式宿主未启用远程 ArkWeb 原页**：应用分身、隐私窗口或两个 controller 不能证明每个 NF 有独占、可恢复、可独立清除的分区。不会改用共享网站数据，也不会把系统浏览器记为壳内通过。 |
+
+没有在本仓提供可冒充正式签发的 APK/HAP、私钥、生产账号、Chromium 或 NarraFork 服务端。Windows 标准包需要已有兼容 WebView2，或由使用者同意通过微软引导器安装；缺引擎且不能访问公网，应选**同架构的完整离线套件**。离线套件解决安装依赖，不意味着没有业务网络时可以在线编辑。两个分发档必须分别核算体积。
+
+## 从源码运行
+
+以下命令从仓库根目录执行。工具版本由[工作区清单](Cargo.toml)、[Rust 工具链](rust-toolchain.toml)、各平台锁文件及构建脚本决定。普通开发者不需要商业 SDK 或发行签名就能运行共享测试。无需启动 Node、HTTP 代理或本地 NF 实例。
+
+### 共享核心与桌面
+
+准备锁定版本的 Rust、平台链接器和 C 编译器（SQLite 与 TLS 的本地依赖需要它们）。
+
+```sh
+cargo test --locked --workspace
+cargo run --locked -p connector-probe-core --bin connector-probe -- fixtures/protocol/a-tree.json
+```
+
+协议探针只读匿名夹具，输出分类和数量，不读生产访问日志。`0` 表示已分类（包括未知或降级），`1` 是 I/O 错误，`2` 是输入或用法错误。更多异常例见[协议夹具](fixtures/protocol)。
+
+在已配置 Rust MSVC、Visual Studio C++ Build Tools、Windows SDK 和 WebView2 的开发机上：
+
+```powershell
+cargo run --locked --manifest-path apps/windows/shell/Cargo.toml
+```
+
+这会启动正式桌面宿主，不是安装器。桌面壳有独立 [Cargo 锁](apps/windows/shell/Cargo.lock)，不会把 Tauri 引入 Android/鸿蒙。只想看界面，可用浏览器打开[本地管理页](apps/ui/index.html)；预览模式不访问 NF、不保存业务连接，不能用于功能验收。开发机不具备 MSVC 时，可查看[工作区专用 Rust 工具](tools/m0/rust_gnu_workspace.py)与[LLVM-MinGW 工具](tools/m0/llvm_mingw_workspace.py)。安装到 `.m0-tools` 后，在 Git Bash 用 `bash tools/m0/with-windows-gnu.sh cargo test --workspace --locked`；这不是 MSVC 发行验证。
+
+### Android
+
+需要 JDK 17、已获许可的 Android SDK 36、Build Tools 36.0.0、NDK 30.0.16248370、CMake 3.22.1 和 Rust `aarch64-linux-android` 目标。Android Studio 可打开 [Android 工程](apps/android/settings.gradle.kts)。命令行：
+
+```sh
+rustup target add aarch64-linux-android
+./apps/android/gradlew -p apps/android :app:testDebugUnitTest :app:assembleDebug
+./apps/android/gradlew -p apps/android :probe:assembleDebug
+```
+
+Windows PowerShell 使用 `apps/android/gradlew.bat`。`:app` 是客户端，`:probe` 是独立、只使用本地夹具的诊断包。调试 APK 的预期位置是 `apps/android/app/build/outputs/apk/debug/app-debug.apk`；构建失败时不要使用旧文件。正式构建需要已审核许可清单并独立签发，见[构建配置](apps/android/app/build.gradle.kts)。收到证书或分区能力错误时，不要关闭证书检查或打开混合内容。
+
+### 商业鸿蒙
+
+安装匹配的商业 DevEco 套件、Rust 目标和应用身份，在受控构建机设置 `DEVECO_SDK_HOME` 并审核该套件生成的 OHPM 锁。先检查环境：
+
+```powershell
+./apps/harmony/scripts/build-hap.ps1 -Mode Preflight
+```
+
+检查通过后再按[构建脚本](apps/harmony/scripts/build-hap.ps1)运行 `Unsigned` 或受控的 `Signed`。预检不会生成 HAP，不会安装应用，也不会获取签名凭据。源码检查 `python apps/harmony/scripts/check-host-source.py` 不能替代 ArkTS 商业编译。[鸿蒙证据](apps/harmony/host-evidence.json)将本地模型、桥接测试和未测项分开记录。
+
+## 验证与发布
+
+| 去哪里看 | 用来回答什么 |
+| --- | --- |
+| [实施与验收计划](CONNECTOR_DELIVERY_PLAN.md) | R1–R9、M0–M6 和 V1–V12 对应什么工作；M7 是另行批准的扩展，并非自动改上游。 |
+| [Windows 引擎实测](evidence/windows-m0-server-x64.json) | 使用什么系统/引擎，如何证明同服双窗、冷启和仅清单个 NF；实测包体属于未签名探针。 |
+| [路由覆盖](evidence/routes/README.md) | A/B 分别有 148/158 个待核验入口与动作。枚举到一条路由不等于某个角色已在壳内完成操作。 |
+| [设备取证说明](evidence/release/USAGE.txt) | 如何保存匿名的安装、计量、网络静止、权限、通知和性能证据；缺失数据保留为空。 |
+| [签发运行手册](supply-chain/release-operations.txt) | 如何设置隔离 runner、复核许可、签名、哈希、SBOM、离线运行时和回退，且不把私钥交给仓库。 |
+
+```sh
+python -B tools/release/routes.py check
+python -B -m unittest discover -s tools/release -p 'test_*.py'
+node --test apps/ui/tests/*.test.cjs
+```
+
+普通 PR 只使用[托管 CI](.github/workflows/ci.yml)，不持有签名权限。[签发候选](.github/workflows/signed-candidate.yml)和[独立验收](.github/workflows/accept-candidate.yml)需要分别审批、绑定**同一份成品**。没有证书、真实设备、商业工具或正确包体时必须阻断；不会用另一个平台的成功补足。仓库脚本不会替你发布 GitHub Release。
+
+## 代码从哪里读
+
+从[共享入口](crates/connector-app/src/lib.rs)或[原生 ABI](crates/connector-app/include/nf_connector.h)开始。服务器身份、网络传输、授权阅读、公共资源、后台策略和跨实例布局分别在 [connector-app](crates/connector-app)、[net](crates/net)、[sync](crates/sync)、[assets](crates/assets)、[policy](crates/policy) 和 [layout](crates/layout)。[service](crates/service)把协议、系统密钥和生命周期接在一起。修改一次撤权规则，应当先跑根工作区测试，再在目标平台复测。
+
+反馈时请写明平台、架构、Web 引擎版本、操作步骤和界面错误分类。不要附密码、token、Cookie、完整握手 URL、私人正文、证书私钥或含这些内容的截图。保留与问题对应的退出码或匿名断言，通常比上传整份日志更有帮助。
