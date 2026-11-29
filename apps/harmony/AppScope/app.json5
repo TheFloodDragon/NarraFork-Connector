@@ -1,10 +1,10 @@
 {
   "app": {
-    "bundleName": "org.narrafork.connector.m0probe",
+    "bundleName": "org.narrafork.connector",
     "vendor": "NarraFork",
     "versionCode": 1,
     "versionName": "0.1.0",
-    "icon": "$media:probe_icon",
+    "icon": "$media:connector_icon",
     "label": "$string:app_name"
   }
 }

@@ -1,0 +1,264 @@
+// Trusted ArkUI model; never register any of these operations as a Web method.
+export interface Server {
+  id: string; name: string; url: string; profile: string; selected: boolean;
+  authEpoch: number; userId: string | null; cleanup: 'logout' | 'remove' | null;
+}
+export type Scalar = boolean | string | number;
+export interface Setting { value: Scalar; source: string; override: Scalar | null; parentValue?: Scalar; active?: boolean; blockedReasons?: string[]; }
+export interface Policy { revision: number; scope: string; settings: Record<string, Setting>; blockedReasons: string[]; }
+export interface Assets { serverId: string; items: number; bytes: number; pins: number; coverage: string; }
+export interface InboxItem { actionId: string; kind: string; read: boolean; resolved: boolean; }
+export interface Inbox { locked: boolean; items: InboxItem[]; }
+export interface NoticeBinding { serverId: string; profile: string; authEpoch: number; actionId: string; }
+export interface NoticeRoute { serverId: string; profile: string; authEpoch: number; narratorId: string; }
+interface NoticeHint { status: string; serverId?: string; actionId?: string; authEpoch?: number; }
+interface CheckedNotice { status: string; targetKind?: string; targetId?: string; }
+interface NoticeBatch { actionIds: string[]; withdrawnActionIds: string[]; }
+interface ServiceStatus { verified: boolean; authEpoch: number; }
+export interface ReaderBlock { kind: string; text?: string; }
+export interface ReaderRow { id: string; stream: string; role: string; seq: number; time: string | number | null; blocks: ReaderBlock[]; }
+export interface ReaderPage { status: string; confirmedAt: number | null; expiresAt?: number | null; rows: ReaderRow[]; beforeSeq: number | null; anchorLost: boolean; }
+export interface DeviceFacts { foreground: boolean; locked: boolean; eligible: boolean; online: boolean; metered: boolean; notificationPermission: boolean; minuteOfDay: number; }
+export interface Bridge {
+  open(dir: string): Promise<string>; call(handle: string, request: string): Promise<string>;
+  callNative(handle: string, request: string): Promise<string>; close(handle: string): Promise<void>;
+}
+export interface SecretBridge {
+  auth(h:string,id:string,epoch:number,user:Uint8Array,pass:Uint8Array,consent:boolean):Promise<number>;
+  mfa(h:string,id:string,epoch:number,method:number,code:Uint8Array,consent:boolean):Promise<number>;
+  restore(h:string,id:string,epoch:number,token:Uint8Array,consent:boolean):Promise<number>;
+  cacheKey(h:string,id:string,epoch:number,key:Uint8Array,consent:boolean):Promise<number>;
+  session(h:string,id:string,epoch:number,consent:boolean):Promise<Uint8Array>;
+}
+export interface Isolation {
+  canOpen(id: string, profile: string): boolean; clear(id: string, profile: string): Promise<boolean>;
+  noteNew(id: string, profile: string): Promise<void>; neverMounted(id: string, profile: string): Promise<boolean>;
+  forgetProof(id: string, profile: string): Promise<void>;
+  clearSecrets(id: string, profile: string): Promise<void>; clearAlerts(id: string, profile: string): Promise<void>;
+}
+interface Command { op: string; serverId?: string; name?: string; url?: string; profile?: string; authEpoch?: number; scope?: string; expectedRevision?: number; patch?: Record<string, Scalar | null>; actionId?: string; narratorId?: string; beforeSeq?: number; selected?: boolean; visiblePanes?: number; verified?: boolean; foreground?: boolean; locked?: boolean; eligible?: boolean; online?: boolean; metered?: boolean; notificationPermission?: boolean; minuteOfDay?: number; }
+interface Reply<T> { ok: boolean; data?: T; error?: string; }
+export function validId(id: string): boolean { return typeof id === 'string' && id.length === 32 && /^[a-f0-9]{32}$/.test(id); }
+function validServer(s: Server): boolean {
+  return !!s && validId(s.id) && validId(s.profile) && typeof s.name === 'string' && typeof s.url === 'string' &&
+    typeof s.selected === 'boolean' && Number.isSafeInteger(s.authEpoch) && s.authEpoch >= 0 &&
+    (s.userId === null || typeof s.userId === 'string') && (s.cleanup === null || s.cleanup === 'remove' || s.cleanup === 'logout');
+}
+export function lockedPage(): ReaderPage { return { status: 'locked', confirmedAt: null, rows: [], beforeSeq: null, anchorLost: false }; }
+// A visible projection cannot outlive its originating read just because the app was left open.
+export function displayLeaseMs(page: ReaderPage, minutes: Scalar | undefined, now: number): number {
+  if (page.confirmedAt === null || !Number.isSafeInteger(page.confirmedAt) || page.confirmedAt <= 0 || page.confirmedAt * 1000 > now) return 0;
+  const cached = page.status === 'offline' || page.status === 'syncing';
+  const allowed = typeof minutes === 'number' && Number.isSafeInteger(minutes) ? Math.min(15, Math.max(0, minutes)) * 60000 : 0;
+  const lifetime = cached ? allowed : (page.status === 'online' ? 60000 : 0);
+  const until = page.confirmedAt * 1000 + lifetime;
+  if (page.expiresAt !== undefined && page.expiresAt !== null && (!Number.isSafeInteger(page.expiresAt) || page.expiresAt <= 0)) return 0;
+  // Offline material must carry its own access deadline, not just a local preference.
+  if (cached && !page.expiresAt) return 0;
+  return Math.max(0, Math.min(until, page.expiresAt ? page.expiresAt * 1000 : until) - now);
+}
+export function displayPage(page: ReaderPage): ReaderPage {
+  if (!page || !['firstSync','syncing','offline','locked','lostAccess','unavailable','online'].includes(page.status)) return lockedPage();
+  if (!['online','offline','syncing'].includes(page.status) || !Number.isSafeInteger(page.confirmedAt) || !Array.isArray(page.rows)) {
+    return { status: page.status, confirmedAt: null, rows: [], beforeSeq: null, anchorLost: !!page.anchorLost };
+  }
+  // Only the verified core may project rows. Never render raw objects, markup, tool parameters, or arbitrary new block types.
+  if (page.rows.length > 100 || page.rows.some(row => !row || typeof row.id !== 'string' || typeof row.stream !== 'string' ||
+      typeof row.role !== 'string' || !Array.isArray(row.blocks) || row.blocks.length > 1024)) return lockedPage();
+  return { status: page.status, confirmedAt: page.confirmedAt, expiresAt: page.expiresAt, beforeSeq: Number.isSafeInteger(page.beforeSeq) ? page.beforeSeq : null,
+    anchorLost: !!page.anchorLost, rows: page.rows.map(row => ({ id: row.id, stream: row.stream, role: row.role,
+      seq: row.seq, time: row.time, blocks: row.blocks.map(block => block && block.kind === 'text' && typeof block.text === 'string' ?
+        { kind: 'text', text: block.text } : { kind: block && block.kind === 'tool' ? 'tool' : 'unknown' }) })) };
+}
+export class Connector {
+  private handle = '';
+  private stopped = false;
+  private tail: Promise<void> = Promise.resolve();
+  constructor(private bridge: Bridge, private isolation: Isolation, private binary?: SecretBridge) {}
+  private exclusive<T>(run: () => Promise<T>): Promise<T> {
+    const result = this.tail.then(run);
+    this.tail = result.then(() => {}, () => {});
+    return result;
+  }
+  private async ask<T>(request: Command, native: boolean = false): Promise<T> {
+    if (!this.handle || this.stopped) throw new Error('HOST_CLOSED');
+    const body = JSON.stringify(request);
+    const text = native ? await this.bridge.callNative(this.handle, body) : await this.bridge.call(this.handle, body);
+    const reply: Reply<T> = JSON.parse(text);
+    if (reply.ok !== true) throw new Error(typeof reply.error === 'string' && /^[a-zA-Z0-9_]{1,64}$/.test(reply.error) ? reply.error : 'CORE_ERROR');
+    return reply.data as T;
+  }
+  async start(dir: string): Promise<void> {
+    return this.exclusive(async () => {
+      if (this.stopped) throw new Error('HOST_CLOSED');
+      if (!this.handle) this.handle = await this.bridge.open(dir);
+      for (const row of await this.list()) {
+        if (row.cleanup) { try { await this.finish(row); } catch { /* The persisted tombstone stays inaccessible. */ } }
+      }
+    });
+  }
+  stop(): Promise<void> {
+    this.stopped = true;
+    return this.exclusive(async () => { const handle = this.handle; this.handle = ''; if (handle) await this.bridge.close(handle); });
+  }
+  async list(): Promise<Server[]> {
+    const items = await this.ask<Server[]>({ op: 'list' });
+    if (!Array.isArray(items) || !items.every(validServer)) throw new Error('BAD_SERVER_RECORD');
+    return items;
+  }
+  private async row(id: string): Promise<Server> {
+    const row = (await this.list()).find(item => item.id === id);
+    if (!row) throw new Error('SERVER_MISSING');
+    return row;
+  }
+  async allocation(base: Server): Promise<Server | null> {
+    if (!validServer(base) || !base.selected || base.cleanup || this.stopped) return null;
+    const now = await this.row(base.id);
+    return now.selected && !now.cleanup && now.profile === base.profile && now.authEpoch === base.authEpoch &&
+      (!base.userId || base.userId === now.userId) ? now : null;
+  }
+  async signIn(row: Server, user: Uint8Array, pass: Uint8Array, live: () => boolean): Promise<number> {
+    try { if (!this.binary || !live() || !await this.allocation(row) || !live()) return -2;
+      const result = this.binary.auth(this.handle,row.id,row.authEpoch,user,pass,true); user.fill(0); pass.fill(0); return await result; }
+    finally { user.fill(0); pass.fill(0); }
+  }
+  async challenge(row: Server, method: number, code: Uint8Array, live: () => boolean): Promise<number> {
+    try { if (!this.binary || !live() || !await this.allocation(row) || !live()) return -2;
+      const result = this.binary.mfa(this.handle,row.id,row.authEpoch,method,code,true); code.fill(0); return await result; }
+    finally { code.fill(0); }
+  }
+  async resumeSession(row: Server, token: Uint8Array, live: () => boolean): Promise<number> {
+    try { if (!this.binary || !live() || !await this.allocation(row) || !live()) return -2;
+      const result = this.binary.restore(this.handle,row.id,row.authEpoch,token,true); token.fill(0); return await result; }
+    finally { token.fill(0); }
+  }
+  async mountKey(row: Server, key: Uint8Array, live: () => boolean): Promise<number> {
+    try { if (!this.binary || !live() || !await this.bound(row) || !live()) return -2;
+      const result = this.binary.cacheKey(this.handle,row.id,row.authEpoch,key,true); key.fill(0); return await result; }
+    finally { key.fill(0); }
+  }
+  async copyVerifiedSession(row: Server, live: () => boolean): Promise<Uint8Array> {
+    if (!this.binary || !live() || !await this.bound(row) || !live()) throw new Error('STALE_SCOPE');
+    const bytes = await this.binary.session(this.handle,row.id,row.authEpoch,true);
+    try { if (!live() || !await this.bound(row) || !live()) throw new Error('STALE_SCOPE'); return bytes; }
+    catch { bytes.fill(0); throw new Error('STALE_SCOPE'); }
+  }
+  add(url: string, name: string): Promise<Server> {
+    return this.exclusive(async () => {
+      const before = await this.list();
+      const row = await this.ask<Server>({ op: 'add', url: url.trim(), name: name.trim() });
+      if (!validServer(row)) throw new Error('BAD_SERVER_RECORD');
+      // A positive birth receipt, never an inference from a missing profile/file. The singleton manager owns every allocation.
+      if (!before.some(item => item.id === row.id) && !row.cleanup) await this.isolation.noteNew(row.id, row.profile);
+      return row;
+    });
+  }
+  rename(id: string, name: string): Promise<void> { return this.exclusive(async () => { await this.ask({ op: 'rename', serverId: id, name: name.trim() }); }); }
+  select(id: string, choice: boolean): Promise<void> {
+    return this.exclusive(async () => {
+      await this.ask({ op: choice ? 'connect' : 'disconnect', serverId: id });
+      await this.scope(id, choice, 0);
+    });
+  }
+  supports(row: Server): boolean { return validServer(row) && !row.cleanup && this.isolation.canOpen(row.id, row.profile); }
+  openPane(id: string): Promise<Server> {
+    return this.exclusive(async () => {
+      const old = await this.row(id);
+      if (!old.selected || !this.supports(old)) throw new Error('PARTITION_UNVERIFIED');
+      // Revocation is flushed before any controller can be constructed; a crash here only loses the cheap cleanup path.
+      await this.isolation.forgetProof(id, old.profile);
+      const opened = await this.ask<Server>({ op: 'open', serverId: id });
+      if (!validServer(opened) || !opened.selected || opened.id !== id || opened.profile !== old.profile || opened.authEpoch !== old.authEpoch || !this.supports(opened)) throw new Error('STALE_SCOPE');
+      await this.scope(id, true, 1);
+      return opened;
+    });
+  }
+  async scope(id: string, selected: boolean, panes: number): Promise<void> {
+    // No trusted page handshake: a visible WebView is never evidence of a verified account.
+    await this.ask({ op: 'device.scope', serverId: id, selected, visiblePanes: panes, verified: false }, true);
+  }
+  async facts(f: DeviceFacts): Promise<void> {
+    await this.ask({ op: 'device.update', foreground: f.foreground, locked: f.locked, eligible: f.eligible,
+      online: f.online, metered: f.metered, notificationPermission: f.notificationPermission, minuteOfDay: f.minuteOfDay }, true);
+  }
+  cleanup(id: string, kind: 'logout' | 'remove' | 'retry', hide: () => void): Promise<void> {
+    return this.exclusive(async () => {
+      if (kind !== 'retry') await this.ask({ op: kind, serverId: id });
+      hide(); // Durable intent first, and no mounted view when native erasure starts.
+      const row = await this.row(id);
+      if (!row.cleanup) throw new Error('NO_CLEANUP_INTENT');
+      await this.finish(row);
+    });
+  }
+  private async finish(row: Server): Promise<void> {
+    if (!validServer(row) || !row.cleanup) throw new Error('NO_CLEANUP_INTENT');
+    await this.ask({ op: 'device.revoke', serverId: row.id, authEpoch: row.authEpoch }, true);
+    let alerts = false, secrets = false, site = false;
+    try { await this.isolation.clearAlerts(row.id, row.profile); alerts = true; } catch { /* retry */ }
+    try { await this.isolation.clearSecrets(row.id, row.profile); secrets = true; } catch { /* retry */ }
+    try { site = await this.isolation.neverMounted(row.id, row.profile) || await this.isolation.clear(row.id, row.profile); } catch { /* retry */ }
+    if (!alerts || !secrets || !site) throw new Error('CLEANUP_PENDING');
+    await this.ask({ op: 'cleaned', serverId: row.id, profile: row.profile, authEpoch: row.authEpoch }, true);
+    await this.isolation.forgetProof(row.id, row.profile);
+    if (row.cleanup === 'logout') {
+      const next = await this.row(row.id);
+      if (next.profile !== row.profile && next.cleanup === null) await this.isolation.noteNew(next.id, next.profile);
+    }
+  }
+  policy(id: string = ''): Promise<Policy> { return this.ask({ op: 'policy.get', scope: id ? 'server' : 'global', serverId: id || undefined }); }
+  async setting(id: string, rev: number, key: string, value: Scalar | null): Promise<void> {
+    const patch: Record<string, Scalar | null> = {}; patch[key] = value;
+    await this.ask({ op: 'policy.set', scope: id ? 'server' : 'global', serverId: id || undefined, expectedRevision: rev, patch });
+  }
+  async reset(id: string, rev: number): Promise<void> { await this.ask({ op: 'policy.reset', scope: id ? 'server' : 'global', serverId: id || undefined, expectedRevision: rev }); }
+  usage(id: string): Promise<Assets> { return this.ask({ op: 'assets.usage', serverId: id }); }
+  async clearPublic(id: string): Promise<void> { await this.ask({ op: 'assets.clear', serverId: id }); await this.ask({ op: 'assets.gc', serverId: id }); }
+  async clearReader(id: string): Promise<void> { await this.ask({ op: 'reader.clear', serverId: id }); }
+  async verified(row: Server): Promise<boolean> {
+    if (!row.selected || row.cleanup || !row.userId || !await this.bound(row)) return false;
+    const status = await this.ask<ServiceStatus>({op:'service.status',serverId:row.id});
+    return status?.verified === true && status.authEpoch === row.authEpoch && await this.bound(row);
+  }
+  async rebuild(id: string): Promise<void> { await this.ask({ op: 'assets.rebuild', serverId: id }); }
+  async inbox(id: string): Promise<Inbox> {
+    const inbox = await this.ask<Inbox>({ op: 'inbox.list', serverId: id });
+    return !inbox || inbox.locked !== false || !Array.isArray(inbox.items) ? { locked: true, items: [] } :
+      { locked: false, items: inbox.items.filter(item => item && validId(item.actionId)) };
+  }
+  async viewAlert(actionId: string, expectedServer: string = '', proof?: NoticeBinding): Promise<NoticeRoute | null> {
+    if (!validId(actionId)) throw new Error('INVALID_ACTION');
+    const hint = await this.ask<NoticeHint>({ op: 'inbox.view', actionId });
+    if (!hint || hint.status !== 'revalidate' || hint.actionId !== actionId || !hint.serverId || !validId(hint.serverId) ||
+        !Number.isSafeInteger(hint.authEpoch) || (expectedServer && hint.serverId !== expectedServer)) return null;
+    const row = await this.row(hint.serverId);
+    if (!row.selected || row.cleanup || !row.userId || row.authEpoch !== hint.authEpoch ||
+        (proof && (proof.actionId !== actionId || proof.serverId !== row.id || proof.profile !== row.profile || proof.authEpoch !== row.authEpoch))) return null;
+    const fallback: NoticeRoute = { serverId:row.id, profile:row.profile, authEpoch:row.authEpoch, narratorId:'' };
+    const checked = await this.ask<CheckedNotice>({ op:'service.notice', serverId:row.id, authEpoch:row.authEpoch, actionId },true);
+    const current = await this.row(row.id);
+    if (!current.selected || current.cleanup || current.profile !== row.profile || current.userId !== row.userId || current.authEpoch !== row.authEpoch) return null;
+    // A room has no qualified native reader. Never derive a path or attach a WebView to resolve it.
+    if (checked?.status === 'open' && checked.targetKind === 'narrator' && typeof checked.targetId === 'string' &&
+        checked.targetId.length > 0 && checked.targetId.length <= 128 && !/[^A-Za-z0-9_-]/.test(checked.targetId)) fallback.narratorId = checked.targetId;
+    return fallback;
+  }
+  async notices(row: Server): Promise<NoticeBatch> {
+    if (!validServer(row) || !row.selected || row.cleanup || !row.userId) return { actionIds:[], withdrawnActionIds:[] };
+    const result = await this.ask<NoticeBatch>({ op:'service.actions', serverId:row.id, authEpoch:row.authEpoch },true);
+    if (!result || !Array.isArray(result.actionIds) || !Array.isArray(result.withdrawnActionIds) ||
+        result.actionIds.length > 256 || result.withdrawnActionIds.length > 512) throw new Error('BAD_NOTICE_BATCH');
+    return { actionIds:result.actionIds.filter(validId), withdrawnActionIds:result.withdrawnActionIds.filter(validId) };
+  }
+  async bound(row: Server): Promise<boolean> {
+    const current = await this.row(row.id);
+    return current.selected && !current.cleanup && !!current.userId && current.userId === row.userId && current.profile === row.profile && current.authEpoch === row.authEpoch;
+  }
+  async releaseRead(id: string, narrator: string): Promise<void> {
+    if (validId(id) && narrator) await this.ask({ op: 'reader.release', serverId: id, narratorId: narrator });
+  }
+  async read(id: string, narrator: string, before: number | null = null): Promise<ReaderPage> {
+    if (!id || !narrator.trim() || narrator.length > 256 || (before !== null && (!Number.isSafeInteger(before) || before < 0))) return lockedPage();
+    return displayPage(await this.ask({ op: before === null ? 'reader.view' : 'reader.page', serverId: id,
+      narratorId: narrator.trim(), beforeSeq: before === null ? undefined : before }));
+  }
+}

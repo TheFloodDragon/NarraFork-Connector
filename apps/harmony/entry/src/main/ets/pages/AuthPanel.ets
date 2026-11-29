@@ -1,0 +1,156 @@
+import { util } from '@kit.ArkTS';
+import { Server } from '../host/Connector';
+import { host } from '../host/SessionHost';
+import { text } from '../host/Appearance';
+import { saveSession, restoreSession, forgetSession, cacheKey } from '../platform/SessionVault';
+
+@Component
+export struct AuthPanel {
+  @Prop serverId: string = '';
+  @Prop profile: string = '';
+  @Prop serverName: string = '';
+  @Prop mount: string = '';
+  @Prop authEpoch: number = 0;
+  @StorageLink('nfPrivateVisible') @Watch('conceal') visible: boolean = false;
+  @StorageLink('nfLocale') locale: string = 'system';
+  changed: () => void = () => {};
+  reader: () => void = () => {};
+  @State private username: string = '';
+  @State private password: string = '';
+  @State private code: string = '';
+  @State private needsMfa: boolean = false;
+  @State private backup: boolean = false;
+  @State private remember: boolean = false;
+  @State private privateCache: boolean = false;
+  @State private busy: boolean = false;
+  @State private status: string = '';
+  @State private verified: boolean = false;
+  private generation: number = 0;
+  private pendingInput: Uint8Array[] = [];
+  private t(zh:string,en:string): string { return text(this.locale,zh,en); }
+  private reset(): void {
+    this.pendingInput.forEach((bytes:Uint8Array)=>bytes.fill(0)); this.pendingInput = [];
+    this.generation++; this.username = ''; this.password = ''; this.code = ''; this.needsMfa = false; this.backup = false;
+    this.remember = false; this.privateCache = false; this.busy = false; this.verified = false; this.status = '';
+  }
+  aboutToAppear(): void { this.reset(); this.knownBinding(); }
+  aboutToDisappear(): void { this.reset(); }
+  private conceal(): void { if (!this.visible) this.reset(); else this.knownBinding(); }
+  private async knownBinding(): Promise<void> {
+    const core = host.core, gen = this.generation; if (!core || !this.visible) return;
+    try { const row = (await core.list()).find((r:Server)=>r.id===this.serverId);
+      if (row && row.profile===this.profile && row.authEpoch===this.authEpoch && await core.verified(row) && gen===this.generation && this.visible) {
+        this.verified=true; this.status=this.t('当前账号已在线验证。','Account verified online.');
+      }
+    } catch {}
+  }
+  private async submit(action:string): Promise<void> {
+    const core = host.core;
+    if (!core || !this.visible || this.busy) return;
+    this.busy = true; this.status = '';
+    const gen = ++this.generation, id = this.serverId, epoch = this.authEpoch, profile = this.profile;
+    const live = (): boolean => this.generation === gen && this.visible && host.core === core && this.serverId === id && this.authEpoch === epoch && this.profile === profile;
+    const encoder = new util.TextEncoder();
+    const user = encoder.encodeInto(action === 'sign' ? this.username.trim() : '');
+    const pass = encoder.encodeInto(action === 'sign' ? this.password : '');
+    const code = encoder.encodeInto(action === 'mfa' ? this.code : '');
+    this.pendingInput = [user,pass,code];
+    this.password = ''; this.code = ''; this.username = '';
+    try {
+      const row = (await core.list()).find((s:Server) => s.id === id);
+      if (!row || !row.selected || row.cleanup || row.authEpoch !== epoch || row.profile !== profile || !live()) return;
+      const current = async (): Promise<boolean> => live() && !!await core.allocation(row) && live();
+      if (action === 'forget') {
+        await forgetSession(id,profile,epoch,current);
+        if (live()) { this.remember = false; this.status = this.t('已移除保存的会话，本次登录不受影响。','Saved session removed. Your current session is unchanged.'); }
+        return;
+      }
+      let rc = -2;
+      if (action === 'restore') {
+        const token = await restoreSession(id,profile,epoch,current);
+        if (!token) { if (live()) this.status = this.t('此服没有已保存的会话。','No session saved for this server.'); return; }
+        try { rc = await core.resumeSession(row,token,live); } finally { token.fill(0); }
+      } else if (action === 'save' || action === 'cache') { rc = await core.verified(row) ? 0 : -2; }
+      else if (action === 'mfa' && this.needsMfa) { rc = await core.challenge(row,this.backup ? 2 : 1,code,live); }
+      else if (action === 'sign') { rc = await core.signIn(row,user,pass,live); }
+      if (!live()) return;
+      this.needsMfa = rc === 1;
+      if (rc !== 0) { this.verified=false; this.status = this.explain(rc); return; }
+      const bound = await core.allocation(row);
+      if (!live() || !bound || !bound.userId || !await core.bound(bound) || !live()) return;
+      this.verified = true; this.status = this.t('当前账号已在线验证。','Account verified online.');
+      const proven = async (): Promise<boolean> => live() && await core.verified(bound) && live();
+      if ((action !== 'cache' && this.remember) || action === 'restore' || action === 'save') {
+        try {
+          const token = await core.copyVerifiedSession(bound,live);
+          try { await saveSession(id,profile,epoch,token,proven); } finally { token.fill(0); }
+        } catch { if (live()) this.status += this.t(' 保险库未保存此会话。',' The session could not be saved.'); }
+      }
+      if ((action === 'cache' || (action !== 'save' && this.privateCache)) && live()) {
+        try {
+          const policy = await core.policy(id);
+          if (policy.settings['cacheMessages']?.value !== true || !await proven()) throw new Error('CACHE_OFF');
+          const key = await cacheKey(id,profile,epoch,proven);
+          try { if (await core.mountKey(bound,key,live) !== 0) throw new Error('CACHE_OFF'); } finally { key.fill(0); }
+        } catch { if (live()) this.status += this.t(' 私有缓存未解锁。',' Private cache remains locked.'); }
+      }
+      if (live()) this.changed();
+    } catch { if (live()) this.status = this.t('本机保险库或此服暂不可用。','The local vault or server is unavailable.'); }
+    finally { user.fill(0); pass.fill(0); code.fill(0); if (live()) { this.pendingInput = []; this.busy = false; } }
+  }
+  @Builder
+  action(label:string, click:()=>void, enabled:boolean = true) {
+    Button(label,{type:ButtonType.Normal}).height(44).borderRadius(4).backgroundColor($r('app.color.tint')).fontColor($r('app.color.signal')).enabled(enabled && !this.busy && this.visible).onClick(click)
+  }
+  build() {
+    Column({space:12}) {
+      Text(this.t('本服原生登录','Native sign-in')).fontSize(23).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+      Text(this.serverName).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+      Text(this.mount).fontSize(15).fontColor($r('app.color.muted')).copyOption(CopyOptions.InApp)
+      if (!this.visible) { Text(this.t('设备锁定或隐私窗口不可用。','The device is locked or the privacy window is unavailable.')).fontColor($r('app.color.muted')) }
+      else if (!this.verified) {
+        if (this.needsMfa) {
+          TextInput({text:this.code,placeholder:this.backup ? this.t('恢复码','Backup code') : this.t('验证码','Authenticator code')})
+            .type(InputType.Password).maxLength(128).copyOption(CopyOptions.None).enableAutoFill(false).enabled(!this.busy).onChange((v:string)=>{this.code=v;})
+          Row({space:8}) {
+            Checkbox().select(this.backup).enabled(!this.busy).onChange((v:boolean)=>{this.backup=v;})
+            Text(this.t('使用恢复码','Use a backup code')).fontColor($r('app.color.ink'))
+          }
+        } else {
+          TextInput({text:this.username,placeholder:this.t('用户名','Username')}).maxLength(128).enableAutoFill(false).enabled(!this.busy).onChange((v:string)=>{this.username=v;})
+          TextInput({text:this.password,placeholder:this.t('密码','Password')}).type(InputType.Password).maxLength(4096).copyOption(CopyOptions.None).enableAutoFill(false).enabled(!this.busy).onChange((v:string)=>{this.password=v;})
+        }
+        Row({space:8}) {
+          Checkbox().select(this.remember).enabled(!this.busy).onChange((v:boolean)=>{this.remember=v;})
+          Text(this.t('在本机记住会话，不保存密码','Remember this session, not the password')).fontColor($r('app.color.ink')).layoutWeight(1)
+        }
+        Row({space:8}) {
+          Checkbox().select(this.privateCache).enabled(!this.busy).onChange((v:boolean)=>{this.privateCache=v;})
+          Text(this.t('解锁本服的加密缓存','Unlock encrypted storage for this server')).fontColor($r('app.color.ink')).layoutWeight(1)
+        }
+        this.action(this.needsMfa ? this.t('验证','Verify') : this.t('登录','Sign in'),()=>this.submit(this.needsMfa?'mfa':'sign'),this.needsMfa ? !!this.code.trim() : !!this.username.trim() && !!this.password)
+        if (!this.needsMfa) { this.action(this.t('验证已保存的会话','Verify a saved session'),()=>this.submit('restore')) }
+      }
+      if (this.status) { Text(this.status).fontColor($r('app.color.muted')).fontSize(15) }
+      if (this.verified) {
+        this.action(this.t('打开只读阅读','Open reader'),()=>this.reader())
+        this.action(this.t('将当前会话保存到保险库','Save this session to the vault'),()=>this.submit('save'))
+        this.action(this.t('解锁本服缓存','Unlock server cache'),()=>this.submit('cache'))
+      }
+      if (this.visible) { this.action(this.t('忘记保存的会话','Forget saved session'),()=>this.submit('forget')) }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+  private explain(rc:number): string {
+    switch(rc) {
+      case 1: return this.t('需要双重验证。','Two-step verification is required.');
+      case 2: return this.t('此登录需要原页，当前没有合格的网页分区。','Sign-in requires the original site, which has no qualified storage partition.');
+      case -1: return this.t('输入格式或长度无效。','Invalid input or length.');
+      case -2: return this.t('连接已锁定、断开或过期。','Connection locked, disconnected or expired.');
+      case -4: return this.t('身份验证未通过。','Credentials were not accepted.');
+      case -5: return this.t('服务端限流，请稍后重试。','The server is rate-limiting sign-in. Try again later.');
+      case -6: return this.t('已有会话或验证正在进行。','A session or verification is already active.');
+      case -7: return this.t('本服已绑定另一身份或登录方式，须先显式退出。','Different identity or sign-in mode. Sign out first.');
+      default: return this.t('不能安全完成验证，请检查网络和证书。','Verification unavailable. Check network and certificate.');
+    }
+  }
+}

@@ -1,0 +1,43 @@
+// node tests/bridge.cjs ABSOLUTE_PATH_TO_TEST_ADDON.node
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { once } = require('node:events');
+const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads');
+const addon = isMainThread ? path.resolve(process.argv[2]) : workerData.addon;
+const host = require(addon);
+async function test() {
+  if (!isMainThread) {
+    const h = await host.open('/worker');
+    await assert.rejects(host.call(workerData.foreign, 'stats'), /Unknown/);
+    host.call(h, 'slow'); // Termination while this Rust call is in flight, with an open handle.
+    parentPort.postMessage('ready');
+    return;
+  }
+  for (const args of [[], [null], [0], [''], ['relative'], ['/x\0hidden'], ['/x', 1]]) {
+    const p = host.open(...args); assert.ok(p instanceof Promise); await assert.rejects(p);
+  }
+  await assert.rejects(host.open('/invalid'));
+  const h = await host.open('/files');
+  assert.equal(typeof h, 'string');
+  assert.equal(await host.call(h, 'a'), 'call:a');
+  assert.equal(await host.callNative(h, 'a'), 'native:a');
+  for (const key of [0, '', 'nf-0', 'nf-01', 'nf-18446744073709551616', 'nf--1']) await assert.rejects(host.call(key, 'a'));
+  for (const input of ['null', 'large', 'a\0b', 'x'.repeat(32769), {}, 0, '']) await assert.rejects(host.call(h, input));
+  assert.equal(await host.call(h, 'stats'), '1:0');
+  let ticked = false;
+  const slow = host.call(h, 'slow');
+  setTimeout(() => { ticked = true; }, 5);
+  const order = [slow, host.callNative(h, 'last'), host.close(h), host.call(h, 'late')];
+  const settled = await Promise.allSettled(order);
+  assert.ok(ticked); assert.deepEqual(settled.map(r => r.status), ['fulfilled', 'fulfilled', 'fulfilled', 'rejected']);
+  assert.equal(settled[1].value, 'native:last'); assert.equal(settled[2].value, undefined);
+  await assert.rejects(host.close(h));
+  const next = await host.open('/next'); assert.notEqual(h, next);
+  const filled = Array.from({length: 80}, () => host.call(next, 'x'));
+  assert.equal((await Promise.allSettled(filled)).filter(r => r.status === 'rejected').length, 16);
+  const worker = new Worker(__filename, { workerData: { addon, foreign: next }});
+  assert.deepEqual(await once(worker, 'message'), ['ready']); await worker.terminate();
+  assert.equal(await host.call(next, 'stats'), '1:0');
+  await host.close(next); console.log('Node-API host fixture: PASS (not a HarmonyOS SDK/device test)');
+}
+test().catch(err => { console.error(err); process.exitCode = 1; });

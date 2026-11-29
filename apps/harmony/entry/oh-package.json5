@@ -1,6 +1,8 @@
 {
   "name": "entry",
   "version": "0.1.0",
-  "description": "Synthetic storage probe UIAbility",
-  "dependencies": {}
+  "description": "NarraFork Connector for HarmonyOS",
+  "dependencies": {
+    "libnf_host.so": "file:./src/main/cpp/types/libnf_host"
+  }
 }

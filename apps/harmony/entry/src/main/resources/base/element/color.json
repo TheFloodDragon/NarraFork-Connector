@@ -1,1 +1,7 @@
-{ "color": [{ "name": "startup", "value": "#F5F8F7" }] }
+{ "color": [
+  { "name": "startup", "value": "#F6F9F9" }, { "name": "surface", "value": "#FFFFFF" },
+  { "name": "ink", "value": "#172C32" }, { "name": "muted", "value": "#475B61" },
+  { "name": "signal", "value": "#205E53" }, { "name": "on_signal", "value": "#FFFFFF" },
+  { "name": "tint", "value": "#E0EEEA" }, { "name": "rule", "value": "#CFD9D9" },
+  { "name": "caution", "value": "#8B4924" }
+] }

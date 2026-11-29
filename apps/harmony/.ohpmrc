@@ -1,0 +1,3 @@
+enable_unified_lockfile=true
+lockfile_stable_order=true
+strict_ssl=true

@@ -1,0 +1,7 @@
+{ "color": [
+  { "name": "startup", "value": "#172326" }, { "name": "surface", "value": "#202E31" },
+  { "name": "ink", "value": "#F0F5F3" }, { "name": "muted", "value": "#B8C8C7" },
+  { "name": "signal", "value": "#A1D7C6" }, { "name": "on_signal", "value": "#173D34" },
+  { "name": "tint", "value": "#2C4540" }, { "name": "rule", "value": "#425555" },
+  { "name": "caution", "value": "#F3B78F" }
+] }

@@ -1,7 +1,7 @@
 {
   "modelVersion": "26.0.0",
-  "name": "narrafork-harmony-m0",
+  "name": "narrafork-connector-harmony",
   "version": "0.1.0",
-  "description": "Offline ArkWeb storage controls for the commercial API 26 SDK",
+  "description": "Native ArkUI NF connection manager for the commercial HarmonyOS 7 SDK",
   "dependencies": {}
 }
