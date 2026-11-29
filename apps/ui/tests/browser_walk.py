@@ -1,0 +1,238 @@
+"""Offline Edge/Chromium integration walk. No NF, listener, native login or live credentials.
+
+    python apps/ui/tests/browser_walk.py [--screenshots TEMP_DIR] [--channel msedge]
+
+The screenshots are optional and contain only the local preview or synthetic fixture.
+The in-memory transport below tests the document, not the real IPC or remote renderer.
+"""
+import argparse
+import os
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+UI = Path(__file__).resolve().parents[1]
+FIXTURE_ORIGIN = 'https://tauri.localhost/'
+FIXTURE = """(() => {
+  const A='a'.repeat(32), B='b'.repeat(32), X='c'.repeat(32), Y='d'.repeat(32);
+  const records=[{id:A,name:'Studio A',selected:true,authEpoch:2,userId:'fixture-a',cleanup:null,url:'https://fixture.invalid/a/'},
+    {id:B,name:'Studio B',selected:true,authEpoch:4,userId:'fixture-b',cleanup:null,url:'https://fixture.invalid/b/'}];
+  const panes=[{paneId:X,serverId:A,authEpoch:2,slot:'left',ready:true,detached:false},{paneId:Y,serverId:B,authEpoch:4,slot:'right',ready:true,detached:false}];
+  let revision=0, saved={version:1,windows:[],focusedPane:null}, ratio=50;
+  const prefs={language:'en',theme:'light',reduceMotion:false,shortcutMode:'standard',maxPanes:6,restoreLayout:true};
+  window.fixtureCalls=[];
+  window.__TAURI__={core:{invoke:async(command,{request:q})=>{
+    if(command!=='connector') throw Error('unexpected command');
+    window.fixtureCalls.push(q.op);
+    const ok=data=>({ok:true,data});
+    switch(q.op){
+      case 'list':return window.directoryUnavailable ? {ok:false,error:'registryUnavailable'} : ok(window.fixtureMismatch ? records.map(s=>s.id===B ? {...s,authEpoch:8} : s) : records);
+      case 'panes':return ok(panes);
+      case 'paneGeometry':return ok({ratio,focusedPane:null});
+      case 'takeNotice':{const pending=window.fixtureNotice??null;window.fixtureNotice=null;return ok(pending);}
+      case 'diagnostics.export':{
+        if(window.holdDiagnostics)await new Promise(r=>window.finishDiagnostics=r);
+        return ok({schema:1,version:'0.1.0',platform:'windows',architecture:'x86_64',capturedAt:1700000100,counts:{servers:2,selected:2,pendingCleanup:0,token:'exclude-me'},signedReleaseVerified:window.badDiagnostics ? true : null,path:'exclude-me',url:'https://private.invalid/'});
+      }
+      case 'policy.get':return ok({revision:1,scope:'global',settings:Object.fromEntries(Object.entries(prefs).map(([k,value])=>[k,{value}]))});
+      case 'tile':ratio=q.ratio;return ok(null);
+      case 'layout.get':return ok({revision,layout:saved,withheld:false});
+      case 'layout.save':if(q.revision!==revision)return {ok:false,error:'layout_revision_conflict'}; saved=q.layout;return ok({revision:++revision,layout:saved,withheld:false});
+      case 'reader.view':{let at=Math.floor(Date.now()/1000);return ok({status:'syncing',confirmedAt:at,expiresAt:at+45,beforeSeq:null,anchorLost:false,rows:[{id:'r1',stream:'demo',role:'user',seq:1,time:Date.now(),blocks:[{kind:'text',text:'Fixture note for Studio A'}]}]});}
+      case 'reader.release':return ok(null);
+      case 'inbox.list':return ok({locked:true,truncated:false,items:[]});
+      default:return {ok:false,error:'operationNotAllowed'};
+    }
+  }}};
+})();"""
+
+
+def check_width(page):
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    for item in page.locator('button:visible, input:visible, select:visible').all():
+        box = item.bounding_box()
+        assert box is None or box['x'] + box['width'] <= page.viewport_size['width'] + 1
+
+
+def capture(page, output, name):
+    if output is not None:
+        page.screenshot(path=output / (name + '.png'), animations='disabled')
+
+
+def preview(browser, output):
+    context = browser.new_context(locale='zh-CN', viewport={'width': 1180, 'height': 780}, reduced_motion='reduce')
+    page = context.new_page()
+    bad = []
+    page.on('pageerror', lambda e: bad.append(str(e)))
+    page.on('request', lambda r: bad.append('unexpected transport') if urlsplit(r.url).scheme not in ('file', 'data') else None)
+    page.goto((UI/'index.html').as_uri())
+    expect(page.locator('#host-label')).to_have_text('浏览器预览')
+    expect(page.get_by_role('button', name='管理布局', exact=True)).to_have_count(1)
+    expect(page.locator('.rail-server')).to_have_count(0)
+    check_width(page)
+    capture(page, output, 'preview-desktop')
+    page.locator('#nav-settings').click()
+    page.locator('#diagnostics-export').click()
+    expect(page.locator('dialog')).to_contain_text('浏览器预览无法读取本机诊断摘要')
+    expect(page.locator('#diagnostics-json')).to_have_count(0)
+    expect(page.locator('#diagnostics-copy')).to_have_count(0)
+    page.locator('#diagnostics-close').click()
+    page.locator('#nav-servers').click()
+    page.locator('#add-server').click()
+    expect(page.locator('#server-url')).to_be_focused()
+    page.locator('#server-url').fill('https://fixture.invalid/a/?test=query')
+    page.locator('dialog button[type=submit]').click()
+    expect(page.locator('dialog [role=alert]')).to_contain_text('不含凭据')
+    page.locator('#server-url').fill('https://fixture.invalid/a/')
+    page.locator('dialog button[type=submit]').click()
+    expect(page.locator('dialog [role=alert]')).to_contain_text('未保存或连接')
+    page.keyboard.press('Escape')
+    expect(page.locator('#add-server')).to_be_focused()
+    page.set_viewport_size({'width': 390, 'height': 844})
+    expect(page.locator('#rail')).to_be_visible()
+    expect(page.locator('main')).not_to_be_visible()
+    check_width(page)
+    capture(page, output, 'preview-phone')
+    page.locator('#appearance-top').click()
+    page.select_option('#pref-language', 'en')
+    page.get_by_label('Dark', exact=True).check()
+    page.locator('#pref-reduceMotion').check()
+    expect(page.locator('html')).to_have_attribute('lang', 'en')
+    expect(page.locator('html')).to_have_attribute('data-theme', 'dark')
+    check_width(page)
+    capture(page, output, 'preview-phone-appearance')
+    page.reload()
+    expect(page.locator('html')).to_have_attribute('data-theme', 'dark')
+    expect(page.locator('.rail-server')).to_have_count(0)
+    assert not bad, bad
+    context.close()
+
+
+def diagnostics_fixture(page, output):
+    page.locator('#nav-settings').click()
+    assert not page.evaluate("fixtureCalls.includes('diagnostics.export')")
+    # The clipboard double records only to this isolated test document; never touch the OS clipboard.
+    page.evaluate("Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async value=>{if(window.denyCopy)throw Error();window.copied=value;}}})")
+    page.locator('#diagnostics-export').click()
+    expect(page.locator('dialog')).to_contain_text('Not verified')
+    assert page.evaluate("fixtureCalls.filter(op=>op==='diagnostics.export').length===1 && window.copied===undefined")
+    capture(page, output, 'synthetic-diagnostics')
+    page.locator('#diagnostics-copy').click()
+    expect(page.locator('.diagnostic-message')).to_have_text('Summary copied.')
+    assert page.evaluate('JSON.parse(window.copied)') == {
+        'schema': 1, 'version': '0.1.0', 'platform': 'windows', 'architecture': 'x86_64', 'capturedAt': 1700000100,
+        'counts': {'servers': 2, 'selected': 2, 'pendingCleanup': 0}, 'signedReleaseVerified': None}
+    page.evaluate('window.denyCopy=true')
+    page.locator('#diagnostics-copy').click()
+    expect(page.locator('.diagnostic-message')).to_contain_text('selected for manual copying')
+    expect(page.locator('#diagnostics-json')).to_be_focused()
+    assert page.locator('#diagnostics-json').evaluate('e=>e.selectionStart===0 && e.selectionEnd===e.value.length && e.value===window.copied')
+    page.keyboard.press('Escape')
+    expect(page.locator('#diagnostics-export')).to_be_focused()
+    page.evaluate('window.badDiagnostics=true')
+    page.locator('#diagnostics-export').click()
+    expect(page.locator('dialog')).to_contain_text('unrecognized data')
+    expect(page.locator('#diagnostics-copy')).to_have_count(0)
+    page.locator('#diagnostics-close').click()
+    page.evaluate('window.badDiagnostics=false;window.holdDiagnostics=true')
+    page.locator('#diagnostics-export').click()
+    page.wait_for_function("typeof window.finishDiagnostics==='function'")
+    page.locator('#diagnostics-close').click()
+    page.locator('#add-server').click()
+    page.evaluate('window.finishDiagnostics();window.holdDiagnostics=false')
+    expect(page.locator('#dialog-title')).to_have_text('Add server')
+    expect(page.locator('#diagnostics-json')).to_have_count(0)
+    page.locator('#dialog-cancel').click()
+
+
+def management_fixture(browser, output):
+    context = browser.new_context(locale='en-US', viewport={'width': 1180, 'height': 780})
+    context.add_init_script(FIXTURE)
+    bad = []
+    def serve(route):
+        url = urlsplit(route.request.url)
+        if url.netloc == 'tauri.localhost' and not url.query:
+            path = (UI / url.path.lstrip('/')).resolve()
+            if path.is_relative_to(UI) and path.is_file() and path.suffix in {'.js', '.html', '.css', '.svg'}:
+                route.fulfill(path=str(path)); return
+        bad.append('unexpected request'); route.abort()
+    context.route('**/*', serve)
+    page = context.new_page()
+    page.on('pageerror', lambda e: bad.append(str(e)))
+    page.goto(FIXTURE_ORIGIN + 'index.html')
+    expect(page.locator('.rail-server')).to_have_count(2)
+    expect(page.locator('.slot.left')).to_contain_text('fixture-a')
+    expect(page.locator('.slot.right')).to_contain_text('https://fixture.invalid/b/')
+    assert set(page.evaluate('fixtureCalls')) == {'list', 'panes', 'paneGeometry', 'policy.get', 'takeNotice'}
+    capture(page, output, 'synthetic-pair')
+    diagnostics_fixture(page, output)
+    page.locator('#nav-layout').click()
+    page.get_by_role('button', name='Apply split ratio 2:1').click()
+    expect(page.locator('.ratio-box output')).to_contain_text('67%')
+    page.evaluate('window.fixtureMismatch=true')
+    page.get_by_role('button', name='Refresh status').click()
+    expect(page.locator('.slot.right')).to_contain_text('Unknown server')
+    expect(page.locator('.slot.right')).not_to_contain_text('fixture-b')
+    expect(page.locator('.pane-row')).to_have_count(2)
+    expect(page.get_by_role('button', name='Save current layout')).to_be_disabled()
+    page.evaluate('window.directoryUnavailable=true')
+    page.get_by_role('button', name='Refresh status').click()
+    expect(page.locator('#status-count')).to_have_text('Directory unavailable · 2 live panes')
+    expect(page.locator('.slot.left')).to_contain_text('Unknown server')
+    expect(page.get_by_role('button', name='Save current layout')).to_be_disabled()
+    page.evaluate('window.fixtureMismatch=window.directoryUnavailable=false')
+    page.get_by_role('button', name='Refresh status').click()
+    expect(page.locator('.slot.left')).to_contain_text('fixture-a')
+    page.locator('.rail-server').filter(has_text='Studio A').click()
+    page.locator('#tabs button').filter(has_text='Reader').click()
+    page.get_by_label('Narrator ID').fill('demo')
+    page.get_by_role('button',name='Read latest page').click()
+    expect(page.locator('.reader-list')).to_contain_text('Fixture note for Studio A')
+    # Deterministic document-lifecycle event, not a physical lock/unlock claim.
+    page.evaluate("window.dispatchEvent(new Event('blur'))")
+    expect(page.locator('body')).not_to_contain_text('Fixture note for Studio A')
+    assert page.evaluate("fixtureCalls.includes('reader.release')")
+    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    expect(page.locator('.rail-server')).to_have_count(2)
+    page.locator('.rail-server').filter(has_text='Studio B').click()
+    expect(page.locator('#page-title')).to_have_text('Studio B')
+    expect(page.locator('body')).not_to_contain_text('Fixture note for Studio A')
+    # An opaque activation can only reveal the matching local inbox, not navigate its target.
+    page.evaluate("window.fixtureNotice={serverId:'a'.repeat(32),authEpoch:9,status:'inbox'}")
+    page.get_by_role('button', name='Refresh status').click()
+    page.wait_for_function('window.fixtureNotice===null')
+    expect(page.locator('#page-title')).to_have_text('Studio B')
+    page.evaluate("window.fixtureNotice={serverId:'a'.repeat(32),authEpoch:2,status:'open',targetKind:'room',targetId:'https://unused.invalid/'}")
+    page.get_by_role('button', name='Refresh status').click()
+    expect(page.locator('#page-title')).to_have_text('Studio A')
+    expect(page.locator('#tabs [aria-current=page]')).to_have_text('Inbox')
+    expect(page.locator('#page-body')).to_contain_text('Inbox locked')
+    page.set_viewport_size({'width': 360, 'height': 740})
+    expect(page.locator('#rail')).not_to_be_visible()
+    expect(page.locator('main')).to_be_visible()
+    check_width(page)
+    assert not set(page.evaluate('fixtureCalls')).intersection({'open', 'logout', 'remove', 'cleaned', 'connect', 'nativeLogin'})
+    assert not bad, bad
+    context.close()
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument('--channel', default='msedge' if os.name == 'nt' else 'chromium')
+    args.add_argument('--screenshots', type=Path, help='Existing temporary directory; contains only synthetic data')
+    opts = args.parse_args()
+    if opts.screenshots is not None and not opts.screenshots.is_dir():
+        args.error('screenshot directory must already exist')
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel=opts.channel, headless=True)
+        try:
+            preview(browser, opts.screenshots)
+            management_fixture(browser, opts.screenshots)
+            print(f'{opts.channel} {browser.version}: offline preview and synthetic management checks passed; no external requests')
+        finally:
+            browser.close()
+
+
+if __name__ == '__main__':
+    main()

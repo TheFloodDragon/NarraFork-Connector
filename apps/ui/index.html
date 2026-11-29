@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="system" data-screen="servers">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src ipc: http://ipc.localhost https://ipc.localhost; base-uri 'none'; object-src 'none'; frame-src 'none'; form-action 'none'">
+  <title>NarraFork Connector</title>
+  <link rel="icon" href="icons/layers.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="workbench.css">
+  <script defer src="model.js"></script>
+  <script defer src="policy.js"></script>
+  <script defer src="reader.js"></script>
+  <script defer src="panes.js"></script>
+  <script defer src="workbench.js"></script>
+</head>
+<body>
+  <button id="skip" class="skip" type="button">跳至工作区</button>
+  <header class="appbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i></span><span>NarraFork<span class="brand-product">Connector</span></span></div>
+    <div class="app-actions"><span class="host-label" id="host-label"></span><button type="button" class="icon-btn" id="appearance-top"></button></div>
+  </header>
+  <div class="shell">
+    <aside class="rail" id="rail" aria-label="服务器">
+      <div class="rail-top"><h2 id="rail-title">服务器</h2><button type="button" class="icon-btn" id="rail-search"></button></div>
+      <div class="search-box" id="filter-box" hidden><img src="icons/search.svg" alt=""><input id="filter" type="search" autocomplete="off" maxlength="128"></div>
+      <button type="button" class="btn add-server" id="add-server"></button>
+      <nav id="server-list" class="server-list" aria-label="服务器实例"></nav>
+      <nav id="rail-nav" class="rail-nav" aria-label="本机"></nav>
+    </aside>
+    <main id="workspace" tabindex="-1">
+      <div class="content-wrap">
+        <div class="utility"><nav id="crumbs" aria-label="位置"></nav><div id="page-tools" class="actions"></div></div>
+        <div class="page-head"><div class="title-wrap"><h1 id="page-title" tabindex="-1">连接管理</h1><p id="page-note" class="page-note" hidden></p></div><div id="head-actions" class="actions"></div></div>
+        <nav id="tabs" class="view-tabs" hidden></nav>
+        <div id="page-body"></div>
+      </div>
+    </main>
+  </div>
+  <footer class="statusbar"><div id="status-local"></div><div id="status-count"></div></footer>
+  <div id="announcer" class="announcement" role="status" aria-live="polite" aria-atomic="true"></div>
+  <dialog id="dialog" aria-labelledby="dialog-title"><div id="dialog-body"></div></dialog>
+  <noscript>本地管理工作台需要 JavaScript。 The local workspace requires JavaScript.</noscript>
+</body>
+</html>

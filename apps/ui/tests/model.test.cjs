@@ -1,0 +1,88 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const m = require('../model.js');
+const A='1'.repeat(32), B='2'.repeat(32), X='3'.repeat(32), Y='4'.repeat(32), Z='5'.repeat(32);
+const server=(id=A)=>({id,name:'Example',url:'https://fixture.invalid/'+(id===A?'a':'b')+'/',profile:'6'.repeat(32),userId:'fixture-user',authEpoch:2,cleanup:null,selected:true});
+const pane=(id=X, sid=A, slot='left', detached=false)=>({paneId:id,serverId:sid,authEpoch:2,slot,ready:true,detached});
+function host(href,top=true){const w={location:{href},__TAURI__:{core:{invoke(){return this;}}}};w.self=w;w.top=top?w:{};return w;}
+
+test('only the exact bundled top-level document may acquire the native client',()=>{
+  for(const suffix of ['/','/index.html']) {const w=host('https://tauri.localhost'+suffix);assert.equal(m.trustedInvoke(w)(),w.__TAURI__.core);}
+  for(const url of ['http://tauri.localhost/','https://tauri.localhost/app','https://tauri.localhost/?ticket','https://tauri.localhost/#state','file:///index.html','https://nf.invalid/index.html','https://tauri.localhost:81/'])assert.equal(m.trustedInvoke(host(url)),null);
+  assert.equal(m.trustedInvoke(host('https://tauri.localhost/',false)),null);
+});
+test('native DTO stays nested, no arbitrary bridge, secrets or native lifecycle/cleanup',async()=>{
+  const calls=[];const f=m.client(async(cmd,args)=>{calls.push({cmd,args});return {ok:true,data:[]};});
+  assert.deepEqual(await f('panes'),[]);assert.deepEqual(calls,[{cmd:'connector',args:{request:{op:'panes'}}}]);
+  for(const [op,args] of [['cleaned',{serverId:A}],['device.scope',{serverId:A}],['open',{serverId:A,profile:X}],['open',{serverId:A,url:'https://else.invalid/'}],['nativeLogin',{serverId:A,password:'fixture'}],['policy.set',{scope:'global',op:'remove'}],['toString',{}],['back',{paneId:'wrong'}],['movePane',{paneId:X,slot:'other'}],['tile',{ratio:99}],['restoreLayout',{revision:-1}]])await assert.rejects(f(op,args));
+  assert.equal(calls.length,1);await assert.rejects(m.client(null)('list'),{code:'preview'});
+});
+test('preset slots are small integers, not native left/right window positions',async()=>{
+  const queued=[];const c=m.client(async(_,args)=>{queued.push(args.request);return {ok:true,data:null};});
+  for(const op of ['layout.savePreset','layout.restorePreset','layout.removePreset']){await c(op,{slot:8,revision:2});for(const slot of [0,9,'left','1',1.5])await assert.rejects(c(op,{slot,revision:2}));}
+  assert.equal(queued.length,3);await assert.rejects(c('open',{serverId:A,slot:3}));
+});
+test('diagnostics uses one explicit, argument-free command and exports only schema 1 aggregate fields',async()=>{
+  const data={schema:1,version:'0.1.0',platform:'harmony',architecture:'aarch64',capturedAt:1700000100,counts:{servers:3,selected:1,pendingCleanup:0},signedReleaseVerified:null};
+  const extra={...data,hostPath:'not-for-export',url:'not-for-export',accounts:[],counts:{...data.counts,secret:'not-for-export'}};
+  const calls=[];const c=m.client(async(cmd,body)=>{calls.push([cmd,body]);return {ok:true,data:extra};});
+  assert.deepEqual(await c('diagnostics.export'),data);assert.deepEqual(calls,[['connector',{request:{op:'diagnostics.export'}}]]);
+  await assert.rejects(c('diagnostics.export',{serverId:A}),{code:'invalidRequest'});await assert.rejects(m.client(null)('diagnostics.export'),{code:'preview'});assert.equal(calls.length,1);
+  for(const diff of [{schema:2},{version:'0.1.0+private-token'},{version:'1.0.0\n'},{platform:'/user/example'},{architecture:'private'},{signedReleaseVerified:true},{signedReleaseVerified:undefined},{capturedAt:'today'},{capturedAt:1700000100000},{counts:{...data.counts,selected:4}},{counts:{servers:-1,selected:0,pendingCleanup:0}},{counts:{...data.counts,pendingCleanup:'token'}}]) {
+    await assert.rejects(m.client(async()=>({ok:true,data:{...data,...diff}}))('diagnostics.export'),{code:'invalidCoreReply'});
+  }
+});
+test('malformed or raw host errors never appear in user diagnostics',async()=>{
+  for(const data of [null,{},'reply',{ok:true},{ok:'true',data:1}])await assert.rejects(m.client(async()=>data)('list'),{code:'invalidCoreReply'});
+  await assert.rejects(m.client(async()=>({ok:false,error:'https://private.invalid/?code=test'}))('list'),{code:'hostUnavailable'});
+  await assert.rejects(m.client(async()=>{throw new Error('raw transport detail');})('list'),{code:'hostUnavailable'});
+  await assert.rejects(m.client(async()=>({ok:false,error:{code:'deviceLocked'}}))('list'),{code:'deviceLocked'});
+});
+test('mount inputs preserve subpath and do not normalize away secret or unsafe segments',()=>{
+  assert.equal(m.mount('HTTPS://Fixture.INVALID:443/a/b'),'https://fixture.invalid/a/b/');
+  assert.equal(m.mount('https://[::1]:444/a/'),'https://[::1]:444/a/');
+  for(const u of ['http://e.invalid/mount/','https://e.invalid/?t=1','https://e.invalid/#auth','https://a:b@e.invalid/a','https://e.invalid/a/../b','https://e.invalid/%2e/','https://e.invalid/a//b','https://e.invalid/a\\b','https://e.invalid:/','file:///a','https://e.invalid/a\tb'])assert.throws(()=>m.mount(u));
+});
+test('projection never carries non-UI fields; mounted instances and bound identities remain distinct',()=>{
+  const s=m.servers([{...server(),token:'must-not-copy',userId:'one'},server(B)]);assert.equal(s.length,2);assert.equal(s[0].userId,'one');
+  assert.equal('token' in s[0],false);assert.equal('profile' in s[0],false);assert.equal(m.filterServers(s,'/B/')[0].id,B);
+  const longName=String.fromCodePoint(0x20000).repeat(96);assert.equal(m.serverView({...server(),name:longName}).name,longName);assert.throws(()=>m.serverView({...server(),authEpoch:0}));
+  assert.throws(()=>m.servers([server(),server()])); assert.throws(()=>m.servers([{...server(),userId:'a\u202db'}]));assert.throws(()=>m.panes([pane(),pane()]));
+  assert.equal(m.panes([{...pane(),ready:false,error:'nativeFailed',url:'https://unsafe.invalid/?token=a'}])[0].failed,true);
+});
+test('capture keeps topology and focus but never private route, query, draft or auth metadata',()=>{
+  const raw=[{...pane(),url:'https://fixture.invalid/share/private',draft:'never'},pane(Y,B,'right'),pane(Z,A,'left',true)];
+  const saved=m.layoutFromPanes(m.panes(raw),m.servers([server(),server(B)]),67,Y);
+  assert.equal(saved.version,1);assert.equal(saved.windows.length,2);assert.equal(saved.windows[0].root.ratioBp,6700);assert.equal(saved.windows[0].root.second.tabs[0].serverId,B);assert.equal(saved.focusedPane,2);assert.equal(m.countSaved(saved),3);
+  const wire=JSON.stringify(saved);for(const t of ['share','private','draft','never','authEpoch','profile','fixture-user','https:'])assert.equal(wire.includes(t),false);
+  assert.equal(m.countSaved(m.layoutFromPanes([],[],50)),0);
+});
+test('right-only and all-detached captures keep stable slot and window identities',()=>{
+  const right=m.layoutFromPanes([pane(X,A,'right')],[server()],50);
+  assert.equal(right.windows[0].id,1);assert.equal(right.windows[0].root.id,2);
+  const detached=m.layoutFromPanes([pane(X,A,'right',true),pane(Y,B,'left',true)],[server(),server(B)],50);
+  assert.deepEqual(detached.windows.map(w=>w.id),[2,3]);assert.deepEqual(detached.windows.map(w=>w.root.id),[6,7]);
+});
+test('unsafe or stale capture fails closed and cannot overwrite unknown panes',()=>{
+  for(const s of [{...server(),userId:null},{...server(),selected:false},{...server(),cleanup:'logout'},server(B)])assert.throws(()=>m.layoutFromPanes([pane()],[s]),{code:'unverified_layout_context'});
+  for(const authEpoch of [null,undefined,0,1,3,'2'])assert.throws(()=>m.layoutFromPanes([{...pane(),authEpoch}],[server()]),{code:'unverified_layout_context'});
+  for(const p of [{...pane(),ready:false},{...pane(),failed:true}])assert.throws(()=>m.layoutFromPanes([p],[server()]),{code:'paneNotReady'});
+  assert.throws(()=>m.layoutFromPanes([],[],101));assert.throws(()=>m.countSaved({version:2,windows:[]}));
+});
+test('appearance is local and bounded; system language and preference overrides are independent',()=>{
+  assert.equal(m.lang('system','zh-Hans-CN'),'zh-CN');assert.equal(m.lang('system','fr-CA'),'en');assert.equal(m.lang('en','zh-CN'),'en');
+  const pref=m.appearance({theme:'dark',language:'en',reduceMotion:true,shortcutMode:'disabled',maxPanes:99,unknown:'omit'});assert.equal(pref.maxPanes,6);assert.equal(pref.unknown,undefined);
+  assert.deepEqual(m.policyAppearance({settings:Object.fromEntries(Object.entries(pref).map(([k,value])=>[k,{value}]))}),pref);
+});
+test('a native notice resolves only to the matching bound inbox, never its remote target',()=>{
+  const n={status:'open',serverId:A,authEpoch:2,targetId:'https://unused.invalid/',targetKind:'room'};
+  assert.equal(m.noticeInbox(n,[server()]),A);assert.equal(m.noticeInbox({...n,status:'inbox'},[server()]),A);
+  for(const record of [{...server(),selected:false},{...server(),cleanup:'remove'},{...server(),authEpoch:3},{...server(),userId:null},server(B)])assert.equal(m.noticeInbox(n,[record]),null);
+  for(const other of [null,{}, {...n,status:'approve'},{...n,authEpoch:'2'},{...n,serverId:'not-a-local-id'}])assert.equal(m.noticeInbox(other,[server()]),null);
+});
+test('shell shortcuts never intercept composition, editable content, terminal search or disabled mode',()=>{
+  const key={code:'KeyN',altKey:true,shiftKey:true,target:{closest(){return null;}}};assert.equal(m.shellShortcut(key,'standard'),'add');
+  for(const change of [{ctrlKey:true},{metaKey:true},{defaultPrevented:true},{isComposing:true},{keyCode:229},{repeat:true},{code:'KeyK'},{target:{closest(){return {};}}},{getModifierState(){return true;}}])assert.equal(m.shellShortcut({...key,...change},'standard'),null);
+  assert.equal(m.shellShortcut(key,'disabled'),null);
+});

@@ -1,0 +1,152 @@
+/* The trusted document speaks one command. It cannot acknowledge cleanup or set host facts. */
+(() => {
+  'use strict';
+  const id = s => typeof s === 'string' && /^[0-9a-f]{32}$/.test(s);
+  const record = x => x !== null && typeof x === 'object' && !Array.isArray(x);
+  const plain = x => record(x) && (Object.getPrototypeOf(x) === Object.prototype || Object.getPrototypeOf(x) === null);
+  const number = x => Number.isSafeInteger(x) && x >= 0;
+  const cleanText = (s, max) => typeof s === 'string' && s.length > 0 && s.length <= max*2 && [...s].length <= max && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(s);
+  const fields = Object.freeze({
+    list: [], panes: [], paneGeometry: [], takeNotice: [], 'diagnostics.export': [], add: ['url','name'], rename: ['serverId','name'], connect: ['serverId'], disconnect: ['serverId'],
+    logout: ['serverId'], remove: ['serverId'], open: ['serverId','slot'], closePane: ['paneId'], focusPane: ['paneId'],
+    back: ['paneId'], tile: ['ratio'], movePane: ['paneId','slot'], detachPane: ['paneId'], nativeLogin: ['serverId'],
+    nativeRestore: ['serverId'], nativeMfa: ['serverId','method'], 'layout.get': [], 'layout.save': ['revision','layout'],
+    'layout.reset': ['revision'], 'layout.savePreset':['revision','slot'], 'layout.restorePreset':['revision','slot'], 'layout.removePreset':['revision','slot'],
+    restoreLayout: ['revision'], 'policy.get': ['scope','serverId'],
+    'policy.set': ['scope','serverId','expectedRevision','patch'], 'policy.reset': ['scope','serverId','expectedRevision'],
+    'inbox.list': ['serverId'], 'inbox.view': ['actionId'], 'assets.usage': ['serverId'], 'assets.clear': ['serverId'],
+    'assets.gc': ['serverId'], 'assets.rebuild': ['serverId'], 'reader.view': ['serverId','narratorId'],
+    'reader.page': ['serverId','narratorId','beforeSeq'], 'reader.release': ['serverId','narratorId']
+  });
+  function fail(code) { return Object.assign(new Error(code), {code}); }
+  function trustedInvoke(w) {
+    try {
+      if (w.self !== w.top || !w.location || !['https://tauri.localhost/', 'https://tauri.localhost/index.html'].includes(w.location.href)) return null;
+      const bridge = w.__TAURI__?.core;
+      return typeof bridge?.invoke === 'function' ? bridge.invoke.bind(bridge) : null;
+    } catch { return null; }
+  }
+  function client(invoke) {
+    return async (op, args = {}) => {
+      if (!Object.hasOwn(fields, op) || !plain(args) || Object.keys(args).some(k => !fields[op].includes(k))) throw fail('invalidRequest');
+      for (const k of ['serverId','paneId','actionId']) if (Object.hasOwn(args, k) && !id(args[k])) throw fail('invalidId');
+      const preset = op === 'layout.savePreset' || op === 'layout.restorePreset' || op === 'layout.removePreset';
+      if (preset && (!Number.isInteger(args.slot) || args.slot < 1 || args.slot > 8 || !number(args.revision))) throw fail('invalidRequest');
+      if (!preset && Object.hasOwn(args,'slot') && !['left','right'].includes(args.slot)) throw fail('invalidRequest');
+      if (Object.hasOwn(args,'ratio') && !(Number.isInteger(args.ratio) && args.ratio >= 20 && args.ratio <= 80)) throw fail('invalidRequest');
+      if (Object.hasOwn(args,'method') && !['totp','backup'].includes(args.method)) throw fail('invalidRequest');
+      if ((Object.hasOwn(args,'revision') && !number(args.revision)) || (Object.hasOwn(args,'expectedRevision') && !number(args.expectedRevision))) throw fail('invalidRequest');
+      if (!invoke) throw fail('preview');
+      let out;
+      try { out = await invoke('connector', {request:{op, ...args}}); } catch { throw fail('hostUnavailable'); }
+      if (!plain(out) || typeof out.ok !== 'boolean') throw fail('invalidCoreReply');
+      if (!out.ok) {
+        const code = typeof out.error === 'string' ? out.error : out.error?.code;
+        throw fail(typeof code === 'string' && /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(code) ? code : 'hostUnavailable');
+      }
+      if (!Object.hasOwn(out, 'data')) throw fail('invalidCoreReply');
+      return op === 'diagnostics.export' ? diagnosticSummary(out.data) : out.data;
+    };
+  }
+  function diagnosticSummary(data) {
+    // Serialize this projection only: host extensions must never reach the clipboard or the DOM.
+    if (!plain(data) || data.schema !== 1 || data.signedReleaseVerified !== null || !plain(data.counts)) throw fail('invalidCoreReply');
+    const {version, platform, architecture, capturedAt} = data;
+    const {servers, selected, pendingCleanup} = data.counts;
+    const release = /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}(?:-(?:alpha|beta|rc|preview|dev)(?:\.\d{1,8})?)?(?:\+build\.\d{1,10})?$/;
+    if (!cleanText(version, 64) || !release.test(version) || !['windows','android','harmony','linux','macos','ios'].includes(platform) ||
+        !['x86','x86_64','arm','aarch64','riscv32','riscv64'].includes(architecture) || !number(capturedAt) || capturedAt > 253402300799 ||
+        ![servers,selected,pendingCleanup].every(number) || selected > servers || pendingCleanup > servers) throw fail('invalidCoreReply');
+    return {schema:1, version, platform, architecture, capturedAt, counts:{servers, selected, pendingCleanup}, signedReleaseVerified:null};
+  }
+  function mount(raw) {
+    if (!cleanText(raw, 2048) || /[\s\\%@?#]/.test(raw)) throw fail('invalidMount');
+    const parts = /^(https):\/\/([^/]+)(\/[^?#]*)?$/i.exec(raw);
+    if (!parts || parts[2].endsWith(':') || parts[2].includes('@')) throw fail('invalidMount');
+    const path = parts[3] || '/';
+    if (path.includes('//') || path.split('/').some(s => s === '.' || s === '..' || !/^[\w.~-]*$/.test(s))) throw fail('invalidMount');
+    let u; try { u = new URL(raw); } catch { throw fail('invalidMount'); }
+    if (!u.hostname || u.username || u.password || u.protocol !== 'https:') throw fail('invalidMount');
+    return u.href.endsWith('/') ? u.href : u.href + '/';
+  }
+  function serverView(x) {
+    if (!record(x) || !id(x.id) || !number(x.authEpoch) || !x.authEpoch || !cleanText(x.name, 96) || typeof x.selected !== 'boolean' || ![null,'logout','remove'].includes(x.cleanup) || !(x.userId === null || cleanText(x.userId, 512))) throw fail('invalidCoreReply');
+    // Do not copy the profile, private filesystem paths, tokens or extra host fields into the view.
+    return {id:x.id, name:x.name, url:mount(x.url), userId:x.userId, selected:x.selected, cleanup:x.cleanup, authEpoch:x.authEpoch};
+  }
+  function paneView(x) {
+    if (!record(x) || !id(x.serverId) || !id(x.paneId) || !['left','right'].includes(x.slot) || typeof x.ready !== 'boolean' || (x.detached !== undefined && typeof x.detached !== 'boolean')) throw fail('invalidCoreReply');
+    return {paneId:x.paneId, serverId:x.serverId, authEpoch:number(x.authEpoch) && x.authEpoch > 0 ? x.authEpoch : null, slot:x.slot, ready:x.ready, detached:x.detached === true, failed:Boolean(x.error)};
+  }
+  function paneMatchesServer(p,s) { return !!s && s.id === p.serverId && s.selected === true && s.cleanup === null && number(p.authEpoch) && p.authEpoch > 0 && p.authEpoch === s.authEpoch; }
+  function viewList(xs, fn, key, max) {
+    if (!Array.isArray(xs) || xs.length > max) throw fail('invalidCoreReply');
+    const rows = xs.map(fn);
+    if (new Set(rows.map(x => x[key])).size !== rows.length) throw fail('invalidCoreReply');
+    return rows;
+  }
+  const servers = data => viewList(data, serverView, 'id', 4096);
+  const panes = data => viewList(data, paneView, 'paneId', 64);
+  const defaults = Object.freeze({language:'system', theme:'system', reduceMotion:false, shortcutMode:'standard', restoreLayout:true, maxPanes:6});
+  function appearance(values) {
+    const v = plain(values) ? values : {};
+    return {language:['system','zh-CN','en'].includes(v.language) ? v.language : defaults.language,
+      theme:['system','light','dark'].includes(v.theme) ? v.theme : defaults.theme,
+      reduceMotion:v.reduceMotion === true, shortcutMode:v.shortcutMode === 'disabled' ? 'disabled' : 'standard',
+      restoreLayout:typeof v.restoreLayout === 'boolean' ? v.restoreLayout : defaults.restoreLayout,
+      maxPanes:Number.isInteger(v.maxPanes) && v.maxPanes >= 1 && v.maxPanes <= 6 ? v.maxPanes : defaults.maxPanes};
+  }
+  function lang(preference, system) { return preference === 'system' ? (/^zh(?:-|$)/i.test(system) ? 'zh-CN' : 'en') : preference; }
+  function policyAppearance(data) {
+    if (!plain(data?.settings)) throw fail('invalidCoreReply');
+    return appearance(Object.fromEntries(Object.keys(defaults).map(k => [k, data.settings[k]?.value])));
+  }
+  function filterServers(all, query) {
+    const term = query.trim().toLocaleLowerCase();
+    return all.filter(s => !term || [s.name, s.url].some(t => t.toLocaleLowerCase().includes(term)));
+  }
+  function noticeInbox(notice, records) {
+    if (!plain(notice) || !['open','inbox'].includes(notice.status) || !id(notice.serverId) || !number(notice.authEpoch) || !notice.authEpoch) return null;
+    const s = records.find(r => paneMatchesServer(notice,r));
+    return s?.userId ? s.id : null; // No URL, target or action leaves this projection.
+  }
+  function layoutFromPanes(rows, all, ratio = 50, focused = null) {
+    if (!Number.isInteger(ratio) || ratio < 20 || ratio > 80) throw fail('invalidRequest');
+    const known = new Map(all.map(s => [s.id, s]));
+    const slots = {left:[], right:[]}; const detached = []; let focus = null;
+    rows.forEach((p, i) => {
+      const s = known.get(p.serverId);
+      if (!paneMatchesServer(p,s) || !s.userId) throw fail('unverified_layout_context');
+      if (p.failed || !p.ready) throw fail('paneNotReady');
+      const tab = {id:i + 1, serverId:s.id, route:'/'};
+      if (p.paneId === focused) focus = tab.id;
+      if (p.detached) detached.push({tab,slot:p.slot}); else slots[p.slot].push(tab);
+    });
+    function group(tabs, id) { return tabs.length ? {type:'group', id, active:tabs.find(t => t.id === focus)?.id || tabs[0].id, tabs} : null; }
+    const left = group(slots.left,1), right = group(slots.right,2);
+    const root = left && right ? {type:'split', id:3, axis:'horizontal', ratioBp:ratio * 100, first:left, second:right} : left || right;
+    // Window 1 is the common workspace even when absent. Odd/even leaf IDs preserve left/right for lone or detached panes.
+    const windows = root ? [{id:1,root}] : [];
+    detached.forEach(({tab,slot},i) => windows.push({id:i+2,root:group([tab],(i+2)*2+(slot === 'left' ? 1 : 2))}));
+    // Only reconstruct the mount home. Never read a remote URL, draft, query, credential or page title.
+    return { version:1, windows, focusedPane:focus };
+  }
+  function countSaved(layout) {
+    if (!record(layout) || layout.version !== 1 || !Array.isArray(layout.windows) || layout.windows.length > 16) throw fail('invalidCoreReply');
+    let count = 0;
+    const walk = (n, depth) => {
+      if (!record(n) || depth > 8) throw fail('invalidCoreReply');
+      if (n.type === 'group' && Array.isArray(n.tabs) && n.tabs.length) { count += n.tabs.length; if (count > 64) throw fail('invalidCoreReply'); }
+      else if (n.type === 'split') { walk(n.first, depth+1); walk(n.second, depth+1); } else throw fail('invalidCoreReply');
+    };
+    layout.windows.forEach(w => walk(w.root, 0)); return count;
+  }
+  function shellShortcut(e, mode) {
+    if (mode === 'disabled' || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat || e.ctrlKey || e.metaKey || !e.altKey || !e.shiftKey || e.getModifierState?.('AltGraph')) return null;
+    if (e.target?.closest?.('input,textarea,select,[contenteditable=true],dialog')) return null;
+    return {KeyN:'add', KeyL:'layout', KeyS:'servers'}[e.code] || null;
+  }
+  const api={id, number, cleanText, fail, trustedInvoke, client, mount, serverView, servers, panes, paneMatchesServer, noticeInbox, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
+  if (typeof module === 'object' && module.exports) module.exports = Object.freeze(api);
+  else globalThis.NFModel = Object.freeze(api);
+})();
