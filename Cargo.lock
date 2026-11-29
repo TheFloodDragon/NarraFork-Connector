@@ -115,6 +115,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "connector-layout"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "connector-policy"
 version = "0.1.0"
 dependencies = [
