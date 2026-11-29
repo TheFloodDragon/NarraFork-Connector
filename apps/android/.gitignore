@@ -3,6 +3,7 @@
 .local/
 .idea/
 **/build/
+**/.cxx/
 **/__pycache__/
 local.properties
 *.jks

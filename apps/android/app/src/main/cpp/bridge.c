@@ -1,0 +1,142 @@
+#include <jni.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "nf_connector.h"
+#include "nf_services.h"
+
+#define JNI_NAME(n) Java_dev_narrafork_connector_CoreBindings_##n
+#define MAX_RESPONSE (32u * 1024u * 1024u)
+
+typedef struct { uint8_t *ptr; size_t len; } Buffer;
+
+static void wipe(void *ptr, size_t len) {
+    volatile uint8_t *p = ptr;
+    while (len--) *p++ = 0;
+}
+
+static void drop(Buffer *b) {
+    if (b->ptr) { wipe(b->ptr, b->len + 1); free(b->ptr); b->ptr = NULL; }
+}
+
+static void fail(JNIEnv *env, const char *reason) {
+    if ((*env)->ExceptionCheck(env)) return;
+    jclass cls = (*env)->FindClass(env, "java/lang/IllegalStateException");
+    if (cls) { (*env)->ThrowNew(env, cls, reason); (*env)->DeleteLocalRef(env, cls); }
+}
+
+// No modified UTF-8 or borrowed Java pointers; failed partial copies are also wiped.
+static int take(JNIEnv *env, jbyteArray array, size_t limit, int c_string, Buffer *out) {
+    if (!array) { fail(env, "missingInput"); return 0; }
+    jsize n = (*env)->GetArrayLength(env, array);
+    if ((size_t)n > limit) { fail(env, "inputTooLarge"); return 0; }
+    out->len = (size_t)n;
+    out->ptr = malloc(out->len + 1);
+    if (!out->ptr) { fail(env, "nativeMemoryUnavailable"); return 0; }
+    if (n) (*env)->GetByteArrayRegion(env, array, 0, n, (jbyte *)out->ptr);
+    if ((*env)->ExceptionCheck(env)) return 0;
+    out->ptr[n] = 0;
+    if (c_string && memchr(out->ptr, 0, out->len)) { fail(env, "embeddedNul"); return 0; }
+    return 1;
+}
+
+static jbyteArray to_java(JNIEnv *env, const void *p, size_t len) {
+    if (len > INT_MAX) { fail(env, "outputTooLarge"); return NULL; }
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)len);
+    if (out && len) (*env)->SetByteArrayRegion(env, out, 0, (jsize)len, (const jbyte *)p);
+    return (*env)->ExceptionCheck(env) ? NULL : out;
+}
+
+JNIEXPORT jlong JNICALL JNI_NAME(open)(JNIEnv *env, jobject self, jbyteArray directory) {
+    (void)self;
+    Buffer b = {0}; uint64_t handle = 0;
+    if (take(env, directory, 4096, 1, &b)) handle = nf_open((const char *)b.ptr);
+    drop(&b);
+    return (jlong)handle;
+}
+
+static jbyteArray call(JNIEnv *env, jlong h, jbyteArray json, int trusted) {
+    Buffer b = {0}; char *reply = NULL; jbyteArray out = NULL;
+    if (take(env, json, 32768, 1, &b)) {
+        reply = trusted ? nf_call_native((uint64_t)h, (const char *)b.ptr)
+                        : nf_call((uint64_t)h, (const char *)b.ptr);
+        if (!reply) fail(env, "coreReturnedNull");
+        else {
+            size_t len = strnlen(reply, MAX_RESPONSE + 1);
+            if (len > MAX_RESPONSE) fail(env, "responseTooLarge");
+            else out = to_java(env, reply, len);
+            nf_free(reply);  // Even if Java array allocation or copying threw.
+        }
+    }
+    drop(&b);
+    return out;
+}
+
+JNIEXPORT jbyteArray JNICALL JNI_NAME(request)(JNIEnv *env, jobject self, jlong h, jbyteArray json) {
+    (void)self; return call(env, h, json, 0);
+}
+
+JNIEXPORT jbyteArray JNICALL JNI_NAME(nativeRequest)(JNIEnv *env, jobject self, jlong h, jbyteArray json) {
+    (void)self; return call(env, h, json, 1);
+}
+
+JNIEXPORT void JNICALL JNI_NAME(close)(JNIEnv *env, jobject self, jlong h) {
+    (void)env; (void)self; nf_close((uint64_t)h);
+}
+
+JNIEXPORT jint JNICALL JNI_NAME(authenticate)(JNIEnv *env, jobject self, jlong h, jbyteArray server,
+        jlong epoch, jbyteArray user, jbyteArray pass, jboolean consent) {
+    (void)self;
+    Buffer id = {0}, u = {0}, p = {0}; jint rc = -1;
+    if (epoch > 0 && take(env, server, NF_SERVER_ID_BYTES, 0, &id) && take(env, user, NF_USERNAME_MAX_BYTES, 0, &u)
+        && take(env, pass, NF_PASSWORD_MAX_BYTES, 0, &p)) {
+        rc = nf_authenticate((uint64_t)h, id.ptr, id.len, (uint64_t)epoch,
+                             u.ptr, u.len, p.ptr, p.len, consent == JNI_TRUE);
+    }
+    drop(&p); drop(&u); drop(&id); return rc;
+}
+
+JNIEXPORT jint JNICALL JNI_NAME(mfa)(JNIEnv *env, jobject self, jlong h, jbyteArray server, jlong epoch,
+        jint method, jbyteArray code, jboolean consent) {
+    (void)self; Buffer id = {0}, c = {0}; jint rc = -1;
+    if (epoch > 0 && method >= 0 && method <= UINT8_MAX && take(env, server, NF_SERVER_ID_BYTES, 0, &id)
+        && take(env, code, NF_CODE_MAX_BYTES, 0, &c))
+        rc = nf_mfa((uint64_t)h, id.ptr, id.len, (uint64_t)epoch, (uint8_t)method,
+                    c.ptr, c.len, consent == JNI_TRUE);
+    drop(&c); drop(&id); return rc;
+}
+
+static jint secret_call(JNIEnv *env, jlong h, jbyteArray server, jlong epoch, jbyteArray input,
+                        jboolean consent, int key) {
+    Buffer id = {0}, secret = {0}; jint rc = -1;
+    if (epoch > 0 && take(env, server, NF_SERVER_ID_BYTES, 0, &id) &&
+        take(env, input, key ? NF_CACHE_KEY_BYTES : NF_SESSION_BUFFER_BYTES, 0, &secret)) {
+        if (key) rc = nf_cache_key((uint64_t)h, id.ptr, id.len, (uint64_t)epoch, secret.ptr, secret.len, consent == JNI_TRUE);
+        else rc = nf_restore((uint64_t)h, id.ptr, id.len, (uint64_t)epoch, secret.ptr, secret.len, consent == JNI_TRUE);
+    }
+    drop(&secret); drop(&id); return rc;
+}
+
+JNIEXPORT jint JNICALL JNI_NAME(restore)(JNIEnv *env, jobject self, jlong h, jbyteArray id, jlong e,
+        jbyteArray token, jboolean consent) {
+    (void)self; return secret_call(env, h, id, e, token, consent, 0);
+}
+
+JNIEXPORT jint JNICALL JNI_NAME(cacheKey)(JNIEnv *env, jobject self, jlong h, jbyteArray id, jlong e,
+        jbyteArray key, jboolean consent) {
+    (void)self; return secret_call(env, h, id, e, key, consent, 1);
+}
+
+JNIEXPORT jbyteArray JNICALL JNI_NAME(copySession)(JNIEnv *env, jobject self, jlong h,
+        jbyteArray server, jlong epoch, jboolean consent) {
+    (void)self; Buffer id = {0}; jbyteArray out = NULL;
+    if (epoch > 0 && take(env, server, NF_SERVER_ID_BYTES, 0, &id)) {
+        uint8_t token[NF_SESSION_BUFFER_BYTES] = {0};
+        int32_t n = nf_session_copy((uint64_t)h, id.ptr, id.len, (uint64_t)epoch,
+                                    token, sizeof(token), consent == JNI_TRUE);
+        if (n > 0 && (size_t)n <= sizeof(token)) out = to_java(env, token, (size_t)n);
+        wipe(token, sizeof(token));
+    }
+    drop(&id); return out;
+}
