@@ -1,0 +1,5 @@
+{"format":"connector-probe/1","current":{"profile":"p1","authEpoch":2,"paneEpoch":3,"narratorId":"n1"},"events":[
+  {"channel":"history","scope":{"profile":"p1","authEpoch":2,"paneEpoch":3,"narratorId":"n1"},"method":"GET","path":"/api/narrators/n1/pretext-document","status":200,"contentType":"application/json","body":{"protocol":2,"messages":[],"blocks":[],"minSeq":null,"maxSeq":null,"hasPrev":false,"hasNext":false,"messageVersion":0}},
+  {"channel":"request","scope":{"profile":"p1","authEpoch":2,"paneEpoch":3,"narratorId":"n1"},"frame":{"type":"sync_check","narratorId":"n1","kind":"messages","version":0,"requestId":"r1"}},
+  {"channel":"frame","scope":{"profile":"p1","authEpoch":2,"paneEpoch":3,"narratorId":"n1"},"frame":{"type":"sync_ok","narratorId":"n1","subscriptionRequestId":"r1","version":0}}
+]}

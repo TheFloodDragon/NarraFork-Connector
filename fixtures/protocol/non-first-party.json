@@ -1,0 +1,4 @@
+{"format":"connector-probe/1","current":{"profile":"p1","authEpoch":2,"paneEpoch":3,"narratorId":"n1"},"events":[
+  {"channel":"history","scope":{"profile":"p1","authEpoch":2,"paneEpoch":3,"narratorId":"n1"},"method":"GET","path":"/api/external/v1","status":200,"contentType":"application/json","body":{"messages":[],"minSeq":null,"maxSeq":null,"hasPrev":false,"hasNext":false,"messageVersion":0}},
+  {"channel":"history","scope":{"profile":"p1","authEpoch":2,"paneEpoch":3,"narratorId":"n1"},"method":"GET","path":"/share","status":200,"contentType":"application/json","body":{"protocol":2,"messages":[],"blocks":[],"minSeq":null,"maxSeq":null,"hasPrev":false,"hasNext":false,"messageVersion":0}}
+]}

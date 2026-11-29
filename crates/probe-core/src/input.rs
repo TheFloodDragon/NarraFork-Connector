@@ -3,9 +3,10 @@ use std::{collections::BTreeMap, fmt};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::InputError;
+use crate::{InputError, MAX_EVENTS};
 
-pub(crate) const MAX_EVENTS: usize = 64;
+const MAX_DEPTH: usize = 32;
+const MAX_ARRAY_ITEMS: usize = 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,7 +65,7 @@ fn read_path(s: &str) -> bool {
 fn safe_string(s: &str) -> bool {
     b"pnrmbeat".iter().any(|prefix| alias(s, *prefix)) || read_path(s) || matches!(s,
         "connector-probe/1" | "history" | "request" | "frame" | "GET" | "POST" |
-        "application/json" | "text/html" | "unknown" | "[redacted]" | "/unknown" |
+        "application/json" | "text/html" | "unknown" | "[redacted]" | "/unknown" | "/api/external/v1" | "/share" |
         "subscribe" | "sync_check" | "list" | "panel" | "messages" | "activity" |
         "catch_up" | "sync_ok" | "full_reload" | "subscribe_denied" | "error" |
         "activity_snapshot" | "streaming_snapshot" | "message_upserted" | "block_opened" | "block_delta" |
@@ -95,9 +96,13 @@ fn safe_key(s: &str) -> bool {
 // duplicate field. Never surface serde's error text, which may quote input bytes.
 struct Anonymous(Value);
 
-impl<'de> Deserialize<'de> for Anonymous {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Fields;
+struct Seed(usize);
+
+impl<'de> de::DeserializeSeed<'de> for Seed {
+    type Value = Anonymous;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Anonymous, D::Error> {
+        if self.0 > MAX_DEPTH { return Err(de::Error::custom("depth")); }
+        struct Fields(usize);
         impl<'de> de::Visitor<'de> for Fields {
             type Value = Anonymous;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("anonymous protocol metadata") }
@@ -111,14 +116,17 @@ impl<'de> Deserialize<'de> for Anonymous {
             }
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Anonymous, A::Error> {
                 let mut values = Vec::new();
-                while let Some(Anonymous(v)) = seq.next_element()? { values.push(v); }
+                while let Some(Anonymous(v)) = seq.next_element_seed(Seed(self.0 + 1))? {
+                    if values.len() == MAX_ARRAY_ITEMS { return Err(de::Error::custom("array limit")); }
+                    values.push(v);
+                }
                 Ok(Anonymous(Value::Array(values)))
             }
             fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Anonymous, A::Error> {
                 let mut members = BTreeMap::new();
                 while let Some(key) = map.next_key::<String>()? {
                     if !safe_key(&key) || members.contains_key(&key) { return Err(de::Error::custom("unexpected member")); }
-                    let Anonymous(value) = map.next_value()?;
+                    let Anonymous(value) = map.next_value_seed(Seed(self.0 + 1))?;
                     if matches!(key.as_str(), "text" | "error" | "message") && value.as_str() != Some("[redacted]") {
                         return Err(de::Error::custom("unredacted text"));
                     }
@@ -127,7 +135,13 @@ impl<'de> Deserialize<'de> for Anonymous {
                 Ok(Anonymous(Value::Object(members.into_iter().collect())))
             }
         }
-        deserializer.deserialize_any(Fields)
+        deserializer.deserialize_any(Fields(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Anonymous {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        de::DeserializeSeed::deserialize(Seed(0), deserializer)
     }
 }
 

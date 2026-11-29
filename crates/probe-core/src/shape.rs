@@ -78,7 +78,7 @@ pub fn page(v: &Value, narrator: &str) -> Option<(Family, u64)> {
     let version = v["messageVersion"].as_u64()?;
     v["hasPrev"].as_bool()?;
     v["hasNext"].as_bool()?;
-    if v.get("topLevel").is_some() || v.get("orphanChildren").is_some() { return None; }
+    if ["type", "topLevel", "orphanChildren", "orphanMessageIds", "subagentActivities", "subscriptionRequestId", "cursor"].iter().any(|k| v.get(*k).is_some()) { return None; }
     let family = match v.get("protocol") {
         None if v.get("blocks").is_none() && tree(rows, narrator, &mut HashSet::new(), 0) => Family::ATree,
         Some(p) if p.as_u64() == Some(2) && envelopes(rows, list(v, "blocks")?, narrator) => Family::BBlocks,
