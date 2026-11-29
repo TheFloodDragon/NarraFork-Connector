@@ -120,8 +120,17 @@ impl Registry {
                     wanted INTEGER NOT NULL DEFAULT 0 CHECK(wanted IN (0,1))
                 ) STRICT; PRAGMA user_version=1;").map_err(db)?;
             }
-            1 => (),
+            1 | 2 => (),
             _ => return Err("unsupportedRegistry".into()),
+        }
+        if version < 2 {
+            tx.execute_batch("ALTER TABLE servers ADD COLUMN login_mode TEXT CHECK(login_mode IN ('web','native'));
+                PRAGMA user_version=2;").map_err(db)?;
+            if version == 1 {
+                // Previously opened partitions may already contain a web login.
+                tx.execute("UPDATE servers SET login_mode='web'", [])
+                    .map_err(db)?;
+            }
         }
         tx.commit().map_err(db)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; CREATE TEMP TABLE selected(server_id TEXT PRIMARY KEY NOT NULL);").map_err(db)?;
@@ -138,6 +147,32 @@ impl Registry {
     }
     pub fn get(&self, id: &str) -> Result<Server> {
         get(&self.conn, id)
+    }
+
+    pub fn reserve(&mut self, id: &str, epoch: u64, mode: &str) -> Result<Server> {
+        if !matches!(mode, "web" | "native") {
+            return Err("invalidLoginMode".into());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let s = get(&tx, id)?;
+        if s.cleanup.is_some() {
+            return Err("cleanupPending".into());
+        }
+        if !s.selected {
+            return Err("notSelected".into());
+        }
+        if s.auth_epoch != epoch {
+            return Err("staleIdentity".into());
+        }
+        let changed=tx.execute("UPDATE servers SET login_mode=?2 WHERE id=?1 AND (login_mode IS NULL OR login_mode=?2)",params![id,mode]).map_err(db)?;
+        if changed != 1 {
+            return Err("identityModeConflict".into());
+        }
+        tx.commit().map_err(db)?;
+        Ok(s)
     }
 
     pub fn add(&mut self, url: &str, name: Option<&str>) -> Result<Server> {
@@ -293,7 +328,7 @@ impl Registry {
             None
         } else {
             tx.execute(
-                "UPDATE servers SET cleanup=NULL,profile=lower(hex(randomblob(16))) WHERE id=?",
+                "UPDATE servers SET cleanup=NULL,login_mode=NULL,profile=lower(hex(randomblob(16))) WHERE id=?",
                 [id],
             )
             .map_err(db)?;

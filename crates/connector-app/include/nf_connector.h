@@ -15,6 +15,18 @@ char *nf_call(uint64_t handle, const char *json);
 char *nf_call_native(uint64_t handle, const char *trusted_fact_json);
 void nf_free(char *result);
 void nf_close(uint64_t handle);
+/* Privileged host calls, never management JSON. Buffers are valid, non-overlapping and
+ * borrowed only for the duration of the call. Erase secrets after return. consent==1
+ * means a trusted interactive action/authorized OS restoration, not password storage.
+ * 0 verified; 1 interactive MFA; 2 use original site; negative = refused/unavailable.
+ * session_copy writes only to an exclusive 16384-byte buffer and returns bytes used. */
+int32_t nf_authenticate(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch,
+                       const uint8_t *user, size_t user_len, const uint8_t *password, size_t password_len, uint8_t consent);
+int32_t nf_mfa(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch, uint8_t method,
+              const uint8_t *code, size_t code_len, uint8_t consent);
+int32_t nf_restore(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch, const uint8_t *session, size_t len, uint8_t consent);
+int32_t nf_cache_key(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch, const uint8_t *key, size_t len, uint8_t consent);
+int32_t nf_session_copy(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch, uint8_t *out, size_t cap, uint8_t consent);
 #ifdef __cplusplus
 }
 #endif

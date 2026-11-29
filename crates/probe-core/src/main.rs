@@ -1,6 +1,12 @@
 #![forbid(unsafe_code)]
 
-use std::{env, ffi::OsStr, fs, io::{self, Write}, process::ExitCode};
+use std::{
+    env,
+    ffi::OsStr,
+    fs,
+    io::{self, Write},
+    process::ExitCode,
+};
 
 use connector_probe_core::{analyze_reader, InputError};
 
@@ -20,14 +26,21 @@ fn main() -> ExitCode {
     }
     let result = match arg.as_deref() {
         Some(s) if s == OsStr::new("--help") || s == OsStr::new("-h") => {
-            return if writeln!(io::stdout().lock(), "{HELP}").is_ok() { ExitCode::SUCCESS } else { fail(1, "io_error") };
+            return if writeln!(io::stdout().lock(), "{HELP}").is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                fail(1, "io_error")
+            };
         }
         None => analyze_reader(io::stdin().lock()),
         Some(s) if s == OsStr::new("-") => analyze_reader(io::stdin().lock()),
         Some(path) => {
             let spelling = path.to_string_lossy();
-            if spelling.starts_with('-') || spelling.contains("://") || spelling.starts_with("//")
-                || spelling.starts_with(r"\\") {
+            if spelling.starts_with('-')
+                || spelling.contains("://")
+                || spelling.starts_with("//")
+                || spelling.starts_with(r"\\")
+            {
                 return fail(2, "usage_error");
             }
             // Avoid opening named pipes/devices in file mode. Pipes are supported on stdin.
@@ -35,13 +48,18 @@ fn main() -> ExitCode {
                 Ok(meta) if meta.is_file() => (),
                 _ => return fail(1, "io_error"),
             }
-            fs::File::open(path).map_err(|_| InputError::Io).and_then(analyze_reader)
+            fs::File::open(path)
+                .map_err(|_| InputError::Io)
+                .and_then(analyze_reader)
         }
     };
     match result {
         Ok(report) => {
             let mut out = io::stdout().lock();
-            if serde_json::to_writer(&mut out, &report).is_err() || out.write_all(b"\n").is_err() || out.flush().is_err() {
+            if serde_json::to_writer(&mut out, &report).is_err()
+                || out.write_all(b"\n").is_err()
+                || out.flush().is_err()
+            {
                 fail(1, "io_error")
             } else {
                 ExitCode::SUCCESS

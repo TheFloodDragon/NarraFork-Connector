@@ -10,9 +10,17 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
 connector-profile-scope = { path = "../profile-scope" }
+connector-assets = { path = "../assets" }
+connector-policy = { path = "../policy" }
+connector-layout = { path = "../layout" }
+connector-service = { path = "../service" }
+zeroize = "1.9"
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os="android")'.dependencies]
+jni = { version = "0.22", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

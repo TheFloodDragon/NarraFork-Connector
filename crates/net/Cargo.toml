@@ -1,0 +1,43 @@
+[package]
+name = "connector-net"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+publish = false
+
+[features]
+test-fixtures = []
+
+[dependencies]
+connector-profile-scope = { path = "../profile-scope" }
+bytes = "1.12"
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+getrandom = "0.4"
+http-body-util = "0.1"
+httpdate = "1"
+httparse = "1"
+hyper = { version = "1.13", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-websockets = { version = "0.13.3", default-features = false, features = ["client", "ring", "getrandom"] }
+url = "2"
+zeroize = "1.9"
+
+# HarmonyOS uses its API 26 NetStack verifier, never Linux CA files or Mozilla roots.
+[target.'cfg(any(windows, target_os = "android", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
+rustls-platform-verifier = { version = "0.7.1", default-features = false }
+
+[target.'cfg(any(windows, target_os = "android", target_vendor = "apple", target_os = "linux", target_env = "ohos"))'.dependencies]
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.22", default-features = false }
+
+[target.'cfg(windows)'.dev-dependencies]
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["test-util"] }
+tokio-websockets = { version = "0.13.3", default-features = false, features = ["server"] }

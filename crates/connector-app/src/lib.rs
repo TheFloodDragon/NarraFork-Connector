@@ -1,14 +1,17 @@
 //! Trusted application entry point. Never expose this dispatcher to a remote document.
 mod ffi;
+mod host;
 mod registry;
+mod secrets;
+use connector_policy::PolicyStore;
 pub use registry::Server;
 use registry::{Registry, Result};
 use serde_json::{json, Value};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
     },
 };
 
@@ -40,17 +43,32 @@ pub struct Engine {
     registry: Mutex<Registry>,
     closed: AtomicBool,
     mutations: Mutex<()>,
+    root: PathBuf,
+    policy: Arc<Mutex<PolicyStore>>,
+    assets: Mutex<Option<connector_assets::AssetStore>>,
+    layout: Mutex<Option<connector_layout::LayoutStore>>,
+    services: connector_service::Services,
 }
 
 impl Engine {
     /// `dir` must be the OS-provided private app data directory, never input from a webpage.
     pub fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|_| "storeUnavailable".to_owned())?;
-        Ok(Self {
-            registry: Mutex::new(Registry::open(dir)?),
+        let registry = Registry::open(dir)?;
+        let policy = Arc::new(Mutex::new(PolicyStore::open(&dir.join("policy"))?));
+        let services = connector_service::Services::open(dir, policy.clone())?;
+        let engine = Self {
+            root: dir.to_owned(),
+            policy,
+            services,
+            assets: Mutex::new(None),
+            layout: Mutex::new(None),
+            registry: Mutex::new(registry),
             closed: AtomicBool::new(false),
             mutations: Mutex::new(()),
-        })
+        };
+        engine.restore_selected()?;
+        Ok(engine)
     }
     pub fn server(&self, id: &str) -> Result<Server> {
         lock(&self.registry)?.get(id)
@@ -82,43 +100,67 @@ impl Engine {
             (false, "list") => Ok(json!(lock(&self.registry)?.list()?)),
             (false, "add") => Ok(json!(lock(&self.registry)?
                 .add(text(&r, "url")?, r.get("name").and_then(Value::as_str))?)),
+            (false, "diagnostics.export") => self.diagnostic_counts(&r),
             (false, "rename") => Ok(json!(
                 lock(&self.registry)?.rename(text(&r, "serverId")?, text(&r, "name")?)?
             )),
             (false, "open") => {
-                let s = self.server(text(&r, "serverId")?)?;
-                if s.cleanup.is_some() {
-                    return Err("cleanupPending".into());
-                }
-                if !s.selected {
-                    return Err("notSelected".into());
-                }
-                Ok(json!(s))
+                let _gate = lock(&self.mutations)?;
+                let id = text(&r, "serverId")?;
+                let mut registry = lock(&self.registry)?;
+                let s = registry.get(id)?;
+                Ok(json!(registry.reserve(id, s.auth_epoch, "web")?))
             }
             (false, "connect" | "disconnect") => {
-                let _gate = lock(&self.mutations)?;
-                Ok(json!(
-                    lock(&self.registry)?.select(text(&r, "serverId")?, op == "connect")?
-                ))
+                self.select_server(text(&r, "serverId")?, op == "connect")
             }
             (false, "logout" | "remove") => {
-                let _gate = lock(&self.mutations)?;
-                Ok(json!(
-                    lock(&self.registry)?.begin_cleanup(text(&r, "serverId")?, op == "remove")?
-                ))
+                self.begin_cleanup(text(&r, "serverId")?, op == "remove")
             }
-            (true, "cleaned") => {
-                let _gate = lock(&self.mutations)?;
-                Ok(json!(lock(&self.registry)?.finish_cleanup(
-                    text(&r, "serverId")?,
-                    number(&r, "authEpoch")?,
-                    text(&r, "profile")?
-                )?))
+            (true, "cleaned") => self.finish_cleanup(&r),
+            (
+                false,
+                "policy.get" | "policy.set" | "policy.reset" | "policy.interest" | "inbox.list"
+                | "inbox.view",
+            ) => self.manage_policy(&r),
+            (false, "assets.usage" | "assets.clear" | "assets.gc" | "assets.rebuild") => {
+                self.manage_assets(&r)
+            }
+            (
+                false,
+                "layout.get"
+                | "layout.save"
+                | "layout.reset"
+                | "layout.savePreset"
+                | "layout.restorePreset"
+                | "layout.removePreset",
+            ) => self.manage_layout(&r),
+            (
+                false,
+                "reader.view" | "reader.page" | "reader.release" | "reader.clear"
+                | "service.status",
+            ) => self.service_request(&r),
+            (true, "device.update" | "device.state" | "device.scope" | "device.revoke") => {
+                self.native_device(&r)
+            }
+            (true, "service.actions" | "service.streaming" | "service.notice") => {
+                self.service_native(&r)
             }
             _ => Err("unknownOperation".into()),
         }
     }
     pub fn shutdown(&self) {
-        self.closed.store(true, Ordering::Release);
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(_gate) = lock(&self.mutations) {
+            if let Ok(rows) = self.registry.lock().map(|r| r.list()) {
+                for s in rows.unwrap_or_default() {
+                    if s.selected {
+                        let _ = self.service_disconnect(&s.id, false);
+                    }
+                }
+            }
+        }
     }
 }

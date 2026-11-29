@@ -97,8 +97,10 @@ pub fn analyze(bytes: &[u8]) -> Result<Report, InputError> {
 /// Bound the actual stream, even if its advertised size is absent or incorrect.
 pub fn analyze_reader(reader: impl Read) -> Result<Report, InputError> {
     let mut bytes = Vec::new();
-    reader.take((MAX_INPUT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes).map_err(|_| InputError::Io)?;
+    reader
+        .take((MAX_INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| InputError::Io)?;
     analyze(&bytes)
 }
 
