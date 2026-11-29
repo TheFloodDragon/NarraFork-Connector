@@ -1,0 +1,12 @@
+{
+  "schema": "nf-device-report/v1",
+  "candidate": null,
+  "device": null,
+  "kind": null,
+  "deployments": null,
+  "captured_at": null,
+  "operator_role": null,
+  "collection": null,
+  "privacy": null,
+  "rows": []
+}

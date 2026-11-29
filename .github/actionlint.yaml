@@ -1,0 +1,7 @@
+self-hosted-runner:
+  labels:
+    - nf-evidence
+    - nf-windows-x64
+    - nf-windows-arm64
+    - nf-android-linux
+    - nf-commercial-harmony7

@@ -1,0 +1,1047 @@
+{
+  "entry_fingerprint": "3d922e18840aa56cb571d485f9d0cdfd2be69d0f9cfdde9c326729ec6cf04f9e",
+  "fingerprint_scope": "git-route-entries-v1",
+  "instance": "A",
+  "routes": [
+    {
+      "basis": "test-obligation",
+      "id": "a-admin-role-check",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:admin-role-check"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-approval-decision",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:approval-decision"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-blob-download-cancel",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:blob-download-cancel"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-camera-permission",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:camera-permission"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-chat-send",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:chat-send"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-clipboard-copy",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:clipboard-copy"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-clipboard-paste",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:clipboard-paste"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-container-open",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:container-open"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-editor-edit-save",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:editor-edit-save"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-file-browse",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:file-browse"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-file-upload",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:file-upload"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-git-commit-isolated",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:git-commit-isolated"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-git-diff",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:git-diff"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-git-status",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:git-status"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-integration-open",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:integration-open"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-knowledge-review",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:knowledge-review"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-microphone-permission",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:microphone-permission"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-navigate-dashboard",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:navigate-dashboard"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-navigation-search",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:navigation-search"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-outline-edit",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:outline-edit"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-passkey-auth",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:passkey-auth"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-plan-review",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:plan-review"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-plugin-open",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:plugin-open"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-plugin-sandbox-isolation",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:plugin-sandbox-isolation"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-project-open",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:project-open"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-public-share-open",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:public-share-open"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-session-switch",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:session-switch"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-settings-change",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:settings-change"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-sso-return",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:sso-return"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-subagent-open",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:subagent-open"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-team-open",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:team-open"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-terminal-binary-stream",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:terminal-binary-stream"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-terminal-resize",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:terminal-resize"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-ticket-download-once",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:ticket-download-once"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-timeline-scroll",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:timeline-scroll"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "a-web-preview-open",
+      "kind": "action",
+      "observed": "unmeasured",
+      "template": "action:web-preview-open"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "h-back-navigation",
+      "kind": "host",
+      "observed": "unmeasured",
+      "template": "host:back-navigation"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "h-child-window",
+      "kind": "host",
+      "observed": "unmeasured",
+      "template": "host:child-window"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "h-detached-panel",
+      "kind": "host",
+      "observed": "unmeasured",
+      "template": "host:detached-panel"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "h-development-harness",
+      "kind": "host",
+      "observed": "unmeasured",
+      "template": "host:development-harness"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "h-external-auth-return",
+      "kind": "host",
+      "observed": "unmeasured",
+      "template": "host:external-auth-return"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "h-mounted-entry",
+      "kind": "host",
+      "observed": "unmeasured",
+      "template": "host:mounted-entry"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "h-narrow-viewport",
+      "kind": "host",
+      "observed": "unmeasured",
+      "template": "host:narrow-viewport"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "h-permission-prompt",
+      "kind": "host",
+      "observed": "unmeasured",
+      "template": "host:permission-prompt"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "h-public-share",
+      "kind": "host",
+      "observed": "unmeasured",
+      "template": "host:public-share"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "h-registered-plugin",
+      "kind": "host",
+      "observed": "unmeasured",
+      "template": "host:registered-plugin"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "h-system-picker",
+      "kind": "host",
+      "observed": "unmeasured",
+      "template": "host:system-picker"
+    },
+    {
+      "basis": "test-obligation",
+      "id": "h-wide-viewport",
+      "kind": "host",
+      "observed": "unmeasured",
+      "template": "host:wide-viewport"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-appearance",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:appearance"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-browser",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:browser"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-chat",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:chat"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-details",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:details"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-file",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:file"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-filetree",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:filetree"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-git",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:git"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-knowledge",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:knowledge"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-mock",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:mock"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-plugin",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:plugin"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-search",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:search"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-spec",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:spec"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-subagent",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:subagent"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-tasks",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:tasks"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-terminal",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:terminal"
+    },
+    {
+      "basis": "panel-registry",
+      "id": "p-userchat",
+      "kind": "panel",
+      "observed": "unmeasured",
+      "template": "panel:userchat"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-admin",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/admin"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-admin.containers",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/admin/containers"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-admin.oauth-apps",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/admin/oauth-apps"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-admin.providers",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/admin/providers"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-admin.runtime",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/admin/runtime"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-admin.storage",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/admin/storage"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-admin.terminals",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/admin/terminals"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-admin.usage-history",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/admin/usage-history"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-admin.users",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/admin/users"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-changelog",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/changelog"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-chapters.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/chapters/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-dev-vlist-harness",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/dev-vlist-harness"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-git.chapters.arg.commits.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/git/chapters/:param/commits/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-git.narrators.arg.commits.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/git/narrators/:param/commits/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge.admin",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge/admin"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge.admin.levels",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge/admin/levels"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge.admin.tags",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge/admin/tags"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge.admin.users",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge/admin/users"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge.arg.edit",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge/:param/edit"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge.arg.history",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge/:param/history"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge.arg.settings",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge/:param/settings"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge.mine",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge/mine"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge.mine.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge/mine/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge.mine.new",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge/mine/new"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge.personal.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge/personal/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge.requests.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge/requests/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-knowledge.review",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/knowledge/review"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-learn",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/learn"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-licenses",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/licenses"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-login",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/login"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-messages",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/messages"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-narrators",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/narrators"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-narrators.archived",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/narrators/archived"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-narrators.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/narrators/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-narrators.workspace.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/narrators/workspace/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-oauth.authorize",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/oauth/authorize"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-projects",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/projects"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-projects.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/projects/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-root",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-routines",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/routines"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-routines.tool-permissions",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/routines/tool-permissions"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-scheduled-tasks",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/scheduled-tasks"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-scheduled-tasks.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/scheduled-tasks/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-search",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/search"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.about",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/about"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.agent",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/agent"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.appearance",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/appearance"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.authentication",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/authentication"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.chapters",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/chapters"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.connected-apps",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/connected-apps"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.devices",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/devices"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.execution-log",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/execution-log"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.gateway",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/gateway"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.grammars",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/grammars"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.integrations",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/integrations"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.models",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/models"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.notifications",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/notifications"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.oauth-apps",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/oauth-apps"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.plugins",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/plugins"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.plugins.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/plugins/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.profile",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/profile"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.providers",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/providers"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.providers.add",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/providers/add"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.providers.tokendance.callback",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/providers/tokendance/callback"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.proxy",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/proxy"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.runtime",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/runtime"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.search",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/search"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.security",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/security"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.server",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/server"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.storage",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/storage"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.terminals",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/terminals"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.usage",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/usage"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-settings.users",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/settings/users"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-shared.narrators.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/shared/narrators/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-tutorial",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/tutorial"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-tutorial.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/tutorial/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-windows",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/windows"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-windows.git.chapters.arg.commits.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/windows/git/chapters/:param/commits/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-windows.git.narrators.arg.commits.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/windows/git/narrators/:param/commits/:param"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-windows.panel",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/windows/panel"
+    },
+    {
+      "basis": "file-route",
+      "id": "r-windows.workspaces.arg",
+      "kind": "route",
+      "observed": "unmeasured",
+      "template": "/windows/workspaces/:param"
+    }
+  ],
+  "runtime_discovery": "required",
+  "schema_version": 1,
+  "uncertainties": [],
+  "upstream_commit": "96e14b5012f28b4fcfa3cb0fb49a11a8b0634471"
+}

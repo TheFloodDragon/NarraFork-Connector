@@ -1,0 +1,56 @@
+NarraFork Connector v4.2: signing and acceptance runbook
+
+No workflow creates tags, publishes releases, or reads/export private key files. A green build, static route inventory or unsigned shell is not device acceptance. Do not share production data, private signing material or raw device traces.
+
+1. Mandatory GitHub administrator controls (before registering the first runner)
+
+Protect the default branch against direct changes, forced pushes and administrator bypass. Require independent review of workflows, build scripts, locks, tools/release, evidence policy and source. No pull_request_target checkout, untrusted workflow_run artifact, cross-PR cache or broadly available self-hosted runner. CI runs on hosted runners only.
+
+Restrict each runner group to this repository AND its selected workflow at the exact protected ref. A YAML if-condition, secret or environment name alone cannot stop a fork PR from changing its own workflow and selecting a runner:
+  nf-isolated-signing: OWNER/REPO/.github/workflows/signed-candidate.yml@refs/heads/DEFAULT
+  nf-isolated-qa:      OWNER/REPO/.github/workflows/accept-candidate.yml@refs/heads/DEFAULT
+No other workflow or ref may use either group. Disable general access; use one ephemeral, isolated runner per job with no shared writable PR cache, and separate QA from signing. If the organization/plan cannot enforce these protections or artifact attestations, do not register runners or use a weaker fallback.
+
+Create signing-TARGET and acceptance-TARGET environments for windows-x64, windows-arm64, android-arm64, harmony-arm64. Require a reviewer other than the initiator, restrict to the protected default branch, prevent self-review/administrator bypass. GitHub permissions are read-only by default; only candidate signing needs id-token:write and attestations:write. No workflow has contents:write. Never grant PRs environment approval or add a tag/branch with unreviewed code.
+
+2. Approved input contract
+
+Use a clean checkout; pinned Rust from rust-toolchain.toml, matching installed target, Python 3.11+, Git, Bash and a supported Actions runner with Node24. Set NF_RELEASE_INPUT_ROOT on the signing image to a READ-ONLY absolute directory outside the checkout. Store PUBLIC redistributable terms/binaries and public identities only. Per platform store inventory.json (see inventory-inputs.txt) and <TARGET>.json. Review and pin the exact policy file SHA-256 in NF_POLICY_SHA256 in BOTH signing and acceptance environments; keep old policies for old candidates. Never calculate expected pins from an unchecked candidate.
+
+Every public target policy contains: schema=1; target; checked-in version; signer_sha256 (approved DER leaf digest); inventory_sha256; tools object mapping each tool name to {sha256}; baselines object mapping each distribution kind to {file,sha256,explanation?}. Use absolute NF_TOOL_<UPPERCASE NAME> paths on the runner. Relative inputs are resolved under that platform's approved directory. A true first release may use {first_release:true,review:"independent review reference"}; don't silently omit a baseline. A target miss or simultaneous increase >10% and >1 MiB needs attribution. No explanation overrides a hard limit.
+
+3. Platform-specific signing inputs
+
+Additional required Windows tools key: makensis (NF_TOOL_MAKENSIS). The release script requires the real NSIS/7z test on Windows and the real zipalign test on Android to pass without skipping before packaging; the developer suite can skip them on other images.
+
+Windows labels nf-windows-x64 / nf-windows-arm64: matching native Windows host, MSVC and Windows SDK; trusted NSIS/7-Zip, cargo-tauri 2.13.0. Tools keys: signtool, sevenzip. cert_store_sha1 is the PUBLIC selector in CurrentUser/My, timestamp_url an approved HTTPS RFC3161 endpoint. Sign with a non-exportable identity. Provide separately reviewed files, correct original Microsoft URLs and actual signed bytes:
+  bootstrapper: {file:"inputs/MicrosoftEdgeWebview2Setup.exe",arch:"any",source_url:...,sha256:...,cert_sha256:...}
+  runtime: {file:"inputs/MicrosoftEdgeWebView2RuntimeInstallerX64.exe",arch:"x64",source_url:...,sha256:...,cert_sha256:...}
+  nsis_components: {file:"components-x64.json",sha256:...}
+For ARM64 switch runtime filename to ...ARM64.exe and arch to arm64. The downloader wrapper may be x86; bind the real architecture to the independently approved Microsoft distribution record and digest. Obtain files from the official Evergreen distributor, not a connected NF. SignTool checks trust/timestamp and the expected Microsoft publisher and leaf. NSIS auxiliary policy is {"schema_version":1,"kind":"windows-x64-standard","members":{"$PLUGINSDIR/System.dll":"<digest>"}}. Include exactly the reviewed entries actually used, limited by package_audit.py. Per architecture: standard hard cap 20 MiB (target 12); offline hard cap = signed standard bytes + standalone runtime bytes + 5 MiB. The offline medium is ZIP_STORED, never a proxy for the standard installer's size.
+
+Retain ZIP.sha256 and ZIP.sha256.p7s alongside the offline ZIP. Before opening the media, independently obtain the publisher's public pin and validate the signed digest:
+  powershell -NoProfile -File tools/release/offline_signature.ps1 -Mode Verify -Archive <ZIP> -ExpectedCert <publisher-DER-sha256>
+Then verify the two internal SHA256SUMS lines, install the Microsoft-signed offline runtime if necessary, then the same standard installer. Existing engine / consented network bootstrap / missing engine and blocked network are three separate clean-machine tests for each architecture.
+
+Android label nf-android-linux: JDK17, Gradle9.6.0, AGP9.5.3, API/build tools 36/36.0.0, NDK30.0.16248370, CMake3.22.1. Tools: java, apksigner_jar, aapt, zipalign, android_sign_client. The last is an operator-provided, digest-pinned HSM/remote service adapter: CLIENT sign-apk --input <aligned unsigned APK> --output <signed APK>. Never print/export keys. Android's own tools verify the certificate, v2/v3 signature, app identity/version and non-debug flags. The scanner checks actual arm64 ELF/ZIP alignment and both JNI/app libraries. Not an AAB, universal APK or store acceptance. For a store separately verify AAB + installation set, store identity and device evidence.
+
+Harmony label nf-commercial-harmony7: licensed commercial Windows SDK; use the exact approved SDK/Hvigor/ohpm/Node combination enforced in the platform script, OHOS Rust std and the real frozen production OHPM lockfile. Tools: java and hap_sign_tool (public, pinned commercial verification jar). Pin the approved PUBLIC release provisioning profile via profile_sha256. Configure the matching external signer before launch, without private keys in the checkout. Hvigor signed mode, SDK verify-app and verify-profile, actual release profile/bundle and DER leaf must all agree on the same HAP. Missing SDK, genuine lock or channel authorization blocks. Debug HAP, APK and public OpenHarmony CI are not substitutes. Both mobile target sizes: 16 MiB, hard cap 25 MiB. Device-only app-private clean install caps: Windows 80 MiB / mobile 75 MiB; measure shared engine separately.
+
+4. Run the two workflows in sequence, without rebuilding after lab testing
+
+Dispatch signed-candidate.yml on the protected default branch with the checked-in version and requested targets. Hosted admission checks the push CI jobs for that commit and scope. The isolated runner resolves and licenses every measured input, builds and signs, checks the native publisher, audits exact members, rechecks source locks and creates independent provenance and SBOM attestations. Approved materials/signing environment/NSIS or mobile SDK absent: blocked, not a successful preview.
+
+Keep immutable artifact signed-TARGET-VERSION-RUN-ATTEMPT, SHA256SUMS, candidate.json, *-size-report.json (actual bytes/top items), THIRD-PARTY-NOTICES.txt, SPDX/CycloneDX dependency inventories and per-product delivery SPDX. Keep ZIP signature sidecars. The build inventory includes reviewed build-only materials; delivery SPDX distinguishes what this actual standard installer, kit, APK or HAP contains. Independently verify the index before trusting any reported digest:
+  gh attestation verify SHA256SUMS --repo OWNER/REPO --signer-workflow OWNER/REPO/.github/workflows/signed-candidate.yml --source-ref refs/heads/DEFAULT --source-digest COMMIT --signer-digest COMMIT
+For isolated use, archive the published attestation bundle and trusted offline verification roots independently. Do not trust arbitrary updates distributed by a connected business instance.
+
+Test these exact signed files. See evidence/release/USAGE.txt and evidence/routes/README.md. On QA set NF_EVIDENCE_ROOT to approved read-only storage containing COMMIT/TARGET/matrix.json and its report set. Each acceptance environment must set NF_POLICY_SHA256; Windows also requires NF_WINDOWS_VERSIONS listing all supported releases, e.g. 11-24H2,10-22H2. Replace examples with the actual support declaration. Use private physical test devices, synthetic accounts, independent role checks, installation/upgrades/rollback and actual resource measurements. Never store device screenshots, tokens or NF query strings in the public receipt.
+
+Dispatch accept-candidate.yml with the exact build run ID, attempt, source commit, version and scope. It downloads immutable artifacts, verifies the provenance/index/bytes, scope and lab evidence. Only successful `all` accepts all four targets; a single-target preview does not certify another architecture. A receipt contains candidate and lab matrix digests; raw records stay in the lab. Never regenerate an installer after evidence was collected. Retain prior signed media, issuer and migration/rollback documentation. A release owner decides whether/where to distribute approved artifacts. No workflow publishes them.
+
+5. Local developer checks (no signer or lab needed)
+  python -B tools/release/routes.py check
+  python -B -m unittest discover -s tools/release -p "test_*.py"
+  python -B tools/release/package_audit.py --help
+The independent member scanner intentionally reports signature_status=not_checked. Use 7z+makensis and zipalign on the appropriate trusted images to exercise the real tool integration tests; a skip is not proof. Review compiler/action upgrades, package size baselines, signing/SDK publisher changes, SDK redistribution terms and device/engine regressions separately.

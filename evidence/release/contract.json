@@ -1,0 +1,80 @@
+{
+  "schema": "nf-device-evidence-policy/v1",
+  "plan_version": "4.2",
+  "upstream": {"A": "96e14b5012f28b4fcfa3cb0fb49a11a8b0634471", "B": "5927a82cd14af1e97b393e51c07a059bd3ac6dba"},
+  "roles": ["user", "readonly", "admin", "anonymous"],
+  "groups": ["browser-warm-cache", "shell-enhancements-off", "shell-enhancements-on"],
+  "states": ["cold", "warm"],
+  "networks": ["rtt-50ms", "rtt-200ms", "offline"],
+  "minimum_attempts": 30,
+  "private_install_limit_bytes": {"windows": 83886080, "android": 78643200, "harmony": 78643200},
+  "checks": {
+    "V1": {"task": "T10-3", "cases": {
+      "same-origin-different-mount": "Use two dedicated NFs at adjacent mounts with distinct signed-in identities; no cross-read or write.",
+      "last-window-and-cold-start": "With no stored password and background disabled, reopen the last window and restart the process; recover the same marker and validated live identity without password submission.",
+      "canonical-duplicate": "Equivalent addresses added concurrently reuse one record, partition and current account.",
+      "explicit-logout-and-other-nf": "After logout, old data/notifications/late callbacks cannot restore A; B retains its valid session.",
+      "lock-public-subframe-late-callback": "Locked, public, child or stale documents cannot receive identities; unselected NF has no business traffic."}},
+    "V2": {"task": "T20-4", "cases": {
+      "page-sw-worker-ownership": "Compare page, Service Worker and Worker requests; retain mount, CSP, MIME and request semantics.",
+      "unknown-owner-original-network": "Exercise adjacent mounts, HMR, deep links and forced update; never substitute an unowned response."}},
+    "V3": {"task": "T20-2", "cases": {
+      "same-commit-rebuild-ab-rollback": "Exercise a same-commit rebuild, concurrent old/new windows, rollback and same-name differing bytes; no mixing.",
+      "503-power-loss-missing-block": "Interrupt publication, remove a block and return 503; preserve a complete generation or recover original network without loops."}},
+    "V4": {"task": "T30-5", "cases": {
+      "cold-resume-history-anchor": "Verify cold/open, memory resume, older history, draft and scroll anchor; cached state is read-only and visibly identified.",
+      "http-ok-document-not-ready": "A successful HTTP reply alone cannot remove cache labeling; disconnect, switch NF, logout and open a clean original page."}},
+    "V5": {"task": "T30-6", "cases": {
+      "browser-diff-ordered-history": "Compare independent authorized browser history, edits sharing IDs, children, duplicates, out-of-order, orphan, replacement and deletion.",
+      "acl-gap-revocation-no-replay": "Compare 409, limits and ACL changes; mark unresolved gaps and suppress revoked data immediately."}},
+    "V6": {"task": "T30-1", "cases": {
+      "five-sessions-core-connections": "Five active sessions plus fixed/recent/state interest; count core sockets per connected NF separately from the original site.",
+      "body-status-and-no-presence": "Compare server load, body/status traffic and read/presence effects; A list is not low-bandwidth and B activity carries no body."}},
+    "V7": {"task": "T50-2", "cases": {
+      "hidden-60s-restore-and-low-memory": "Hide longer than 60 seconds, reclaim/rebuild, close last window, fully restart and lock; repeat identity/storage checks without sound or read side effects.",
+      "geometry-ime-reduced-motion": "Exercise native display geometry, IME, shortcuts, accessibility, anchor and immediate reduced-motion switching on this device."}},
+    "V8": {"task": "T60-1", "cases": {
+      "target-native-tls-wss-private-ca": "On the physical system engine, use public/private CA and reject a bad chain/new host; do not weaken TLS.",
+      "sqlite-wal-callback-cancel-restart": "From locked dependencies, run native callbacks across threads, cancel and restart; no stale callback, lost committed data or local server."}},
+    "V9": {"task": "T40-6", "cases": {
+      "allowed-denied-dnd-lock": "Observe delivered/suppressed outcomes under permission, denial, DND and lock; denial preserves the in-app inbox.",
+      "reclaim-expire-resume": "Observe process exit, reclaim and actual background entitlement expiry; record undeliverable versus resumed catch-up without duplicate sound.",
+      "stale-click-no-automatic-approval": "Old, locked, revoked or unknown receipt cannot execute a write; no implicit approval or retried uncertain writes."}},
+    "V10": {"task": "T50-5", "cases": {
+      "inventory-parity-review": "Walk independently pinned A/B routes, dynamic panels, actions and host entries as the four roles; test actual effects, not just a page load."}},
+    "V11": {"task": "T20-2", "cases": {
+      "shared-blob-last-reference": "Two NFs and a pinned old window share a blob; keep it until the last reference, then reclaim in the next eligible round.",
+      "quota-full-and-no-store": "Exercise disk full, startup cleanup, no-store and account clear; report byte deltas and no cross-account content."}},
+    "V12": {"task": "T60-5", "cases": {
+      "same-signer-upgrade-and-failed-rollback": "Install the formal candidate over the supported same-signer version; fail an upgrade, rollback and repair without erasing credentials or another partition.",
+      "account-recovery-key-loss": "Recover a dedicated account, lose its local key and ensure no plaintext fallback and no damage to the other NF.",
+      "db-and-config-migration": "Migrate both database and configuration; fail migration and demonstrate supported recovery without unsafe old-format writes.",
+      "selective-cache-corruption": "Corrupt one cache, then clear/rebuild that partition only; verify login and unaffected NF data separately.",
+      "diagnostic-consent-and-release-docs": "Export bounded numeric/category diagnostics only by human action; verify instructions, limitations, support range and clean uninstall."}}
+  },
+  "install": {
+    "windows": {
+      "existing-runtime-standard": ["standard", "clean-user-install", "existing-engine-reused", "no-public-network", "in-shell-intranet"],
+      "missing-runtime-online-standard": ["standard", "clean-user-install", "microsoft-distribution-reachable", "consented-engine-download", "in-shell-intranet"],
+      "missing-runtime-decline-interrupt-policy": ["standard", "no-engine", "decline-no-download", "interruption-recoverable", "policy-block-recoverable"],
+      "missing-runtime-offline-standard": ["standard", "no-engine", "no-public-network", "native-offline-kit-guidance", "no-engine-download"],
+      "missing-runtime-offline-kit": ["offline", "clean-user-install", "no-engine", "no-public-network", "full-matching-runtime", "no-engine-download", "in-shell-intranet", "local-shell-without-business-network"],
+      "offline-kit-existing-runtime": ["offline", "existing-engine-reused", "no-public-network", "no-engine-download"],
+      "same-signature-upgrade": ["standard", "same-signer-upgrade", "settings-and-credentials-preserved"],
+      "repair-rollback-uninstall": ["standard", "repair", "failed-upgrade-rollback", "uninstall-clean"]
+    },
+    "android": {
+      "clean-direct-install": ["primary", "clean-user-install", "direct-signed-apk", "system-webview"],
+      "same-signature-upgrade": ["primary", "same-signer-upgrade", "settings-and-credentials-preserved"],
+      "reclaim-denied-notifications": ["primary", "process-reclaimed", "notifications-denied", "inbox-recovered"],
+      "rollback-uninstall": ["primary", "failed-upgrade-rollback", "uninstall-clean"]
+    },
+    "harmony": {
+      "commercial-debug-channel": ["debug", "physical-commercial-system", "debug-signed-hap", "debug-only-not-release"],
+      "commercial-formal-channel": ["primary", "physical-commercial-system", "clean-user-install", "formal-channel-install", "arkweb"],
+      "same-signature-upgrade": ["primary", "same-signer-upgrade", "settings-and-credentials-preserved"],
+      "reclaim-denied-notifications": ["primary", "process-reclaimed", "notifications-denied", "inbox-recovered"],
+      "rollback-uninstall": ["primary", "failed-upgrade-rollback", "uninstall-clean"]
+    }
+  }
+}

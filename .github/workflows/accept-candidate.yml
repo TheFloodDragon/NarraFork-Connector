@@ -1,0 +1,98 @@
+name: Verify signed bytes against lab evidence (does not publish)
+on:
+  workflow_dispatch:
+    inputs:
+      version: {description: 'Exact signed candidate version', required: true, type: string}
+      source_sha: {description: 'Exact signed candidate commit', required: true, type: string}
+      candidate_run: {description: 'Protected signed-candidate workflow run ID', required: true, type: string}
+      candidate_attempt: {description: 'Immutable artifact run attempt', required: true, type: string, default: '1'}
+      target:
+        description: 'all is required for a three-platform claim'
+        required: true
+        type: choice
+        options: [all, windows-x64, windows-arm64, android-arm64, harmony-arm64]
+permissions: {}
+jobs:
+  authorize:
+    if: github.event_name == 'workflow_dispatch' && github.ref_protected && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {contents: read, actions: read}
+    outputs:
+      matrix: ${{ steps.admit.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false, ref: '${{ github.sha }}'}
+      - id: admit
+        run: |
+          [[ "$NF_ATTEMPT" =~ ^[1-9][0-9]{0,5}$ ]]
+          python3 -B tools/release/admission.py accept
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NF_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          NF_SELECTED: ${{ inputs.target }}
+          NF_VERSION: ${{ inputs.version }}
+          NF_CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          NF_SOURCE_SHA: ${{ inputs.source_sha }}
+          NF_ATTEMPT: ${{ inputs.candidate_attempt }}
+  verify:
+    name: Independent lab gate for ${{ matrix.target }}
+    needs: authorize
+    if: github.event_name == 'workflow_dispatch' && github.ref_protected && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.authorize.outputs.matrix) }}
+    runs-on: {group: nf-isolated-qa, labels: nf-evidence}
+    environment: acceptance-${{ matrix.target }}
+    permissions: {contents: read, actions: read, attestations: read}
+    timeout-minutes: 35
+    env:
+      NF_POLICY_SHA256: ${{ vars.NF_POLICY_SHA256 }}
+      NF_WINDOWS_VERSIONS: ${{ vars.NF_WINDOWS_VERSIONS }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false, ref: '${{ github.sha }}'}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-${{ matrix.target }}-${{ inputs.version }}-${{ inputs.candidate_run }}-${{ inputs.candidate_attempt }}
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
+          path: signed-input
+      - name: Verify provenance, file hashes and private physical-device records
+        shell: bash
+        run: python -B tools/release/accept.py --target "$NF_TARGET" --source-sha "$NF_SOURCE_SHA" --candidate-run "$NF_CANDIDATE_RUN" --candidate-attempt "$NF_ATTEMPT" --version "$NF_VERSION" --candidate-dir signed-input --output acceptance.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NF_TARGET: ${{ matrix.target }}
+          NF_VERSION: ${{ inputs.version }}
+          NF_CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          NF_ATTEMPT: ${{ inputs.candidate_attempt }}
+          NF_SOURCE_SHA: ${{ inputs.source_sha }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: '!cancelled()'
+        with:
+          name: gate-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: acceptance.json
+          if-no-files-found: error
+          retention-days: 30
+  scope:
+    needs: [authorize, verify]
+    if: '!cancelled()'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Require every requested target; a preview never certifies other platforms
+        shell: bash
+        run: |
+          [[ "$ADMISSION" == success && "$GATE" == success ]]
+          if [[ "$SCOPE" == all ]]; then
+            printf 'All four independent targets accepted. No release was published.\n' >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf 'Accepted preview scope: %s only. No release was published.\n' "$SCOPE" >> "$GITHUB_STEP_SUMMARY"
+          fi
+        env:
+          ADMISSION: ${{ needs.authorize.result }}
+          GATE: ${{ needs.verify.result }}
+          SCOPE: ${{ inputs.target }}

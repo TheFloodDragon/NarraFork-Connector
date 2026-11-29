@@ -1,0 +1,152 @@
+Release inventory, schema 1 (Python 3.11+, UTF-8)
+=================================================
+This is an input contract, not a list of approved packages or a license grant.
+Nothing here qualifies as a production review. Do not provision secrets, private
+keys, access tokens, confidential purchase documents or signed URLs. Only public
+terms that can legally be reproduced in the notices belong in the review bundle.
+Failure to obtain public redistribution terms is a release blocker.
+
+On the protected build image set NF_RELEASE_INPUT_ROOT to an absolute read-only
+directory outside the checkout. The per-platform policy pins the SHA-256 of
+<root>/{windows,android,harmony}/inventory.json. Relative artifact/text paths
+are always resolved below that platform's input directory, never via the network.
+The catalog and binary hashes are different: the catalog fixes a review decision;
+the collector independently hashes the files supplied to or selected by the build.
+Use the same locked resolver flags, immutable caches and release toolchain as the
+actual build. Do not reuse reports or an existing output directory across builds.
+
+Commands (substitute actual IDs/paths, never a short commit ID):
+  python tools/release/inventory.py --platform windows --target x86_64-pc-windows-msvc --source-id <HEAD> --build-id <run.attempt> --version <release> --out <fresh-dir>
+  python tools/release/inventory.py --platform windows --target aarch64-pc-windows-msvc --source-id <HEAD> --build-id <run.attempt> --version <release> --out <fresh-dir>
+  python tools/release/inventory.py --platform harmony --target aarch64-unknown-linux-ohos --source-id <HEAD> --build-id <run.attempt> --version <release> --out <fresh-dir>
+  From apps/android: ./gradlew --no-daemon -I <absolute>/tools/release/inventory.gradle :app:nfReleaseInventory -PnfInventoryOutput=<fresh-absolute-json> -PnfInventorySourceId=<HEAD> -PnfInventoryBuildId=<run.attempt>
+  python tools/release/inventory.py --platform android --target aarch64-linux-android --source-id <HEAD> --build-id <run.attempt> --version <release> --gradle-report <same-json> --out <fresh-dir>
+Optional: --input-root, --manifest (alias --cargo-manifest), --package,
+--features and --no-default-features. The collector validates the production
+root: apps/windows/shell/Cargo.toml or crates/connector-app/Cargo.toml; specifying
+a virtual workspace manifest requires --package. One architecture per run.
+Output: THIRD-PARTY-NOTICES.txt, sbom.spdx.json (2.3), sbom.cdx.json (1.6).
+Source/build IDs, platform/target, tools, selected lock digests, public review
+reference and catalog digest are in the root SPDX package's sourceInfo and
+CycloneDX metadata.properties[nf:build-provenance]. First-party code remains
+NOASSERTION absent a grant. SPDX's CC0-1.0 dataLicense covers document data only.
+
+Catalog shape (angle brackets denote fields to replace, not approvals):
+  {"schemaVersion":1,"platform":"<platform>","review":{"by":"<review authority>",
+   "reference":"<public review record ID>","coverage":"complete-resolved-and-independent-materials"},
+   "targets":{"<Rust triple>":{"firstPartyCargo":{"<repo Cargo.toml>":"<package name>"},
+   "cargo":{"<crate>@<version>":{...}},"components":[...],
+   "additionalRepositoryLocks":["<optional build input/lock path>"],
+   "maven":{...},"ohpm":{...},"firstPartyOh":{...}}}}
+Each target object is independent. Windows x64 and ARM64 need two sections in
+the *same* pinned inventory.json; do not merge their Cargo graphs or offline EXEs.
+Only Android uses maven. Only Harmony uses ohpm and firstPartyOh. Empty registry
+tables are valid only if the corresponding measured closure is actually empty.
+
+Review approval applies to the exact version, source, artifact hash and usage.
+Every distribution needs approval="redistribution-approved". For build-only and
+system-only materials use "build-use-approved" and "system-use-reviewed".
+Every review supplies license (recognized SPDX expression, or a distinct
+LicenseRef-<identifier> with extracted public terms) plus actual license/notice
+texts. Include ALL required permissions, attribution, exceptions, copyright and
+NOTICE files, including nested native libraries, generated data and tool/plugin
+components embedded in other packages. Match dual/multi-license declarations to
+the included full terms. Include additional external materials as necessary.
+The gates check identities, bytes, declared coverage, and reject missing texts;
+they cannot make legal judgments about completeness or ownership. Reviewers must.
+
+Source of legal text is either an exact member of the locked crate archive or
+this sidecar representation (also used for Maven, HAR and independent binaries):
+  "texts":[{"kind":"license","path":"legal/<name>.txt","sha256":"<64 hex>"},
+           {"kind":"notice","path":"legal/<notice>.txt","sha256":"<64 hex>"}]
+Supply complete UTF-8 public texts, not SPDX identifiers, links, instructions
+to obtain a license separately, or placeholders. Required NOTICE files are in
+addition to, not a substitute for, licensing text.
+
+Cargo
+  firstPartyCargo maps only the production first-party Cargo.toml paths to
+  exact package names, including shared workspace crates used by the independent
+  Windows shell. Obtain an independent provenance review for each new path; do
+  not classify copied code as first-party merely because the file is in Git.
+  Unlisted paths, vendor paths, source replacements and unsupported registries
+  and git dependencies fail. Only the official crates.io registry is supported.
+  cargo entries are keyed by immutable name@version; each value is:
+    {"sha256":"<Cargo.lock archive checksum>","license":"<expression>",
+     "approval":"redistribution-approved","archiveTexts":{"LICENSE-MIT":"license",
+     "LICENSE-APACHE":"license","NOTICE":"notice"},"texts":[<reviewed sidecars>]}
+  Use actual archive member names, not guessed defaults. Keep the original
+  .crate cache AND the unmodified extracted Cargo sources on the build runner.
+  Use archiveTexts to include all applicable texts in the .crate; use sidecars
+  for omitted upstream terms/attributions with independent provenance. Review
+  normal, build, proc-macro and native/bundled subcomponents separately. An
+  identifier without the complete grant does not satisfy the collector.
+  Archive members named LICENSE, NOTICE, COPYING, COPYRIGHT, PATENTS or inside
+  licenses/ are checked for coverage. If a matching file is only a stub or not
+  directly reproducible as UTF-8, provide excludedNonTerms[member] with its
+  exact sha256, a public review reason and replacement (path of the reviewed
+  full legal sidecar in texts). Do not exclude a document without providing its
+  contents in distributable form.
+
+Independent components
+  Each components[] row identifies ONE actual binary, archive, SDK or tool:
+    {"id":"<unique ID>","role":"<required or additional role>","scope":"distributed",
+     "name":"<upstream product>","version":"<exact>","source":"<public artifact HTTPS URL>",
+     "artifact":{"path":"artifacts/<actual file>","sha256":"<reviewed actual bytes>"},
+     "license":"LicenseRef-<unique public terms>","approval":"redistribution-approved",
+     "texts":[<complete public licensing and notices>]}
+  A provider's site, archive alone, or SHA is not redistribution authorization.
+  Vendor the reviewed binaries read-only on the build image; do not commit or
+  redistribute proprietary SDKs with this project. Distinguish build tools and
+  platform-provided runtime references from components actually distributed.
+  Every target needs the target rust-stdlib (distributed). Add third-party
+  static code, native libraries, bundled data, and all other independent inputs.
+
+Windows: windows-sdk, tauri-bundler and nsis are build-only. Supply separate
+  distributed webview2-bootstrapper (embedded in standard installer) and
+  webview2-redistributable (offline kit only) plus actual nsis-plugin entries.
+  If present add webview2-loader. Set member on each plugin/loader row to the
+  exact installer member name from the target policy. Include every DLL from
+  its nsis_components record. The source URLs and file SHA-256 for runtime and
+  bootstrapper must equal the per-target packaging policy; NF_POLICY_SHA256 must
+  authorize that exact policy. Standard and offline artifact SBOM supplements
+  can refer to this dependency inventory. The offline runtime is *not* claimed
+  as embedded in the standard installer.
+
+Android: android-sdk, android-build-tools, android-ndk, android-gradle-plugin,
+  cmake, gradle and jdk are build-only. Versions are the actual Gradle model or
+  JVM values (jdk is java.version including patch level, android-sdk is the
+  compile API). Keep API/build tools, JDK and NDK versions separate. maven must
+  match every releaseRuntimeClasspath GAV, including transitives/platform BOMs:
+    "<group>:<artifact>:<version>":{"source":"<canonical repository GAV directory>",
+    "files":{"<actual artifact filename>":"<SHA-256>"},"license":"<expression>",
+    "approval":"redistribution-approved","texts":[<full terms and notices>]}
+  Google Maven and Maven Central use their canonical dl.google.com/dl/android/
+  maven2 and repo.maven.apache.org/maven2 GAV directory, respectively. One fixed
+  local Maven mirror is supported: org.rustls:rustls-platform-verifier:0.2.0.
+  Supply its pinned upstream commit's Maven directory from apps/android/
+  prepare-verifier.py as source, and the exact prepared AAR and reviewed terms.
+  The app's beforeResolve prepares the locked module. The init script checks its
+  real GAV edge, AAR and POM bytes, and rejects file dependencies. Python binds
+  it to the matching crates.io package as well. Debug/test configurations and
+  the resolver's machine-local file paths are not published in the SBOM.
+
+Harmony: harmony-sdk, ark-compiler, hvigor, hvigor-ohos-plugin, node and ohpm
+  are minimum build-only materials. Each SDK/plugin/Ark/Hvigor component and
+  all static redistributables need an actual file and full applicable terms.
+  Supply DEVECO_SDK_HOME, matching commercial suite tools on PATH, the actual
+  root oh-package-lock.json5 and module locks if produced by OHPM. A lock must
+  not be generated or changed between inventory and packaging. Current emitted
+  OHPM JSON5 lock format is supported for specified/exact packages, with local
+  first-party type modules recorded separately. An unknown format/registry,
+  ambiguous selector, unlocked module, or unsupported package manager blocks.
+  firstPartyOh maps exact repo-relative local type-module oh-package.json5 to
+  its declared name. The reviewed map is not a license for third-party HARs.
+  For each resolved remote HAR, ohpm[name@version] supplies source (the lock's
+  exact archive URL), artifact:{path,sha256}, license, approval, and all terms.
+  Both lock integrity and the independent review SHA are checked against the
+  actual HAR. Additional Hvigor plugin declarations must map to a reviewed,
+  exactly-versioned build component, even if there are no remote OHPM packages.
+
+Validation: python -m unittest discover -s tools/release -p test_inventory.py
+Unit fixtures and mock results never authorize a production artifact. No checked-
+in release license bundle, keys or preapproved private material are provided.

@@ -17,3 +17,17 @@
 *.keystore
 *.cer
 *.csr
+*.p8
+*.key
+*.pem
+*.mobileprovision
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+.env
+.env.*
+!.env.example
+*.p7b

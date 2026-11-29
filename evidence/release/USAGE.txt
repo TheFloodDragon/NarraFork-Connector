@@ -1,0 +1,39 @@
+NarraFork Connector v4.2：正式设备证据（M6；不是交付报告）
+
+1. 起点与信任边界
+仅在经授权的专用 A/B 部署和物理设备上测量。本仓的 contract.json 是任务、预期、计量单位与硬门槛，不含通过结果。evidence/routes 的两份源代码清单也只表示该测什么。不得将源码核查、模型、调试签名、交叉编译、模拟器、管理员 RDP、外部浏览器或另一个平台当作正式验收。Python 3.9+，只用标准库，不访问网络或设备。
+
+发布操作者先从已签发、已核对来源的候选索引取得版本、完整源码提交、每件正式交付物的 SHA-256；从独立审阅的仓库路由锁取得 A/B SHA-256。不要从待验 matrix.json 自行确定任何一个预期值。发布流水线的 accept.py 已按此接口传值。例中大写变量指真实材料；不使用示例摘要。
+
+2. 创建空表与验收命令（Git Bash 语法；其他终端使用相同参数）
+  python tools/release/evidence.py template --bundle "$LAB/$SHA/windows-x64" --platform windows --arch x64 --version "$VERSION" --source-sha "$SHA" --artifact "standard=$STD" --artifact "offline=$OFF" --windows-version 11-24H2 --windows-version 10-22H2
+  python tools/release/evidence.py hashes --bundle "$LAB/$SHA/windows-x64"
+  python tools/release/evidence.py verify --bundle "$LAB/$SHA/windows-x64" --platform windows --arch x64 --version "$VERSION" --source-sha "$SHA" --artifact "standard=$STD" --artifact "offline=$OFF" --windows-version 11-24H2 --windows-version 10-22H2 --inventory "A=$ROUTES_A" --inventory "B=$ROUTES_B"
+  python -B -m unittest discover -s tools/release -p test_evidence.py -v
+
+windows：x64、arm64 分目录、分候选。每个架构至少声明一个 Win11 发行版本，并传入承诺支持的每个 Win10/11 版本（例如 11-24H2、10-22H2；不以笼统的“Windows”代替）。protected QA 设置 NF_WINDOWS_VERSIONS 用逗号分隔这些值。标准包及完整离线套件必须同时传。android：--platform android --arch arm64-v8a --artifact "apk=$APK"；harmony：--platform harmony --arch arm64 --artifact "hap=$HAP"（独立分发载体可单测 app，当前发布汇总绑定 hap）。移动端不传 Windows 版本。LAB 为经批准的只读归档根；先在私有工作区生成、填写和审核，再交付到 LAB/$SHA/<windows-x64|windows-arm64|android-arm64|harmony-arm64>。
+
+template 只写新目录/空目录：matrix.json、两份锁表和 reports/device-<别名>-<类别>.json。复制仓库锁，不会生成实测记录；无锁会列出缺口。仅 template 允许省略候选参数制作草表，正式核验必须使用外部完整参数。所有实际值均为 null、空数组或 unmeasured；候选/设备槽位/预期条件不是观测结果。绝不将现有未测表批量改为通过。可用 --inventory-dir 指向独立锁的镜像，但仍须通过仓库固定的内容和提交校验。
+
+hashes 只读取、按实际文件字节计算报告摘要，不修改或批准任何记录；status=not-verified。在本地人工复核每份来源、结果与脱敏后，把输出 reports 对象录入 matrix.json 的同名字段。只读封存后运行 verify。JSON 的 blocked（退出码2）或 failed（退出码1）均不是通过；只有 verify 的 passed + 退出码0可签收该单一候选。template/hashes 的 0 只表示该命令正常完成，不是证据成绩。
+
+3. 设备、来源、操作结果
+每个独立设备槽如 device-1 用实验室分配的匿名别名；不使用序列号、用户名称、私有主机名或设备 IMEI。填型号、系统及精确 build、SDK、物理 RAM 字节、原生架构、系统引擎/版本/provider、对照浏览器及版本、权限、签名类别、取得渠道。要求 physical=true / privilege=ordinary / signing=formal-release。Windows 必须 windows-client + webview2，每个已声明版本都要覆盖，不用仿真或管理员。Android 至少两台有/无 GMS、不同 provider 的设备（provider 用包名，版本独立；至少一台由系统报告低内存）。商业鸿蒙 7 必须 commercial-harmonyos + arkweb，商业普通真机上调试签名另测，最终仍需独立正式渠道的同版本产物。
+
+从各样本部署真实观测 server_version 与 deployed_entry_sha256；后者散列实际部署的稳定入口资源/指纹，不是 inventory 的 Git 路由入口指纹，不传 URL。每份报告头要与 matrix 的候选、设备、A/B 部署逐字段一致。写 UTC captured_at (YYYY-MM-DDTHH:MM:SSZ)、负责 QA 角色（device-qa/release-qa/accessibility-qa/network-qa/platform-qa）、collection（下一段）、privacy=isolated-test-data-reviewed-redacted。现场记录就是每份 reports JSON 的原始、脱敏结构化计数/观测；其位置及 SHA-256 载于 matrix，按 row 的 kind/device/sample/task/role/case 定位。哈希只是防材料错配或改动，不独立证明有人做过实验；保护实验室归档、人工复查设备及审核权限不可由自报布尔值替代。未经可信实验室提供的材料不得用于发布。
+
+6 类 collection：check=witnessed-device-procedure，install=system-installer-observation，route=in-shell-action-walkthrough，discovery=runtime-route-enumeration，performance=monotonic-device-timing，resources=process-tree-and-network-counter。同一种设备/类别代表同一受控测试批次；换设备、OS/引擎或候选须另起批次。V1–V12 在 A/B 上分列；按 contract 的 case 条件实际操作。check 只填观察所得计数（无证据保持空，0 是实测零），确认输入、预期及实际；观察确实满足才写 observed。安装行的 observed_events 逐项对应 contract 的安装场景，写实际安装/尝试的物料 SHA、原版本 SHA（升级/回退）、额外下载字节；每个 clean-user-install 还需该档实测安装账。Windows 分已有运行时、经同意联网补装/拒绝/中断/策略、净机禁公网下普通包提示和离线套件常规安装，并另测已有引擎不重复安装。
+
+路由：先在下游根据实际菜单、面板注册、宿主条件与现场动作单独枚举 ID，再同对应锁表做集合差。未知动态入口、静态未分类、漏行、重复、外部完成、不可用、只开首页代替动作都阻断。不得直接将源清单当成下游采集结果。每 ID 均用 user/readonly/admin/anonymous 进行独立浏览器同部署同角色对照；前置 input=isolated-role-<role>，baseline=independent-browser-same-deployment-role。仅真实壳内完成操作（operation-completed），或角色预期实际均为 access-denied/authentication-required 时可写 in-shell；敏感操作与读取权限只能在专用测试集走查。真实拒绝需要 attempt-access、verify-denial；成功须实际步骤和 verify-result，不能所有角色都靠“拒绝”代替功能。可用步骤见 evidence.py 的 STEP_CODES。外部完成写 external/external-only，未测 unmeasured/not-run，受阻 blocked/no-device 等，失败 failed/observed-mismatch（不加自由文本）。非通过行保留空观察表或 null，可在受控系统内另行处理失败材料；不得通过删行或豁免把外部完成升级为壳内通过。人工确认例外只能单列限制，不能改变本工具的 passed 语义。
+
+4. 性能和资源（计划 §9、T60-5）
+每台物理设备、同版本同实例、固定同一五会话、同引擎/对照浏览器版本。在每个 A/B 上独立完成 3 组（浏览器预先暖缓存／壳关增强／壳开增强）× 2 进程冷暖状态 × 50 ms/200 ms RTT/断网，共18格。冷进程不等于清除浏览器暖缓存。固定 60 Hz、单调时钟。每格记录至少30个连续编号的尝试，不得用单一成绩复制成批量样本。timeout/render-failed/permission-failed/disconnected 等失败按真实次数计，失败 ms=null，不放入分位数，不从分母删除。离线浏览器/关增强确实读不到授权缓存时可记 unavailable-offline；这是对照不可用，不声称在线成功。
+
+成功尝试：{trial:整数, result:"ok", ms:{first_readable_ms, first_interactive_ms, increment_display_ms, switch_frame_ms, actual_rtt_ms}}；真实首次可读指可见已授权首行，真实交互指原页可执行经授权动作，不以 HTTP 200、占位、动画结束代替。断网时后三项中的在线交互、增量和 RTT 都必须 null，而非零；授权可读/帧间隔照实测量。summary 提交 attempts/completed/failed 及 metrics 的每项 measured、p50_ms、p95_ms；可由 evidence.timing_summary(attempts) 计算，核验时从原始尝试重算 nearest-rank。增强组 P95 首行桌面≤250 ms / 移动≤400 ms、增量≤1000 ms、切换帧间隔≤20 ms；在线 RTT 的实测中位数要与目标档相符（±20%）。未说明的失败阻断。
+
+resources：背景关 5000 ms 内静止，立即开始连续至少 600000 ms 的设备网络与隔离服务器双端计数；心跳、轮询、预取、续期、正文、其他业务全为零，另列 OS 更新字节和这次关闭连接，不混算。填前台到首屏的下载、各 WS 域字节和服务器请求数。空壳/1页/5会话按进程类别和实测 RSS 报全进程树，各行合计须吻合，活动页面必须含 WebView 子进程。移动端锁屏后台实际测满至少1小时，报时长、mWh 总量及折算每小时，不以 CPU 或百分比代替，Windows 此栏 null。
+
+安装占用为净机安装、空配置启动一次的实际增量：逐项分列未双算的私有安装、私有解压和初建数据，另报共享引擎增量、总增量、首启额外下载、首个 NF 的业务下载和缓存。私有上限 Windows 83,886,080 B；Android/商业鸿蒙 78,643,200 B；0/未知不可冒充一个应用的净安装。包体、签名、SBOM、同架构离线预算及安全审计由发布制品门禁另外验证；本门禁不代为签发或安装。
+
+5. 归档最小化
+只封存固定字段、匿名能力、UTC 时间、类别、计数、延迟及公开构建/元数据摘要。禁止私聊/正文、令牌/cookie/密码/证书私钥、原始 URL/查询/地址、用户身份、设备序列号、截图、抓包、完整日志、调试转储。抓取所需原始输入应在授权设备上本地处理；如需诊断，必须由人主动选择并先脱敏，无敏感内容才可导出。归档拒绝未索引文件、自定义字段、重复 JSON 键、符号链接和过大文件；单件16 MiB（索引1 MiB）、总量128 MiB，禁止把外部文件路径填入 JSON。不要把真实实验室证据、账号或密钥提交到本仓。发布汇总仅引用验收状态、候选标识和摘要。
