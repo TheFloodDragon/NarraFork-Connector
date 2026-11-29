@@ -1,0 +1,7 @@
+{
+  "modelVersion": "26.0.0",
+  "name": "narrafork-harmony-m0",
+  "version": "0.1.0",
+  "description": "Offline ArkWeb storage controls for the commercial API 26 SDK",
+  "dependencies": {}
+}

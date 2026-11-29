@@ -1,0 +1,17 @@
+.idea/
+.hvigor/
+.preview/
+.sdk/
+.arkui-x/
+build/
+oh_modules/
+node_modules/
+local.properties
+*.p12
+*.pfx
+*.p7b
+*.cer
+*.pem
+*.key
+*.hap
+*.jks

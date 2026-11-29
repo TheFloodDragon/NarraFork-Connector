@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>本地存储读数</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { font: 15px/1.45 "Segoe UI", "Microsoft YaHei UI", sans-serif; color: #192e35; background: #fff; }
+  body { margin: 0; padding: 22px 20px; }
+  h1 { font-size: 21px; margin: 0 0 2px; font-weight: 600; }
+  #url { color: #385a60; overflow-wrap: anywhere; margin: 0 0 26px; }
+  dl { margin: 0; }
+  dt { font-weight: 600; margin: 16px 0 3px; }
+  dd { margin: 0; overflow-wrap: anywhere; padding: 0 0 8px; border-bottom: 1px solid #d2dddd; }
+  @media (forced-colors: active) { dd { border-color: CanvasText; } }
+</style>
+<main>
+  <h1>存储实读</h1><p id="url"></p>
+  <dl aria-live="polite">
+    <dt>Cookie</dt><dd id="cookie">等待读取</dd>
+    <dt>localStorage</dt><dd id="localStorage">等待读取</dd>
+    <dt>IndexedDB</dt><dd id="indexedDB">等待读取</dd>
+  </dl>
+</main>
+<script src="/fixture.js"></script>
+</html>

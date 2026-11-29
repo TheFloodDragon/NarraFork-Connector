@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["crates/profile-scope", "crates/probe-core"]
+exclude = ["apps/windows", "apps/android", "apps/harmony"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,15 @@
+{
+  "format": "connector-probe/1",
+  "current": {"profile":"p1","authEpoch":2,"paneEpoch":3,"narratorId":"n1"},
+  "events": [
+    {"channel":"history","scope":{"profile":"p1","authEpoch":2,"paneEpoch":3,"narratorId":"n1"},
+     "method":"GET","path":"/api/narrators/n1/pretext-document","status":200,"contentType":"application/json",
+     "body":{"messages":[{"id":"m1","narratorId":"n1","role":"assistant","seq":6,"contentJson":[{"type":"text","text":"[redacted]"}],"children":[]}],
+             "minSeq":6,"maxSeq":6,"hasPrev":true,"hasNext":false,"messageVersion":10}},
+    {"channel":"request","scope":{"profile":"p1","authEpoch":2,"paneEpoch":3,"narratorId":"n1"},
+     "frame":{"type":"subscribe","kind":"messages","narratorIds":["n1"],"requestId":"r1","version":10,"catchUpCursor":{"parentLastMessageId":"m1"}}},
+    {"channel":"frame","scope":{"profile":"p1","authEpoch":2,"paneEpoch":3,"narratorId":"n1"},
+     "frame":{"type":"catch_up","narratorId":"n1","subscriptionRequestId":"r1","topLevel":[{"id":"m2","narratorId":"n1","role":"user","seq":7,"contentJson":[{"type":"text","text":"[redacted]"}]}],
+              "orphanChildren":[],"subagentActivities":[],"cursor":{"parentLastMessageId":"m2"},"messageVersion":11}}
+  ]
+}
