@@ -77,6 +77,7 @@
       if (pane.paneId === ctx.focusedPane) title.append(el("span", "tag selected", t("上次聚焦", "Last focused")));
       row.append(title, el("div", "pane-meta", t("身份：", "Identity: ") + (identity(s) ? s.userId : t("未核验", "Not verified"))),
         el("div", "pane-meta", t("挂载：", "Mount: ") + (s?.url || t("未知", "Unknown"))));
+      if (s && pane.downloadFailed) row.append(el("p", "status-note error", t("下载未保存。原页面仍保持打开，请重新发起下载并检查保存位置。", "The download was not saved. The page remains open; retry and check the destination.")));
       const actions = el("div", "actions");
       const add = (label, pic, fn, allowed = usable(pane)) => actions.append(button(label, pic, fn, true, () => !!s && allowed, label + t("：", ": ") + name));
       add(t("聚焦窗格", "Focus pane"), "monitor", () => command(pane.paneId, "focusPane"));

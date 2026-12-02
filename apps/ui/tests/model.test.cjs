@@ -51,6 +51,13 @@ test('projection never carries non-UI fields; mounted instances and bound identi
   assert.throws(()=>m.servers([server(),server()])); assert.throws(()=>m.servers([{...server(),userId:'a\u202db'}]));assert.throws(()=>m.panes([pane(),pane()]));
   assert.equal(m.panes([{...pane(),ready:false,error:'nativeFailed',url:'https://unsafe.invalid/?token=a'}])[0].failed,true);
 });
+test('download failure is separate from a usable pane and never projects a path',()=>{
+  const [p]=m.panes([{...pane(),downloadError:'DOWNLOAD_SAVE_FAILED',destination:'C:/private/test.txt'}]);
+  assert.equal(p.failed,false); assert.equal(p.ready,true); assert.equal(p.downloadFailed,true);
+  assert.equal('downloadError' in p,false); assert.equal('destination' in p,false);
+  assert.equal(m.countSaved(m.layoutFromPanes([p],[server()],50)),1);
+  assert.equal(m.panes([{...pane(),downloadError:'C:/private/test.txt'}])[0].downloadFailed,false);
+});
 test('capture keeps topology and focus but never private route, query, draft or auth metadata',()=>{
   const raw=[{...pane(),url:'https://fixture.invalid/share/private',draft:'never'},pane(Y,B,'right'),pane(Z,A,'left',true)];
   const saved=m.layoutFromPanes(m.panes(raw),m.servers([server(),server(B)]),67,Y);

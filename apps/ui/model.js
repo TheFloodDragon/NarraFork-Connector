@@ -76,7 +76,7 @@
   }
   function paneView(x) {
     if (!record(x) || !id(x.serverId) || !id(x.paneId) || !['left','right'].includes(x.slot) || typeof x.ready !== 'boolean' || (x.detached !== undefined && typeof x.detached !== 'boolean')) throw fail('invalidCoreReply');
-    return {paneId:x.paneId, serverId:x.serverId, authEpoch:number(x.authEpoch) && x.authEpoch > 0 ? x.authEpoch : null, slot:x.slot, ready:x.ready, detached:x.detached === true, failed:Boolean(x.error)};
+    return {paneId:x.paneId, serverId:x.serverId, authEpoch:number(x.authEpoch) && x.authEpoch > 0 ? x.authEpoch : null, slot:x.slot, ready:x.ready, detached:x.detached === true, failed:Boolean(x.error), downloadFailed:typeof x.downloadError === 'string' && x.downloadError.startsWith('DOWNLOAD_')};
   }
   function paneMatchesServer(p,s) { return !!s && s.id === p.serverId && s.selected === true && s.cleanup === null && number(p.authEpoch) && p.authEpoch > 0 && p.authEpoch === s.authEpoch; }
   function viewList(xs, fn, key, max) {

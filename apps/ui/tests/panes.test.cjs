@@ -57,6 +57,13 @@ const ops = h => h.calls.map(c => c[0]);
 const [capture, load, clear] = ["Store saved layout in preset", "Replace saved layout from preset", "Clear preset"];
 async function choose(h, value) { const select = h.by(e => e.tag === "select")[0]; select.value = String(value); await select.fire("change"); return select; }
 
+test("a failed download keeps its pane usable and the message is scoped to the current owner", async () => {
+  const h=fixture({panes:[{...left,downloadFailed:true}]});renderMap(h.ctx);
+  assert.match(h.root.textContent,/download was not saved/);assert.doesNotMatch(h.root.textContent,/Pane failed/);
+  assert.equal(h.button('Focus pane: Office').disabled,false);
+  const stale=fixture({servers:[{...a,authEpoch:2}],panes:[{...left,downloadFailed:true}]});renderMap(stale.ctx);
+  assert.doesNotMatch(stale.root.textContent,/download was not saved/);
+});
 test("preview shows only placement; a local mount preserves its neighbours", async () => {
   assert.deepEqual(Object.keys(globalThis.NFPanes).sort(), ["renderLayout", "renderMap"]);
   const h = fixture({ native:false }), sibling = h.root.ownerDocument.createElement("aside"); h.root.append(sibling);
