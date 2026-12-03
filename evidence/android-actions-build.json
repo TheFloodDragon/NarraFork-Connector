@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "kind": "development-apk-not-device-acceptance",
+  "repository": "TheFloodDragon/NarraFork-Connector",
+  "workflow": ".github/workflows/android-apk.yml",
+  "runId": 47129121147,
+  "runUrl": "https://github.com/TheFloodDragon/NarraFork-Connector/actions/runs/47129121147",
+  "sourceCommit": "6160d33bb43aae1bea867a2ab080939c2360986c",
+  "conclusion": "success",
+  "completedAtUtc": "2026-12-03T14:44:36Z",
+  "artifactId": 15734092852,
+  "artifactName": "narrafork-connector-android-arm64-47129121147",
+  "apk": {
+    "file": "NarraFork-Connector-0.1.0-arm64-debug.apk",
+    "localPath": "artifacts/android/actions-47129121147/NarraFork-Connector-0.1.0-arm64-debug.apk",
+    "package": "dev.narrafork.connector.debug",
+    "versionName": "0.1.0",
+    "versionCode": 1,
+    "abi": "arm64-v8a",
+    "minSdk": 26,
+    "targetSdk": 36,
+    "bytes": 16587572,
+    "sha256": "0af2203a58a755d6d2f4bd252426dc53d62f5e643c454cb319092bdcb0152a0f",
+    "signing": "Android development key, APK v2",
+    "certificateSha256": "ab9c4675b007fe1ce39c1b8fedca2d8e5c9d5014eb437b212ab025d7b820f67c",
+    "completeMainApp": true,
+    "nativeLibraries": [
+      {"path": "lib/arm64-v8a/libconnector_app.so", "uncompressedBytes": 15045320},
+      {"path": "lib/arm64-v8a/libnf_connector_jni.so", "uncompressedBytes": 10504}
+    ]
+  },
+  "verification": {
+    "actionsJvmTests": {"passed": 23, "failed": 0, "skipped": 0},
+    "actionsApksigner": "passed",
+    "actionsZipalign16KiB": "passed",
+    "downloadSha256": "matches-actions-receipt",
+    "localApkSignatureVerifier": "Google apksig 9.5.3, verified APK v2 and exact expected certificate; zero warnings",
+    "localZipCrc": "passed",
+    "localNativeAbi": "both libraries are ELF64 little-endian AArch64",
+    "localElfAndZip16KiB": "passed",
+    "probeAssetsInMainApk": false
+  },
+  "notEstablished": [
+    "Real Android device installation, cold restore, Keystore and system notification delivery.",
+    "WebView provider MULTI_PROFILE availability on the user's device.",
+    "Formal release signing, store publication or stable signing identity across development builds."
+  ]
+}

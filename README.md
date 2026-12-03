@@ -55,7 +55,7 @@
 | 平台 | 工程与前提 | 已知边界 |
 | --- | --- | --- |
 | Windows x64 / ARM64 | Tauri 2 本地管理界面 + 原生 WebView2；每个 NF 有独立持久用户数据目录。正式安装按 CPU 分包。 | x64 的 Server/RDP 合成引擎试验不代表普通用户 Win11；ARM64、真实 A/B 会话、安装升级及系统通知须各自验收。原页未经在线身份交接时，不会恢复私人布局。 |
-| Android arm64-v8a | Kotlin + AndroidX WebKit + JNI；minSdk 26；需要 WebView provider 真正支持 `MULTI_PROFILE`，不要求 GMS。 | 不支持分区的 provider 不会回退到共享存储。安全交付不了的 Blob 或下载不会通过第二次请求“补取”票据。APK、不同 provider 及真机前后台验收待做。 |
+| Android arm64-v8a | Kotlin + AndroidX WebKit + JNI；minSdk 26；需要 WebView provider 真正支持 `MULTI_PROFILE`，不要求 GMS。 | 不支持分区的 provider 不会回退到共享存储。安全交付不了的 Blob 或下载不会通过第二次请求“补取”票据。已由 Actions 生成开发签名 APK；不同 provider 及真机前后台验收待做。 |
 | 商业 HarmonyOS 7 arm64 | ArkUI、N-API、系统安全存储和通知适配；匹配商业 SDK 26、OHOS Rust 目标。 | 缺商业 SDK、正式 profile 和真机证据。**正式宿主未启用远程 ArkWeb 原页**：应用分身、隐私窗口或两个 controller 不能证明每个 NF 有独占、可恢复、可独立清除的分区。不会改用共享网站数据，也不会把系统浏览器记为壳内通过。 |
 
 没有在本仓提供可冒充正式签发的 APK/HAP、私钥、生产账号、Chromium 或 NarraFork 服务端。Windows 标准包需要已有兼容 WebView2，或由使用者同意通过微软引导器安装；缺引擎且不能访问公网，应选**同架构的完整离线套件**。离线套件解决安装依赖，不意味着没有业务网络时可以在线编辑。两个分发档必须分别核算体积。
@@ -94,6 +94,8 @@ rustup target add aarch64-linux-android
 ```
 
 Windows PowerShell 使用 `apps/android/gradlew.bat`。`:app` 是客户端，`:probe` 是独立、只使用本地夹具的诊断包。调试 APK 的预期位置是 `apps/android/app/build/outputs/apk/debug/app-debug.apk`；构建失败时不要使用旧文件。正式构建需要已审核许可清单并独立签发，见[构建配置](apps/android/app/build.gradle.kts)。收到证书或分区能力错误时，不要关闭证书检查或打开混合内容。
+
+也可在 GitHub Actions 手动运行 **Build installable Android APK**（[工作流](.github/workflows/android-apk.yml)）。它构建完整 `:app`，执行 JVM 测试，并核验开发签名、arm64 Rust/JNI 库和 16 KiB 页对齐。成功后在该次运行的 Artifacts 中下载 `narrafork-connector-android-arm64-<run-id>`，内含 APK、SHA256SUMS、签名和源码提交记录。包名是 `dev.narrafork.connector.debug`，支持 arm64 Android 8.0+；不是商店正式签名，云端构建成功不代替真机验收。首个成功主应用包及本地独立验签结果见 [APK 构建记录](evidence/android-actions-build.json)。
 
 ### 商业鸿蒙
 
