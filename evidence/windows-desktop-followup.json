@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "kind": "unsigned-desktop-development-followup-not-release-acceptance",
+  "baseSourceCommit": "55d16de",
+  "sourceCommit": "addf38d4140b057ba88bdffc50cd1c8f56ebf4df",
+  "status": "local-development-verified-not-release-accepted",
+  "changes": [
+    "Known private A/B routes missing from the native document allowlist are now covered at root and nested mounts.",
+    "Same-mount frame documents, sandbox srcdoc and origin-owned Blob workers retain the original page CSP/sandbox; host objects and web-message IPC remain disabled.",
+    "An existing WebView2 Blob download writes to a staged file and is committed only on successful completion; cancellation and failure do not publish a partial final file.",
+    "Download failures are scoped pane state, do not disable the page, and are cleared only after a successful later save.",
+    "User-initiated same-NF popups reuse the opener environment/profile and are subject to the native pane budget and stale-request checks."
+  ],
+  "localValidation": {
+    "environment": {"host": "Windows Server 2022 x64", "privilege": "elevated", "session": "interactive RDP", "evergreenWebView2": "158.0.4370.45", "target": "x86_64-pc-windows-gnu", "rust": "1.100.1", "tauri": "2.13.0", "webview2Com": "0.39.1"},
+    "nativeSuite": {"command": "cargo test --manifest-path apps/windows/shell/Cargo.toml --locked --offline --release -- --include-ignored --test-threads=1", "passed": 49, "failed": 0, "ignored": 0, "filtered": 0, "seconds": 75.8, "exitCode": 0},
+    "managementTests": {"command": "node --test apps/ui/tests/*.test.cjs", "runtime": "Node 24.17.0", "passed": 63, "failed": 0},
+    "browserWalk": {"command": "python -B apps/ui/tests/browser_walk.py", "browser": "Edge 158.0.4370.45", "exitCode": 0, "scope": "offline preview and synthetic local manager; no external requests"},
+    "downloadScope": "Local synthetic 256 KiB and empty Blobs. The test substitutes the save picker result and uses the same cancellation entry as the progress button. It does not manually operate the system picker/button, measure 1 GiB, or wait 30 minutes.",
+    "popupScope": "CDP Runtime.evaluate uses userGesture=true only on synthetic local test HTML. WebView2 itself raises NewWindowRequested and reports the initiating frame and gesture; no production page or native manager exposes this test interface. Verified same-instance opener/storage, child close, expiry, and blocked origins/frames/timers. No real account or external identity provider."
+  },
+  "runtimeLimits": {"downloadBytes": 1073741824, "downloadSecondsIncludingPicker": 1800, "concurrentDownloadsPerPane": 4, "localCommitOrCleanupRetrySeconds": 10, "popupPendingSeconds": 15},
+  "build": {"command": "cargo build --manifest-path apps/windows/shell/Cargo.toml --locked --offline --release", "wrapper": "tools/m0/with-windows-gnu.sh", "targetDirectory": ".m0-tools/rust-gnu-1.100.1/target-windows-shell", "exitCode": 0, "completedAtUtc": "2026-12-03T01:53:09Z", "applicationSigning": "unsigned-development", "shippingInstaller": false, "windowsCargoLockSha256": "dce90d58680f4202bc3362564e9c8964c5b76a92f31306cb1fa9f6b36e12deb7", "sharedCargoLockSha256": "e8545c2d5778785959e794417efd65843a70ce50a2f4724135bd2345e259a994"},
+  "artifacts": [
+    {"path": "artifacts/windows/shell-gnu-x64-addf38d/connector-windows.exe", "bytes": 13342208, "sha256": "a0a52ac01272d4585aac41aa6846b8d12f0cee981469f18fb297dbf6ac21dc2d", "machine": "AMD64", "authenticodeStatus": "NotSigned"},
+    {"path": "artifacts/windows/shell-gnu-x64-addf38d/WebView2Loader.dll", "bytes": 160880, "sha256": "86545b66cdb0603bc26b626fb9ad610cb6e71f28d468f5ea66df23b03dda96d5", "machine": "AMD64", "authenticodeStatus": "Valid"}
+  ],
+  "peImportAudit": {"tool": "llvm-readobj", "normalApplicationImports": 28, "delayedApplicationImports": 0, "applicationLocalImports": ["WebView2Loader.dll"], "missingApplicationLocalImports": [], "mingwRuntimeImports": [], "visualCppRedistributableImports": [], "loaderImports": ["KERNEL32.dll"], "loaderDelayImports": ["ADVAPI32.dll", "ole32.dll"], "scope": "Ordinary and delay imports only; same import set as the baseline receipt. Does not enumerate every COM or browser-process dependency or prove clean-device compatibility."},
+  "remoteContext": {
+    "architecture": "AMD64",
+    "windowsBuild": "26200.9974",
+    "displayVersion": "25H2",
+    "registryProductName": "Windows 10 Home China",
+    "versionNote": "Registry product name is an observed string, not the sole OS release classifier.",
+    "evergreenWebView2": "158.0.4370.45",
+    "elevated": true,
+    "interactive": false,
+    "sessionId": 0,
+    "preflightScriptExecution": "denied-by-device-powershell-execution-policy",
+    "applicationStarted": false,
+    "executionPolicyChanged": false,
+    "sourceArtifactCopied": "Original baseline EXE and loader plus the existing preflight-only script; no installation or GUI launch."
+  },
+  "notEstablished": [
+    "Ordinary-user Windows 11 GUI, real service login/session restore, full role/route parity or system notification delivery.",
+    "External IdP, public sharing or about:blank popup compatibility. No privilege is granted to remote frames.",
+    "General HTTP/ticket downloads. The connector does not fetch or resume a download URI.",
+    "No partial files under an indefinite external filesystem lock: cleanup failure is reported explicitly.",
+    "Formal signatures, NSIS/offline media, clean-device upgrade or Android/HarmonyOS device acceptance."
+  ]
+}
