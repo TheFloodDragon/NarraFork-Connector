@@ -1,8 +1,11 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(nf_connector_jni LANGUAGES C)
 
-if(NOT ANDROID OR NOT ANDROID_ABI STREQUAL "arm64-v8a" OR NOT CMAKE_SYSTEM_VERSION EQUAL 26)
-    message(FATAL_ERROR "This application ships only arm64-v8a, API 26")
+# The NDK toolchain sets CMAKE_SYSTEM_VERSION to 1 to disable CMake's own NDK
+# handling. ANDROID_PLATFORM_LEVEL is the actual API level selected by Gradle.
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Android" OR NOT ANDROID_ABI STREQUAL "arm64-v8a"
+        OR NOT ANDROID_PLATFORM_LEVEL EQUAL 26)
+    message(FATAL_ERROR "Expected Android arm64-v8a API 26; got ${CMAKE_SYSTEM_NAME}/${ANDROID_ABI}/${ANDROID_PLATFORM_LEVEL}")
 endif()
 get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../.." ABSOLUTE)
 set(TRIPLE aarch64-linux-android)
