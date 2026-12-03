@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -9,7 +10,8 @@
         <intent><action android:name="android.intent.action.OPEN_DOCUMENT_TREE" /></intent>
     </queries>
     <application android:allowBackup="false" android:usesCleartextTraffic="false"
-        android:networkSecurityConfig="@xml/network_security" android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security" tools:replace="android:networkSecurityConfig"
+        android:label="@string/app_name"
         android:icon="@drawable/connector_mark" android:supportsRtl="true" android:theme="@style/ConnectorTheme">
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
             android:configChanges="keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout"

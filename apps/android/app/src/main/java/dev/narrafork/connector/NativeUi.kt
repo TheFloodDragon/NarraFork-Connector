@@ -178,10 +178,11 @@ internal class NativeUi(val a: Activity) {
             it.show()
         }
 
+    @Suppress("DEPRECATION")
     fun paintWindow() {
-        @Suppress("DEPRECATION") a.window.statusBarColor = paper
-        @Suppress("DEPRECATION") a.window.navigationBarColor = paper
-        @Suppress("DEPRECATION") a.window.decorView.systemUiVisibility =
+        a.window.statusBarColor = paper
+        a.window.navigationBarColor = paper
+        a.window.decorView.systemUiVisibility =
             if (dark) 0
             else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
     }
