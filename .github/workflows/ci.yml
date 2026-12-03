@@ -70,7 +70,8 @@ jobs:
           verify-signature: true
       - run: rustup target add aarch64-linux-android
       - name: Install pinned SDK packages on the licensed hosted image
-        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'cmake;3.22.1'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'cmake;3.22.1'
       - name: Build debug app and independent M0 probe without release identities
         working-directory: apps/android
         run: bash gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug :probe:assembleDebug
