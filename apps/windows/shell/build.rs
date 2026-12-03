@@ -105,11 +105,15 @@ fn gnu_loader() -> Result<(), Box<dyn std::error::Error>> {
         if hex(&dll) != dll_hash || hex(&lib) != lib_hash {
             continue;
         }
-        let import=out.join("libWebView2Loader.dll.a");
-        if fs::read(&import).ok().as_deref()!=Some(lib.as_slice()){fs::write(import,lib)?;}
+        let import = out.join("libWebView2Loader.dll.a");
+        if fs::read(&import).ok().as_deref() != Some(lib.as_slice()) {
+            fs::write(import, lib)?;
+        }
         println!("cargo:rustc-link-search=native={}", out.display());
-        let target=out.join("WebView2Loader.dll");
-        if fs::read(&target).ok().as_deref()!=Some(dll.as_slice()){fs::write(target,dll)?;}
+        let target = out.join("WebView2Loader.dll");
+        if fs::read(&target).ok().as_deref() != Some(dll.as_slice()) {
+            fs::write(target, dll)?;
+        }
         println!("cargo:rerun-if-env-changed=CONNECTOR_WEBVIEW2_LIB_DIR");
         return Ok(());
     }

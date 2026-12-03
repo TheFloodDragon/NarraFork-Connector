@@ -11,7 +11,7 @@ use windows::{
     core::w,
 };
 
-fn pump_until(mut condition: impl FnMut() -> bool) {
+pub(super) fn pump_until(mut condition: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(45);
     while !condition() {
         assert!(
@@ -29,7 +29,7 @@ fn pump_until(mut condition: impl FnMut() -> bool) {
     }
 }
 
-fn test_window() -> HWND {
+pub(super) fn test_window() -> HWND {
     unsafe {
         CreateWindowExW(
             Default::default(),
@@ -49,7 +49,7 @@ fn test_window() -> HWND {
     .unwrap()
 }
 
-fn run_directory() -> PathBuf {
+pub(super) fn run_directory() -> PathBuf {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -65,7 +65,7 @@ fn run_directory() -> PathBuf {
 type Events = Rc<RefCell<Vec<NativeEvent>>>;
 const ENTRY: &str = "https://fixture.connector.invalid/test/";
 
-fn open(hwnd: HWND, path: &Path) -> (NativePane, Events) {
+pub(super) fn open(hwnd: HWND, path: &Path) -> (NativePane, Events) {
     let events: Events = Rc::default();
     let record = events.clone();
     let pane = NativePane::create_in(hwnd, path, &Url::parse(ENTRY).unwrap(), move |e| {
@@ -76,7 +76,7 @@ fn open(hwnd: HWND, path: &Path) -> (NativePane, Events) {
     (pane, events)
 }
 
-fn ready(panes: &[(&NativePane, &Events)]) {
+pub(super) fn ready(panes: &[(&NativePane, &Events)]) {
     pump_until(|| {
         for (_, events) in panes {
             for e in events.borrow().iter() {
@@ -89,7 +89,7 @@ fn ready(panes: &[(&NativePane, &Events)]) {
     });
 }
 
-fn exited(events: &Events) -> bool {
+pub(super) fn exited(events: &Events) -> bool {
     events
         .borrow()
         .iter()

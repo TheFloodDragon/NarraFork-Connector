@@ -46,6 +46,8 @@ pub struct Info {
     pub ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_error: Option<&'static str>,
 }
 
 struct Badge(HWND);
@@ -245,7 +247,10 @@ pub fn create(
     let sender = host.clone();
     let ticket = id.clone();
     let view = NativePane::create(&win, path, &url, move |event| {
-        let gated = matches!(event, NativeEvent::BrowserStarted(_) | NativeEvent::Ready);
+        let gated = matches!(
+            event,
+            NativeEvent::BrowserStarted(_) | NativeEvent::Ready | NativeEvent::PopupRequested(_)
+        );
         if gated && !sender.active(epoch) {
             let _ = sender.tx.send(Job::Native(ticket.clone(), event));
             return false;
@@ -261,6 +266,7 @@ pub fn create(
             detached: win.label() != WORK,
             ready: false,
             error: None,
+            download_error: None,
         },
         window: win.clone(),
         server: srv,
@@ -285,6 +291,112 @@ pub fn create(
     let _ = win.set_focus();
     Ok(())
 }
+/// Resolve only the native ticket. Neither a page URL nor COM objects leave the UI thread.
+pub fn popup_context(host: &Host, id: &str, nonce: u128) -> R<(Server, u64)> {
+    UI.with(|c| {
+        let s = c.borrow();
+        let pane = s.items.get(id).ok_or("paneClosed")?;
+        if !host.active(pane.generation) {
+            return Err("deviceLocked");
+        }
+        if !pane.info.ready || !pane.view.as_ref().is_some_and(|v| v.popup_pending(nonce)) {
+            return Err("popupExpired");
+        }
+        Ok((pane.server.clone(), pane.generation))
+    })
+}
+
+/// An Err here means controller creation was never invoked, so the prepared lease may be removed.
+pub fn create_popup(
+    win: Window,
+    host: Host,
+    opener: String,
+    nonce: u128,
+    id: String,
+    srv: Server,
+    path: &Path,
+    epoch: u64,
+) -> R<()> {
+    let (current, generation) = popup_context(&host, &opener, nonce)?;
+    if generation != epoch
+        || current.profile != srv.profile
+        || current.auth_epoch != srv.auth_epoch
+        || current.url != srv.url
+    {
+        return Err("popupExpired");
+    }
+    let slot = Slot::Left;
+    let badge = Badge::new(&win, &title(&srv, slot))?;
+    let size = UI
+        .with(|c| {
+            c.borrow()
+                .items
+                .get(&opener)
+                .and_then(|p| p.view.as_ref())
+                .and_then(|v| v.popup_size(nonce))
+        })
+        .ok_or("popupExpired")?;
+    win.set_size(tauri::LogicalSize::new(size.0, size.1))
+        .map_err(|_| ERR)?;
+    let sender = host.clone();
+    let ticket = id.clone();
+    let view = UI.with(|c| {
+        let s = c.borrow();
+        s.items
+            .get(&opener)
+            .and_then(|p| p.view.as_ref())
+            .ok_or("paneClosed")?
+            .create_popup(nonce, &win, path, move |event| {
+                let gated = matches!(
+                    event,
+                    NativeEvent::BrowserStarted(_)
+                        | NativeEvent::Ready
+                        | NativeEvent::PopupRequested(_)
+                );
+                if gated && !sender.active(epoch) {
+                    let _ = sender.tx.send(Job::Native(ticket.clone(), event));
+                    return false;
+                }
+                sender.tx.send(Job::Native(ticket.clone(), event)).is_ok()
+            })
+    })?;
+    UI.with(|c| {
+        c.borrow_mut().items.insert(
+            id.clone(),
+            Pane {
+                info: Info {
+                    pane_id: id.clone(),
+                    server_id: srv.id.clone(),
+                    auth_epoch: srv.auth_epoch,
+                    slot,
+                    detached: true,
+                    ready: false,
+                    error: None,
+                    download_error: None,
+                },
+                window: win.clone(),
+                server: srv,
+                view: Some(view),
+                badge,
+                generation: epoch,
+            },
+        );
+    });
+    // Once COM creation starts, failures must retain the browser lease until BrowserExited.
+    let result = if !host.active(epoch) {
+        Err("deviceLocked")
+    } else {
+        UI.with(|c| layout(&c.borrow(), &win))
+            .and_then(|_| win.show().map_err(|_| ERR))
+    };
+    if let Err(error) = result {
+        fail(&id, error);
+    } else {
+        let _ = win.set_focus();
+    }
+    Ok(())
+}
+
 pub fn navigate(host: &Host, id: &str) -> R<()> {
     UI.with(|c| {
         let s = c.borrow();
@@ -310,6 +422,20 @@ pub fn fail(id: &str, why: &'static str) {
             let _ = p.view.take();
         }
     })
+}
+pub fn download_failed(id: &str, why: &'static str) {
+    UI.with(|c| {
+        if let Some(p) = c.borrow_mut().items.get_mut(id) {
+            p.info.download_error = Some(why);
+        }
+    });
+}
+pub fn download_completed(id: &str) {
+    UI.with(|c| {
+        if let Some(p) = c.borrow_mut().items.get_mut(id) {
+            p.info.download_error = None;
+        }
+    });
 }
 pub fn back(id: &str) -> R<()> {
     UI.with(|c| {

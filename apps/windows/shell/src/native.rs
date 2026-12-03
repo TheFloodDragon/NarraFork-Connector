@@ -1,10 +1,15 @@
 //! UI-STA only. Tauri owns the HWND, not the remote WebView2 controller.
+#[cfg(test)]
+#[path = "native/compatibility_tests.rs"]
+mod compatibility_tests;
 #[path = "native/guard.rs"]
 mod guard;
 #[path = "native/platform.rs"]
 mod platform;
 #[path = "native/policy.rs"]
 mod policy;
+#[path = "native/popup.rs"]
+pub mod popup;
 #[path = "native/save.rs"]
 mod save;
 #[cfg(test)]
@@ -37,6 +42,9 @@ pub enum NativeEvent {
     Failed(&'static str),
     CloseRequested,
     BrowserExited,
+    DownloadFailed(&'static str),
+    DownloadCompleted,
+    PopupRequested(u128),
 }
 
 pub fn runtime_allowed() -> bool {
@@ -56,6 +64,7 @@ struct State {
     secured: Cell<bool>,
     navigated: Cell<bool>,
     controller: RefCell<Option<ICoreWebView2Controller>>,
+    popup: RefCell<Option<Rc<popup::Request>>>,
     downloads: RefCell<Vec<ICoreWebView2DownloadOperation>>,
     browser: RefCell<Option<BrowserHandle>>,
     picker: RefCell<Option<windows::Win32::UI::Shell::IFileSaveDialog>>,
@@ -90,25 +99,7 @@ impl NativePane {
         if data[..data.len() - 1].contains(&0) {
             return Err("PROFILE_DIRECTORY_UNSAFE");
         }
-        let state = Rc::new(State {
-            notify: Box::new(on_event),
-            mount,
-            expected,
-            parent: Cell::new(parent),
-            bounds: Cell::default(),
-            closed: Cell::new(false),
-            allowed: Cell::new(false),
-            secured: Cell::new(false),
-            navigated: Cell::new(false),
-            controller: RefCell::default(),
-            downloads: RefCell::default(),
-            browser: RefCell::default(),
-            exit: RefCell::default(),
-            picker: RefCell::default(),
-            picking: Cell::new(false),
-            timer: Cell::new(None),
-            doc: Cell::new(0),
-        });
+        let state = State::new(parent, expected, mount, on_event);
         let pending = state.clone();
         let done =
             CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |status, env| {
@@ -147,6 +138,33 @@ impl Drop for NativePane {
 }
 
 impl State {
+    fn new(
+        parent: HWND,
+        expected: PathBuf,
+        mount: Mount,
+        on_event: impl Fn(NativeEvent) -> bool + 'static,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            notify: Box::new(on_event),
+            mount,
+            expected,
+            parent: Cell::new(parent),
+            bounds: Cell::default(),
+            closed: Cell::new(false),
+            allowed: Cell::new(false),
+            secured: Cell::new(false),
+            navigated: Cell::new(false),
+            controller: RefCell::default(),
+            popup: RefCell::default(),
+            downloads: RefCell::default(),
+            browser: RefCell::default(),
+            exit: RefCell::default(),
+            picker: RefCell::default(),
+            picking: Cell::new(false),
+            timer: Cell::new(None),
+            doc: Cell::new(0),
+        })
+    }
     fn environment(self: &Rc<Self>, env: ICoreWebView2Environment) -> Result<()> {
         if platform::user_data(&env)? != self.expected {
             return Err("RUNTIME_PROFILE_MISMATCH");
@@ -240,7 +258,7 @@ impl State {
         self.apply_bounds()?;
         self.navigate_if_ready()
     }
-    fn navigate_if_ready(&self) -> Result<()> {
+    fn navigate_if_ready(self: &Rc<Self>) -> Result<()> {
         self.live()?;
         if !self.allowed.get() || !self.secured.get() || self.navigated.get() {
             return Ok(());
@@ -256,8 +274,15 @@ impl State {
         }
         self.live()?;
         self.navigated.set(true);
-        let entry: Vec<u16> = self.mount.entry().encode_utf16().chain(Some(0)).collect();
-        unsafe { core.Navigate(PCWSTR(entry.as_ptr())) }.map_err(|_| "NATIVE_NAVIGATION_FAILED")?;
+        let popup = self.popup.borrow().clone();
+        if let Some(request) = popup {
+            request.attach(self, &core)?;
+            self.popup.borrow_mut().take();
+        } else {
+            let entry: Vec<u16> = self.mount.entry().encode_utf16().chain(Some(0)).collect();
+            unsafe { core.Navigate(PCWSTR(entry.as_ptr())) }
+                .map_err(|_| "NATIVE_NAVIGATION_FAILED")?;
+        }
         self.apply_bounds()
     }
 }
@@ -375,6 +400,9 @@ impl State {
     }
     fn close(&self) {
         self.closed.set(true);
+        popup::cancel(self);
+        let popup = self.popup.borrow_mut().take();
+        drop(popup);
         save::cancel(self);
         let downloads = std::mem::take(&mut *self.downloads.borrow_mut());
         for operation in downloads {

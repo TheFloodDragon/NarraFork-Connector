@@ -1,5 +1,8 @@
 use url::Url;
 
+// Reviewed panel descriptors are up to 32 KiB before URL escaping.
+const MAX_BROWSER_URL: usize = 128 * 1024;
+
 #[derive(Clone)]
 pub(super) struct Mount(Url);
 
@@ -34,6 +37,16 @@ impl Mount {
         })
     }
 
+    /// Frame documents inherit the site's own CSP and sandbox. They never get host objects
+    /// or web-message IPC. Top-level navigation continues to use the stricter route table.
+    pub(super) fn frame_document(&self, raw: &str) -> bool {
+        raw.len() <= MAX_BROWSER_URL
+            && !raw.chars().any(char::is_control)
+            && (matches!(raw.split('#').next(), Some("about:blank" | "about:srcdoc"))
+                || self.resource(raw, false)
+                || self.blob(raw))
+    }
+
     pub(super) fn resource(&self, raw: &str, socket: bool) -> bool {
         self.matches(raw, socket).is_some()
     }
@@ -58,7 +71,7 @@ impl Mount {
     }
 
     fn matches(&self, raw: &str, socket: bool) -> Option<Url> {
-        if raw.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        if raw.len() > MAX_BROWSER_URL || raw.bytes().any(|b| b.is_ascii_control() || b == b' ') {
             return None;
         }
         // Check the unparsed path as well: URL parsing removes dot segments and rewrites backslashes.
@@ -105,21 +118,23 @@ fn private_route(path: &str) -> bool {
         [
             "" | "login" | "narrators" | "knowledge" | "projects" | "scheduled-tasks" | "routines"
             | "admin" | "messages" | "settings" | "windows" | "search" | "tutorial" | "learn"
-            | "licenses" | "changelog",
+            | "licenses" | "changelog" | "outline",
         ] => true,
         [
-            "narrators" | "chapters" | "knowledge" | "projects" | "scheduled-tasks" | "tutorial",
+            "narrators" | "chapters" | "knowledge" | "projects" | "scheduled-tasks" | "tutorial"
+            | "outline",
             _,
         ] => true,
         ["routines", "tool-permissions"] | ["windows", "panel"] | ["oauth", "authorize"] => true,
-        ["narrators", "workspace", _] | ["windows", "workspaces", _] => true,
+        ["narrators", "workspace", _] | ["windows", "workspaces", _] | ["outline", _, _] => true,
+        ["projects", _, "teams", _] => true,
         [
             "settings",
             "users" | "usage" | "terminals" | "storage" | "server" | "security" | "search"
             | "runtime" | "proxy" | "providers" | "profile" | "plugins" | "oauth-apps"
             | "notifications" | "models" | "integrations" | "grammars" | "gateway"
             | "execution-log" | "devices" | "connected-apps" | "chapters" | "authentication"
-            | "appearance" | "agent" | "about",
+            | "appearance" | "agent" | "about" | "outline-import" | "remote-access" | "workspace",
         ] => true,
         [
             "admin",
@@ -169,6 +184,77 @@ fn hex(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_reviewed_private_routes_allow_direct_navigation_at_root_and_submount() {
+        let inventories = [
+            include_str!("../../../../../evidence/routes/inventory-A.json"),
+            include_str!("../../../../../evidence/routes/inventory-B.json"),
+        ];
+        for inventory in inventories {
+            let value: serde_json::Value = serde_json::from_str(inventory).unwrap();
+            for base in ["https://fixture.invalid/", "https://fixture.invalid/work/"] {
+                let mount = Mount::new(&Url::parse(base).unwrap()).unwrap();
+                for route in value["routes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r["kind"] == "route")
+                {
+                    let template = route["template"].as_str().unwrap();
+                    let relative = template
+                        .trim_start_matches('/')
+                        .replace(":param", "fixture-id");
+                    let url = format!("{base}{relative}");
+                    let allowed =
+                        !template.starts_with("/shared/") && template != "/dev-vlist-harness";
+                    assert_eq!(mount.document(&url), allowed, "{template} at {base}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn escaped_panel_descriptors_are_bounded_without_clipping_reviewed_inputs() {
+        let mount = Mount::new(&Url::parse("https://fixture.invalid/work/").unwrap()).unwrap();
+        assert!(mount.document(&format!(
+            "https://fixture.invalid/work/windows/panel?d={}",
+            "%E4%B8%AD".repeat(10000)
+        )));
+        assert!(!mount.document(&format!(
+            "https://fixture.invalid/work/windows/panel?d={}",
+            "x".repeat(MAX_BROWSER_URL)
+        )));
+        assert!(!mount.frame_document(&format!("about:srcdoc#{}", "x".repeat(MAX_BROWSER_URL))));
+    }
+
+    #[test]
+    fn local_sandbox_documents_and_same_mount_frames_have_no_top_level_privilege() {
+        let mount = Mount::new(&Url::parse("https://fixture.invalid/work/").unwrap()).unwrap();
+        for url in [
+            "about:blank",
+            "about:srcdoc",
+            "about:srcdoc#local",
+            "https://fixture.invalid/work/api/plugins/test.html",
+            "blob:https://fixture.invalid/11111111-2222-3333-4444-555555555555",
+        ] {
+            assert!(mount.frame_document(url), "{url}");
+            assert!(!mount.document(url), "must remain subdocument-only: {url}");
+        }
+        for url in [
+            "about:config",
+            "about:blank?url=outside",
+            "blob:null/11111111-2222-3333-4444-555555555555",
+            "data:text/html,test",
+            "https://fixture.invalid/other/api/plugins/test.html",
+            "https://fixture.invalid/work/shared/narrators/x",
+            "https://tauri.localhost/",
+            "file:///C:/test.html",
+            "https://other.invalid/work/",
+        ] {
+            assert!(!mount.frame_document(url), "{url}");
+        }
+    }
 
     #[test]
     fn mount_and_socket_are_compared_by_authority_and_directory() {

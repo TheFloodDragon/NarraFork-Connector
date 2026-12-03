@@ -45,21 +45,39 @@ pub(super) fn install(
                     a.SetCancel(true)?;
                 } else if let Some(t) = ticket.upgrade() {
                     t.doc.set(t.doc.get().saturating_add(1));
+                    // Complete an old window.open before the new document starts executing.
+                    super::popup::cancel(&t);
                     super::save::cancel(&t);
                 }
                 Ok(())
             })),
             &mut token,
         )?;
+        let ticket = Rc::downgrade(owner);
         core.add_FrameNavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(|_, a| {
-                a.ok_or(E_POINTER)?.SetCancel(true)
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                let a = args.ok_or(E_POINTER)?;
+                let allowed = ticket.upgrade().is_some_and(|t| {
+                    !t.closed.get()
+                        && t.navigated.get()
+                        && string(|p| a.Uri(p)).is_ok_and(|s| t.mount.frame_document(&s))
+                });
+                if !allowed {
+                    a.SetCancel(true)?;
+                }
+                Ok(())
             })),
             &mut token,
         )?;
+        let ticket = Rc::downgrade(owner);
         core.add_NewWindowRequested(
-            &NewWindowRequestedEventHandler::create(Box::new(|_, a| {
-                a.ok_or(E_POINTER)?.SetHandled(true)
+            &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
+                let args = args.ok_or(E_POINTER)?;
+                if let Some(owner) = ticket.upgrade() {
+                    super::popup::request(&owner, sender, args)
+                } else {
+                    args.SetHandled(true)
+                }
             })),
             &mut token,
         )?;
@@ -148,11 +166,14 @@ pub(super) fn install(
             &mut token,
         )?;
     }
-    resources(owner, core, env)?;
+    // NewWindow replaces the backing contents; its resource handler must be added afterwards.
+    if owner.popup.borrow().is_none() {
+        resources(owner, core, env)?;
+    }
     downloads(owner, core)
 }
 
-fn resources(
+pub(super) fn resources(
     owner: &Rc<State>,
     core: &ICoreWebView2,
     env: &ICoreWebView2Environment,
@@ -181,7 +202,9 @@ fn resources(
                             .and_then(|r| string(|p| r.Uri(p)))
                             .is_ok_and(|url| {
                                 if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
-                                    return t.mount.document(&url);
+                                    // The network event includes subdocuments, whose URLs need not
+                                    // be SPA routes. NavigationStarting separately gates the top frame.
+                                    return t.mount.frame_document(&url);
                                 }
                                 if t.mount.resource(
                                     &url,
@@ -189,8 +212,9 @@ fn resources(
                                 ) {
                                     return true;
                                 }
+                                // Object URLs keep the creator origin; worker/script execution
+                                // remains subject to the original document's CSP and sandbox.
                                 t.mount.blob(&url)
-                                    && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT
                             })
                 });
                 if !allowed && let Err(error) = a.SetResponse(&denied) {

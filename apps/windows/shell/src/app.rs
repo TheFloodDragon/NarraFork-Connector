@@ -539,8 +539,69 @@ impl Worker {
             }
         }
     }
+    fn popup(&self, opener: String, nonce: u128) {
+        let result = (|| -> Result<(), String> {
+            let host = self.host.clone();
+            let source = opener.clone();
+            let (previous, epoch) = ui(&self.app, move || {
+                workspace::popup_context(&host, &source, nonce)
+            })??;
+            let server = selected(&self.engine, &previous.id)?;
+            if server.auth_epoch == 0
+                || server.auth_epoch != previous.auth_epoch
+                || server.profile != previous.profile
+                || server.url != previous.url
+            {
+                return Err("popupExpired".into());
+            }
+            let settings = core(
+                &self.engine,
+                json!({"op":"policy.get","scope":"global"}),
+                false,
+            )?;
+            let limit = settings["settings"]["maxPanes"]["value"]
+                .as_u64()
+                .unwrap_or(6)
+                .clamp(1, 6) as usize;
+            if ui(&self.app, workspace::list)?.len() >= limit {
+                return Err("paneLimit".into());
+            }
+            let ticket = Uuid::new_v4().simple().to_string();
+            let path = self.parts.prepare(&server.id, &server.profile, &ticket)?;
+            let win = match workspace::make_window(&self.app, &format!("popup-{ticket}")) {
+                Ok(win) => win,
+                Err(error) => {
+                    let _ = self.parts.finished(&ticket);
+                    return Err(error.into());
+                }
+            };
+            let cleanup = win.clone();
+            let host = self.host.clone();
+            let child = ticket.clone();
+            match ui(&self.app, move || {
+                workspace::create_popup(win, host, opener, nonce, child, server, &path, epoch)
+            }) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => {
+                    // create_popup guarantees this Err preceded asynchronous COM creation.
+                    let _ = self.parts.finished(&ticket);
+                    let _ = cleanup.destroy();
+                    Err(error.into())
+                }
+                Err(error) => {
+                    // An unavailable UI cannot prove whether the closure already ran.
+                    let _ = cleanup.destroy();
+                    Err(error)
+                }
+            }
+        })();
+        if result.is_err() {
+            let _ = ui(&self.app, move || native::popup::reject(nonce));
+        }
+    }
     fn native(&self, id: String, event: NativeEvent) {
         match event {
+            NativeEvent::PopupRequested(nonce) => self.popup(id, nonce),
             NativeEvent::BrowserStarted(pid) => {
                 let result = self.parts.started(&id, pid);
                 let host = self.host.clone();
@@ -568,6 +629,12 @@ impl Worker {
             NativeEvent::Failed(why) => {
                 let _ = ui(&self.app, move || workspace::fail(&id, why));
                 self.lifecycle();
+            }
+            NativeEvent::DownloadFailed(why) => {
+                let _ = ui(&self.app, move || workspace::download_failed(&id, why));
+            }
+            NativeEvent::DownloadCompleted => {
+                let _ = ui(&self.app, move || workspace::download_completed(&id));
             }
             NativeEvent::CloseRequested => {
                 let _ = ui(&self.app, move || {
