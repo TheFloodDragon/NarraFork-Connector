@@ -113,6 +113,14 @@ jobs:
           }, indent=2) + '\n')
           print(f'{apk.name}: {apk.stat().st_size} bytes, SHA-256 {digest}')
           PY
+      - name: Release packaged native build intermediates before emulator boot
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f apk-out/NarraFork-Connector-0.2.1-universal-debug.apk
+          test -f apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          rm -rf apps/android/app/.cxx apps/android/app/build/intermediates/cxx
+          df -h .
       - name: Prepare a fresh Android 9 emulator without accepting licenses
         shell: bash
         run: |
