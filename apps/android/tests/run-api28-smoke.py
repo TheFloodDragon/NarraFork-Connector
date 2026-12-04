@@ -97,7 +97,9 @@ def main():
             (out / 'install.txt').write_text(installed.stdout + installed.stderr)
             if 'Success' not in installed.stdout:
                 raise RuntimeError('Main APK installation did not report Success')
-            test_installed = shell('install', '--no-incremental', str(test_apk), timeout=120)
+            # Only the separate instrumentation APK may carry android:testOnly.
+            # Install the delivered main APK normally so that a test-only main package fails.
+            test_installed = shell('install', '--no-incremental', '-t', str(test_apk), timeout=120)
             (out / 'install-tests.txt').write_text(test_installed.stdout + test_installed.stderr)
             if 'Success' not in test_installed.stdout:
                 raise RuntimeError('Test APK installation did not report Success')
