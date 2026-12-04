@@ -23,7 +23,7 @@ import org.json.JSONObject
  * connection store so MainActivity cannot restore real accounts. Repeated runs require the harness
  * to clear that dedicated installation first; this test deletes only its own temporary directory.
  *
- * adb shell am instrument -w -e expectedAbi x86_64 \
+ * adb shell am instrument -w -r -e expectedAbi x86_64 \
  * <test-package>/dev.narrafork.connector.Api28SmokeInstrumentation Success requires both
  * NF_API28_SMOKE_OK and INSTRUMENTATION_CODE: -1. A missing MULTI_PROFILE capability is tested
  * through the real unavailable-capability UI, never replaced or skipped. Original-page isolation,

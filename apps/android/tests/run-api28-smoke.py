@@ -103,7 +103,8 @@ def main():
             (out / 'install-tests.txt').write_text(test_installed.stdout + test_installed.stderr)
             if 'Success' not in test_installed.stdout:
                 raise RuntimeError('Test APK installation did not report Success')
-            instrumented = shell('shell', 'am', 'instrument', '-w', '-e', 'expectedAbi',
+            # Raw mode retains INSTRUMENTATION_CODE even when the runner supplies stream text.
+            instrumented = shell('shell', 'am', 'instrument', '-w', '-r', '-e', 'expectedAbi',
                                  'x86_64', RUNNER, timeout=150)
             output = instrumented.stdout + instrumented.stderr
             (out / 'instrumentation.txt').write_text(output)
