@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import subprocess
 import time
+import shutil
 
 PACKAGE = 'dev.narrafork.connector.debug'
 RUNNER = PACKAGE + '.test/dev.narrafork.connector.Api28SmokeInstrumentation'
@@ -53,8 +54,8 @@ def main():
                        '--package', IMAGE, '--device', 'pixel_2'],
                       input='no\n', env=env, timeout=120)
     (out / 'avd-create.txt').write_text(created.stdout + created.stderr)
-    # Device templates can request a 6+ GiB data partition. This fresh smoke installation
-    # needs only the app, so bound its private AVD instead of filling the hosted runner.
+    # Request a small data partition, but API 28 images can enforce a larger minimum.
+    # Reserve enough space on the dedicated emulator runner instead of assuming shrinkage.
     config = avd_home / (name + '.avd') / 'config.ini'
     lines = [line for line in config.read_text().splitlines()
              if line.split('=', 1)[0].strip() != 'disk.dataPartition.size']
@@ -62,13 +63,16 @@ def main():
     receipt = {'schema': 1, 'sourceCommit': os.getenv('GITHUB_SHA'),
                'package': PACKAGE, 'apkSha256': hashlib.sha256(apk.read_bytes()).hexdigest(),
                'expectedApi': 28, 'expectedAbi': 'x86_64', 'result': 'failed',
-               'physicalDevice': False, 'armRuntimeTested': False}
+               'physicalDevice': False, 'armRuntimeTested': False,
+               'freeDiskBytesBeforeBoot': shutil.disk_usage(out).free}
 
     def shell(*command, timeout=30, check=True):
         return execute([adb, '-s', serial, *command], timeout=timeout, check=check)
 
     process = None
     try:
+        if receipt['freeDiskBytesBeforeBoot'] < 10 * 1024 ** 3:
+            raise RuntimeError('Dedicated API28 emulator requires at least 10 GiB free before boot')
         with (out / 'emulator.txt').open('w') as log:
             process = subprocess.Popen([str(emulator), '-avd', name, '-port', '5554',
                 '-no-window', '-no-audio', '-no-boot-anim', '-no-snapshot', '-no-metrics',
