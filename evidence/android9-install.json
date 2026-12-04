@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "kind": "android9-compatibility-and-emulator-installation",
+  "dateUtc": "2026-12-04",
+  "versionName": "0.2.1",
+  "versionCode": 3,
+  "userReportedFailure": {
+    "description": "Installation on Android 9 was reported as unsuccessful",
+    "deviceModel": null,
+    "deviceAbis": null,
+    "installationErrorCode": null,
+    "freshOrUpgrade": null,
+    "followup": "Q11 asked for model, exact error and fresh install versus upgrade; user answered continue",
+    "rootCauseConfirmed": false,
+    "userDeviceFixedVerified": false
+  },
+  "previousApkChecks": {
+    "versionName": "0.2.0",
+    "minSdk": 26,
+    "dexVersion": "038",
+    "abis": ["arm64-v8a"],
+    "api28SignatureVerified": true,
+    "signatureWarnings": 0,
+    "knownInstallationLimits": ["No native libraries for ARM32 or x86_64", "Different development certificates cannot overwrite each other"]
+  },
+  "changes": {
+    "abis": ["armeabi-v7a", "arm64-v8a", "x86_64"],
+    "minSdk": 26,
+    "targetSdk": 36,
+    "nativeProfile": "release",
+    "cmake": "Explicit ABI whitelist with per-ABI Rust/Clang target and compiler environment variables",
+    "formalArm64Release": "Explicit nfAbis=arm64-v8a retains the existing signed-candidate package contract",
+    "documentApi": "DocumentsContract.isChildDocument is protected by an explicit API 29 check before file creation and invocation",
+    "backNavigation": "Legacy callback only runs before API 33; newer systems retain the existing OnBackInvokedDispatcher; API28 instrumentation exercises Back",
+    "instrumentation": "Test-only runner loads real Rust/JNI, requires platform verifier initialization, checks architecture, local persistence, Activity lifecycle and Back navigation",
+    "sdkLicenses": "Hosted-image licenses only; no sdkmanager --licenses, fabricated license file or automated acceptance"
+  },
+  "verification": {
+    "localJvm": {"compiledKotlinSources": 18, "passed": 41, "failed": 0},
+    "testRunnerCompilation": "Kotlin compilation passed; output contains only runner classes, no CoreBindings copies or native fixtures",
+    "releaseFlowTests": {"passed": 8, "failed": 0},
+    "firstRun": {"runId": 47284026004, "sourceCommit": "cb5c0f1eeb70c263a65405c6bb4ab42be57fecd0", "allThreeNativeAbisLinked": true, "mainAndTestApksAssembled": true, "conclusion": "failure", "stage": "lintDebug", "errors": ["Two duplicate reports of GestureBackNavigation for the legacy callback", "Two duplicate reports of NewApi for DocumentsContract.isChildDocument"]},
+    "secondRun": {"runId": 47286571820, "sourceCommit": "452160646d49212f5eae5641b29cb3fcef3a60f4", "lint": {"errors": 0, "warnings": 46}, "allAbiAndApi28SignatureChecks": "passed", "conclusion": "failure", "stage": "emulator boot before installation", "error": "Hosted runner had 5089.52 MB free; default AVD data partition required 7372.80 MB", "fix": "Bound fresh AVD data partition to 2048 MB and delete packaged native intermediates on the ephemeral runner"},
+    "firstDeviceRun": {"runId": 47289138352, "sourceCommit": "749686cbb73ef7df3797eeefd61de9b81abeeb66", "actualApi": 28, "actualAbis": ["x86_64", "x86"], "mainApkInstall": "Success", "testApkInstall": "Success", "realNativeAndActivityStepsPassed": 28, "runnerMarker": "NF_API28_SMOKE_OK steps=28", "workflowConclusion": "failure", "cause": "Formatted am instrument output hid INSTRUMENTATION_CODE; strict host parser rejected it", "fix": "Use am instrument -w -r to retain the final result code; do not weaken the success requirements", "sameSignerReinstall": "not_reached"},
+    "emulatorIsolation": {"runId": 47291561279, "conclusion": "failure_before_install", "freeMiB": 6463.20, "requiredMiB": 7372.80, "cause": "The API28 system-image userdata minimum exceeded the requested 2 GiB partition", "fixCommit": "1e23e9f5aff61e389a373ae428b9caa04f5a9931", "fix": "Separate build and emulator runners; verify source/run/app/test hashes before installation; require 10 GiB free before emulator boot"},
+    "finalRun": {"runId": 47298674205, "runUrl": "https://github.com/TheFloodDragon/NarraFork-Connector/actions/runs/47298674205", "validationCommit": "f3d40308d0d03543dcdf8752515df57201ab5103", "conclusion": "success", "completedAtUtc": "2026-12-04T08:36:43Z", "buildRunId": 47294740554, "sourceCommit": "1e23e9f5aff61e389a373ae428b9caa04f5a9931", "artifactId": 15823257181, "artifactName": "narrafork-connector-android-universal-47298674205", "artifactZipSha256": "d4cdf60c0c8f57239afe4c6d58fb8abb9acce1620ac3089afbc721903db1e8c6", "buildAndTestApkHashesCheckedBeforeInstall": true},
+    "api28Emulator": {"result": "passed", "api": 28, "abi": "x86_64", "physicalDevice": false, "armRuntimeTested": false, "freeDiskBytesBeforeBoot": 19627290624, "mainApkNormalInstall": "Success", "realNativeAndActivityStepsPassed": 28, "instrumentationCode": -1, "nativeLibrariesLoaded": ["connector_app", "nf_connector_jni"], "platformVerifierInitialized": true, "localPersistenceReopen": true, "activityLaunchAndBack": true, "sameSignerReinstall": "Success", "appCrashObserved": false, "webviewMultiProfile": "unavailable_ui_verified", "originalPageIsolation": "not_tested", "apkSha256": "70595fd13b031debd99a537efcff4475d3ef088b1f7205cd2f78eb3eda78c034"},
+    "apk": {
+      "localPath": "artifacts/android/actions-47298674205/NarraFork-Connector-0.2.1-universal-debug.apk",
+      "package": "dev.narrafork.connector.debug", "versionName": "0.2.1", "versionCode": 3,
+      "bytes": 21142388, "sha256": "70595fd13b031debd99a537efcff4475d3ef088b1f7205cd2f78eb3eda78c034",
+      "certificateSha256": "9f196b9b04838739b9195b98aa6bc8f8b6e0a484e13ae2ff42f67eefd5f83ada",
+      "signing": "development, APK v2", "sameCertificateAs020": false,
+      "minSdk": 26, "targetSdk": 36, "abis": ["armeabi-v7a", "arm64-v8a", "x86_64"],
+      "nativeLibraries": [
+        {"abi": "arm64-v8a", "coreBytes": 6811512, "jniBytes": 10504, "elfClass": 2, "machine": 183},
+        {"abi": "armeabi-v7a", "coreBytes": 5110064, "jniBytes": 7444, "elfClass": 1, "machine": 40},
+        {"abi": "x86_64", "coreBytes": 7611728, "jniBytes": 10248, "elfClass": 2, "machine": 62}
+      ],
+      "localVerification": {"archiveSha256MatchesGitHub": true, "apkSha256MatchesBuildAndEmulator": true, "zipCrc": "passed", "elfAndZip16KiBAllAbis": "passed", "dexVersion": "038", "testRunnerInMainApk": false, "verifier": "Google apksig 9.5.3", "signatureVerified": true, "api28SignatureVerified": true, "warnings": 0}
+    },
+    "combinedCi": {"runId": 47298672337, "sourceCommit": "f3d40308d0d03543dcdf8752515df57201ab5103", "conclusion": "success", "jobs": ["Linux core and release checks", "Android arm64 development APK", "Windows x64 build and native tests", "Windows ARM64 build"]}
+  },
+  "limitations": [
+    "No model, device ABI or exact installation error was supplied, so the user's original failure cause remains unconfirmed.",
+    "The x86_64 emulator test does not establish execution on ARM32 or ARM64 physical devices.",
+    "WebView persistent-profile and proxy capabilities remain checked; an old provider can disable original-page loading even when installation succeeds.",
+    "A changed development certificate cannot update an older differently signed package; uninstalling clears local settings and login/site data.",
+    "No physical-device frame-time, memory, battery, real-account or notification acceptance is claimed."
+  ]
+}

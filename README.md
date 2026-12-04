@@ -4,7 +4,9 @@
 
 **当前是开发预览，不是三端签名正式版。** Windows、Android、商业 HarmonyOS 使用各自的原生工程和同一套 Rust 核心。能编译、能在某台设备运行、通过完整产品验收，是三件不同的事。见下方[支持范围](#支持范围)和[验收入口](#验证与发布)。
 
-本轮新增 **HTTP 连接、无认证 HTTP/SOCKS5 代理和网络/阅读器性能优化**。共享核心 **239/239**、Android JVM **41/41**、桌面界面 **72/72**、鸿蒙模型 **75/75** 已通过。完整 **0.2.0 Android APK** 已由 Actions 构建并独立验签，包体 **8,379,188 字节（7.99 MiB）**，较上一版缩小 **49.49%**；综合 CI 的 Android、Linux 与 Windows x64/ARM64 构建全部通过；Windows x64 原生测试 **45 通过、9 项交互/凭据库测试跳过**。具体命令、源码提交和验证范围见[本轮验证记录](evidence/network-performance-followup.json)。
+**0.2.1 增加 Android 9 安装兼容覆盖。** 通用 APK 包含 ARM32、ARM64 和 x86_64 的完整 Rust/JNI，21,142,388 字节。相同产物已在 Android 9（API 28）x86_64 模拟器完成普通安装、28 项真实核心/界面检查及同签名重装。修复了旧系统文件 API 的保护边界，验证了返回键。用户未提供机型和安装错误，尚不能确认其原故障根因或 ARM 真机结果；完整范围见 [Android 9 验证回执](evidence/android9-install.json)。
+
+上一轮 0.2.0 新增 **HTTP 连接、无认证 HTTP/SOCKS5 代理和网络/阅读器性能优化**。共享核心 **239/239**、Android JVM **41/41**、桌面界面 **72/72**、鸿蒙模型 **75/75** 已通过。完整 **0.2.0 Android APK** 已由 Actions 构建并独立验签，包体 **8,379,188 字节（7.99 MiB）**，较上一版缩小 **49.49%**；综合 CI 的 Android、Linux 与 Windows x64/ARM64 构建全部通过；Windows x64 原生测试 **45 通过、9 项交互/凭据库测试跳过**。具体命令、源码提交和验证范围见[本轮验证记录](evidence/network-performance-followup.json)。
 
 上一轮桌面修复通过 Windows 原生壳测试 **49/49**（含真实 WebView2 用例）、管理界面测试 **63/63** 和 Edge 离线走查；共享核心 **206/206** 为该轮基线。新 Windows x64 开发产物位于 `artifacts/windows/shell-gnu-x64-addf38d/`，EXE 为 **13,342,208 字节**；`connector-windows.exe` 与 `WebView2Loader.dll` 需保持同目录，运行前需要兼容的 WebView2。完整哈希、构建来源和验证范围见[本轮回执](evidence/windows-desktop-followup.json)。
 
@@ -127,9 +129,9 @@ Windows PowerShell 使用 `apps/android/gradlew.bat`。`:app` 是客户端，`:p
 
 也可在 GitHub Actions 手动运行 **Build installable Android APK**（[工作流](.github/workflows/android-apk.yml)）。它构建完整 `:app`，执行 JVM 与 lint 检查，逐 ABI 核验 ELF、16 KiB 页对齐和 API 28 签名，再将**同一份通用 APK**安装到全新的 Android 9 x86_64 模拟器。仪器测试验证两套真实原生库、系统证书验证器初始化、核心读写与主界面启动；同签名重装也须成功，才上传交付包。模拟器使用托管环境已获许可的 SDK；脚本不接受许可、不接触物理设备。
 
-成功后下载 `narrafork-connector-android-universal-<run-id>`，内含 APK、SHA256SUMS、签名、源码及 `android9-install.json`。包名为 `dev.narrafork.connector.debug`；不是商店正式签名，x86_64 模拟器成功不代表用户 ARM 手机或旧 WebView 已验收。历史回执保留：[0.1.0](evidence/android-actions-build.json)、[0.2.0](evidence/network-performance-followup.json)。
+成功后下载 `narrafork-connector-android-universal-<run-id>`，内含 APK、SHA256SUMS、签名、源码及 `android9-install.json`。包名为 `dev.narrafork.connector.debug`；不是商店正式签名，x86_64 模拟器成功不代表用户 ARM 手机或旧 WebView 已验收。构建与模拟器在独立 runner 上运行，输入主包及测试包均校验哈希；填入可选 `source_run` 可复用同一仓库已有成功构建任务的产物，记录会分别保存构建与验证提交。`android9-unverified-input-*` 仅为中间产物，不能作为已实装通过的交付包。当前 [0.2.1 回执](evidence/android9-install.json)与历史回执 [0.1.0](evidence/android-actions-build.json)、[0.2.0](evidence/network-performance-followup.json)分别保留。
 
-**0.2.0 与之前交付的 0.1.0 开发签名不同，不能直接覆盖安装。** GitHub 托管构建生成的调试密钥没有跨运行固定；若选择卸载旧版再安装，本机设置、网站登录数据和阅读缓存会被删除。请先处理未提交内容并记录需要重新添加的服务器；这不等于删除服务器上的会话数据。正式稳定升级仍需维护者提供并持续保管同一签名密钥。
+**0.2.1 与之前交付的 0.2.0、0.1.0 开发签名不同，不能直接覆盖安装。** GitHub 托管构建生成的调试密钥没有跨运行固定；若选择卸载旧版再安装，本机设置、网站登录数据和阅读缓存会被删除。请先处理未提交内容并记录需要重新添加的服务器；这不等于删除服务器上的会话数据。正式稳定升级仍需维护者提供并持续保管同一签名密钥。
 
 ### 商业鸿蒙
 
