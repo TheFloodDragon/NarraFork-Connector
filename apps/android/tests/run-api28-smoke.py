@@ -60,7 +60,9 @@ def main():
     lines = [line for line in config.read_text().splitlines()
              if line.split('=', 1)[0].strip() != 'disk.dataPartition.size']
     config.write_text('\n'.join(lines + ['disk.dataPartition.size=2048M']) + '\n')
-    receipt = {'schema': 1, 'sourceCommit': os.getenv('GITHUB_SHA'),
+    receipt = {'schema': 1, 'sourceCommit': os.getenv('NF_APK_SOURCE', os.getenv('GITHUB_SHA')),
+               'buildRunId': os.getenv('NF_APK_BUILD_RUN', os.getenv('GITHUB_RUN_ID')),
+               'validationCommit': os.getenv('GITHUB_SHA'), 'validationRunId': os.getenv('GITHUB_RUN_ID'),
                'package': PACKAGE, 'apkSha256': hashlib.sha256(apk.read_bytes()).hexdigest(),
                'expectedApi': 28, 'expectedAbi': 'x86_64', 'result': 'failed',
                'physicalDevice': False, 'armRuntimeTested': False,
