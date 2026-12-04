@@ -3,11 +3,9 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{
     body::Incoming,
-    client::conn::http1,
     header::{self, HeaderMap, HeaderName, HeaderValue},
     Method, Request,
 };
-use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use std::{fmt, future::Future, pin::Pin, time::SystemTime};
 use url::{Position, Url};
@@ -26,17 +24,14 @@ pub(super) trait Dialer: Send + Sync {
         &'a self,
         ep: &'a Endpoint,
     ) -> Pin<Box<dyn Future<Output = Result<tls::Stream, NetError>> + Send + 'a>>;
-}
-pub(super) struct Platform;
-impl Dialer for Platform {
-    fn permits_socket(&self) -> bool {
-        true
+    fn absolute_form(&self, _ep: &Endpoint) -> bool {
+        false
     }
-    fn dial<'a>(
+    fn dial_socket<'a>(
         &'a self,
         ep: &'a Endpoint,
     ) -> Pin<Box<dyn Future<Output = Result<tls::Stream, NetError>> + Send + 'a>> {
-        Box::pin(tls::dial(ep))
+        self.dial(ep)
     }
 }
 
@@ -232,20 +227,13 @@ fn unauthorized(purpose: Purpose, body: &[u8]) -> AuthFailure {
     }
 }
 
-/// A connection task never outlives the caller. Even cancellation after bytes were sent drops
-/// the transport; abandoning a POST does not assume the server rolled it back or retry it.
-struct Driver(tokio::task::JoinHandle<()>);
-impl Drop for Driver {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 pub(super) async fn send(
     ep: &Endpoint,
     dialer: &dyn Dialer,
+    pool: &crate::pool::Pool,
     spec: Call<'_>,
     scope: crate::Lifetime,
+    server: &crate::Lifetime,
 ) -> Result<Reply, NetError> {
     let base = Url::parse(ep.canonical()).map_err(|_| NetError::InvalidInput)?;
     if spec.url.origin() != base.origin()
@@ -262,17 +250,26 @@ pub(super) async fn send(
     {
         return Err(NetError::InvalidInput);
     }
+    let target = if dialer.absolute_form(ep) {
+        spec.url.as_str()
+    } else {
+        &spec.url[Position::BeforePath..]
+    };
     let mut builder = Request::builder()
         .method(if post { Method::POST } else { Method::GET })
-        .uri(&spec.url[Position::BeforePath..])
+        .uri(target)
         .header(
             header::HOST,
             &base[Position::BeforeHost..Position::AfterPort],
         )
         .header(header::ACCEPT, "application/json")
         .header(header::ACCEPT_ENCODING, "identity")
-        .header(header::CONNECTION, "close")
         .header(header::CACHE_CONTROL, "no-store");
+    // Credential decisions use a fresh wire and never enter the read pool.
+    let reusable = matches!(spec.purpose, Purpose::Public | Purpose::Read);
+    if !reusable {
+        builder = builder.header(header::CONNECTION, "close");
+    }
     if let Some(token) = spec.token {
         let mut value = HeaderValue::from_str(&Zeroizing::new(format!("Bearer {token}")))
             .map_err(|_| NetError::InvalidInput)?;
@@ -286,19 +283,8 @@ pub(super) async fn send(
     let request = builder
         .body(Full::new(body))
         .map_err(|_| NetError::InvalidInput)?;
-    let io = dialer.dial(ep).await?;
-    let (mut tx, conn) = http1::Builder::new()
-        .max_headers(64)
-        .max_buf_size(32 * 1024)
-        .max_header_size(32 * 1024)
-        .handshake(TokioIo::new(io))
-        .await
-        .map_err(|_| NetError::Protocol)?;
-    let _driver = Driver(tokio::spawn(async move {
-        // A suspended consumer need not poll its request for the wire owner to close it.
-        tokio::select! { biased; _=scope.cancelled()=>{}, _=tokio::time::sleep(std::time::Duration::from_secs(15))=>{}, _=conn=>{} }
-    }));
-    let response = tx.send_request(request).await.map_err(|e| {
+    let mut connection = pool.acquire(ep, dialer, &scope, server, reusable).await?;
+    let response = connection.tx.send_request(request).await.map_err(|e| {
         if e.is_parse() {
             NetError::Protocol
         } else {
@@ -307,6 +293,13 @@ pub(super) async fn send(
     })?;
     let (parts, body) = response.into_parts();
     let h = &parts.headers;
+    let keep_alive = parts.version == hyper::Version::HTTP_11
+        && !h.get_all(header::CONNECTION).iter().any(|v| {
+            v.to_str().map_or(true, |s| {
+                s.split(',')
+                    .any(|word| word.trim().eq_ignore_ascii_case("close"))
+            })
+        });
     match parts.status.as_u16() {
         200 => {}
         300..=399 => return Err(NetError::Redirect),
@@ -377,6 +370,11 @@ pub(super) async fn send(
     serde::de::IgnoredAny::deserialize(&mut de)
         .and_then(|_| de.end())
         .map_err(|_| NetError::Protocol)?;
+    scope.check()?;
+    server.check()?;
+    if reusable && keep_alive {
+        pool.recycle(connection);
+    }
     Ok(Reply {
         data: ReadReply {
             body,

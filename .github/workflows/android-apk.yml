@@ -51,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p apk-out
-          apk=apk-out/NarraFork-Connector-0.1.0-arm64-debug.apk
+          apk=apk-out/NarraFork-Connector-0.2.0-arm64-debug.apk
           cp apps/android/app/build/outputs/apk/debug/app-debug.apk "$apk"
           tools="$ANDROID_HOME/build-tools/36.0.0"
           "$tools/zipalign" -c -P 16 4 "$apk"
@@ -78,6 +78,7 @@ jobs:
                   assert all(row[7] >= 16384 for row in loads if row[0] == 1), 'Native library lacks 16 KiB page alignment'
           badging = pathlib.Path('apk-out/package.txt').read_text()
           assert "name='dev.narrafork.connector.debug'" in badging, 'Unexpected package identity'
+          assert "versionCode='2'" in badging and "versionName='0.2.0'" in badging, 'Unexpected app version'
           assert "sdkVersion:'26'" in badging and "native-code: 'arm64-v8a'" in badging
           signature = pathlib.Path('apk-out/signature.txt').read_text()
           match = re.search(r'Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]+)', signature)
@@ -87,6 +88,7 @@ jobs:
           apk.with_name('build.json').write_text(json.dumps({
               'sourceCommit': os.environ['SOURCE_SHA'], 'runId': os.environ['BUILD_RUN'],
               'package': 'dev.narrafork.connector.debug', 'abi': 'arm64-v8a',
+              'versionName': '0.2.0', 'versionCode': 2, 'nativeProfile': 'release',
               'minSdk': 26, 'bytes': apk.stat().st_size, 'sha256': digest,
               'certificateSha256': match.group(1).lower(), 'signing': 'development',
               'completeMainApp': True, 'deviceTested': False,

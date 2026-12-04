@@ -59,8 +59,9 @@ pub(crate) fn start(
             let g = host.generation.load(Ordering::SeqCst);
             current(&host, &e, &srv, g)?;
             if !url::Url::parse(&srv.url).is_ok_and(|u| {
-                u.scheme() == "https"
+                matches!(u.scheme(), "http" | "https")
                     && u.has_host()
+                    && u.port() != Some(0)
                     && u.username().is_empty()
                     && u.password().is_none()
                     && u.query().is_none()

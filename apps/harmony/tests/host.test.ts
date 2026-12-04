@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { Connector, displayLeaseMs, displayPage, lockedPage, validId } from '../entry/src/main/ets/host/Connector';
-import type { Bridge, Isolation, ReaderPage, Server } from '../entry/src/main/ets/host/Connector';
+import { Connector, displayLeaseMs, displayPage, isPlainHttp, lockedPage, proxyInput, validId } from '../entry/src/main/ets/host/Connector';
+import type { Bridge, Isolation, NetworkSettings, ProxyConfig, ReaderPage, Server } from '../entry/src/main/ets/host/Connector';
 const A='a'.repeat(32), B='b'.repeat(32), P='1'.repeat(32), Q='2'.repeat(32), NEXT='3'.repeat(32);
 const record=(id=A,p=P,url='https://same.invalid/a/'):Server=>({id,profile:p,name:'NF',url,selected:false,authEpoch:1,userId:null,cleanup:null});
 class EngineStub implements Bridge {
@@ -64,6 +64,71 @@ describe('trusted management and erasure; mock core/OS, not ArkWeb evidence',()=
     expect(e.requests).toContainEqual({op:'policy.set',scope:'server',serverId:A,expectedRevision:21,patch:{background:null}});
     expect(e.requests).toContainEqual({op:'policy.set',scope:'global',expectedRevision:22,patch:{background:false}});
     expect(e.log).toContain('ui:assets.gc');expect(e.log).toContain('ui:inbox.view');expect(s.log.length).toBe(0);await expect(c.viewAlert('https://x')).rejects.toThrow('INVALID_ACTION');});
+});
+
+describe('native connection settings; no browser transport or live reconnect',()=>{
+  const direct:ProxyConfig={mode:'direct'};
+  const http:ProxyConfig={mode:'http',host:'proxy.example',port:8080};
+  const socks:ProxyConfig={mode:'socks5',host:'::1',port:1080};
+  const state=(proxy:ProxyConfig,activeProxy:ProxyConfig,restartRequired:boolean):NetworkSettings=>({proxy,activeProxy,restartRequired});
+  test('get and set use only the approved fields, retaining the active proxy until restart',async()=>{
+    const {c,e,s}=await create();e.requests=[];e.log=[];
+    e.replies.set('network.get',state(direct,direct,false));expect(await c.network()).toEqual(state(direct,direct,false));
+    for(const proxy of [http,socks,direct]){
+      const next=state(proxy,direct,proxy.mode!=='direct');e.replies.set('network.set',next);
+      expect(await c.setNetwork(proxy)).toEqual(next);
+    }
+    expect(e.requests).toEqual([{op:'network.get'},{op:'network.set',proxy:http},{op:'network.set',proxy:socks},{op:'network.set',proxy:direct}]);
+    expect(e.log).toEqual(['ui:network.get','ui:network.set','ui:network.set','ui:network.set']);expect(s.log).toEqual([]);
+  });
+  test('draft parsing trims fields, unwraps IPv6 and discards dormant fields when choosing direct',()=>{
+    expect(proxyInput('http',' proxy.example ',' 8080 ')).toEqual(http);
+    expect(proxyInput('socks5',' [::1] ','1080')).toEqual(socks);
+    expect(proxyInput('socks5','::1','1080')).toEqual(socks);
+    expect(proxyInput('direct','user:password@proxy.example','invalid')).toEqual(direct);
+    for(const port of ['','0','65536','80.5','1e3','+80','-1','NaN','Infinity','0x50'])expect(()=>proxyInput('http','localhost',port)).toThrow('INVALID_PROXY');
+    for(const hostname of ['','user:password@proxy.example','http://proxy.example','proxy.example/path','proxy.example?x','proxy.example#x','proxy%2eexample','proxy example','proxy\\example','[proxy.example]','[::1'] )expect(()=>proxyInput('http',hostname,'80')).toThrow('INVALID_PROXY');
+    expect(()=>proxyInput('system','localhost','80')).toThrow('INVALID_PROXY');
+    expect(proxyInput('http','127.0.0.1','1').port).toBe(1);expect(proxyInput('socks5','localhost','65535').port).toBe(65535);
+  });
+  test('credentials, PAC, wrong shapes and invalid port values never cross the host boundary',async()=>{
+    const {c,e}=await create();e.requests=[];
+    for(const proxy of [null,[],{},'direct',{mode:'system'},{mode:'direct',host:'discard-me'},
+      {...http,username:'name'},{...http,password:'secret'},{...http,pac:'https://proxy.invalid/pac'},
+      {...http,host:'user:secret@proxy.example'},{...http,host:' proxy.example'},{...http,host:'proxy.example\n'},
+      {...http,port:'8080'},{...http,port:0},{...http,port:-1},{...http,port:65536},{...http,port:80.5},{...http,port:NaN},
+      {mode:'http',host:'proxy.example'},{mode:'socks5',port:1080}]){
+      await expect(c.setNetwork(proxy as ProxyConfig)).rejects.toThrow('INVALID_PROXY');
+    }
+    expect(e.requests).toEqual([]);
+  });
+  test('both methods reject incomplete, extended or internally inconsistent network replies',async()=>{
+    const {c,e}=await create();
+    for(const reply of [null,[],{},'direct',{proxy:direct,activeProxy:direct},
+      {...state(direct,direct,false),restartRequired:'false'},state(direct,direct,true),state(http,direct,false),
+      {...state(direct,direct,false),password:'secret'},state({mode:'direct',host:'unexpected'},direct,false),
+      {proxy:{...http,password:'secret'},activeProxy:direct,restartRequired:true},
+      {proxy:direct,activeProxy:{...http,pac:'https://proxy.invalid/pac'},restartRequired:true},
+      {proxy:direct,activeProxy:[],restartRequired:true},
+      {proxy:{...http,port:65536},activeProxy:direct,restartRequired:true},
+      {proxy:{...http,port:'8080'},activeProxy:direct,restartRequired:true},
+      {proxy:{...http,host:'https://proxy.invalid'},activeProxy:direct,restartRequired:true}]){
+      e.replies.set('network.get',reply);e.replies.set('network.set',reply);
+      await expect(c.network()).rejects.toThrow('BAD_NETWORK_SETTINGS');
+      await expect(c.setNetwork(direct)).rejects.toThrow('BAD_NETWORK_SETTINGS');
+    }
+  });
+  test('a new process may report the saved proxy as active; resetting to direct requires another restart',async()=>{
+    const {c,e}=await create();e.replies.set('network.get',state(socks,socks,false));expect((await c.network()).restartRequired).toBe(false);
+    e.replies.set('network.set',state(direct,socks,true));expect(await c.setNetwork(direct)).toEqual(state(direct,socks,true));
+  });
+  test('HTTP presentation handles case and whitespace without enabling an unqualified ArkWeb partition',async()=>{
+    expect(isPlainHttp(' HTTP://same.invalid/a/ ')).toBe(true);expect(isPlainHttp('https://same.invalid/')).toBe(false);
+    expect(isPlainHttp('https://same.invalid/http://other/')).toBe(false);expect(isPlainHttp('')).toBe(false);
+    const {c,e}=await create();const row=await c.add(' http://same.invalid/a/ ','HTTP');await c.select(row.id,true);
+    expect(e.requests).toContainEqual({op:'add',url:'http://same.invalid/a/',name:'HTTP'});
+    expect(c.supports(row)).toBe(false);await expect(c.openPane(row.id)).rejects.toThrow('PARTITION_UNVERIFIED');expect(e.log).not.toContain('ui:open');
+  });
 });
 
 describe('native-only text projection',()=>{

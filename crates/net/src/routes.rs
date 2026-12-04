@@ -872,6 +872,8 @@ mod tests {
         ];
         for (raw, mount) in [
             ("https://NF.invalid:443", "/"),
+            ("http://NF.invalid:80", "/"),
+            ("http://[::1]:8080/mount", "/mount/"),
             ("https://nf.invalid/a", "/a/"),
             ("https://nf.invalid/ab/api/", "/ab/api/"),
             ("https://[2001:db8::1]:8443/.nf/team-2/", "/.nf/team-2/"),

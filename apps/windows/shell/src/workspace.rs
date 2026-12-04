@@ -228,13 +228,15 @@ pub fn create(
     slot: Slot,
     path: &Path,
     epoch: u64,
+    proxy: &crate::network::BrowserProxy,
 ) -> R<()> {
     if !host.active(epoch) {
         return Err("deviceLocked");
     }
     let url = url::Url::parse(&srv.url).map_err(|_| "invalidEndpoint")?;
-    if url.scheme() != "https"
+    if !matches!(url.scheme(), "http" | "https")
         || !url.has_host()
+        || url.port() == Some(0)
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
@@ -246,7 +248,7 @@ pub fn create(
     let badge = Badge::new(&win, &title(&srv, slot))?;
     let sender = host.clone();
     let ticket = id.clone();
-    let view = NativePane::create(&win, path, &url, move |event| {
+    let view = NativePane::create(&win, path, &url, proxy, move |event| {
         let gated = matches!(
             event,
             NativeEvent::BrowserStarted(_) | NativeEvent::Ready | NativeEvent::PopupRequested(_)

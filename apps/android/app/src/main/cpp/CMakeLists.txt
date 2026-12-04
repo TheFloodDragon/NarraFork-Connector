@@ -24,12 +24,10 @@ if(NOT PIN_OFFSET EQUAL 0)
     message(FATAL_ERROR "Expected rustc ${RUST_VERSION}, found ${ACTUAL_RUST}")
 endif()
 
+# Debug APKs retain Android debugging/signing, but ship the same optimized native core.
+# The independent probe and JVM tests do not use this Cargo profile.
 set(PROFILE release)
 set(PROFILE_FLAGS --release)
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    set(PROFILE debug)
-    set(PROFILE_FLAGS)
-endif()
 if(NF_CARGO_OFFLINE)
     set(OFFLINE_FLAG --offline)
 endif()

@@ -6,6 +6,8 @@ export interface Server {
 export type Scalar = boolean | string | number;
 export interface Setting { value: Scalar; source: string; override: Scalar | null; parentValue?: Scalar; active?: boolean; blockedReasons?: string[]; }
 export interface Policy { revision: number; scope: string; settings: Record<string, Setting>; blockedReasons: string[]; }
+export interface ProxyConfig { mode: 'direct' | 'http' | 'socks5'; host?: string; port?: number; }
+export interface NetworkSettings { proxy: ProxyConfig; activeProxy: ProxyConfig; restartRequired: boolean; }
 export interface Assets { serverId: string; items: number; bytes: number; pins: number; coverage: string; }
 export interface InboxItem { actionId: string; kind: string; read: boolean; resolved: boolean; }
 export interface Inbox { locked: boolean; items: InboxItem[]; }
@@ -36,9 +38,41 @@ export interface Isolation {
   forgetProof(id: string, profile: string): Promise<void>;
   clearSecrets(id: string, profile: string): Promise<void>; clearAlerts(id: string, profile: string): Promise<void>;
 }
-interface Command { op: string; serverId?: string; name?: string; url?: string; profile?: string; authEpoch?: number; scope?: string; expectedRevision?: number; patch?: Record<string, Scalar | null>; actionId?: string; narratorId?: string; beforeSeq?: number; selected?: boolean; visiblePanes?: number; verified?: boolean; foreground?: boolean; locked?: boolean; eligible?: boolean; online?: boolean; metered?: boolean; notificationPermission?: boolean; minuteOfDay?: number; }
+interface Command { op: string; proxy?: ProxyConfig; serverId?: string; name?: string; url?: string; profile?: string; authEpoch?: number; scope?: string; expectedRevision?: number; patch?: Record<string, Scalar | null>; actionId?: string; narratorId?: string; beforeSeq?: number; selected?: boolean; visiblePanes?: number; verified?: boolean; foreground?: boolean; locked?: boolean; eligible?: boolean; online?: boolean; metered?: boolean; notificationPermission?: boolean; minuteOfDay?: number; }
 interface Reply<T> { ok: boolean; data?: T; error?: string; }
 export function validId(id: string): boolean { return typeof id === 'string' && id.length === 32 && /^[a-f0-9]{32}$/.test(id); }
+// Presentation only: the core remains responsible for validating and canonicalizing service URLs.
+export function isPlainHttp(url: string): boolean { return /^http:/i.test(url.trim()); }
+function validProxy(proxy: ProxyConfig): boolean {
+  if (!proxy || typeof proxy !== 'object' || Array.isArray(proxy)) return false;
+  const keys = Object.keys(proxy);
+  if (proxy.mode === 'direct') return keys.length === 1 && keys[0] === 'mode';
+  return (proxy.mode === 'http' || proxy.mode === 'socks5') && keys.length === 3 &&
+    keys.every((key: string): boolean => ['mode','host','port'].includes(key)) &&
+    typeof proxy.host === 'string' && proxy.host.length > 0 && proxy.host.length <= 1024 &&
+    !/[\s\u0000-\u001f\u007f-\u009f/\\@?#%\[\]]/.test(proxy.host) &&
+    typeof proxy.port === 'number' && Number.isSafeInteger(proxy.port) && proxy.port >= 1 && proxy.port <= 65535;
+}
+function copyProxy(proxy: ProxyConfig): ProxyConfig {
+  return proxy.mode === 'direct' ? { mode: 'direct' } : { mode: proxy.mode, host: proxy.host, port: proxy.port };
+}
+export function proxyInput(mode: string, address: string, port: string): ProxyConfig {
+  if (mode === 'direct') return { mode: 'direct' };
+  if (mode !== 'http' && mode !== 'socks5') throw new Error('INVALID_PROXY');
+  let hostname = address.trim();
+  if (hostname.startsWith('[') && hostname.endsWith(']') && hostname.includes(':')) hostname = hostname.slice(1,-1);
+  const proxy: ProxyConfig = { mode, host: hostname, port: Number(port.trim()) };
+  if (!/^\d{1,5}$/.test(port.trim()) || !validProxy(proxy)) throw new Error('INVALID_PROXY');
+  return proxy; // DNS/IP validity and normalization are checked by Rust before persistence.
+}
+function checkedNetwork(value: NetworkSettings): NetworkSettings {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 3 ||
+      !validProxy(value.proxy) || !validProxy(value.activeProxy) || typeof value.restartRequired !== 'boolean') throw new Error('BAD_NETWORK_SETTINGS');
+  const same = value.proxy.mode === value.activeProxy.mode && (value.proxy.mode === 'direct' ||
+    (value.proxy.host === value.activeProxy.host && value.proxy.port === value.activeProxy.port));
+  if (value.restartRequired !== !same) throw new Error('BAD_NETWORK_SETTINGS');
+  return { proxy: copyProxy(value.proxy), activeProxy: copyProxy(value.activeProxy), restartRequired: value.restartRequired };
+}
 function validServer(s: Server): boolean {
   return !!s && validId(s.id) && validId(s.profile) && typeof s.name === 'string' && typeof s.url === 'string' &&
     typeof s.selected === 'boolean' && Number.isSafeInteger(s.authEpoch) && s.authEpoch >= 0 &&
@@ -204,6 +238,11 @@ export class Connector {
       const next = await this.row(row.id);
       if (next.profile !== row.profile && next.cleanup === null) await this.isolation.noteNew(next.id, next.profile);
     }
+  }
+  async network(): Promise<NetworkSettings> { return checkedNetwork(await this.ask<NetworkSettings>({ op: 'network.get' })); }
+  async setNetwork(proxy: ProxyConfig): Promise<NetworkSettings> {
+    if (!validProxy(proxy)) throw new Error('INVALID_PROXY');
+    return checkedNetwork(await this.ask<NetworkSettings>({ op: 'network.set', proxy: copyProxy(proxy) }));
   }
   policy(id: string = ''): Promise<Policy> { return this.ask({ op: 'policy.get', scope: id ? 'server' : 'global', serverId: id || undefined }); }
   async setting(id: string, rev: number, key: string, value: Scalar | null): Promise<void> {

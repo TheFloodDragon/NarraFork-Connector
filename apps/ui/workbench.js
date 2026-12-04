@@ -20,8 +20,9 @@
   const nameOf=x=>t(...x), preview=()=>t('浏览器预览','Browser preview');
   const messages={
     preview:['请在桌面连接器中完成此操作。','Open the desktop connector to do this.'],
-    invalidMount:['请输入完整的 HTTPS 挂载地址，不含凭据、查询、片段或路径跳转。','Enter a full HTTPS mount without credentials, a query, fragment or path traversal.'],
-    invalidEndpoint:['核心未接受此挂载地址。请检查 HTTPS、主机和挂载路径。','The connector rejected this mount. Check the HTTPS host and path.'],
+    invalidMount:['请输入完整的 HTTP 或 HTTPS 挂载地址，不含凭据、查询、片段或路径跳转。','Enter a full HTTP or HTTPS mount without credentials, a query, fragment or path traversal.'],
+    invalidEndpoint:['核心未接受此挂载地址。请检查 HTTP/HTTPS、主机和挂载路径。','The connector rejected this mount. Check the HTTP/HTTPS scheme, host and path.'],
+    invalidProxy:['代理配置无效。请检查方式、主机和端口。','Invalid proxy configuration. Check the mode, host and port.'],
     invalidName:['显示名称须为 1 到 96 个字符，且不能包含控制字符。','Use a name of 1 to 96 characters without control characters.'],
     paneLimit:['已达本机活窗上限。请先关闭不需要的窗格。','The live-pane limit has been reached. Close an unused pane first.'],
     paneClosed:['这个窗格已关闭。请刷新窗格列表。','That pane has closed. Refresh the pane list.'],
@@ -152,7 +153,9 @@
     else if(screen==='settings') {
       subtitle.textContent=t('作用范围：本机默认值','Scope: defaults for this device');subtitle.hidden=false;
       const exportButton=button(t('导出诊断摘要','Export diagnostic summary'),'hard-drive',diagnosticsDialog);exportButton.id='diagnostics-export';$('head-actions').append(exportButton);
-      delegate(globalThis.NFPolicy?.renderPolicy,root,null);
+      const network=el('div'),policy=el('div','section');root.append(network,policy);
+      delegate(globalThis.NFNetwork?.renderNetwork,network,null);
+      delegate(globalThis.NFPolicy?.renderPolicy,policy,null);
     }
     else if(screen==='server' && s){
       subtitle.textContent=`${s.url}  ·  ${account(s)}`;subtitle.hidden=false;const controls=$('tabs');controls.hidden=false;controls.setAttribute('aria-label',t('服务器工作区','Server workspace'));
@@ -185,6 +188,7 @@
   function drawServer(root,s){
     const head=$('head-actions');head.append(button(s.selected?t('断开连接','Disconnect'):t('选择连接','Select for connection'),s.selected?'unplug':'plug',()=>serverAction(s.selected?'disconnect':'connect',s),s.selected?'btn':'btn primary'));
     const details=section(t('连接信息','Connection details'));details.firstChild.append(button(t('重命名','Rename'),'pencil',()=>serverDialog(s),'icon-btn',true));details.append(facts([[t('挂载地址','Mount address'),s.url],[t('绑定身份','Bound account'),account(s)],[t('当前选择','Selection'),status(s)]]));root.append(details);
+    if(s.url.startsWith('http://'))details.append(note(t('HTTP 服务：未加密，仅用于可信网络。','HTTP service: unencrypted; use only on trusted networks.'),'warning'));
     const web=section(t('原站工作区','Original site'));web.append(el('p','subtle',t('关闭原页不会退出账号或清除网站数据。','Closing the original page keeps its account and site data.')));const actions=el('div','actions');
     for(const [slot,label] of [['left',t('在左窗格打开','Open in left pane')],['right',t('在右窗格打开','Open in right pane')]]){const b=button(label,slot==='left'?'external-link':'columns-2',()=>openOriginal(s,slot),slot==='left'?'btn primary':'btn');b.disabled=!s.selected;actions.append(b);}web.append(actions);root.append(web);
     const auth=section(t('账号','Account'));auth.append(el('p','subtle',t('密码和验证码仅在原生窗口或原站输入。','Enter passwords and verification codes only in the native dialog or on the original site.')));const a=el('div','actions');
@@ -240,14 +244,18 @@
     const inner=modal(s?t('重命名服务器','Rename server'):t('添加服务器','Add server')),instance=modalEpoch,form=el('form');form.noValidate=true;
     const [urlLabel,url]=field(t('挂载地址','Mount address'),'server-url','url','https://nf.example.org/team/',2048);
     const [nameLabel,name]=field(s?t('显示名称','Display name'):t('显示名称（可选）','Display name (optional)'),'server-name','text','',192);
-    if(!s){form.append(urlLabel,el('p','subtle',t('保存地址不会连接服务器。','Saving the address does not connect to the server.')));}else{name.value=s.name;form.append(el('p','subtle',s.url));}
+    if(!s){
+      const http=note(t('HTTP 服务：未加密，仅用于可信网络。','HTTP service: unencrypted; use only on trusted networks.'),'warning');http.id='server-http-warning';http.setAttribute('role','status');http.hidden=true;url.setAttribute('aria-describedby',http.id);
+      url.addEventListener('input',()=>{http.hidden=!/^http:\/\//i.test(url.value.trim());});
+      form.append(urlLabel,http,el('p','subtle',t('保存地址不会连接服务器。','Saving the address does not connect to the server.')));
+    }else{name.value=s.name;form.append(el('p','subtle',s.url));}
     form.append(nameLabel);const err=el('p','error');err.hidden=true;err.setAttribute('role','alert');form.append(err);
     if(!native)form.append(note(t('预览可检查地址格式，不会保存服务器。','Preview can check the address format; it will not save a server.')));
     const row=el('div','dialog-actions'),cancel=button(t('取消','Cancel'),null,()=>closeDialog(false));cancel.id='dialog-cancel';
     const submit=button(!native?t('检查地址格式','Check address format'):s?t('保存名称','Save name'):t('保存服务器','Save server'),!native?'check':'save',null,'btn primary');submit.type='submit';row.append(cancel,submit);form.append(row);inner.append(form);(s?name:url).focus();
     form.addEventListener('submit',async e=>{e.preventDefault();if(submit.disabled)return;err.hidden=true;
       try{let canonical;const label=name.value.trim();if(label && !M.cleanText(label,96) || s&&!label)throw M.fail('invalidName');if(!s)canonical=M.mount(url.value.trim());
-        if(!native){if(!canonical.startsWith('https://'))throw M.fail('invalidEndpoint');err.className='status-note';err.textContent=t('地址格式有效。预览未保存或连接此服务器。','Valid address format. This preview did not save or connect to the server.');err.hidden=false;return;}
+        if(!native){err.className='status-note';err.textContent=t('地址格式有效。预览未保存或连接此服务器。','Valid address format. This preview did not save or connect to the server.');err.hidden=false;return;}
         submit.disabled=true;if(s && (!selected()||selected().id!==s.id||selected().authEpoch!==s.authEpoch))throw M.fail('unknownServer');
         const raw=s?await call('rename',{serverId:s.id,name:label}):await call('add',{url:canonical,...(label?{name:label}:{})});const saved=M.serverView(raw);if(instance!==modalEpoch || state.masked)return;
         closeDialog(true);await refresh();if(state.servers.some(a=>a.id===saved.id))navigate('server',saved.id);

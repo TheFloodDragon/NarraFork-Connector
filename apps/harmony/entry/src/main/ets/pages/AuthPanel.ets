@@ -1,5 +1,5 @@
 import { util } from '@kit.ArkTS';
-import { Server } from '../host/Connector';
+import { Server, isPlainHttp } from '../host/Connector';
 import { host } from '../host/SessionHost';
 import { text } from '../host/Appearance';
 import { saveSession, restoreSession, forgetSession, cacheKey } from '../platform/SessionVault';
@@ -107,6 +107,7 @@ export struct AuthPanel {
       Text(this.t('本服原生登录','Native sign-in')).fontSize(23).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
       Text(this.serverName).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
       Text(this.mount).fontSize(15).fontColor($r('app.color.muted')).copyOption(CopyOptions.InApp)
+      if (isPlainHttp(this.mount)) { Text(this.t('HTTP 明文连接：密码、验证码和会话凭据不会加密传输。','Plaintext HTTP connection: passwords, verification codes and session credentials are sent without encryption.')).fontSize(14).fontColor($r('app.color.caution')) }
       if (!this.visible) { Text(this.t('设备锁定或隐私窗口不可用。','The device is locked or the privacy window is unavailable.')).fontColor($r('app.color.muted')) }
       else if (!this.verified) {
         if (this.needsMfa) {

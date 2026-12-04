@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "desktopFollowup": "evidence/windows-desktop-followup.json",
   "androidActionsBuild": "evidence/android-actions-build.json",
+  "networkPerformanceFollowup": "evidence/network-performance-followup.json",
   "windowsShell": {"details": "apps/windows/shell/tests/server-x64-receipt.json", "nativeTestsPassed":34, "failed":0, "ignored":0, "unsignedAmd64ExeBytes":13241344, "loaderBytes":160880, "ordinaryUserManagerSmoke":"blocked-before-launch"},
   "rust": {
     "sourceCommit": "68254f6",

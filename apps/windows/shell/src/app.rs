@@ -103,7 +103,8 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
     let op = q["op"].as_str().ok_or("invalidRequest")?;
     let fields: &[&str] = match op {
         "list" | "panes" | "paneGeometry" | "notificationFacts" | "takeNotice" | "layout.get"
-        | "diagnostics.export" => &[],
+        | "diagnostics.export" | "network.get" => &[],
+        "network.set" => &["proxy"],
         "layout.reset" | "restoreLayout" => &["revision"],
         "layout.save" => &["revision", "layout"],
         "layout.savePreset" | "layout.restorePreset" | "layout.removePreset" => {
@@ -150,6 +151,11 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
         }
     } else if obj.get("slot").is_some_and(|s| s.as_str().is_none()) {
         return Err("invalidSlot");
+    }
+    if op == "network.set" {
+        let proxy: connector_app::ProxyConfig =
+            serde_json::from_value(q["proxy"].clone()).map_err(|_| "invalidProxy")?;
+        proxy.validate().map_err(|_| "invalidProxy")?;
     }
     if q.to_string().len() > 32 * 1024 {
         return Err("requestTooLarge");
@@ -210,6 +216,7 @@ struct Worker {
     app: AppHandle,
     host: Host,
     engine: Arc<Engine>,
+    network: crate::network::BrowserProxy,
     parts: Partitions,
     notices: Option<crate::notices::NoticePump>,
     auth_gate: Arc<Mutex<()>>,
@@ -333,8 +340,9 @@ impl Worker {
                 let path = self.parts.prepare(id, &s.profile, &ticket)?;
                 let host = self.host.clone();
                 let closing = ticket.clone();
+                let proxy = self.network.clone();
                 if let Err(e) = ui(&self.app, move || {
-                    workspace::create(win, host, ticket, s, slot, &path, epoch)
+                    workspace::create(win, host, ticket, s, slot, &path, epoch, &proxy)
                 })? {
                     let label_to_drop = label.clone();
                     let handle = self.app.clone();
@@ -714,6 +722,13 @@ fn start(
         .map_err(|_| "profileRootUnavailable")?;
     let parts = Partitions::open(&root)?;
     let engine = Arc::new(Engine::open(&root.join("core"))?);
+    // WebView2 caches environment options per user-data folder. Capture active routing before
+    // creating even the manager environment; network.set only changes the next app start.
+    let network = crate::network::BrowserProxy::from_status(core(
+        &engine,
+        json!({"op":"network.get"}),
+        false,
+    )?)?;
     let h = host.clone();
     let a = app.clone();
     let e = engine.clone();
@@ -757,6 +772,7 @@ fn start(
         .content_protected(true)
         .data_directory(dir.clone())
         .use_https_scheme(true)
+        .additional_browser_args(network.arguments())
         .disable_drag_drop_handler()
         .devtools(false)
         .on_navigation(trusted)
@@ -794,6 +810,7 @@ fn start(
         app,
         host,
         engine,
+        network,
         parts,
         notices,
         auth_gate: Arc::new(Mutex::new(())),
@@ -915,6 +932,29 @@ mod tests {
             "https://name@tauri.localhost/",
         ] {
             assert!(!trusted(&url::Url::parse(u).unwrap()));
+        }
+    }
+    #[test]
+    fn manager_network_commands_accept_only_shared_proxy_configuration() {
+        assert_eq!(validate(&json!({"op":"network.get"})), Ok("network.get"));
+        assert_eq!(
+            validate(&json!({"op":"network.set","proxy":{"mode":"direct"}})),
+            Ok("network.set")
+        );
+        assert_eq!(
+            validate(
+                &json!({"op":"network.set","proxy":{"mode":"socks5","host":"::1","port":1080}})
+            ),
+            Ok("network.set")
+        );
+        for q in [
+            json!({"op":"network.set"}),
+            json!({"op":"network.get","proxy":{"mode":"direct"}}),
+            json!({"op":"network.set","proxy":{"mode":"direct"},"activeProxy":{"mode":"direct"}}),
+            json!({"op":"network.set","proxy":{"mode":"direct","password":"hidden"}}),
+            json!({"op":"network.set","proxy":{"mode":"http","host":"proxy --no-proxy-server","port":80}}),
+        ] {
+            assert!(validate(&q).is_err());
         }
     }
     #[test]

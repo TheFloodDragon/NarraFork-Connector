@@ -1,4 +1,4 @@
-//! The sole production dialer. No caller-provided roots, verifier, proxy or plaintext fallback.
+//! TLS over an already routed stream. No caller-provided roots, verifier or plaintext fallback.
 use crate::{Endpoint, NetError};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -25,19 +25,41 @@ pub fn init_android_verifier(
     windows,
     target_os = "android",
     target_vendor = "apple",
-    all(target_os = "linux", not(target_env = "ohos"))
+    target_os = "linux",
+    target_env = "ohos"
 ))]
 fn connector() -> Result<tokio_rustls::TlsConnector, NetError> {
+    // A failed early Android call must not initialize (or poison) the cached verifier.
+    #[cfg(target_os = "android")]
+    if !ANDROID_READY.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(NetError::UnsupportedPlatform);
+    }
+    static CONNECTOR: std::sync::OnceLock<tokio_rustls::TlsConnector> = std::sync::OnceLock::new();
+    if let Some(connector) = CONNECTOR.get() {
+        return Ok(connector.clone());
+    }
+    #[cfg(target_env = "ohos")]
+    let built = crate::ohos::connector()?;
+    #[cfg(not(target_env = "ohos"))]
+    let built = build_connector()?;
+    // Do not cache transient platform failures. Concurrent successful builders converge
+    // on one configuration, while an error leaves the cell available for a later attempt.
+    Ok(CONNECTOR.get_or_init(|| built).clone())
+}
+
+#[cfg(any(
+    windows,
+    target_os = "android",
+    target_vendor = "apple",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+fn build_connector() -> Result<tokio_rustls::TlsConnector, NetError> {
     use rustls_platform_verifier::BuilderVerifierExt;
     use std::sync::Arc;
     use tokio_rustls::{
         rustls::{self, ClientConfig},
         TlsConnector,
     };
-    #[cfg(target_os = "android")]
-    if !ANDROID_READY.load(std::sync::atomic::Ordering::Acquire) {
-        return Err(NetError::UnsupportedPlatform);
-    }
     let mut config =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
@@ -56,29 +78,21 @@ fn connector() -> Result<tokio_rustls::TlsConnector, NetError> {
     target_os = "linux",
     target_env = "ohos"
 ))]
-pub(crate) async fn dial(endpoint: &Endpoint) -> Result<Stream, NetError> {
-    use tokio::net::TcpStream;
+pub(crate) async fn wrap(endpoint: &Endpoint, stream: Stream) -> Result<Stream, NetError> {
     use tokio_rustls::rustls::pki_types::ServerName;
     use url::{Host, Url};
-    #[cfg(target_env = "ohos")]
-    let connector = crate::ohos::connector()?;
-    #[cfg(not(target_env = "ohos"))]
-    let connector = connector()?;
     let base = Url::parse(endpoint.canonical()).map_err(|_| NetError::InvalidInput)?;
+    if base.scheme() != "https" {
+        return Err(NetError::InvalidInput);
+    }
     let host = match base.host().ok_or(NetError::InvalidInput)? {
         Host::Domain(d) => d.to_owned(),
         Host::Ipv4(v) => v.to_string(),
         Host::Ipv6(v) => v.to_string(),
     };
-    let name = ServerName::try_from(host.clone()).map_err(|_| NetError::InvalidInput)?;
-    let tcp = TcpStream::connect((
-        host.as_str(),
-        base.port_or_known_default().ok_or(NetError::InvalidInput)?,
-    ))
-    .await
-    .map_err(|_| NetError::Offline)?;
-    let tls = connector
-        .connect(name, tcp)
+    let name = ServerName::try_from(host).map_err(|_| NetError::InvalidInput)?;
+    let tls = connector()?
+        .connect(name, stream)
         .await
         .map_err(|_| NetError::Tls)?;
     Ok(Box::new(tls))
@@ -91,8 +105,16 @@ pub(crate) async fn dial(endpoint: &Endpoint) -> Result<Stream, NetError> {
     target_os = "linux",
     target_env = "ohos"
 )))]
-pub(crate) async fn dial(_: &Endpoint) -> Result<Stream, NetError> {
+pub(crate) async fn wrap(_: &Endpoint, _: Stream) -> Result<Stream, NetError> {
     Err(NetError::UnsupportedPlatform)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_reuses_the_platform_tls_configuration() {
+    let first = connector().unwrap();
+    let second = connector().unwrap();
+    assert!(std::sync::Arc::ptr_eq(first.config(), second.config()));
 }
 
 #[cfg(all(test, windows))]

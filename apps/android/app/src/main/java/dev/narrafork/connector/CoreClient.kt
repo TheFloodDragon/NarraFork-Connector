@@ -57,13 +57,16 @@ internal class CoreQueue(private val serial: Executor, private val main: Executo
             .forEach { it.cancelled = true }
     }
 
-    private fun <T> deliver(result: T, callback: (T) -> Unit, discard: (T) -> Unit, ticket: Ticket? = null) {
+    private fun <T> deliver(result: T, callback: (T) -> Unit, discard: (T) -> Unit, ticket: Ticket? = null,
+                            onCancelled: () -> Unit = {}) {
         try {
             main.execute {
                 try {
                     synchronized(gate) {
                         if (ticket != null) tickets.remove(ticket)
-                        if (!closed && ticket?.cancelled != true) callback(result)
+                        if (!closed) {
+                            if (ticket?.cancelled == true) onCancelled() else callback(result)
+                        }
                     }
                 } finally { discard(result) }
             }
@@ -93,7 +96,8 @@ internal class CoreQueue(private val serial: Executor, private val main: Executo
 
     // Take a handle on the ordered control executor; never hold its queue or the gate across IO.
     fun <T> lease(server: String, reader: Boolean, acquire: () -> Long, work: (Long) -> T,
-                  failure: (Throwable) -> T, callback: (T) -> Unit, discardInput: () -> Unit = {}) {
+                  failure: (Throwable) -> T, callback: (T) -> Unit, discardInput: () -> Unit = {},
+                  onCancelled: () -> Unit = {}) {
         synchronized(gate) {
             if (closed) { discardInput(); return }
             val ticket = Ticket(server, reader); tickets.add(ticket)
@@ -101,8 +105,9 @@ internal class CoreQueue(private val serial: Executor, private val main: Executo
                 fun cancelled() = synchronized(gate) {
                     if (ticket.cancelled) { tickets.remove(ticket); true } else false
                 }
-                fun reject(e: Throwable) { discardInput(); deliver(failure(e), callback, {}, ticket) }
-                if (cancelled()) { discardInput(); return@control }
+                fun cancelledResult() = deliver(Unit, {}, {}, ticket, onCancelled)
+                fun reject(e: Throwable) { discardInput(); deliver(failure(e), callback, {}, ticket, onCancelled) }
+                if (cancelled()) { discardInput(); cancelledResult(); return@control }
                 val handle = try { acquire() }
                     catch (e: LinkageError) { reject(e); return@control }
                     catch (e: Exception) { reject(e); return@control }
@@ -111,11 +116,11 @@ internal class CoreQueue(private val serial: Executor, private val main: Executo
                     io.execute remote@{
                         try {
                             val result = try {
-                                if (cancelled()) return@remote
+                                if (cancelled()) { cancelledResult(); return@remote }
                                 work(handle)
                             } catch (e: LinkageError) { failure(e) } catch (e: Exception) { failure(e) }
                               finally { discardInput() }
-                            deliver(result, callback, {}, ticket)
+                            deliver(result, callback, {}, ticket, onCancelled)
                         } finally { serial.execute(::endLease) }
                     }
                 } catch (e: RejectedExecutionException) { endLease(); reject(e) }
@@ -200,7 +205,9 @@ internal class CoreClient(context: Context) : Closeable {
             else -> "coreUnavailable"
         })
         if (!trusted && (op == "reader.view" || op == "reader.page")) {
-            queue.lease(id, true, ::opened, ::invoke, ::error, callback)
+            // Revocation still discards the private result, but the reader must release its busy slot.
+            queue.lease(id, true, ::opened, ::invoke, ::error, callback,
+                onCancelled = { callback(failure("readerCancelled")) })
         } else {
             queue.submit({ try { invoke(opened()) } catch (e: LinkageError) { error(e) }
                 catch (e: Exception) { error(e) } }, callback, skipIfClosed = !trusted, invalidate = ::revokeAffected)

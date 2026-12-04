@@ -105,6 +105,37 @@ class CoreClientTest {
         assertTrue(cleaned); assertTrue(freed); assertEquals(-6, rc)
     }
 
+    @Test fun canceledReaderReleasesItsBusySlotBeforeAcquireDuringIoAndBeforeDelivery() {
+        for (stage in 0..2) {
+            val control = Pump(); val main = Pump(); val io = Pump(); val q = CoreQueue(control, main, io)
+            val reads = LatestRead<String>()
+            val ticket = requireNotNull(reads.request("private window"))
+            var privateCallbacks = 0; var cancellations = 0; var cleaned = 0
+            q.lease("one", true, { 42L }, { "private result" }, { "error" },
+                { privateCallbacks++; reads.complete(ticket) }, { cleaned++ },
+                onCancelled = { cancellations++; reads.complete(ticket) })
+            if (stage >= 1) control.runAll()
+            if (stage >= 2) io.runAll()
+            q.revoke("one", readerOnly = true)
+            control.runAll(); io.runAll(); main.runAll(); control.runAll()
+            q.revoke("one", readerOnly = true); main.runAll()
+            assertEquals(0, privateCallbacks)
+            assertEquals(1, cancellations)
+            assertEquals(1, cleaned)
+            assertFalse(reads.busy)
+            assertNotNull(reads.request("fresh window"))
+        }
+    }
+
+    @Test fun destroyedOwnerReceivesNeitherPrivateNorCancellationCallback() {
+        val control = Pump(); val main = Pump(); val io = Pump(); val q = CoreQueue(control, main, io)
+        q.lease("one", true, { 42L }, { "private" }, { "error" },
+            { fail("closed owner") }, onCancelled = { fail("closed owner cancellation") })
+        control.runAll(); io.runAll()
+        q.close {}
+        main.runAll(); control.runAll()
+    }
+
     @Test fun revokeWipesCopiedSessionBeforeAnyCallbackMayPersistIt() {
         val control = Pump(); val main = Pump(); val q = CoreQueue(control, main)
         val token = byteArrayOf(91)

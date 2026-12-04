@@ -63,6 +63,19 @@ internal class MainActivity : Activity(), SitePane.Events {
         private set
 
     private var lastError: String? = null
+    private val sentFacts = ChangedPayloads()
+    private val sentScopes = ChangedPayloads()
+    private var proxyOwner = 0L
+    @Volatile
+    internal var networkState: HostNetworkState? = null
+        private set
+
+    internal var proxyError: String? = null
+        private set
+
+    internal val webNetworkReady
+        get() = WebViewNetwork.ready(proxyOwner)
+
     private val network by lazy { getSystemService(ConnectivityManager::class.java) }
     private val wide
         get() = resources.configuration.screenWidthDp >= 720
@@ -81,6 +94,7 @@ internal class MainActivity : Activity(), SitePane.Events {
     private val deviceEvents =
         object : BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
+                if (i.action == Proxy.PROXY_CHANGE_ACTION) files.cancel()
                 if (i.action == Intent.ACTION_SCREEN_OFF) screenedOff = true
                 if (i.action == Intent.ACTION_USER_PRESENT || i.action == Intent.ACTION_SCREEN_ON)
                     screenedOff = false
@@ -105,8 +119,10 @@ internal class MainActivity : Activity(), SitePane.Events {
                     networkIdentity = active
                     online = hasNetwork()
                     if (changed || was != online) {
-                        if (changed && was)
+                        if (changed && was) {
+                            sentFacts.forget("device")
                             core.nativeRequest(cmd("device.update", "online" to false))
+                        }
                         if (ready) {
                             protectionReset()
                             if (screen == "web") screen = "home"
@@ -125,6 +141,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         ui = NativeUi(this)
         core = CoreClient(this)
+        proxyOwner = WebViewNetwork.claim()
         secrets = PlatformSecrets(this)
         notifications = HostNotifications(this)
         files =
@@ -137,6 +154,13 @@ internal class MainActivity : Activity(), SitePane.Events {
                         }
                 },
                 ::tell,
+                {
+                    webNetworkReady &&
+                        FileRules.permitsSystemDownload(
+                            networkState?.activeProxy?.mode,
+                            network.defaultProxy != null,
+                        )
+                },
             )
         pages = NativePages(this)
         auth = NativeAuth(this)
@@ -144,6 +168,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         online = hasNetwork()
         val f =
             IntentFilter().apply {
+                addAction(Proxy.PROXY_CHANGE_ACTION)
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_USER_PRESENT)
@@ -161,8 +186,60 @@ internal class MainActivity : Activity(), SitePane.Events {
             )
         notifications.ensureChannel()
         SitePane.sweepTemporary()
+        configureWebNetwork()
         render()
     }
+
+    internal fun configureWebNetwork(done: () -> Unit = {}) {
+        proxyError = null
+        if (ready && screen == "home") render()
+        core.request(cmd("network.get")) { reply ->
+            if (isDestroyed || isFinishing) return@request
+            val state = runCatching {
+                check(reply.optBoolean("ok"))
+                HostNetworkState.parse(reply.getJSONObject("data"))
+            }
+                .getOrNull()
+            if (state == null) {
+                proxyError = "networkSettingsUnavailable"
+                if (ready && screen == "home") render()
+                if (screen == "network") pages.networkChanged()
+                done()
+                return@request
+            }
+            networkState = state
+            WebViewNetwork.ensure(proxyOwner, state.activeProxy) { error ->
+                if (isDestroyed || isFinishing) return@ensure
+                proxyError = error
+                if (ready && screen == "home") {
+                    render()
+                    if (error == null) maybeRestoreLayout()
+                }
+                if (screen == "network") pages.networkChanged()
+                done()
+            }
+        }
+    }
+
+    internal fun networkErrorText() =
+        when (proxyError) {
+            "proxyOverrideUnavailable" ->
+                t(
+                    "当前 WebView 不支持统一网络设置，已阻止原页加载。请更新 Android System WebView。",
+                    "This WebView cannot apply the network settings. Site loading is blocked. Update Android System WebView.",
+                )
+            "proxyOverrideFailed" ->
+                t(
+                    "WebView 网络设置失败，已阻止原页加载。",
+                    "WebView network settings failed. Site loading is blocked.",
+                )
+            "networkSettingsUnavailable" ->
+                t(
+                    "无法读取网络设置，已阻止原页加载。",
+                    "Network settings could not be read. Site loading is blocked.",
+                )
+            else -> t("正在应用网络设置，完成后才能打开原页。", "Applying network settings before opening sites.")
+        }
 
     private fun locked() =
         screenedOff ||
@@ -174,9 +251,19 @@ internal class MainActivity : Activity(), SitePane.Events {
             .getNetworkCapabilities(network.activeNetwork)
             ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
 
+    private fun sendChanged(cache: ChangedPayloads, key: String, payload: JSONObject) {
+        val value = payload.toString()
+        if (cache.changed(key, value))
+            core.nativeRequest(payload) { reply ->
+                if (!reply.optBoolean("ok")) cache.failed(key, value)
+            }
+    }
+
     private fun facts() {
         val cal = Calendar.getInstance()
-        core.nativeRequest(
+        sendChanged(
+            sentFacts,
+            "device",
             cmd(
                 "device.update",
                 "foreground" to foreground,
@@ -189,19 +276,23 @@ internal class MainActivity : Activity(), SitePane.Events {
                 "notificationPermission" to
                     getSystemService(NotificationManager::class.java).areNotificationsEnabled(),
                 "minuteOfDay" to (cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)),
-            )
+            ),
         )
     }
 
-    internal fun scopes() =
+    internal fun scopes() {
+        sentScopes.retain(servers.keys)
+        val visible = ready
         servers.values.forEach { s ->
-            core.nativeRequest(
+            sendChanged(
+                sentScopes,
+                s.id,
                 cmd(
                     "device.scope",
                     "serverId" to s.id,
                     "selected" to (s.selected && s.cleanup == null),
                     "visiblePanes" to
-                        (if (ready)
+                        (if (visible)
                             panes.count { it.server.id == s.id && !it.publicPage } +
                                 (if (current == s.id && screen in setOf("reader", "inbox", "auth"))
                                     1
@@ -209,10 +300,11 @@ internal class MainActivity : Activity(), SitePane.Events {
                         else 0),
                     "userId" to s.user,
                     "authEpoch" to s.epoch,
-                    "verified" to (ready && online && s.id to s.epoch in verified),
-                )
+                    "verified" to (visible && online && s.id to s.epoch in verified),
+                ),
             )
         }
+    }
 
     override fun onResume() {
         super.onResume()
@@ -285,7 +377,9 @@ internal class MainActivity : Activity(), SitePane.Events {
         foreground = false
         main.removeCallbacksAndMessages(null)
         auth.abort()
+        pages.invalidate()
         dropPanes(false)
+        WebViewNetwork.release(proxyOwner)
         files.close()
         facts()
         scopes()
@@ -328,7 +422,8 @@ internal class MainActivity : Activity(), SitePane.Events {
         val pane = panes.firstOrNull { it.web.hasFocus() } ?: panes.lastOrNull()
         if (screen == "web" && pane != null) {
             if (!pane.verifiedBack()) confirmClose(pane)
-        } else if (screen != "home") navigate("home") else finish()
+        } else if (screen == "network") navigate("settings")
+        else if (screen != "home") navigate("home") else finish()
     }
 
     internal fun t(c: String, en: String) = ui.t(c, en)
@@ -355,7 +450,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         }
     }
 
-    internal fun reload(done: () -> Unit = {}) {
+    internal fun reload(renderAfter: Boolean = true, done: () -> Unit = {}) {
         core.request(cmd("list")) { r ->
             if (!r.optBoolean("ok")) {
                 lastError = r.optString("error")
@@ -379,6 +474,12 @@ internal class MainActivity : Activity(), SitePane.Events {
                     return@request
                 }
             lastError = null
+            val reading = if (screen == "reader") current?.let(servers::get) else null
+            if (reading != null) {
+                val replacement = values.find { it.id == reading.id }
+                if (!sameBinding(reading, replacement) || reading.user != replacement?.user)
+                    pages.invalidate()
+            }
             servers.clear()
             values.forEach { servers[it.id] = it }
             panes
@@ -392,7 +493,8 @@ internal class MainActivity : Activity(), SitePane.Events {
             scopes()
             values.filter { it.cleanup != null }.forEach(::cleanup)
             if (ready) {
-                if (screen != "web" && (screen != "reader" || pages.needsDisplay())) render()
+                if (renderAfter && screen != "web" && (screen != "reader" || pages.needsDisplay()))
+                    render()
                 restoreCurrent()
                 done()
                 maybeRestoreLayout()
@@ -455,7 +557,11 @@ internal class MainActivity : Activity(), SitePane.Events {
             .edit()
             .putString(
                 "layout",
-                JSONObject().put("version", 1).put("split", splitPercent).put("panes", a).toString(),
+                JSONObject()
+                    .put("version", 1)
+                    .put("split", splitPercent)
+                    .put("panes", a)
+                    .toString(),
             )
             .apply()
     }
@@ -479,7 +585,15 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     private fun maybeRestoreLayout(byUser: Boolean = false) {
-        if (checkingLayout || !ready || screen != "home" || panes.isNotEmpty() || !online) return
+        if (
+            checkingLayout ||
+                !ready ||
+                screen != "home" ||
+                panes.isNotEmpty() ||
+                !online ||
+                !webNetworkReady
+        )
+            return
         val saved = savedLayout()
         if (saved.isEmpty() || (!byUser && saved.any { it.id to it.epoch !in verified })) return
         checkingLayout = true
@@ -570,6 +684,7 @@ internal class MainActivity : Activity(), SitePane.Events {
                     "home" -> "NarraFork"
                     "web" -> t("工作区", "Workspace")
                     "settings" -> t("设置", "Settings")
+                    "network" -> t("网络与代理", "Network and proxy")
                     "inbox" -> t("收件箱", "Inbox")
                     "auth" -> t("连接验证", "Verify connection")
                     else -> t("只读历史", "Read-only history")
@@ -609,6 +724,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         when (screen) {
             "home" -> home(body)
             "settings" -> pages.settings(body, current?.let(servers::get))
+            "network" -> pages.network(body)
             "inbox" -> pages.inbox(body, current?.let(servers::get))
             "reader" -> pages.reader(body, current?.let(servers::get), narrator)
             "auth" -> auth.page(body, current?.let(servers::get))
@@ -647,6 +763,13 @@ internal class MainActivity : Activity(), SitePane.Events {
                     )
                 )
             )
+        if (!webNetworkReady) {
+            body.addView(ui.text(networkErrorText()))
+            if (proxyError != null)
+                body.addView(
+                    ui.button(t("重试网络设置", "Retry network settings")) { configureWebNetwork() }
+                )
+        }
         if (servers.isEmpty()) {
             body.addView(ui.text(t("尚未添加服务器。", "No servers yet.")))
             body.addView(ui.button(t("添加服务器", "Add server"), ::add))
@@ -657,6 +780,7 @@ internal class MainActivity : Activity(), SitePane.Events {
             ui.stretch(info)
             info.addView(ui.text(s.name, 18, true))
             info.addView(ui.text(s.url, 14, false, true))
+            ui.transportWarning(s.url)?.let(info::addView)
             info.addView(
                 ui.text(
                     when {
@@ -702,6 +826,17 @@ internal class MainActivity : Activity(), SitePane.Events {
             )
         val name = ui.field(t("名称（可选）", "Name (optional)"))
         b.addView(url)
+        b.addView(
+            ui.text(
+                t(
+                    "支持 HTTPS 和 HTTP。HTTP 是明文连接，账号和内容可能被网络中的其他人读取或修改。",
+                    "HTTPS and HTTP are supported. HTTP sends account data and content without encryption; others on the network may read or change them.",
+                ),
+                14,
+                false,
+                true,
+            )
+        )
         b.addView(name)
         ui.dialog(
             AlertDialog.Builder(this)
@@ -712,8 +847,8 @@ internal class MainActivity : Activity(), SitePane.Events {
                     val u = url.text.toString().trim()
                     if (MountPolicy.parse(u) == null)
                         notice(
-                            "请输入无账号、查询串或片段的 HTTPS 挂载地址。",
-                            "Enter an HTTPS mount without credentials, query or fragment.",
+                            "请输入无账号、查询串或片段的 HTTP 或 HTTPS 挂载地址。",
+                            "Enter an HTTP or HTTPS mount without credentials, query or fragment.",
                         )
                     else
                         request(
@@ -722,7 +857,7 @@ internal class MainActivity : Activity(), SitePane.Events {
                                 "url" to u,
                                 "name" to
                                     name.text.toString().trim().ifEmpty {
-                                        MountPolicy.secureUri(u)?.host ?: "NF"
+                                        MountPolicy.networkUri(u)?.host ?: "NF"
                                     },
                             )
                         ) {
@@ -837,6 +972,11 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     internal fun open(s: Server, beside: Boolean = false, done: () -> Unit = {}) {
         val stamp = generation
+        if (!webNetworkReady) {
+            tell(networkErrorText())
+            done()
+            return
+        }
         if (!ready || !online || !sameBinding(s, servers[s.id]) || !SitePane.available()) {
             notice(
                 "当前不能打开原页。请检查连接和 WebView。",
@@ -865,7 +1005,7 @@ internal class MainActivity : Activity(), SitePane.Events {
                     done()
                     return@request
                 }
-                val p = SitePane.new(this, now, servers.values.toList(), this)
+                val p = SitePane.new(this, now, servers.values.toList(), this, proxyOwner)
                 panes += p
                 generation++
                 screen = "web"
@@ -1031,10 +1171,11 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     override fun popup(parent: SitePane, result: Message): Boolean {
-        if (!ready || !wide || panes.size >= maxPanes || parent !in panes) return false
+        if (!ready || !webNetworkReady || !wide || panes.size >= maxPanes || parent !in panes)
+            return false
         val tx = result.obj as? WebView.WebViewTransport ?: return false
         return runCatching {
-                val p = SitePane.new(this, parent.server, servers.values.toList(), this)
+                val p = SitePane.new(this, parent.server, servers.values.toList(), this, proxyOwner)
                 panes += p
                 render()
                 tx.webView = p.web
@@ -1055,15 +1196,23 @@ internal class MainActivity : Activity(), SitePane.Events {
             ),
             t("打开", "Open"),
         ) {
-            if (parent !in panes || !ready) return@confirm
+            if (parent !in panes || !ready || !webNetworkReady) return@confirm
             runCatching {
-                    val p = SitePane.new(this, parent.server, servers.values.toList(), this, true)
-                    if (!wide || panes.size >= maxPanes) discard(parent)
-                    panes += p
-                    render()
-                    p.load(url)
-                    scopes()
-                }
+                val p =
+                    SitePane.new(
+                        this,
+                        parent.server,
+                        servers.values.toList(),
+                        this,
+                        proxyOwner,
+                        true,
+                    )
+                if (!wide || panes.size >= maxPanes) discard(parent)
+                panes += p
+                render()
+                p.load(url)
+                scopes()
+            }
                 .onFailure { notice("无法建立临时分区。", "Temporary profile unavailable.") }
         }
     }

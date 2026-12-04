@@ -31,6 +31,9 @@ impl Lifetime {
     pub(crate) fn is_cancelled(&self) -> bool {
         *self.0.borrow()
     }
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
     pub(crate) async fn cancelled(&self) {
         let mut r = self.0.subscribe();
         let _ = r.wait_for(|v| *v).await;
@@ -134,6 +137,7 @@ impl SocketSlot {
                     if let Some(l) = s.authorized.take() {
                         l.cancel();
                     }
+                    i.pool.clear();
                 }
             }
         }
@@ -169,11 +173,18 @@ impl Default for Network {
     fn default() -> Self {
         Self {
             entries: Mutex::default(),
-            dialer: Arc::new(http::Platform),
+            dialer: Arc::new(crate::proxy::Platform::default()),
         }
     }
 }
 impl Network {
+    /// Select one immutable process-wide route. Proxy failures never fall back to direct traffic.
+    pub fn with_proxy(config: crate::ProxyConfig) -> Result<Self, NetError> {
+        Ok(Self {
+            entries: Mutex::default(),
+            dialer: Arc::new(crate::proxy::Platform::new(config)?),
+        })
+    }
     #[cfg(any(test, all(debug_assertions, feature = "test-fixtures")))]
     pub(super) fn synthetic(dialer: Arc<dyn Dialer>) -> Self {
         Self {
@@ -226,6 +237,7 @@ impl Network {
             proof: OnceCell::new(),
             auth: AuthGate::default(),
             http: Semaphore::new(2),
+            pool: crate::pool::Pool::default(),
         });
         e.current = Arc::downgrade(&inner);
         Ok(Server(inner))
@@ -268,11 +280,13 @@ pub(super) struct Inner {
     pub proof: OnceCell<Probe>,
     pub auth: AuthGate,
     http: Semaphore,
+    pool: crate::pool::Pool,
 }
 impl Inner {
     fn stop(&self) {
         let mut s = lock(&self.state);
         self.life.cancel();
+        self.pool.clear();
         if let Some(l) = s.authorized.take() {
             l.cancel();
         }
@@ -323,6 +337,7 @@ impl Server {
         if let Some(l) = s.authorized.take() {
             l.cancel();
         }
+        self.0.pool.clear();
         s.challenge = None;
         s.ws_probe = None;
     }
@@ -335,6 +350,7 @@ impl Server {
             if let Some(active) = s.authorized.take() {
                 active.cancel();
             }
+            self.0.pool.clear();
             s.challenge = None;
         }
     }
@@ -348,6 +364,7 @@ impl Server {
         let mut binding = lock(&self.0.shared.bound);
         if binding.as_deref().is_some_and(|id| id != subject) {
             self.0.life.cancel();
+            self.0.pool.clear();
             if let Some(l) = s.authorized.take() {
                 l.cancel();
             }
@@ -361,6 +378,9 @@ impl Server {
             if let Some(l) = s.authorized.take() {
                 l.cancel();
             }
+        }
+        if s.authorized.is_none() {
+            self.0.pool.clear();
         }
         s.authorized.get_or_insert_with(Lifetime::new);
         *binding = Some(subject.clone());
@@ -409,7 +429,14 @@ impl Server {
             .run(async {
                 tokio::time::timeout(
                     Duration::from_secs(15),
-                    http::send(&self.0.ep, self.0.dialer.as_ref(), spec, scope.clone()),
+                    http::send(
+                        &self.0.ep,
+                        self.0.dialer.as_ref(),
+                        &self.0.pool,
+                        spec,
+                        scope.clone(),
+                        &self.0.life,
+                    ),
                 )
                 .await
                 .map_err(|_| NetError::Timeout)?
@@ -470,7 +497,7 @@ impl Server {
             marker: Arc::new(()),
         })
     }
-    /// Old servers require a token in the WSS query. A proxy or server may log it; opt out by default.
+    /// Old servers require a token in the WS/WSS query. A proxy or server may log it; opt out by default.
     pub async fn open_socket(
         &self,
         policy: LegacyWsPolicy,
@@ -487,7 +514,13 @@ impl Server {
             .run(async {
                 tokio::time::timeout(
                     Duration::from_secs(15),
-                    ws::connect(&self.0.ep, token.wire(), life.clone(), slot),
+                    ws::connect(
+                        &self.0.ep,
+                        self.0.dialer.as_ref(),
+                        token.wire(),
+                        life.clone(),
+                        slot,
+                    ),
                 )
                 .await
                 .map_err(|_| NetError::Timeout)?

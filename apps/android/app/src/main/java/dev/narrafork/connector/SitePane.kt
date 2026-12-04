@@ -25,6 +25,7 @@ private constructor(
     private val mount: MountPolicy,
     private val neighbours: List<MountPolicy>,
     private val host: Events,
+    private val networkOwner: Long,
 ) {
     interface Events {
         fun notice(zh: String, en: String)
@@ -64,16 +65,25 @@ private constructor(
 
     val fileScope: FileScope?
         get() =
-            if (closed || publicPage || atIdentityProvider || !committed || suspended) null
+            if (
+                closed ||
+                    publicPage ||
+                    atIdentityProvider ||
+                    !committed ||
+                    suspended ||
+                    !WebViewNetwork.ready(networkOwner)
+            )
+                null
             else FileScope(server.id, server.epoch, profileName, server.url, doc.get())
 
     private fun isIdp(url: String): Boolean {
         val uri = MountPolicy.secureUri(url) ?: return false
-        return idpOrigin != null && idpOrigin == "${uri.host.lowercase()}:${MountPolicy.port(uri)}"
+        return idpOrigin != null &&
+            idpOrigin == "https://${uri.host.lowercase()}:${MountPolicy.port(uri)}"
     }
 
     private fun allowed(url: String, top: Boolean): Boolean {
-        if (closed || suspended) return false
+        if (closed || suspended || !WebViewNetwork.ready(networkOwner)) return false
         if (url == "about:blank") return waitingForTarget && top
         return when (mount.classify(url, neighbours)) {
             LinkKind.OWN -> !publicPage || !top
@@ -88,11 +98,12 @@ private constructor(
         if (
             closed ||
                 suspended ||
+                !WebViewNetwork.ready(networkOwner) ||
                 publicPage ||
                 mount.classify(url, neighbours) != LinkKind.EXTERNAL
         )
             return
-        idpOrigin = "${uri.host.lowercase()}:${MountPolicy.port(uri)}"
+        idpOrigin = "https://${uri.host.lowercase()}:${MountPolicy.port(uri)}"
         web.loadUrl(url)
     }
 
@@ -340,17 +351,20 @@ private constructor(
 
         fun available(): Boolean = runCatching {
             WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
-        }.getOrDefault(false)
+        }
+            .getOrDefault(false)
 
         fun new(
             activity: Activity,
             server: Server,
             others: List<Server>,
             host: Events,
+            networkOwner: Long,
             publicPage: Boolean = false,
         ): SitePane {
             require(
                 available() &&
+                    WebViewNetwork.ready(networkOwner) &&
                     server.selected &&
                     server.cleanup == null &&
                     opaqueId.matches(server.profile)
@@ -382,7 +396,9 @@ private constructor(
                         ): WebResourceResponse? {
                             val kind = mount.classify(request.url.toString(), neighbours)
                             return if (
-                                kind == LinkKind.OWN || (publicPage && kind == LinkKind.PUBLIC)
+                                WebViewNetwork.ready(networkOwner) &&
+                                    (kind == LinkKind.OWN ||
+                                        (publicPage && kind == LinkKind.PUBLIC))
                             )
                                 null
                             else denied()
@@ -390,7 +406,8 @@ private constructor(
                     }
                 )
                 p.cookieManager.setAcceptThirdPartyCookies(view, false)
-                val pane = SitePane(server, name, publicPage, view, mount, neighbours, host)
+                val pane =
+                    SitePane(server, name, publicPage, view, mount, neighbours, host, networkOwner)
                 pane.install()
                 live[name] = (live[name] ?: 0) + 1
                 return pane

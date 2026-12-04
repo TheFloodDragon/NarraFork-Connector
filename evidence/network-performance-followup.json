@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "kind": "development-network-performance-not-device-acceptance",
+  "dateUtc": "2026-12-04",
+  "androidVersion": "0.2.0",
+  "changes": {
+    "transports": ["http", "https", "ws", "wss"],
+    "routing": ["direct", "unauthenticated-http-proxy", "unauthenticated-socks5-proxy"],
+    "configuration": "SQLite v3 migration; canonical host and explicit port; saved configuration takes effect on a fresh Engine; native and web use activeProxy",
+    "proxyFailureFallback": false,
+    "proxyCredentialsPacBypassLists": false,
+    "httpPool": {"maxIdlePerServer": 2, "idleTtlSeconds": 10, "partitioning": "selected server, immutable proxy and authorization lifetime", "loginPostRetries": 0},
+    "tls": "Successful platform verifier configuration reused; target certificate checks retained through proxies; no HTTPS downgrade",
+    "androidNativeProfile": "release with development APK signing",
+    "androidRendering": "Identical authorized reader windows retain views; overlapping reads coalesce; expiry and revocation still clear content; identical device facts are not resubmitted"
+  },
+  "verification": {
+    "rust": {
+      "command": "bash tools/m0/with-windows-gnu.sh cargo test --locked --workspace --all-features --no-fail-fast",
+      "compiler": "1.100.1",
+      "host": "x86_64-pc-windows-gnu",
+      "passed": 239,
+      "failed": 0,
+      "counts": {"connector-app": 29, "connector-assets": 12, "connector-layout": 15, "connector-net": 69, "connector-policy": 18, "connector-probe-core": 20, "connector-profile-scope": 9, "connector-service": 33, "connector-sync": 34},
+      "counting": "Includes one doc test; excludes a layout child-process result already counted by the parent",
+      "scope": "Controlled local TCP/duplex peers; routing, HTTP connection reuse, CONNECT/SOCKS5, cancellations and untrusted certificates; not production servers"
+    },
+    "rustfmt": "passed",
+    "managementUi": {"nodePassed": 72, "failed": 0, "edgeOfflineWalk": "passed", "scope": "Synthetic host, including staged proxy settings; not installed desktop/device acceptance"},
+    "harmony": {"modelTestsPassed": 75, "failed": 0, "sourceBoundaryCheck": "passed", "commercialCompile": null},
+    "releaseTools": {"total": 66, "passed": 63, "failed": 0, "skipped": 3, "missingToolsInAmbientPath": ["cargo/rustc", "zipalign", "makensis/7z"]},
+    "probeTools": {"passed": 16, "failed": 0},
+    "routeInventories": "A and B checks passed; runtime remains unmeasured",
+    "androidJvm": {"kotlinSourcesCompiledIncludingTests": 18, "passed": 41, "failed": 0, "command": "python apps/android/tests/check-host.py --jdk apps/android/app/build/compile-only/jdk-17.0.21.1+2 --libs apps/android/app/build/compile-only", "testJson": "org.json:json:20260814", "testJsonSha256": "7dd2de1533e766e2b6c07d8194da85145ad313a167a4760050f5c9b6839604fe"},
+    "independentReview": "No confirmed new logic defects; final Android cancelled-read completion checked by added JVM tests",
+    "windowsCompile": null,
+    "androidActions": null
+  },
+  "limitations": [
+    "Manual proxies support no authentication; settings require fully closing and reopening the app.",
+    "HTTP is explicitly selected cleartext; HTTPS failures never cause plaintext fallback.",
+    "WebSocket over HTTP proxy uses CONNECT; the proxy must permit the target port.",
+    "Android WebView requires MULTI_PROFILE and PROXY_OVERRIDE; loading is blocked until the active override is confirmed.",
+    "Android native public-file saving is disabled with a manual or system proxy because its separate system transport cannot share the explicit route.",
+    "Harmony remote ArkWeb remains blocked until persistent per-server isolation is proven.",
+    "Real-device frame times, battery, peak memory and system background behavior have not been measured.",
+    "Development APK signing is not store signing; certificate compatibility must be checked against the previous artifact."
+  ]
+}

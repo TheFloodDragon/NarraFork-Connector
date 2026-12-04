@@ -1,5 +1,6 @@
 //! A server's site partition is durable; selecting it and verifying a session are not.
 use connector_profile_scope::Endpoint;
+use connector_service::ProxyConfig;
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::Serialize;
 use std::{path::Path, time::Duration};
@@ -120,7 +121,7 @@ impl Registry {
                     wanted INTEGER NOT NULL DEFAULT 0 CHECK(wanted IN (0,1))
                 ) STRICT; PRAGMA user_version=1;").map_err(db)?;
             }
-            1 | 2 => (),
+            1 | 2 | 3 => (),
             _ => return Err("unsupportedRegistry".into()),
         }
         if version < 2 {
@@ -132,11 +133,53 @@ impl Registry {
                     .map_err(db)?;
             }
         }
+        if version < 3 {
+            tx.execute_batch(
+                "CREATE TABLE network_settings (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                proxy TEXT NOT NULL CHECK(length(proxy) <= 1024)
+            ) STRICT;
+            INSERT INTO network_settings(id,proxy) VALUES(1,'{\"mode\":\"direct\"}');
+            PRAGMA user_version=3;",
+            )
+            .map_err(db)?;
+        }
         tx.commit().map_err(db)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; CREATE TEMP TABLE selected(server_id TEXT PRIMARY KEY NOT NULL);").map_err(db)?;
         Ok(Self { conn })
     }
 
+    pub fn proxy(&self) -> Result<ProxyConfig> {
+        let raw: String = self
+            .conn
+            .query_row("SELECT proxy FROM network_settings WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .map_err(|_| "networkSettingsUnavailable".to_owned())?;
+        if raw.len() > 1024 {
+            return Err("invalidProxy".into());
+        }
+        let config: ProxyConfig =
+            serde_json::from_str(&raw).map_err(|_| "invalidProxy".to_owned())?;
+        config
+            .canonicalized()
+            .map_err(|_| "invalidProxy".to_owned())
+    }
+
+    pub fn set_proxy(&mut self, config: &ProxyConfig) -> Result<()> {
+        let config = config
+            .canonicalized()
+            .map_err(|_| "invalidProxy".to_owned())?;
+        let raw = serde_json::to_string(&config).map_err(|_| "invalidProxy".to_owned())?;
+        let changed = self
+            .conn
+            .execute("UPDATE network_settings SET proxy=?1 WHERE id=1", [raw])
+            .map_err(|_| "networkSettingsUnavailable".to_owned())?;
+        if changed != 1 {
+            return Err("networkSettingsUnavailable".into());
+        }
+        Ok(())
+    }
     pub fn list(&self) -> Result<Vec<Server>> {
         let mut stmt = self
             .conn
@@ -179,7 +222,8 @@ impl Registry {
         let endpoint = Endpoint::parse(url.trim()).map_err(|_| "invalidEndpoint".to_owned())?;
         let url = endpoint.canonical();
         let host = url
-            .strip_prefix("https://")
+            .split_once("://")
+            .map(|(_, rest)| rest)
             .unwrap_or(url)
             .split('/')
             .next()

@@ -10,6 +10,8 @@ mod http;
 mod lifecycle;
 #[cfg(any(target_env = "ohos", all(test, windows)))]
 mod ohos;
+mod pool;
+mod proxy;
 mod routes;
 mod tls;
 mod ws;
@@ -21,6 +23,7 @@ pub use connector_profile_scope::Endpoint;
 pub use http::ReadReply;
 pub use lifecycle::{LegacyWsPolicy, Network, Server};
 use lifecycle::{Lifetime, SocketSlot};
+pub use proxy::ProxyConfig;
 pub use routes::*;
 #[cfg(target_os = "android")]
 pub use tls::init_android_verifier;
@@ -71,5 +74,7 @@ impl std::fmt::Display for NetError {
 }
 impl std::error::Error for NetError {}
 
+#[cfg(test)]
+mod network_tests;
 #[cfg(test)]
 mod tests;

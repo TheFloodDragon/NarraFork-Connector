@@ -200,3 +200,175 @@ fn diagnostic_export_has_only_aggregate_counts() {
         "invalidRequestFields"
     );
 }
+
+#[test]
+fn proxy_settings_are_durable_but_do_not_change_the_running_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path()).unwrap();
+    let direct = json!({"mode":"direct"});
+    assert_eq!(
+        ok(&engine, json!({"op":"network.get"})),
+        json!({
+            "proxy": direct, "activeProxy": direct, "restartRequired": false
+        })
+    );
+    let server = add(&engine, "route-test");
+    let proxy = json!({"mode":"http","host":"127.0.0.1","port":8080});
+    let saved = ok(&engine, json!({"op":"network.set","proxy":proxy}));
+    assert_eq!(saved["proxy"], proxy);
+    assert_eq!(saved["activeProxy"], direct);
+    assert_eq!(saved["restartRequired"], true);
+    assert_eq!(ok(&engine, json!({"op":"list"})), json!([server]));
+    drop(engine);
+    let restarted = Engine::open(dir.path()).unwrap();
+    assert_eq!(
+        ok(&restarted, json!({"op":"network.get"})),
+        json!({
+            "proxy": proxy, "activeProxy": proxy, "restartRequired": false
+        })
+    );
+    let reset = ok(&restarted, json!({"op":"network.set","proxy":direct}));
+    assert_eq!(reset["restartRequired"], true);
+    assert_eq!(reset["activeProxy"], proxy);
+    drop(restarted);
+    let restarted = Engine::open(dir.path()).unwrap();
+    assert_eq!(
+        ok(&restarted, json!({"op":"network.get"}))["activeProxy"],
+        direct
+    );
+}
+
+#[test]
+fn invalid_proxy_settings_cannot_overwrite_the_saved_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path()).unwrap();
+    let proxy = json!({"mode":"socks5","host":"proxy.example","port":1080});
+    ok(&engine, json!({"op":"network.set","proxy":proxy}));
+    for invalid in [
+        json!({"mode":"system"}),
+        json!({"mode":"direct","host":"unused.invalid"}),
+        json!({"mode":"http","host":"http://proxy.example","port":8080}),
+        json!({"mode":"http","host":"user:password@proxy.example","port":8080}),
+        json!({"mode":"http","host":"proxy.example/path","port":8080}),
+        json!({"mode":"socks5","host":"proxy.example\r\nInjected: true","port":1080}),
+        json!({"mode":"socks5","host":"proxy.example","port":0}),
+        json!({"mode":"socks5","host":"proxy.example","port":65536}),
+        json!({"mode":"socks5","host":"proxy.example","port":"1080"}),
+        json!({"mode":"http","host":"proxy.example","port":8080,"password":"private"}),
+        json!(null),
+    ] {
+        let result = invoke(&engine, json!({"op":"network.set","proxy":invalid}), false);
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["error"], "invalidProxy", "{result}");
+        assert_eq!(ok(&engine, json!({"op":"network.get"}))["proxy"], proxy);
+    }
+    assert_eq!(
+        invoke(
+            &engine,
+            json!({"op":"network.get","serverId":"unexpected"}),
+            false
+        )["error"],
+        "invalidRequestFields"
+    );
+    assert_eq!(
+        invoke(
+            &engine,
+            json!({"op":"network.set","proxy":proxy,"applyNow":true}),
+            false
+        )["error"],
+        "invalidRequestFields"
+    );
+    assert_eq!(
+        invoke(&engine, json!({"op":"network.set","proxy":proxy}), true)["error"],
+        "unknownOperation"
+    );
+}
+
+#[test]
+fn existing_registry_migrates_with_direct_routing_and_preserves_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path()).unwrap();
+    let server = add(&engine, "preserved");
+    drop(engine);
+    {
+        let db = rusqlite::Connection::open(dir.path().join("servers.sqlite3")).unwrap();
+        db.execute_batch("DROP TABLE network_settings; PRAGMA user_version=2;")
+            .unwrap();
+    }
+    let upgraded = Engine::open(dir.path()).unwrap();
+    assert_eq!(ok(&upgraded, json!({"op":"list"})), json!([server]));
+    assert_eq!(
+        ok(&upgraded, json!({"op":"network.get"}))["activeProxy"],
+        json!({"mode":"direct"})
+    );
+}
+
+#[test]
+fn malformed_persisted_route_is_not_silently_replaced_by_direct() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(Engine::open(dir.path()).unwrap());
+    {
+        let db = rusqlite::Connection::open(dir.path().join("servers.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE network_settings SET proxy=?1 WHERE id=1",
+            ["{\"mode\":\"socks5\",\"host\":\"proxy.example\",\"port\":0}"],
+        )
+        .unwrap();
+    }
+    assert!(matches!(Engine::open(dir.path()), Err(error) if error == "invalidProxy"));
+}
+
+#[test]
+fn each_running_engine_keeps_its_startup_proxy_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = Engine::open(dir.path()).unwrap();
+    let second = Engine::open(dir.path()).unwrap();
+    let proxy = json!({"mode":"socks5","host":"127.0.0.1","port":1080});
+    ok(&first, json!({"op":"network.set","proxy":proxy}));
+    let status = ok(&second, json!({"op":"network.get"}));
+    assert_eq!(status["proxy"], proxy);
+    assert_eq!(status["activeProxy"], json!({"mode":"direct"}));
+    assert_eq!(status["restartRequired"], true);
+    let third = Engine::open(dir.path()).unwrap();
+    assert_eq!(
+        ok(&third, json!({"op":"network.get"}))["activeProxy"],
+        proxy
+    );
+}
+
+#[test]
+fn http_addresses_are_canonical_and_separate_from_https_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path()).unwrap();
+    let plain = ok(
+        &engine,
+        json!({"op":"add","url":"HTTP://NF.EXAMPLE:80/work"}),
+    );
+    let duplicate = ok(&engine, json!({"op":"add","url":"http://nf.example/work/"}));
+    let secure = ok(
+        &engine,
+        json!({"op":"add","url":"https://nf.example/work/"}),
+    );
+    assert_eq!(plain["url"], "http://nf.example/work/");
+    assert_eq!(plain["name"], "nf.example");
+    assert_eq!(plain["id"], duplicate["id"]);
+    assert_ne!(plain["id"], secure["id"]);
+    assert_ne!(plain["profile"], secure["profile"]);
+    assert_eq!(plain["selected"], false);
+}
+
+#[test]
+fn proxy_hosts_are_canonical_before_hosts_receive_the_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path()).unwrap();
+    for (host, expected) in [
+        ("PROXY.Example", "proxy.example"),
+        ("[0:0:0:0:0:0:0:1]", "::1"),
+    ] {
+        let saved = ok(
+            &engine,
+            json!({"op":"network.set","proxy":{"mode":"socks5","host":host,"port":1080}}),
+        );
+        assert_eq!(saved["proxy"]["host"], expected);
+    }
+}

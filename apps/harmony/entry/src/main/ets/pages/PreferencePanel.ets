@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
-import { Assets, Policy, Scalar, Setting } from '../host/Connector';
+import { Assets, NetworkSettings, Policy, ProxyConfig, Scalar, Setting, proxyInput } from '../host/Connector';
 import { host } from '../host/SessionHost';
 import { applyAppearance, text } from '../host/Appearance';
 import { notificationPermission, requestNotificationPermission } from '../platform/NativePlatform';
@@ -34,6 +34,11 @@ export struct PreferencePanel {
   @State private input: string = '';
   @State private confirm: string = '';
   @State private license: string = '';
+  @State private network: NetworkSettings | null = null;
+  @State private proxyMode: string = 'direct';
+  @State private proxyHost: string = '';
+  @State private proxyPort: string = '';
+  @State private networkMessage: string = '';
   private generation: number = 0;
   private t(zh: string, en: string): string { return text(this.locale, zh, en); }
   aboutToAppear(): void { this.reload(); }
@@ -41,6 +46,7 @@ export struct PreferencePanel {
   private reload(): void {
     const generation = ++this.generation;
     this.values = null; this.assets = null; this.editKey = ''; this.confirm = ''; this.license = ''; this.message = ''; this.busy = false;
+    this.network = null; this.proxyMode = 'direct'; this.proxyHost = ''; this.proxyPort = ''; this.networkMessage = '';
     this.load(generation).catch(() => { if (generation === this.generation) this.message = this.t('设置暂不可用。','Settings are unavailable.'); });
   }
   private async load(gen: number): Promise<void> {
@@ -51,8 +57,41 @@ export struct PreferencePanel {
     if (this.serverId) {
       try { const usage = await core.usage(this.serverId); if (gen === this.generation) this.assets = usage; } catch {}
     } else {
+      // Policy/permission refreshes must not replace an unsaved proxy draft.
+      if (!this.network) {
+        try { await this.loadNetwork(gen); }
+        catch { if (gen === this.generation) this.networkMessage = this.t('连接设置暂不可用，请重试读取。','Connection settings are unavailable. Retry loading them.'); }
+      }
+      if (gen !== this.generation) return;
       const perm = await notificationPermission(); if (gen === this.generation) this.permission = perm;
     }
+  }
+  private setProxyDraft(proxy: ProxyConfig): void {
+    this.proxyMode = proxy.mode; this.proxyHost = proxy.host || ''; this.proxyPort = proxy.port === undefined ? '' : String(proxy.port);
+  }
+  private async loadNetwork(gen: number): Promise<void> {
+    const core = host.core; if (!core || this.serverId) return;
+    const network = await core.network();
+    if (gen !== this.generation || this.network) return;
+    this.network = network; this.setProxyDraft(network.proxy); this.networkMessage = '';
+  }
+  private saveNetwork(): void {
+    const core = host.core; if (!core || !this.network || this.serverId || this.busy) return;
+    let proxy: ProxyConfig;
+    try { proxy = proxyInput(this.proxyMode,this.proxyHost,this.proxyPort); }
+    catch { this.networkMessage = this.t('请输入不带协议、账号或路径的代理主机，以及 1–65535 的整数端口。','Enter a proxy host without a scheme, credentials or path, and a whole-number port from 1 to 65535.'); return; }
+    const gen = this.generation; this.busy = true; this.networkMessage = '';
+    core.setNetwork(proxy).then((network: NetworkSettings) => {
+      if (gen !== this.generation) return;
+      this.network = network; this.setProxyDraft(network.proxy);
+    }).catch(() => {
+      if (gen === this.generation) this.networkMessage = this.t('未确认保存。请检查代理主机和端口后重试；当前生效的配置不变。','Save was not confirmed. Check the proxy host and port, then retry. The active configuration is unchanged.');
+    }).finally(() => { if (gen === this.generation) this.busy = false; });
+  }
+  private proxyLabel(proxy: ProxyConfig): string {
+    if (proxy.mode === 'direct') return this.t('直连','Direct');
+    const hostname = proxy.host || '';
+    return (proxy.mode === 'http' ? 'HTTP' : 'SOCKS5') + ' ' + (hostname.includes(':') ? '[' + hostname + ']' : hostname) + ':' + String(proxy.port);
   }
   private ctx(): common.UIAbilityContext { return this.getUIContext().getHostContext() as common.UIAbilityContext; }
   private run(job: () => Promise<void>): void {
@@ -107,6 +146,39 @@ export struct PreferencePanel {
     Button(label,{ type: ButtonType.Normal }).height(40).borderRadius(4).fontSize(14).backgroundColor($r('app.color.tint')).fontColor($r('app.color.signal')).enabled(!this.busy).onClick(click)
   }
   @Builder
+  networkOptions() {
+    Column({ space: 8 }) {
+      Text(this.t('连接代理','Connection proxy')).fontSize(19).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+      Text(this.t('用于本应用的原生连接。仅支持无认证 HTTP / SOCKS5 代理，不支持用户名、密码或 PAC。','Used by this app’s native connections. HTTP / SOCKS5 proxies without authentication only; no username, password or PAC.')).fontSize(14).fontColor($r('app.color.muted'))
+      if (this.network) {
+        Text(this.t('当前生效：','Active now: ') + this.proxyLabel(this.network.activeProxy)).fontSize(14).fontColor($r('app.color.ink'))
+        Text(this.t('已保存：','Saved: ') + this.proxyLabel(this.network.proxy)).fontSize(14).fontColor($r('app.color.muted'))
+        Text(this.network.restartRequired ? this.t('已保存的配置将在完全退出并重新启动应用后生效。','The saved configuration takes effect after fully quitting and restarting the app.') : this.t('已保存的配置正在使用。后续修改在下次启动应用时生效。','The saved configuration is active. Further changes take effect on the next app launch.'))
+          .fontSize(14).fontColor(this.network.restartRequired ? $r('app.color.caution') : $r('app.color.muted'))
+        Text(this.t('代理模式','Proxy mode')).fontSize(14).fontColor($r('app.color.ink'))
+        Select([{ value: this.t('直连','Direct') },{ value: this.t('HTTP（无认证）','HTTP (no authentication)') },{ value: this.t('SOCKS5（无认证）','SOCKS5 (no authentication)') }])
+          .selected(this.proxyMode === 'direct' ? 0 : (this.proxyMode === 'http' ? 1 : 2)).enabled(!this.busy).accessibilityText(this.t('代理模式','Proxy mode'))
+          .onSelect((i: number) => { this.proxyMode = i === 0 ? 'direct' : (i === 1 ? 'http' : 'socks5'); this.networkMessage = ''; })
+        if (this.proxyMode !== 'direct') {
+          Text(this.t('代理主机','Proxy host')).fontSize(14).fontColor($r('app.color.ink'))
+          TextInput({ text: this.proxyHost, placeholder: 'proxy.example / 127.0.0.1 / ::1' }).maxLength(1024).enabled(!this.busy)
+            .accessibilityText(this.t('代理主机','Proxy host')).onChange((v: string) => { this.proxyHost = v; this.networkMessage = ''; })
+          Text(this.t('端口（1–65535）','Port (1–65535)')).fontSize(14).fontColor($r('app.color.ink'))
+          TextInput({ text: this.proxyPort, placeholder: '8080' }).type(InputType.Number).maxLength(5).enabled(!this.busy)
+            .accessibilityText(this.t('代理端口','Proxy port')).onChange((v: string) => { this.proxyPort = v; this.networkMessage = ''; })
+        }
+        this.small(this.t('保存代理设置','Save proxy settings'),() => this.saveNetwork())
+      } else if (!this.networkMessage) {
+        Text(this.t('正在读取连接设置…','Loading connection settings…')).fontSize(14).fontColor($r('app.color.muted'))
+      }
+      if (this.networkMessage) {
+        Text(this.networkMessage).fontSize(14).fontColor($r('app.color.caution'))
+        if (!this.network) { this.small(this.t('重试读取','Retry loading'),() => this.run(() => this.loadNetwork(this.generation))) }
+      }
+      Divider().color($r('app.color.rule')).margin({ top: 4 })
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+  @Builder
   option(opt: Option, setting: Setting) {
     Column({ space: 5 }) {
       Row({ space: 10 }) {
@@ -150,6 +222,7 @@ export struct PreferencePanel {
         if (this.values.blockedReasons.length > 0) {
           Text(this.values.blockedReasons.map((v: string): string => this.reason(v)).join(' / ')).fontColor($r('app.color.muted')).fontSize(13)
         }
+        if (!this.serverId) { this.networkOptions() }
         ForEach(this.serverId ? SERVICE : GENERAL.concat(SERVICE), (opt: Option) => {
           if (this.values && this.values.settings[opt.key]) { this.option(opt,this.values.settings[opt.key]) }
         }, (opt: Option): string => opt.key)

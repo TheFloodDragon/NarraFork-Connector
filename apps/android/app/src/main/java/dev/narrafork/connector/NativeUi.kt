@@ -77,6 +77,19 @@ internal class NativeUi(val a: Activity) {
             gravity = Gravity.START
         }
 
+    fun transportWarning(url: String) =
+        if (MountPolicy.networkUri(url)?.scheme.equals("http", true))
+            text(
+                t(
+                    "HTTP 明文连接：账号和内容可能被读取或修改。",
+                    "Unencrypted HTTP: account data and content may be read or changed.",
+                ),
+                14,
+                false,
+                true,
+            )
+        else null
+
     fun heading(s: String) =
         text(s, 23, true).apply { if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true }
 

@@ -3,6 +3,7 @@
 mod app;
 mod auth;
 mod native;
+mod network;
 mod notices;
 mod os;
 #[cfg(test)]

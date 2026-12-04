@@ -42,7 +42,31 @@ test('malformed or raw host errors never appear in user diagnostics',async()=>{
 test('mount inputs preserve subpath and do not normalize away secret or unsafe segments',()=>{
   assert.equal(m.mount('HTTPS://Fixture.INVALID:443/a/b'),'https://fixture.invalid/a/b/');
   assert.equal(m.mount('https://[::1]:444/a/'),'https://[::1]:444/a/');
-  for(const u of ['http://e.invalid/mount/','https://e.invalid/?t=1','https://e.invalid/#auth','https://a:b@e.invalid/a','https://e.invalid/a/../b','https://e.invalid/%2e/','https://e.invalid/a//b','https://e.invalid/a\\b','https://e.invalid:/','file:///a','https://e.invalid/a\tb'])assert.throws(()=>m.mount(u));
+  assert.equal(m.mount('HTTP://Fixture.INVALID:80/a/b'),'http://fixture.invalid/a/b/');
+  assert.equal(m.mount('http://[::1]:8080/a/'),'http://[::1]:8080/a/');
+  assert.notEqual(m.mount('http://fixture.invalid:443/a/'),m.mount('https://fixture.invalid/a/'));
+  assert.equal(m.serverView({...server(),url:'http://fixture.invalid/a/'}).url,'http://fixture.invalid/a/');
+  for(const u of ['http://e.invalid:0/','https://e.invalid:0/','ftp://e.invalid/mount/','https://e.invalid/?t=1','https://e.invalid/#auth','https://a:b@e.invalid/a','https://e.invalid/a/../b','https://e.invalid/%2e/','https://e.invalid/a//b','https://e.invalid/a\\b','https://e.invalid:/','file:///a','https://e.invalid/a\tb'])assert.throws(()=>m.mount(u));
+});
+test('proxy DTO accepts only explicit direct or unauthenticated HTTP/SOCKS5 routes',async()=>{
+  assert.deepEqual(m.proxy({mode:'direct'}),{mode:'direct'});
+  assert.deepEqual(m.proxy({mode:'http',host:'Proxy.EXAMPLE.org',port:8080}),{mode:'http',host:'proxy.example.org',port:8080});
+  assert.deepEqual(m.proxy({mode:'socks5',host:'[::1]',port:1080}),{mode:'socks5',host:'::1',port:1080});
+  const invalid=[null,{mode:'system'},{mode:'direct',host:'ignored'},{mode:'http',host:'proxy',port:0},{mode:'http',host:'proxy',port:65536},{mode:'http',host:'proxy',port:'80'},{mode:'http',host:'proxy',port:80,password:'secret'}];
+  for(const host of ['proxy --no-proxy-server','proxy\n--proxy-server=direct://','http://proxy','proxy:80','user@proxy','proxy/path','proxy;direct://','127.1','0x7f000001','127.000.0.1','[::1]suffix','fe80::1%eth0','proxy*'])invalid.push({mode:'http',host,port:80});
+  const calls=[],client=m.client(async(cmd,body)=>{calls.push(body.request);return {ok:true,data:{}};});
+  for(const proxy of invalid){assert.throws(()=>m.proxy(proxy),{code:'invalidProxy'});await assert.rejects(client('network.set',{proxy}),{code:'invalidProxy'});}
+  await assert.rejects(client('network.get',{proxy:{mode:'direct'}}),{code:'invalidRequest'});
+  await assert.rejects(client('network.set',{proxy:{mode:'direct'},arguments:'unsafe'}),{code:'invalidRequest'});
+  assert.equal(calls.length,0);
+  await client('network.get');await client('network.set',{proxy:{mode:'socks5',host:'[::1]',port:1080}});
+  assert.deepEqual(calls,[{op:'network.get'},{op:'network.set',proxy:{mode:'socks5',host:'::1',port:1080}}]);
+});
+test('network state distinguishes active and saved routing and rejects contradictory replies',()=>{
+  const direct={mode:'direct'},manual={mode:'http',host:'proxy',port:8080};
+  const staged={proxy:manual,activeProxy:direct,restartRequired:true};assert.deepEqual(m.network(staged),staged);
+  assert.deepEqual(m.network({proxy:direct,activeProxy:direct,restartRequired:false}),{proxy:direct,activeProxy:direct,restartRequired:false});
+  for(const reply of [null,{}, {...staged,restartRequired:false}, {...staged,restartRequired:'true'}, {...staged,activeProxy:manual}, {...staged,secret:'hidden'}, {...staged,proxy:{mode:'direct',password:'secret'}}])assert.throws(()=>m.network(reply),{code:'invalidCoreReply'});
 });
 test('projection never carries non-UI fields; mounted instances and bound identities remain distinct',()=>{
   const s=m.servers([{...server(),token:'must-not-copy',userId:'one'},server(B)]);assert.equal(s.length,2);assert.equal(s[0].userId,'one');

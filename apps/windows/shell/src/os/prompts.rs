@@ -25,8 +25,9 @@ fn message(server: &str, instruction: &str) -> io::Result<Vec<u16>> {
     // Only canonical ASCII serialization (including punycode), no secret-bearing components or ambiguity.
     if url.as_str() != server
         || !server.is_ascii()
-        || url.scheme() != "https"
+        || !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
+        || url.port() == Some(0)
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
@@ -37,7 +38,12 @@ fn message(server: &str, instruction: &str) -> io::Result<Vec<u16>> {
     {
         return Err(bad_target());
     }
-    let msg: Vec<_> = format!("{instruction}\n\n{server}\0")
+    let transport = if url.scheme() == "http" {
+        "\n\nHTTP: unencrypted. Use only on trusted networks."
+    } else {
+        ""
+    };
+    let msg: Vec<_> = format!("{instruction}\n\n{server}{transport}\0")
         .encode_utf16()
         .collect();
     if msg.len() > CREDUI_MAX_MESSAGE_LENGTH as usize {
@@ -177,10 +183,15 @@ pub fn prompt_code(
 mod tests {
     use super::*;
     #[test]
-    fn prompt_uses_only_a_canonical_secret_free_https_mount() {
-        assert!(message("https://example.org/nf/", "test").is_ok());
+    fn prompt_uses_only_a_canonical_secret_free_mount_and_labels_plaintext() {
+        let secure = message("https://example.org/nf/", "test").unwrap();
+        assert!(!String::from_utf16_lossy(&secure).contains("unencrypted"));
+        let plaintext = message("http://example.org/nf/", "test").unwrap();
+        assert!(String::from_utf16_lossy(&plaintext).contains("HTTP: unencrypted"));
         for input in [
-            "http://example.org/",
+            "ftp://example.org/",
+            "http://user@example.org/",
+            "http://example.org/?token=x",
             "https://user@example.org/",
             "https://example.org/?token=x",
             "https://example.org/#state",

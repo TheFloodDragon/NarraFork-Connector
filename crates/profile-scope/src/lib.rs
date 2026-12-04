@@ -37,7 +37,7 @@ impl Endpoint {
         }
         let (scheme, rest) = input.split_once("://").ok_or(Refusal::InvalidEndpoint)?;
         let (authority, raw_path) = rest.split_once('/').unwrap_or((rest, ""));
-        if !scheme.eq_ignore_ascii_case("https")
+        if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
             || authority.is_empty()
             || authority.contains('@')
             || authority.ends_with(':')
@@ -53,7 +53,7 @@ impl Endpoint {
             return Err(Refusal::InvalidEndpoint);
         }
         let mut url = Url::parse(input).map_err(|_| Refusal::InvalidEndpoint)?;
-        if !url.has_host() || url.scheme() != "https" {
+        if !url.has_host() || !matches!(url.scheme(), "http" | "https") || url.port() == Some(0) {
             return Err(Refusal::InvalidEndpoint);
         }
         if !url.path().ends_with('/') {
@@ -266,11 +266,28 @@ mod tests {
                 .canonical(),
             "https://[::1]/site/"
         );
+        for (input, canonical) in [
+            ("HTTP://PROBE.invalid:80/a", "http://probe.invalid/a/"),
+            ("http://[::1]:80/site", "http://[::1]/site/"),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080/"),
+            ("https://probe.invalid:80/a", "https://probe.invalid:80/a/"),
+            ("http://probe.invalid:443/a", "http://probe.invalid:443/a/"),
+        ] {
+            assert_eq!(Endpoint::parse(input).unwrap().canonical(), canonical);
+        }
+        assert_ne!(
+            Endpoint::parse("http://probe.invalid/a").unwrap(),
+            Endpoint::parse(A).unwrap()
+        );
     }
     #[test]
     fn endpoint_refuses_ambiguous_or_secret_input_before_url_normalization() {
         for url in [
-            "http://probe.invalid/a/",
+            "ws://probe.invalid/a/",
+            "ftp://probe.invalid/a/",
+            "http://probe.invalid:0/",
+            "http://probe.invalid:65536/",
+            "http://[:::1]/",
             "https://p@probe.invalid/",
             "https://@probe.invalid/",
             "https://probe.invalid/a/../b",
@@ -287,6 +304,10 @@ mod tests {
             "https://probe.invalid/#",
         ] {
             assert!(Endpoint::parse(url).is_err(), "{url}");
+            assert!(
+                Endpoint::parse(&url.replace("https://", "http://")).is_err(),
+                "{url}"
+            );
         }
     }
     #[test]
@@ -338,6 +359,7 @@ mod tests {
             "https://probe.invalid/ab/",
             "https://idp.invalid/a/",
             "https://probe.invalid:444/a/",
+            "http://probe.invalid/a/",
             "https://probe.invalid/b/../a/",
             "about:srcdoc",
         ] {

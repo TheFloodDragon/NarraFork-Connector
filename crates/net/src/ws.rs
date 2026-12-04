@@ -1,6 +1,6 @@
 //! Read-only first-party narrator WebSocket. The trusted host has already verified the
-//! selected account and opted into the legacy WSS query credential. TLS does not hide
-//! that query from the selected origin's access logs or its terminating reverse proxy.
+//! selected account and opted into the legacy WS/WSS query credential. TLS on HTTPS does not
+//! hide that query from the selected origin's access logs or its terminating reverse proxy.
 //! Never log a handshake URI, request, response, peer error, close reason, or message.
 
 use crate::{lifecycle::lock, AuthFailure, Endpoint, Lifetime, NetError, SocketSlot};
@@ -308,10 +308,11 @@ impl Inbox {
     }
 }
 
-// connect_on writes exactly one request on the supplied, already verified TLS stream; it has no
-// redirection or wire logger. No URL/header/HTTP response is retained in the actor or public API.
+// connect_on writes exactly one request on the configured transport, with platform verification
+// for HTTPS. No URL/header/HTTP response is retained in the actor or public API.
 pub(crate) async fn connect(
     endpoint: &Endpoint,
+    dialer: &dyn crate::http::Dialer,
     token: &str,
     lifecycle: Lifetime,
     slot: SocketSlot,
@@ -319,8 +320,8 @@ pub(crate) async fn connect(
     let result = lifecycle
         .run(async {
             tokio::time::timeout(OPEN_TIMEOUT, async {
-                let tls = super::tls::dial(endpoint).await?;
-                upgrade(endpoint, token, tls).await
+                let wire = dialer.dial_socket(endpoint).await?;
+                upgrade(endpoint, token, wire).await
             })
             .await
             .map_err(|_| NetError::Timeout)?
@@ -344,11 +345,16 @@ async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(
         return Err(NetError::InvalidInput);
     }
     let base = Url::parse(ep.canonical()).map_err(|_| NetError::InvalidInput)?;
-    if base.scheme() != "https" || !base.path().ends_with('/') {
+    if !base.path().ends_with('/') {
         return Err(NetError::InvalidInput);
     }
+    let scheme = match base.scheme() {
+        "http" => "ws",
+        "https" => "wss",
+        _ => return Err(NetError::InvalidInput),
+    };
     let mut target = Zeroizing::new(format!(
-        "wss://{}{}ws/narrator?token=",
+        "{scheme}://{}{}ws/narrator?token=",
         &base[Position::BeforeHost..Position::AfterPort],
         base.path()
     ));

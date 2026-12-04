@@ -42,7 +42,6 @@ class MountPolicyTest {
     fun rejectsAmbiguousAndNonNetworkAddresses() {
         for (s in
             listOf(
-                "http://example.test/nf/",
                 "file:///nf/",
                 "https://user@example.test/nf/",
                 "https://example.test/nf/../other",
@@ -53,6 +52,33 @@ class MountPolicyTest {
                 "https://example.test/nf/a%00b",
                 "https://example.test/nf/a;ignored",
             )) assertEquals(s, LinkKind.BLOCK, a.classify(s))
+    }
+
+    @Test
+    fun httpUsesItsOwnSchemeAndDefaultPort() {
+        val http = requireNotNull(MountPolicy.parse("http://example.test/nf/"))
+        assertEquals("http://example.test", http.origin)
+        assertEquals(LinkKind.OWN, http.classify("http://EXAMPLE.test:80/nf/messages"))
+        assertEquals(LinkKind.EXTERNAL, http.classify("https://example.test:80/nf/messages"))
+        assertEquals(LinkKind.EXTERNAL, http.classify("http://example.test:443/nf/messages"))
+        assertEquals(LinkKind.EXTERNAL, a.classify("http://example.test:443/nf/messages"))
+        assertEquals(LinkKind.EXTERNAL, http.classify("https://example.test/nf/messages"))
+    }
+
+    @Test
+    fun httpRetainsMountIsolationAndHttpsOnlyIdentityProviders() {
+        val http = requireNotNull(MountPolicy.parse("http://example.test/nf/"))
+        val nested = requireNotNull(MountPolicy.parse("http://example.test/nf/other/"))
+        assertEquals(
+            LinkKind.BLOCK,
+            http.classify("http://example.test/nf/other/private", listOf(nested)),
+        )
+        assertEquals(LinkKind.OWN, http.classify("http://example.test/nf/other/private", listOf(b)))
+        assertEquals(LinkKind.BLOCK, http.classify("http://example.test/nf/%2e%2e/private"))
+        assertEquals(LinkKind.PUBLIC, http.classify("http://example.test/nf/shared/message"))
+        assertNull(MountPolicy.secureUri("http://idp.test/authorize"))
+        assertNotNull(MountPolicy.secureUri("https://idp.test/authorize"))
+        assertNull(MountPolicy.parse("http://example.test/nf/?token=private"))
     }
 
     @Test

@@ -50,6 +50,7 @@ internal object FileRules {
     const val MAX_FILES = 8
     const val BUFFER = 32 * 1024
     fun hasPublicTransport(sdk: Int, sExtensions: Int) = sdk >= 34 && sExtensions >= 7
+    fun permitsSystemDownload(mode: String?, systemProxy: Boolean) = mode == "direct" && !systemProxy
     private val path = Regex("/[A-Za-z0-9._~/-]*")
     private val leaf = Regex("[A-Za-z0-9][A-Za-z0-9._~-]{0,95}")
     val formats = mapOf("txt" to "text/plain", "pdf" to "application/pdf", "png" to "image/png",
@@ -58,7 +59,7 @@ internal object FileRules {
 
     fun target(mount: String, input: String): URI? {
         val root = MountPolicy.parse(mount) ?: return null
-        val u = MountPolicy.secureUri(input) ?: return null
+        val u = MountPolicy.networkUri(input) ?: return null
         // Static, named public resources only. Never accept a query ticket, escaped segment,
         // fragment, userinfo, alternate authority interpretation or guessed download method.
         if (input.length > 2048 || u.rawAuthority.endsWith(':') || u.rawQuery != null || u.rawFragment != null ||
@@ -187,7 +188,7 @@ private val stopping = Executors.newSingleThreadExecutor()
 /** UI-thread adapter. isCurrent tests the whole tuple against a live committed pane. The owner
  * cancels on navigation, lock, network loss, logout and destruction. URI grants are not persisted. */
 class HostFiles(private val activity: Activity, private val isCurrent: (FileScope) -> Boolean,
-                private val notice: (String) -> Unit) {
+                private val notice: (String) -> Unit, private val downloadRouteAllowed: () -> Boolean) {
     private val main = Handler(Looper.getMainLooper())
     private var current: Job? = null
     private var granted: Job? = null
@@ -236,6 +237,7 @@ class HostFiles(private val activity: Activity, private val isCurrent: (FileScop
             notice("只支持本服务器挂载内、无查询参数的公开静态文件。此地址未发送。")
             return false
         }
+        if (!downloadRouteAllowed()) { notice("当前代理配置不支持宿主公开文件保存；未发送请求，也不会绕过代理。"); return false }
         if (!hasTransport()) { notice("此设备缺少受控的公开下载传输（需要 Android 14 或以上及相应系统扩展）。"); return false }
         val job = create(scope, view) ?: return false
         job.target = uri
@@ -344,12 +346,12 @@ class HostFiles(private val activity: Activity, private val isCurrent: (FileScop
     private fun download(job: Job, tree: Uri) {
         fileIo.execute {
             try {
-                check(hasTransport() && job.live.get())
+                check(hasTransport() && job.live.get() && downloadRouteAllowed())
                 grantedDocument(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION, true)
                 val dir = Docs.buildDocumentUriUsingTree(tree, Docs.getTreeDocumentId(tree))
                 check(flags(dir, job, directory = true) and Docs.Document.FLAG_DIR_SUPPORTS_CREATE != 0)
                 Scratch.create(activity).use { stage ->
-                    Api34PublicGet.fetch(activity.applicationContext, requireNotNull(job.target), job, stage)
+                    Api34PublicGet.fetch(activity.applicationContext, requireNotNull(job.target), job, stage, downloadRouteAllowed)
                     check(job.live.get())
                     stage.input().use { check(!FileRules.looksLikeMarkup(it)) }
                     // Recheck ownership on the main thread before creating a user-visible document.
@@ -451,7 +453,8 @@ class HostFiles(private val activity: Activity, private val isCurrent: (FileScop
  * cookie reads, client certs, Referer, custom trust manager, automatic redirect or app retry. */
 @TargetApi(34)
 private object Api34PublicGet {
-    fun fetch(context: Context, url: URI, job: Job, file: Scratch) {
+    fun fetch(context: Context, url: URI, job: Job, file: Scratch, routeAllowed: () -> Boolean) {
+        check(routeAllowed())
         val engine = android.net.http.HttpEngine.Builder(context)
             .setEnableHttpCache(android.net.http.HttpEngine.Builder.HTTP_CACHE_DISABLED, 0L)
             .setEnableQuic(false).setUserAgent("NarraFork-file/1").build()
@@ -469,7 +472,7 @@ private object Api34PublicGet {
                         request.cancel() // Includes 30x to same host; never inspect or request Location.
                     }
                     override fun onResponseStarted(request: android.net.http.UrlRequest, info: android.net.http.UrlResponseInfo) {
-                        check(job.live.get() && info.urlChain.size == 1 && URI(info.url) == url && !info.wasCached())
+                        check(job.live.get() && routeAllowed() && info.urlChain.size == 1 && URI(info.url) == url && !info.wasCached())
                         val headers = info.headers.asList
                         fun one(key: String): String? {
                             val matched = headers.filter { it.key.equals(key, true) }
@@ -482,7 +485,7 @@ private object Api34PublicGet {
                     }
                     override fun onReadCompleted(request: android.net.http.UrlRequest, info: android.net.http.UrlResponseInfo, byteBuffer: java.nio.ByteBuffer) {
                         byteBuffer.flip(); val count = byteBuffer.remaining()
-                        check(job.live.get() && count in 1..bytes.size && count <= FileRules.MAX_DOWNLOAD - total)
+                        check(job.live.get() && routeAllowed() && count in 1..bytes.size && count <= FileRules.MAX_DOWNLOAD - total)
                         byteBuffer.get(bytes, 0, count); output.write(bytes, 0, count); total += count
                         byteBuffer.clear(); request.read(byteBuffer)
                     }
@@ -496,7 +499,7 @@ private object Api34PublicGet {
                     .setCacheDisabled(true).setHttpMethod("GET").build()
                 job.interrupt = request::cancel
                 try {
-                    check(job.live.get()); request.start()
+                    check(job.live.get() && routeAllowed()); request.start()
                     if (!job.live.get()) request.cancel()
                     if (!done.await(60, TimeUnit.SECONDS) || !ok.get()) throw IOException()
                 } finally {

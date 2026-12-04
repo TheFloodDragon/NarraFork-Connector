@@ -16,10 +16,11 @@ UI = Path(__file__).resolve().parents[1]
 FIXTURE_ORIGIN = 'https://tauri.localhost/'
 FIXTURE = """(() => {
   const A='a'.repeat(32), B='b'.repeat(32), X='c'.repeat(32), Y='d'.repeat(32);
-  const records=[{id:A,name:'Studio A',selected:true,authEpoch:2,userId:'fixture-a',cleanup:null,url:'https://fixture.invalid/a/'},
+  const records=[{id:A,name:'Studio A',selected:true,authEpoch:2,userId:'fixture-a',cleanup:null,url:'http://fixture.invalid/a/'},
     {id:B,name:'Studio B',selected:true,authEpoch:4,userId:'fixture-b',cleanup:null,url:'https://fixture.invalid/b/'}];
   const panes=[{paneId:X,serverId:A,authEpoch:2,slot:'left',ready:true,detached:false},{paneId:Y,serverId:B,authEpoch:4,slot:'right',ready:true,detached:false}];
-  let revision=0, saved={version:1,windows:[],focusedPane:null}, ratio=50;
+  let revision=0, saved={version:1,windows:[],focusedPane:null}, ratio=50, proxy={mode:'direct'};
+  const activeProxy={mode:'direct'};
   const prefs={language:'en',theme:'light',reduceMotion:false,shortcutMode:'standard',maxPanes:6,restoreLayout:true};
   window.fixtureCalls=[];
   window.__TAURI__={core:{invoke:async(command,{request:q})=>{
@@ -35,6 +36,8 @@ FIXTURE = """(() => {
         if(window.holdDiagnostics)await new Promise(r=>window.finishDiagnostics=r);
         return ok({schema:1,version:'0.1.0',platform:'windows',architecture:'x86_64',capturedAt:1700000100,counts:{servers:2,selected:2,pendingCleanup:0,token:'exclude-me'},signedReleaseVerified:window.badDiagnostics ? true : null,path:'exclude-me',url:'https://private.invalid/'});
       }
+      case 'network.get':return ok({proxy,activeProxy,restartRequired:JSON.stringify(proxy)!==JSON.stringify(activeProxy)});
+      case 'network.set':proxy=q.proxy;window.lastProxyRequest=q;return ok({proxy,activeProxy,restartRequired:JSON.stringify(proxy)!==JSON.stringify(activeProxy)});
       case 'policy.get':return ok({revision:1,scope:'global',settings:Object.fromEntries(Object.entries(prefs).map(([k,value])=>[k,{value}]))});
       case 'tile':ratio=q.ratio;return ok(null);
       case 'layout.get':return ok({revision,layout:saved,withheld:false});
@@ -85,6 +88,10 @@ def preview(browser, output):
     page.locator('dialog button[type=submit]').click()
     expect(page.locator('dialog [role=alert]')).to_contain_text('不含凭据')
     page.locator('#server-url').fill('https://fixture.invalid/a/')
+    page.locator('dialog button[type=submit]').click()
+    expect(page.locator('dialog [role=alert]')).to_contain_text('未保存或连接')
+    page.locator('#server-url').fill('http://fixture.invalid/a/')
+    expect(page.locator('#server-http-warning')).to_contain_text('未加密，仅用于可信网络')
     page.locator('dialog button[type=submit]').click()
     expect(page.locator('dialog [role=alert]')).to_contain_text('未保存或连接')
     page.keyboard.press('Escape')
@@ -146,6 +153,30 @@ def diagnostics_fixture(page, output):
     page.locator('#dialog-cancel').click()
 
 
+def network_fixture(page, output):
+    page.locator('#nav-settings').click()
+    expect(page.locator('#network-mode')).to_have_value('direct')
+    expect(page.locator('#network-host')).to_be_disabled()
+    page.get_by_label('Connection mode', exact=True).select_option('http')
+    page.get_by_label('Proxy host', exact=True).fill('proxy.example.org')
+    page.get_by_label('Port', exact=True).fill('8080')
+    page.get_by_label('Port', exact=True).press('Enter')
+    expect(page.locator('#network-status')).to_contain_text('Restart the app')
+    expect(page.locator('#network-save')).to_be_focused()
+    assert page.evaluate('window.lastProxyRequest') == {'op': 'network.set', 'proxy': {'mode': 'http', 'host': 'proxy.example.org', 'port': 8080}}
+    expect(page.locator('.group-form .facts dd')).to_have_text(['Direct', 'HTTP · proxy.example.org:8080'])
+    check_width(page)
+    capture(page, output, 'synthetic-network')
+    page.set_viewport_size({'width': 360, 'height': 740})
+    check_width(page)
+    capture(page, output, 'synthetic-network-phone')
+    page.set_viewport_size({'width': 1180, 'height': 780})
+    page.get_by_label('Connection mode', exact=True).select_option('direct')
+    page.locator('#network-save').click()
+    expect(page.locator('#network-status')).to_contain_text('saved configuration is active')
+    assert page.evaluate('window.lastProxyRequest') == {'op': 'network.set', 'proxy': {'mode': 'direct'}}
+
+
 def management_fixture(browser, output):
     context = browser.new_context(locale='en-US', viewport={'width': 1180, 'height': 780})
     context.add_init_script(FIXTURE)
@@ -167,6 +198,7 @@ def management_fixture(browser, output):
     assert set(page.evaluate('fixtureCalls')) == {'list', 'panes', 'paneGeometry', 'policy.get', 'takeNotice'}
     capture(page, output, 'synthetic-pair')
     diagnostics_fixture(page, output)
+    network_fixture(page, output)
     page.locator('#nav-layout').click()
     page.get_by_role('button', name='Apply split ratio 2:1').click()
     expect(page.locator('.ratio-box output')).to_contain_text('67%')
@@ -185,6 +217,7 @@ def management_fixture(browser, output):
     page.get_by_role('button', name='Refresh status').click()
     expect(page.locator('.slot.left')).to_contain_text('fixture-a')
     page.locator('.rail-server').filter(has_text='Studio A').click()
+    expect(page.locator('#page-body')).to_contain_text('HTTP service: unencrypted; use only on trusted networks.')
     page.locator('#tabs button').filter(has_text='Reader').click()
     page.get_by_label('Narrator ID').fill('demo')
     page.get_by_role('button',name='Read latest page').click()

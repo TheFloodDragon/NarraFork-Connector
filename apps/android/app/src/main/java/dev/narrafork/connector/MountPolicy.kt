@@ -5,11 +5,12 @@ import java.util.Locale
 
 /** A navigation boundary, not an identity verifier. WebView remains the network owner. */
 internal class MountPolicy private constructor(private val root: URI) {
-    val origin: String = "https://${root.rawAuthority.lowercase(Locale.ROOT)}"
+    val origin: String =
+        "${root.scheme.lowercase(Locale.ROOT)}://${root.rawAuthority.lowercase(Locale.ROOT)}"
     private val prefix = root.path.trimEnd('/') + "/"
 
     fun classify(target: String, neighbours: Collection<MountPolicy> = emptyList()): LinkKind {
-        val uri = secureUri(target) ?: return LinkKind.BLOCK
+        val uri = networkUri(target) ?: return LinkKind.BLOCK
         if (!sameOrigin(uri)) return LinkKind.EXTERNAL
         if (!contains(uri)) return LinkKind.BLOCK
         if (
@@ -25,7 +26,10 @@ internal class MountPolicy private constructor(private val root: URI) {
         return if (first in setOf("shared", "share", "public")) LinkKind.PUBLIC else LinkKind.OWN
     }
 
-    fun sameOrigin(uri: URI): Boolean = uri.host.equals(root.host, true) && port(uri) == port(root)
+    fun sameOrigin(uri: URI): Boolean =
+        uri.scheme.equals(root.scheme, true) &&
+            uri.host.equals(root.host, true) &&
+            port(uri) == port(root)
 
     private fun contains(u: URI): Boolean =
         u.path.startsWith(prefix) || u.path == prefix.trimEnd('/')
@@ -33,12 +37,15 @@ internal class MountPolicy private constructor(private val root: URI) {
     companion object {
         private val ambiguous = Regex("%(?:2f|5c|2e|25|00|3b|3f|23)", RegexOption.IGNORE_CASE)
 
-        fun secureUri(s: String): URI? {
+        /** External identity providers remain HTTPS-only. */
+        fun secureUri(s: String): URI? = networkUri(s)?.takeIf { it.scheme.equals("https", true) }
+
+        fun networkUri(s: String): URI? {
             if (s.length !in 1..8192 || s.any { it <= ' ' || it == '\\' || it == '\u007f' })
                 return null
             val u = runCatching { URI(s) }.getOrNull() ?: return null
             if (
-                !u.scheme.equals("https", true) ||
+                u.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https") ||
                     u.isOpaque ||
                     u.host.isNullOrEmpty() ||
                     u.rawUserInfo != null ||
@@ -59,11 +66,12 @@ internal class MountPolicy private constructor(private val root: URI) {
         }
 
         fun parse(mount: String): MountPolicy? =
-            secureUri(mount)
+            networkUri(mount)
                 ?.takeIf { it.rawQuery == null && it.rawFragment == null }
                 ?.let(::MountPolicy)
 
-        fun port(u: URI): Int = if (u.port < 0) 443 else u.port
+        fun port(u: URI): Int =
+            if (u.port >= 0) u.port else if (u.scheme.equals("http", true)) 80 else 443
     }
 }
 

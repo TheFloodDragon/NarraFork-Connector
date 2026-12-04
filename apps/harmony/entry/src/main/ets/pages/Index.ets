@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { Connector, NoticeRoute, Server } from '../host/Connector';
+import { Connector, NoticeRoute, Server, isPlainHttp } from '../host/Connector';
 import { takeNoticeRoute, noticeRouteCurrent } from '../host/NoticeDelivery';
 import { AuthPanel } from './AuthPanel';
 import { applyAppearance, text } from '../host/Appearance';
@@ -160,6 +160,7 @@ struct Index {
     Column({ space: 15 }) {
       Text(row.name).fontSize(25).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
       Text(row.url).fontSize(15).fontColor($r('app.color.muted')).copyOption(CopyOptions.InApp)
+      if (isPlainHttp(row.url)) { Text(this.t('HTTP 明文连接：登录信息和内容不会加密传输。','Plaintext HTTP connection: sign-in information and content are sent without encryption.')).fontSize(14).fontColor($r('app.color.caution')) }
       Text(this.state(row)).fontColor(row.cleanup ? $r('app.color.caution') : $r('app.color.signal'))
       if (row.cleanup) {
         Text(this.t('旧分区已停用。本机须确认该服清理成功后才能重新使用。','This profile is disabled until its cleanup is confirmed.')).fontColor($r('app.color.caution'))
@@ -201,6 +202,8 @@ struct Index {
       Column({ space: 12 }) {
         Text(this.t('添加服务器','Add server')).fontSize(24).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
         TextInput({ text:this.url, placeholder:'https://nf.example/team/' }).accessibilityText(this.t('服务地址','Service address')).maxLength(2048).onChange((v:string) => { this.url = v; })
+        Text(this.t('支持 HTTP / HTTPS 服务地址。','HTTP / HTTPS service addresses are supported.')).fontSize(14).fontColor($r('app.color.muted'))
+        if (isPlainHttp(this.url)) { Text(this.t('HTTP 明文连接：登录信息和内容不会加密传输。','Plaintext HTTP connection: sign-in information and content are sent without encryption.')).fontSize(14).fontColor($r('app.color.caution')) }
         TextInput({ text:this.name, placeholder:this.t('显示名（可选）','Display name (optional)') }).maxLength(128).onChange((v:string) => { this.name = v; })
         this.action(this.t('保存地址','Save address'), () => this.run(async (core:Connector) => { const s = await core.add(this.url,this.name); this.go('details',s.id); this.name = s.name; }),true,!!this.url.trim())
       }.alignItems(HorizontalAlign.Start).width('100%')

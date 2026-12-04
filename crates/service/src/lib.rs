@@ -11,6 +11,7 @@ mod tests;
 
 #[cfg(target_os = "android")]
 pub use connector_net::init_android_verifier;
+pub use connector_net::ProxyConfig;
 use connector_net::{Endpoint, MfaChallenge, NetError, Network, Server};
 use connector_policy::PolicyStore;
 use driver::Driver;
@@ -239,7 +240,15 @@ pub struct Services {
 }
 impl Services {
     pub fn open(root: &Path, policy: Arc<Mutex<PolicyStore>>) -> Result<Self> {
-        Self::new(root, policy, Network::default())
+        Self::open_with_proxy(root, policy, ProxyConfig::default())
+    }
+    pub fn open_with_proxy(
+        root: &Path,
+        policy: Arc<Mutex<PolicyStore>>,
+        proxy: ProxyConfig,
+    ) -> Result<Self> {
+        let net = Network::with_proxy(proxy).map_err(|_| "invalidProxy".to_owned())?;
+        Self::new(root, policy, net)
     }
     fn new(root: &Path, policy: Arc<Mutex<PolicyStore>>, net: Network) -> Result<Self> {
         let driver = Driver::new()?;

@@ -80,14 +80,37 @@ impl NativePane {
         window: &tauri::Window,
         data_path: &Path,
         endpoint: &Url,
+        proxy: &crate::network::BrowserProxy,
         on_event: impl Fn(NativeEvent) -> bool + 'static,
     ) -> Result<Self> {
-        Self::create_in(platform::parent(window)?, data_path, endpoint, on_event)
+        Self::create_configured(
+            platform::parent(window)?,
+            data_path,
+            endpoint,
+            proxy,
+            on_event,
+        )
     }
+    #[cfg(test)]
     fn create_in(
         parent: HWND,
         data_path: &Path,
         endpoint: &Url,
+        on_event: impl Fn(NativeEvent) -> bool + 'static,
+    ) -> Result<Self> {
+        Self::create_configured(
+            parent,
+            data_path,
+            endpoint,
+            &crate::network::BrowserProxy::direct(),
+            on_event,
+        )
+    }
+    fn create_configured(
+        parent: HWND,
+        data_path: &Path,
+        endpoint: &Url,
+        proxy: &crate::network::BrowserProxy,
         on_event: impl Fn(NativeEvent) -> bool + 'static,
     ) -> Result<Self> {
         if !runtime_allowed() {
@@ -119,6 +142,10 @@ impl NativePane {
             options.set_allow_single_sign_on_using_os_primary_account(false);
             options.set_are_browser_extensions_enabled(false);
             let options: ICoreWebView2EnvironmentOptions = options.into();
+            let arguments: Vec<u16> = proxy.arguments().encode_utf16().chain(Some(0)).collect();
+            options
+                .SetAdditionalBrowserArguments(PCWSTR(arguments.as_ptr()))
+                .map_err(|_| "RUNTIME_PROXY_UNAVAILABLE")?;
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
                 PCWSTR(data.as_ptr()),

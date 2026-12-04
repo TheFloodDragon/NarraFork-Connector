@@ -3,7 +3,7 @@
 Provide the existing test jars under --libs: Kotlin compiler + its runtime dependencies,
 android36-test.jar (org.robolectric:android-all:16-robolectric-13921718-2),
 webkit118.jar (classes.jar from the official androidx.webkit:webkit:1.18.0 AAR),
-junit.jar (4.13.2), hamcrest-core.jar (1.3) and annotations.jar. Compiler filenames
+json.jar (org.json:json:20260814), junit.jar (4.13.2), hamcrest-core.jar (1.3) and annotations.jar. Compiler filenames
 are listed below. The Kotlin 2.0.21 command-line check supplements, not replaces, AGP.
 """
 import argparse
@@ -16,7 +16,8 @@ ANDROID = Path(__file__).resolve().parents[1]
 COMPILER = ('kotlin-compiler-embeddable', 'kotlin-stdlib', 'kotlin-script-runtime',
             'kotlin-reflect', 'kotlin-daemon-embeddable', 'kotlinx-coroutines-core-jvm',
             'trove4j', 'annotations')
-LIBS = ('android36-test', 'webkit118', 'kotlin-stdlib', 'annotations', 'junit', 'hamcrest-core')
+# Place the real, Java-8-compatible JSON implementation before Android's Java-21 runtime classes.
+LIBS = ('json', 'android36-test', 'webkit118', 'kotlin-stdlib', 'annotations', 'junit', 'hamcrest-core')
 
 
 def main():

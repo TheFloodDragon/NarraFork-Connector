@@ -10,8 +10,9 @@ impl Mount {
     /// The host supplies the canonical server entry, never a route from web content.
     pub(super) fn new(url: &Url) -> Option<Self> {
         let path = url.path();
-        (url.scheme() == "https"
+        (matches!(url.scheme(), "http" | "https")
             && url.has_host()
+            && url.port() != Some(0)
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
@@ -82,7 +83,13 @@ impl Mount {
             return None;
         }
         let url = Url::parse(raw).ok()?;
-        let scheme_ok = url.scheme() == self.0.scheme() || (socket && url.scheme() == "wss");
+        let websocket_scheme = match self.0.scheme() {
+            "http" => "ws",
+            "https" => "wss",
+            _ => return None,
+        };
+        let scheme_ok =
+            url.scheme() == self.0.scheme() || (socket && url.scheme() == websocket_scheme);
         (scheme_ok
             && url.has_host()
             && url.host() == self.0.host()
@@ -193,7 +200,12 @@ mod tests {
         ];
         for inventory in inventories {
             let value: serde_json::Value = serde_json::from_str(inventory).unwrap();
-            for base in ["https://fixture.invalid/", "https://fixture.invalid/work/"] {
+            for base in [
+                "http://fixture.invalid/",
+                "http://fixture.invalid/work/",
+                "https://fixture.invalid/",
+                "https://fixture.invalid/work/",
+            ] {
                 let mount = Mount::new(&Url::parse(base).unwrap()).unwrap();
                 for route in value["routes"]
                     .as_array()
@@ -253,6 +265,44 @@ mod tests {
             "https://other.invalid/work/",
         ] {
             assert!(!mount.frame_document(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn http_remains_isolated_from_https_and_uses_only_its_matching_socket_scheme() {
+        for (scheme, other, socket, wrong_socket) in [
+            ("http", "https", "ws", "wss"),
+            ("https", "http", "wss", "ws"),
+        ] {
+            let base = format!("{scheme}://fixture.invalid:8080/nf/");
+            let m = Mount::new(&Url::parse(&base).unwrap()).unwrap();
+            assert!(m.document(&format!("{base}narrators/fixture")));
+            assert!(m.frame_document(&format!("{base}api/plugins/test.html")));
+            assert!(m.resource(&format!("{socket}://fixture.invalid:8080/nf/api/ws"), true));
+            assert!(!m.resource(
+                &format!("{wrong_socket}://fixture.invalid:8080/nf/api/ws"),
+                true
+            ));
+            assert!(!m.document(&format!("{other}://fixture.invalid:8080/nf/")));
+            assert!(!m.resource(
+                &format!("{other}://fixture.invalid:8080/nf/api/info"),
+                false
+            ));
+            assert!(!m.document(&format!("{scheme}://fixture.invalid:8081/nf/")));
+            assert!(!m.document(&format!("{scheme}://other.invalid:8080/nf/")));
+            assert!(!m.document(&format!(
+                "{scheme}://fixture.invalid:8080/nf/shared/fixture"
+            )));
+            assert!(!m.document(&format!("{scheme}://fixture.invalid:8080/other/")));
+            assert!(
+                Mount::new(&Url::parse(&format!("{scheme}://tauri.localhost/")).unwrap()).is_none()
+            );
+            assert!(m.blob(&format!(
+                "blob:{scheme}://fixture.invalid:8080/ab342e61-5395-47b3-84c9-ef1234567890"
+            )));
+            assert!(!m.blob(&format!(
+                "blob:{other}://fixture.invalid:8080/ab342e61-5395-47b3-84c9-ef1234567890"
+            )));
         }
     }
 

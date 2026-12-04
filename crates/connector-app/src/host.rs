@@ -1,4 +1,26 @@
 impl Engine {
+    /// A saved route takes effect only when all native and web transports restart together.
+    pub(crate) fn network_settings(&self, request: &Value) -> Result<Value> {
+        let op = text(request, "op")?;
+        let fields = request.as_object().ok_or("invalidRequest")?;
+        let expected = if op == "network.set" { 2 } else { 1 };
+        if fields.len() != expected || (op == "network.set" && !fields.contains_key("proxy")) {
+            return Err("invalidRequestFields".into());
+        }
+        let mut registry = lock(&self.registry)?;
+        if op == "network.set" {
+            let proxy: connector_service::ProxyConfig =
+                serde_json::from_value(request["proxy"].clone())
+                    .map_err(|_| "invalidProxy".to_owned())?;
+            registry.set_proxy(&proxy)?;
+        }
+        let saved = registry.proxy()?;
+        Ok(json!({
+            "restartRequired": saved != self.active_proxy,
+            "proxy": saved,
+            "activeProxy": self.active_proxy,
+        }))
+    }
     /// Fixed local schema. Never report endpoints, names, subjects, profile IDs or page content.
     pub(crate) fn diagnostic_counts(&self, request: &Value) -> Result<Value> {
         if !request.as_object().is_some_and(|obj| obj.len() == 1) {

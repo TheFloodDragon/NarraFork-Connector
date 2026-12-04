@@ -46,6 +46,7 @@ internal class NativeAuth(private val a: MainActivity) {
         if (s == null || !s.selected || s.cleanup != null) return
         box.addView(ui.heading(s.name))
         box.addView(ui.text(s.url, 14, false, true))
+        ui.transportWarning(s.url)?.let(box::addView)
         box.addView(
             ui.text(
                 a.t(
@@ -202,7 +203,7 @@ internal class NativeAuth(private val a: MainActivity) {
     }
 
     private fun authorized(s: Server, n: Long, save: Boolean) {
-        a.reload {
+        a.reload(renderAfter = false) {
             val bound = a.servers[s.id]
             if (!current(s, n) || bound?.user == null) {
                 if (n == ticket) abort()

@@ -4,6 +4,7 @@ mod host;
 mod registry;
 mod secrets;
 use connector_policy::PolicyStore;
+pub use connector_service::ProxyConfig;
 pub use registry::Server;
 use registry::{Registry, Result};
 use serde_json::{json, Value};
@@ -48,6 +49,7 @@ pub struct Engine {
     assets: Mutex<Option<connector_assets::AssetStore>>,
     layout: Mutex<Option<connector_layout::LayoutStore>>,
     services: connector_service::Services,
+    active_proxy: connector_service::ProxyConfig,
 }
 
 impl Engine {
@@ -55,12 +57,19 @@ impl Engine {
     pub fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|_| "storeUnavailable".to_owned())?;
         let registry = Registry::open(dir)?;
+        // Read before restoring selected servers so no request can use a stale or default route.
+        let active_proxy = registry.proxy()?;
         let policy = Arc::new(Mutex::new(PolicyStore::open(&dir.join("policy"))?));
-        let services = connector_service::Services::open(dir, policy.clone())?;
+        let services = connector_service::Services::open_with_proxy(
+            dir,
+            policy.clone(),
+            active_proxy.clone(),
+        )?;
         let engine = Self {
             root: dir.to_owned(),
             policy,
             services,
+            active_proxy,
             assets: Mutex::new(None),
             layout: Mutex::new(None),
             registry: Mutex::new(registry),
@@ -101,6 +110,7 @@ impl Engine {
             (false, "add") => Ok(json!(lock(&self.registry)?
                 .add(text(&r, "url")?, r.get("name").and_then(Value::as_str))?)),
             (false, "diagnostics.export") => self.diagnostic_counts(&r),
+            (false, "network.get" | "network.set") => self.network_settings(&r),
             (false, "rename") => Ok(json!(
                 lock(&self.registry)?.rename(text(&r, "serverId")?, text(&r, "name")?)?
             )),

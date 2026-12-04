@@ -12,7 +12,7 @@
     back: ['paneId'], tile: ['ratio'], movePane: ['paneId','slot'], detachPane: ['paneId'], nativeLogin: ['serverId'],
     nativeRestore: ['serverId'], nativeMfa: ['serverId','method'], 'layout.get': [], 'layout.save': ['revision','layout'],
     'layout.reset': ['revision'], 'layout.savePreset':['revision','slot'], 'layout.restorePreset':['revision','slot'], 'layout.removePreset':['revision','slot'],
-    restoreLayout: ['revision'], 'policy.get': ['scope','serverId'],
+    restoreLayout: ['revision'], 'network.get': [], 'network.set': ['proxy'], 'policy.get': ['scope','serverId'],
     'policy.set': ['scope','serverId','expectedRevision','patch'], 'policy.reset': ['scope','serverId','expectedRevision'],
     'inbox.list': ['serverId'], 'inbox.view': ['actionId'], 'assets.usage': ['serverId'], 'assets.clear': ['serverId'],
     'assets.gc': ['serverId'], 'assets.rebuild': ['serverId'], 'reader.view': ['serverId','narratorId'],
@@ -36,6 +36,7 @@
       if (Object.hasOwn(args,'ratio') && !(Number.isInteger(args.ratio) && args.ratio >= 20 && args.ratio <= 80)) throw fail('invalidRequest');
       if (Object.hasOwn(args,'method') && !['totp','backup'].includes(args.method)) throw fail('invalidRequest');
       if ((Object.hasOwn(args,'revision') && !number(args.revision)) || (Object.hasOwn(args,'expectedRevision') && !number(args.expectedRevision))) throw fail('invalidRequest');
+      if (op === 'network.set') args = {proxy:proxy(args.proxy)};
       if (!invoke) throw fail('preview');
       let out;
       try { out = await invoke('connector', {request:{op, ...args}}); } catch { throw fail('hostUnavailable'); }
@@ -61,13 +62,43 @@
   }
   function mount(raw) {
     if (!cleanText(raw, 2048) || /[\s\\%@?#]/.test(raw)) throw fail('invalidMount');
-    const parts = /^(https):\/\/([^/]+)(\/[^?#]*)?$/i.exec(raw);
+    const parts = /^(https?):\/\/([^/]+)(\/[^?#]*)?$/i.exec(raw);
     if (!parts || parts[2].endsWith(':') || parts[2].includes('@')) throw fail('invalidMount');
     const path = parts[3] || '/';
     if (path.includes('//') || path.split('/').some(s => s === '.' || s === '..' || !/^[\w.~-]*$/.test(s))) throw fail('invalidMount');
     let u; try { u = new URL(raw); } catch { throw fail('invalidMount'); }
-    if (!u.hostname || u.username || u.password || u.protocol !== 'https:') throw fail('invalidMount');
+    if (!u.hostname || u.username || u.password || u.port === '0' || !['http:', 'https:'].includes(u.protocol)) throw fail('invalidMount');
     return u.href.endsWith('/') ? u.href : u.href + '/';
+  }
+  function proxy(raw) {
+    const bad = () => { throw fail('invalidProxy'); };
+    if (!plain(raw)) return bad();
+    if (raw.mode === 'direct') {
+      if (Object.keys(raw).length !== 1) return bad();
+      return {mode:'direct'};
+    }
+    if (!['http','socks5'].includes(raw.mode) || Object.keys(raw).length !== 3 ||
+        !Object.hasOwn(raw,'host') || !Object.hasOwn(raw,'port') || typeof raw.host !== 'string' ||
+        !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) return bad();
+    let host = raw.host;
+    if (!host || host.length > 254 || /[^A-Za-z0-9.:\[\]-]/.test(host)) return bad();
+    if (host.includes(':')) {
+      const bracketed = host.startsWith('[') && host.endsWith(']') ? host : `[${host}]`;
+      try { const parsed=new URL(`http://${bracketed}/`).hostname;if(!parsed.startsWith('['))return bad();host=parsed.slice(1,-1); } catch { return bad(); }
+    } else {
+      const unrooted=host.endsWith('.')?host.slice(0,-1):host;
+      if(unrooted.length>253 || unrooted.split('.').some(s => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(s)))return bad();
+      try { const parsed=new URL(`http://${host}/`).hostname;if(/^[0-9.]+$/.test(parsed)&&parsed!==host)return bad();host=parsed; }catch{return bad();}
+    }
+    return {mode:raw.mode,host,port:raw.port};
+  }
+  function network(data) {
+    try {
+      if (!plain(data) || Object.keys(data).length !== 3 || typeof data.restartRequired !== 'boolean') throw fail('invalidCoreReply');
+      const saved = proxy(data.proxy), active = proxy(data.activeProxy);
+      if (data.restartRequired !== (JSON.stringify(saved) !== JSON.stringify(active))) throw fail('invalidCoreReply');
+      return {proxy:saved,activeProxy:active,restartRequired:data.restartRequired};
+    } catch { throw fail('invalidCoreReply'); }
   }
   function serverView(x) {
     if (!record(x) || !id(x.id) || !number(x.authEpoch) || !x.authEpoch || !cleanText(x.name, 96) || typeof x.selected !== 'boolean' || ![null,'logout','remove'].includes(x.cleanup) || !(x.userId === null || cleanText(x.userId, 512))) throw fail('invalidCoreReply');
@@ -146,7 +177,7 @@
     if (e.target?.closest?.('input,textarea,select,[contenteditable=true],dialog')) return null;
     return {KeyN:'add', KeyL:'layout', KeyS:'servers'}[e.code] || null;
   }
-  const api={id, number, cleanText, fail, trustedInvoke, client, mount, serverView, servers, panes, paneMatchesServer, noticeInbox, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
+  const api={id, number, cleanText, fail, trustedInvoke, client, mount, proxy, network, serverView, servers, panes, paneMatchesServer, noticeInbox, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
   if (typeof module === 'object' && module.exports) module.exports = Object.freeze(api);
   else globalThis.NFModel = Object.freeze(api);
 })();
