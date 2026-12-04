@@ -238,7 +238,7 @@ class Build:
         notices_dir = self.temp / 'notice-input'
         notices_dir.mkdir()
         shutil.copyfile(self.notices, notices_dir / NOTICES)
-        run('bash',wrapper,'--no-daemon',':app:assembleRelease',f'-PnfNoticesDir={notices_dir}',cwd=android)
+        run('bash',wrapper,'--no-daemon','-PnfAbis=arm64-v8a',':app:assembleRelease',f'-PnfNoticesDir={notices_dir}',cwd=android)
         unsigned = android / 'app/build/outputs/apk/release/app-release-unsigned.apk'
         zipalign = self.tool('zipalign')
         aligned = self.temp / 'aligned.apk'

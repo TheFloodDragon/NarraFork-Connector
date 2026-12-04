@@ -3,13 +3,26 @@ project(nf_connector_jni LANGUAGES C)
 
 # The NDK toolchain sets CMAKE_SYSTEM_VERSION to 1 to disable CMake's own NDK
 # handling. ANDROID_PLATFORM_LEVEL is the actual API level selected by Gradle.
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Android" OR NOT ANDROID_ABI STREQUAL "arm64-v8a"
-        OR NOT ANDROID_PLATFORM_LEVEL EQUAL 26)
-    message(FATAL_ERROR "Expected Android arm64-v8a API 26; got ${CMAKE_SYSTEM_NAME}/${ANDROID_ABI}/${ANDROID_PLATFORM_LEVEL}")
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Android" OR NOT ANDROID_PLATFORM_LEVEL EQUAL 26)
+    message(FATAL_ERROR "Expected Android API 26; got ${CMAKE_SYSTEM_NAME}/${ANDROID_PLATFORM_LEVEL}")
 endif()
 get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../.." ABSOLUTE)
-set(TRIPLE aarch64-linux-android)
-set(ANDROID_TARGET "${TRIPLE}26")
+# Rust and Clang use different spellings for the 32-bit ARMv7 target.
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(TRIPLE aarch64-linux-android)
+    set(CLANG_TRIPLE aarch64-linux-android)
+elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
+    set(TRIPLE armv7-linux-androideabi)
+    set(CLANG_TRIPLE armv7a-linux-androideabi)
+elseif(ANDROID_ABI STREQUAL "x86_64")
+    set(TRIPLE x86_64-linux-android)
+    set(CLANG_TRIPLE x86_64-linux-android)
+else()
+    message(FATAL_ERROR "Unsupported Android ABI: ${ANDROID_ABI}")
+endif()
+set(ANDROID_TARGET "${CLANG_TRIPLE}${ANDROID_PLATFORM_LEVEL}")
+string(REPLACE "-" "_" CARGO_TRIPLE "${TRIPLE}")
+string(TOUPPER "${CARGO_TRIPLE}" CARGO_TRIPLE_UPPER)
 find_program(CARGO cargo REQUIRED NO_CMAKE_FIND_ROOT_PATH)
 find_program(RUSTC rustc REQUIRED NO_CMAKE_FIND_ROOT_PATH)
 file(STRINGS "${ROOT}/rust-toolchain.toml" TOOLCHAIN REGEX "^channel = ")
@@ -43,11 +56,11 @@ endif()
 # BYPRODUCTS also establishes the Ninja dependency for the IMPORTED runtime library.
 add_custom_target(build_connector_rust
     COMMAND "${CMAKE_COMMAND}" -E env --unset=CARGO_ENCODED_RUSTFLAGS
-        "CARGO_TARGET_DIR=${CARGO_DIR}" "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${CMAKE_C_COMPILER}"
-        "CC_aarch64_linux_android=${CMAKE_C_COMPILER}" "CXX_aarch64_linux_android=${CLANGXX}"
-        "AR_aarch64_linux_android=${CMAKE_AR}" "RANLIB_aarch64_linux_android=${CMAKE_RANLIB}"
-        "CFLAGS_aarch64_linux_android=--target=${ANDROID_TARGET}"
-        "CXXFLAGS_aarch64_linux_android=--target=${ANDROID_TARGET}"
+        "CARGO_TARGET_DIR=${CARGO_DIR}" "CARGO_TARGET_${CARGO_TRIPLE_UPPER}_LINKER=${CMAKE_C_COMPILER}"
+        "CC_${CARGO_TRIPLE}=${CMAKE_C_COMPILER}" "CXX_${CARGO_TRIPLE}=${CLANGXX}"
+        "AR_${CARGO_TRIPLE}=${CMAKE_AR}" "RANLIB_${CARGO_TRIPLE}=${CMAKE_RANLIB}"
+        "CFLAGS_${CARGO_TRIPLE}=--target=${ANDROID_TARGET}"
+        "CXXFLAGS_${CARGO_TRIPLE}=--target=${ANDROID_TARGET}"
         "RUSTFLAGS=-C link-arg=--target=${ANDROID_TARGET} -C link-arg=-Wl,-z,max-page-size=16384"
         "${CARGO}" rustc --locked ${OFFLINE_FLAG} ${PROFILE_FLAGS} --package connector-app --lib
         --target ${TRIPLE} -- -C link-arg=-Wl,-soname,libconnector_app.so

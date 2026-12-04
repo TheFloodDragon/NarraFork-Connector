@@ -83,7 +83,7 @@ Android 阅读器在内容未变时保留原有文本视图、滚动位置和选
 | 平台 | 工程与前提 | 已知边界 |
 | --- | --- | --- |
 | Windows x64 / ARM64 | Tauri 2 本地管理界面 + 原生 WebView2；每个 NF 有独立持久用户数据目录。正式安装按 CPU 分包。 | x64 的 Server/RDP 合成引擎试验不代表普通用户 Win11；ARM64、真实 A/B 会话、安装升级及系统通知须各自验收。原页未经在线身份交接时，不会恢复私人布局。 |
-| Android arm64-v8a | Kotlin + AndroidX WebKit + JNI；minSdk 26；需要 WebView provider 真正支持 `MULTI_PROFILE`，不要求 GMS。 | 不支持分区的 provider 不会回退到共享存储。安全交付不了的 Blob 或下载不会通过第二次请求“补取”票据。已由 Actions 生成开发签名 APK；不同 provider 及真机前后台验收待做。 |
+| Android armeabi-v7a / arm64-v8a / x86_64 | Kotlin + AndroidX WebKit + JNI；minSdk 26；需要 WebView provider 真正支持 `MULTI_PROFILE`，不要求 GMS。 | 不支持分区的 provider 不会回退到共享存储。安全交付不了的 Blob 或下载不会通过第二次请求“补取”票据。已由 Actions 生成开发签名 APK；不同 provider 及真机前后台验收待做。 |
 | 商业 HarmonyOS 7 arm64 | ArkUI、N-API、系统安全存储和通知适配；匹配商业 SDK 26、OHOS Rust 目标。 | 缺商业 SDK、正式 profile 和真机证据。**正式宿主未启用远程 ArkWeb 原页**：应用分身、隐私窗口或两个 controller 不能证明每个 NF 有独占、可恢复、可独立清除的分区。不会改用共享网站数据，也不会把系统浏览器记为壳内通过。 |
 
 没有在本仓提供可冒充正式签发的 APK/HAP、私钥、生产账号、Chromium 或 NarraFork 服务端。Windows 标准包需要已有兼容 WebView2，或由使用者同意通过微软引导器安装；缺引擎且不能访问公网，应选**同架构的完整离线套件**。离线套件解决安装依赖，不意味着没有业务网络时可以在线编辑。两个分发档必须分别核算体积。
@@ -113,17 +113,21 @@ cargo run --locked --manifest-path apps/windows/shell/Cargo.toml
 
 ### Android
 
-需要 JDK 17、已获许可的 Android SDK 36、Build Tools 36.0.0、NDK 30.0.16248370、CMake 3.22.1 和 Rust `aarch64-linux-android` 目标。Android Studio 可打开 [Android 工程](apps/android/settings.gradle.kts)。命令行：
+需要 JDK 17、已获许可的 Android SDK 36、Build Tools 36.0.0、NDK 30.0.16248370、CMake 3.22.1 和 Rust 的 Android 三个目标。Android Studio 可打开 [Android 工程](apps/android/settings.gradle.kts)。命令行：
 
 ```sh
-rustup target add aarch64-linux-android
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 ./apps/android/gradlew -p apps/android :app:testDebugUnitTest :app:assembleDebug
 ./apps/android/gradlew -p apps/android :probe:assembleDebug
 ```
 
 Windows PowerShell 使用 `apps/android/gradlew.bat`。`:app` 是客户端，`:probe` 是独立、只使用本地夹具的诊断包。调试 APK 的预期位置是 `apps/android/app/build/outputs/apk/debug/app-debug.apk`；构建失败时不要使用旧文件。正式构建需要已审核许可清单并独立签发，见[构建配置](apps/android/app/build.gradle.kts)。收到证书或分区能力错误时，不要关闭证书检查或打开混合内容。
 
-也可在 GitHub Actions 手动运行 **Build installable Android APK**（[工作流](.github/workflows/android-apk.yml)）。它构建完整 `:app`，执行 JVM 测试，并核验开发签名、arm64 Rust/JNI 库和 16 KiB 页对齐。成功后在该次运行的 Artifacts 中下载 `narrafork-connector-android-arm64-<run-id>`，内含 APK、SHA256SUMS、签名和源码提交记录。包名是 `dev.narrafork.connector.debug`，支持 arm64 Android 8.0+；不是商店正式签名，云端构建成功不代替真机验收。首个成功主应用包及本地独立验签结果见 [0.1.0 APK 构建记录](evidence/android-actions-build.json)；当前 0.2.0 的运行、哈希和签名见[本轮构建回执](evidence/network-performance-followup.json)。
+默认构建同时包含 `armeabi-v7a`（32 位 ARM）、`arm64-v8a` 和 `x86_64` 的完整 Rust/JNI 库。只需要某一架构时可传 `-PnfAbis=arm64-v8a`；请同时安装对应 Rust target，不能只复制 JNI 外壳。最低系统为 Android 8.0（API 26），Android 9 是 API 28。
+
+也可在 GitHub Actions 手动运行 **Build installable Android APK**（[工作流](.github/workflows/android-apk.yml)）。它构建完整 `:app`，执行 JVM 与 lint 检查，逐 ABI 核验 ELF、16 KiB 页对齐和 API 28 签名，再将**同一份通用 APK**安装到全新的 Android 9 x86_64 模拟器。仪器测试验证两套真实原生库、系统证书验证器初始化、核心读写与主界面启动；同签名重装也须成功，才上传交付包。模拟器使用托管环境已获许可的 SDK；脚本不接受许可、不接触物理设备。
+
+成功后下载 `narrafork-connector-android-universal-<run-id>`，内含 APK、SHA256SUMS、签名、源码及 `android9-install.json`。包名为 `dev.narrafork.connector.debug`；不是商店正式签名，x86_64 模拟器成功不代表用户 ARM 手机或旧 WebView 已验收。历史回执保留：[0.1.0](evidence/android-actions-build.json)、[0.2.0](evidence/network-performance-followup.json)。
 
 **0.2.0 与之前交付的 0.1.0 开发签名不同，不能直接覆盖安装。** GitHub 托管构建生成的调试密钥没有跨运行固定；若选择卸载旧版再安装，本机设置、网站登录数据和阅读缓存会被删除。请先处理未提交内容并记录需要重新添加的服务器；这不等于删除服务器上的会话数据。正式稳定升级仍需维护者提供并持续保管同一签名密钥。
 

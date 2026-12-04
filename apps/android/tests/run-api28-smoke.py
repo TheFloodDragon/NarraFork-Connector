@@ -1,0 +1,135 @@
+"""Install and exercise the complete shipping APK on a fresh, owned Android 9 AVD.
+
+Requires an already licensed SDK and preinstalled API 28 Google APIs x86_64 image.
+Never downloads SDK packages, accepts licenses, or connects to a physical device.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+
+PACKAGE = 'dev.narrafork.connector.debug'
+RUNNER = PACKAGE + '.test/dev.narrafork.connector.Api28SmokeInstrumentation'
+IMAGE = 'system-images;android-28;google_apis;x86_64'
+
+
+def execute(args, *, timeout=60, env=None, check=True, input=None):
+    result = subprocess.run([str(a) for a in args], capture_output=True, text=True,
+                            errors='replace', timeout=timeout, env=env, input=input)
+    if check and result.returncode:
+        raise RuntimeError(f'{args[0]} exited {result.returncode}: {result.stdout}\n{result.stderr}')
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--sdk', required=True, type=Path)
+    parser.add_argument('--apk', required=True, type=Path)
+    parser.add_argument('--test-apk', required=True, type=Path)
+    parser.add_argument('--output', required=True, type=Path)
+    args = parser.parse_args()
+    sdk, apk, test_apk = (p.resolve() for p in (args.sdk, args.apk, args.test_apk))
+    adb = sdk / 'platform-tools/adb'
+    emulator = sdk / 'emulator/emulator'
+    manager = sdk / 'cmdline-tools/latest/bin/avdmanager'
+    for path in (adb, emulator, manager, apk, test_apk,
+                 sdk / 'system-images/android-28/google_apis/x86_64/system.img'):
+        if not path.is_file():
+            raise RuntimeError(f'Missing required input: {path}')
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    avd_home = out / 'avd'
+    avd_home.mkdir(exist_ok=True)
+    env = dict(os.environ, ANDROID_AVD_HOME=str(avd_home))
+    serial = 'emulator-5554'
+    existing = execute([adb, 'devices']).stdout
+    if serial in existing:
+        raise RuntimeError('The dedicated emulator port is already in use')
+    name = 'nf-api28-install'
+    created = execute([manager, 'create', 'avd', '--force', '--name', name,
+                       '--package', IMAGE, '--device', 'pixel_2'],
+                      input='no\n', env=env, timeout=120)
+    (out / 'avd-create.txt').write_text(created.stdout + created.stderr)
+    receipt = {'schema': 1, 'sourceCommit': os.getenv('GITHUB_SHA'),
+               'package': PACKAGE, 'apkSha256': hashlib.sha256(apk.read_bytes()).hexdigest(),
+               'expectedApi': 28, 'expectedAbi': 'x86_64', 'result': 'failed',
+               'physicalDevice': False, 'armRuntimeTested': False}
+
+    def shell(*command, timeout=30, check=True):
+        return execute([adb, '-s', serial, *command], timeout=timeout, check=check)
+
+    process = None
+    try:
+        with (out / 'emulator.txt').open('w') as log:
+            process = subprocess.Popen([str(emulator), '-avd', name, '-port', '5554',
+                '-no-window', '-no-audio', '-no-boot-anim', '-no-snapshot', '-no-metrics',
+                '-gpu', 'swiftshader_indirect', '-accel', 'on', '-memory', '2048'],
+                stdout=log, stderr=subprocess.STDOUT, env=env)
+            deadline = time.monotonic() + 240
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise RuntimeError('Owned emulator exited before boot')
+                result = shell('shell', 'getprop', 'sys.boot_completed', timeout=10, check=False)
+                if result.returncode == 0 and result.stdout.strip() == '1':
+                    break
+                time.sleep(2)
+            else:
+                raise RuntimeError('API 28 emulator boot timed out')
+            api = shell('shell', 'getprop', 'ro.build.version.sdk').stdout.strip()
+            abi = shell('shell', 'getprop', 'ro.product.cpu.abilist').stdout.strip()
+            if api != '28' or 'x86_64' not in abi.split(','):
+                raise RuntimeError(f'Unexpected emulator identity API={api}, ABI={abi}')
+            receipt.update(actualApi=int(api), actualAbis=abi.split(','))
+            (out / 'webview.txt').write_text(shell('shell', 'dumpsys', 'webviewupdate').stdout)
+            shell('shell', 'input', 'keyevent', '82', check=False)
+            shell('logcat', '-c')
+            installed = shell('install', '--no-incremental', str(apk), timeout=120)
+            (out / 'install.txt').write_text(installed.stdout + installed.stderr)
+            if 'Success' not in installed.stdout:
+                raise RuntimeError('Main APK installation did not report Success')
+            test_installed = shell('install', '--no-incremental', str(test_apk), timeout=120)
+            (out / 'install-tests.txt').write_text(test_installed.stdout + test_installed.stderr)
+            if 'Success' not in test_installed.stdout:
+                raise RuntimeError('Test APK installation did not report Success')
+            instrumented = shell('shell', 'am', 'instrument', '-w', '-e', 'expectedAbi',
+                                 'x86_64', RUNNER, timeout=150)
+            output = instrumented.stdout + instrumented.stderr
+            (out / 'instrumentation.txt').write_text(output)
+            if 'NF_API28_SMOKE_OK' not in output or 'INSTRUMENTATION_CODE: -1' not in output:
+                raise RuntimeError('Real-core/API28 instrumentation did not pass')
+            # A second install with the same certificate must not report a signature mismatch.
+            reinstalled = shell('install', '--no-incremental', '-r', str(apk), timeout=120)
+            (out / 'reinstall.txt').write_text(reinstalled.stdout + reinstalled.stderr)
+            if 'Success' not in reinstalled.stdout:
+                raise RuntimeError('Same-signer package reinstall failed')
+            crashes = shell('logcat', '-b', 'crash', '-d', check=False).stdout
+            (out / 'crash.txt').write_text(crashes)
+            if f'Process: {PACKAGE}' in crashes or f'>>> {PACKAGE} <<<' in crashes:
+                raise RuntimeError('Application crash found in the API28 crash buffer')
+            receipt.update(result='passed', install=True, activityAndRealJni=True,
+                           sameSignerReinstall=True, appCrashObserved=False)
+            print('API28 install, Activity, verifier, Rust/JNI and same-signer reinstall passed.', flush=True)
+    except Exception as error:
+        receipt['error'] = str(error)
+        raise
+    finally:
+        (out / 'result.json').write_text(json.dumps(receipt, indent=2) + '\n')
+        if process is not None:
+            try:
+                (out / 'logcat.txt').write_text(shell('logcat', '-d', timeout=15, check=False).stdout)
+            except Exception:
+                pass
+            if process.poll() is None:
+                try:
+                    shell('emu', 'kill', timeout=15, check=False)
+                    process.wait(timeout=15)
+                except Exception:
+                    process.kill()
+                    process.wait(timeout=15)
+
+
+if __name__ == '__main__':
+    main()

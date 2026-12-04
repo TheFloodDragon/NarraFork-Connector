@@ -10,6 +10,11 @@ val cargoOffline = gradle.startParameter.isOffline || providers.gradleProperty("
 val pinnedNdk = "30.0.16248370"
 val explicitNdk = providers.gradleProperty("nfNdkPath").orNull
 val notices = providers.gradleProperty("nfNoticesDir")
+val supportedAbis = setOf("armeabi-v7a", "arm64-v8a", "x86_64")
+val packagedAbis = providers.gradleProperty("nfAbis").orElse("armeabi-v7a,arm64-v8a,x86_64")
+    .get().split(',')
+check(packagedAbis.isNotEmpty() && packagedAbis.distinct().size == packagedAbis.size &&
+    packagedAbis.all { it in supportedAbis }) { "nfAbis must name supported, unique Android ABIs" }
 val rustInputs = files(rustWorkspace.resolve("Cargo.toml"), rustWorkspace.resolve("Cargo.lock"),
     rustWorkspace.resolve("rust-toolchain.toml"), fileTree(rustWorkspace.resolve("crates")) {
         exclude("**/target/**")
@@ -35,9 +40,10 @@ android {
         applicationId = "dev.narrafork.connector"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
-        ndk { abiFilters += "arm64-v8a" }
+        versionCode = 3
+        versionName = "0.2.1"
+        testInstrumentationRunner = "dev.narrafork.connector.Api28SmokeInstrumentation"
+        ndk { abiFilters += packagedAbis }
         externalNativeBuild { cmake { arguments += "-DNF_CARGO_OFFLINE=${if (cargoOffline) "ON" else "OFF"}" } }
     }
 

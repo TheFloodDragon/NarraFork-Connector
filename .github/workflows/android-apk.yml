@@ -18,9 +18,9 @@ env:
 
 jobs:
   apk:
-    name: Complete arm64 app with development signature
+    name: Complete universal app and Android 9 install test
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,14 +36,14 @@ jobs:
         run: |
           set -euo pipefail
           test -f "$ANDROID_HOME/licenses/android-sdk-license"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'cmake;3.22.1'
-          rustup target add aarch64-linux-android
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'cmake;3.22.1' < /dev/null
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
           rustc --version
           java -version
-      - name: Build the complete main application and run JVM tests
+      - name: Build the complete app, JVM tests and device test companion
         working-directory: apps/android
-        run: ./gradlew --no-daemon --console=plain --stacktrace :app:testDebugUnitTest :app:assembleDebug
-      - name: Verify the APK, JNI, Rust runtime, alignment and signature
+        run: ./gradlew --no-daemon --console=plain --stacktrace --max-workers=2 :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug
+      - name: Verify every ABI, API 28 signature and native alignment
         shell: bash
         env:
           SOURCE_SHA: ${{ github.sha }}
@@ -51,35 +51,49 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p apk-out
-          apk=apk-out/NarraFork-Connector-0.2.0-arm64-debug.apk
+          apk=apk-out/NarraFork-Connector-0.2.1-universal-debug.apk
           cp apps/android/app/build/outputs/apk/debug/app-debug.apk "$apk"
           tools="$ANDROID_HOME/build-tools/36.0.0"
           "$tools/zipalign" -c -P 16 4 "$apk"
           "$tools/apksigner" verify --verbose --print-certs "$apk" > apk-out/signature.txt
+          "$tools/apksigner" verify --min-sdk-version 28 --max-sdk-version 28 --verbose "$apk" > apk-out/signature-api28.txt
           "$tools/aapt" dump badging "$apk" > apk-out/package.txt
           python3 - "$apk" <<'PY'
           import hashlib, json, os, pathlib, re, struct, sys, zipfile
           apk = pathlib.Path(sys.argv[1])
+          abis = {'armeabi-v7a': (1, 40), 'arm64-v8a': (2, 183), 'x86_64': (2, 62)}
           with zipfile.ZipFile(apk) as z:
               members = z.namelist()
               assert len(members) == len(set(members)), 'Duplicate APK members'
+              assert z.testzip() is None, 'APK ZIP CRC failure'
               assert 'AndroidManifest.xml' in members and 'classes.dex' in members
+              for name in members:
+                  if name.endswith('.dex'):
+                      dex = z.read(name)
+                      assert dex[:8] in (b'dex\n035\0', b'dex\n037\0', b'dex\n038\0'), 'DEX newer than minSdk 26'
+                      assert b'Api28SmokeInstrumentation' not in dex, 'Device-test runner leaked into main APK'
               native = {p for p in members if p.startswith('lib/') and p.endswith('.so')}
-              expected = {'lib/arm64-v8a/libconnector_app.so', 'lib/arm64-v8a/libnf_connector_jni.so'}
-              assert expected <= native, 'Missing shared Rust core or JNI'
-              assert all(p.startswith('lib/arm64-v8a/') for p in native), 'Unexpected ABI'
-              assert not any(p.startswith('assets/probe/') for p in members), 'Probe fixtures in main APK'
+              expected = {f'lib/{abi}/{name}' for abi in abis for name in ('libconnector_app.so', 'libnf_connector_jni.so')}
+              assert expected == native, 'Missing native ABI or unexpected library'
+              assert not any('Api28SmokeInstrumentation' in p or p.startswith('assets/probe/') for p in members), 'Test fixtures in main APK'
               for name in native:
                   data = z.read(name)
-                  assert data[:6] == b'\x7fELF\x02\x01' and struct.unpack_from('<H', data, 18)[0] == 183, 'Not ARM64 ELF'
-                  offset = struct.unpack_from('<Q', data, 32)[0]
-                  size, count = struct.unpack_from('<HH', data, 54)
-                  loads = [struct.unpack_from('<IIQQQQQQ', data, offset + i * size) for i in range(count)]
-                  assert all(row[7] >= 16384 for row in loads if row[0] == 1), 'Native library lacks 16 KiB page alignment'
+                  cls, machine = abis[name.split('/')[1]]
+                  assert data[:4] == b'\x7fELF' and data[4:6] == bytes([cls, 1]) and struct.unpack_from('<H', data, 18)[0] == machine, 'Wrong native ELF identity'
+                  if cls == 2:
+                      offset = struct.unpack_from('<Q', data, 32)[0]
+                      size, count = struct.unpack_from('<HH', data, 54)
+                      loads = [(row[2], row[3], row[7]) for i in range(count) if (row := struct.unpack_from('<IIQQQQQQ', data, offset + i * size))[0] == 1]
+                  else:
+                      offset = struct.unpack_from('<I', data, 28)[0]
+                      size, count = struct.unpack_from('<HH', data, 42)
+                      loads = [(row[1], row[2], row[7]) for i in range(count) if (row := struct.unpack_from('<IIIIIIII', data, offset + i * size))[0] == 1]
+                  assert loads and all(align >= 16384 and off % 16384 == va % 16384 for off, va, align in loads), 'Native library lacks 16 KiB page alignment'
           badging = pathlib.Path('apk-out/package.txt').read_text()
           assert "name='dev.narrafork.connector.debug'" in badging, 'Unexpected package identity'
-          assert "versionCode='2'" in badging and "versionName='0.2.0'" in badging, 'Unexpected app version'
-          assert "sdkVersion:'26'" in badging and "native-code: 'arm64-v8a'" in badging
+          assert "versionCode='3'" in badging and "versionName='0.2.1'" in badging, 'Unexpected app version'
+          assert "sdkVersion:'26'" in badging
+          assert all(f"'{abi}'" in badging for abi in abis)
           signature = pathlib.Path('apk-out/signature.txt').read_text()
           match = re.search(r'Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]+)', signature)
           assert match, 'Missing verified APK signing certificate'
@@ -87,27 +101,48 @@ jobs:
           apk.with_name('SHA256SUMS').write_text(f'{digest}  {apk.name}\n')
           apk.with_name('build.json').write_text(json.dumps({
               'sourceCommit': os.environ['SOURCE_SHA'], 'runId': os.environ['BUILD_RUN'],
-              'package': 'dev.narrafork.connector.debug', 'abi': 'arm64-v8a',
-              'versionName': '0.2.0', 'versionCode': 2, 'nativeProfile': 'release',
+              'package': 'dev.narrafork.connector.debug', 'abis': sorted(abis),
+              'versionName': '0.2.1', 'versionCode': 3, 'nativeProfile': 'release',
               'minSdk': 26, 'bytes': apk.stat().st_size, 'sha256': digest,
               'certificateSha256': match.group(1).lower(), 'signing': 'development',
               'completeMainApp': True, 'deviceTested': False,
-              'nativeLibraries': sorted(native)
+              'nativeLibraries': sorted(native), 'api28SignatureVerified': True
           }, indent=2) + '\n')
           print(f'{apk.name}: {apk.stat().st_size} bytes, SHA-256 {digest}')
           PY
+      - name: Prepare a fresh Android 9 emulator without accepting licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$ANDROID_HOME/licenses/android-sdk-license"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'emulator' 'platform-tools' 'system-images;android-28;google_apis;x86_64' < /dev/null
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+      - name: Install and exercise this exact complete APK on API 28
+        shell: bash
+        run: |
+          python3 -B apps/android/tests/run-api28-smoke.py \
+            --sdk "$ANDROID_HOME" \
+            --apk apk-out/NarraFork-Connector-0.2.1-universal-debug.apk \
+            --test-apk apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk \
+            --output api28-evidence
+          cp api28-evidence/result.json apk-out/android9-install.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: narrafork-connector-android-arm64-${{ github.run_id }}
+          name: narrafork-connector-android-universal-${{ github.run_id }}
           path: apk-out/
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
-      - name: Retain JVM test reports
+      - name: Retain Android 9 and JVM test reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-test-reports-${{ github.run_id }}
-          path: apps/android/app/build/reports/tests/
+          path: |
+            apps/android/app/build/reports/
+            api28-evidence/*.txt
+            api28-evidence/*.json
           if-no-files-found: ignore
           retention-days: 7

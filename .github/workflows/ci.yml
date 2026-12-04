@@ -74,7 +74,7 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'cmake;3.22.1'
       - name: Build debug app and independent M0 probe without release identities
         working-directory: apps/android
-        run: bash gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug :probe:assembleDebug
+        run: bash gradlew --no-daemon -PnfAbis=arm64-v8a :app:testDebugUnitTest :app:assembleDebug :probe:assembleDebug
       - name: Test APK page alignment and both actual native libraries
         run: |
           apk=apps/android/app/build/outputs/apk/debug/app-debug.apk
