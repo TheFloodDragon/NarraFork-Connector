@@ -275,6 +275,11 @@ class Api28SmokeInstrumentation : Instrumentation() {
             waitForIdleSync()
             requireSmoke(homeState(launched).ready, "home_not_alive_after_idle")
         }
+        step("activity.android9_back") {
+            sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+            await(5_000, "legacy_back_not_handled") { onMain { launched.isDestroyed } }
+            activity = null
+        }
     }
 
     private fun openCore(directory: File) {

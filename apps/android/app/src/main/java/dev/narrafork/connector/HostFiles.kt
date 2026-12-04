@@ -375,6 +375,8 @@ class HostFiles(private val activity: Activity, private val isCurrent: (FileScop
     }
 
     private fun publish(job: Job, tree: Uri, dir: Uri, stage: Scratch) {
+        // Downloads already require API 34; keep the document ownership check safe independently.
+        if (Build.VERSION.SDK_INT < 29) throw IOException("documentOwnershipUnavailable")
         val resolver = activity.contentResolver
         val targetName = requireNotNull(job.target).rawPath.substringAfterLast('/')
         val newId = token()
@@ -383,7 +385,7 @@ class HostFiles(private val activity: Activity, private val isCurrent: (FileScop
         check(job.live.get())
         // System local provider creates a fresh child. Never open an existing user file for write.
         val part = Docs.createDocument(resolver, dir, "application/octet-stream", partName) ?: throw IOException()
-        fun owned() = part.authority == tree.authority && part != dir &&
+        fun owned() = Build.VERSION.SDK_INT >= 29 && part.authority == tree.authority && part != dir &&
             Docs.isChildDocument(resolver, dir, part) && resolver.query(part, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
                 it.moveToFirst() && it.getString(0) == partName
             } == true

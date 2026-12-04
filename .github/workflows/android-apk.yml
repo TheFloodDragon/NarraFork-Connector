@@ -40,9 +40,12 @@ jobs:
           rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
           rustc --version
           java -version
-      - name: Build the complete app, JVM tests and device test companion
+      - name: Check platform APIs and JVM regressions before native compilation
         working-directory: apps/android
-        run: ./gradlew --no-daemon --console=plain --stacktrace --max-workers=2 :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug
+        run: ./gradlew --no-daemon --console=plain --stacktrace --max-workers=2 :app:lintDebug :app:testDebugUnitTest
+      - name: Build the complete app and device test companion
+        working-directory: apps/android
+        run: ./gradlew --no-daemon --console=plain --stacktrace --max-workers=2 :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Verify every ABI, API 28 signature and native alignment
         shell: bash
         env:

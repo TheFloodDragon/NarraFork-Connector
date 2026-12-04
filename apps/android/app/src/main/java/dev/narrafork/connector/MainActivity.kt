@@ -416,7 +416,13 @@ internal class MainActivity : Activity(), SitePane.Events {
         render()
     }
 
-    @Deprecated("API 26–32 back dispatcher") override fun onBackPressed() = back()
+    // API 33+ is handled by the platform OnBackInvokedDispatcher registered in onCreate.
+    // The legacy callback is required on API 26–32, including Android 9's Back button.
+    @android.annotation.SuppressLint("GestureBackNavigation")
+    @Deprecated("API 26–32 back dispatcher")
+    override fun onBackPressed() {
+        if (Build.VERSION.SDK_INT < 33) back()
+    }
 
     private fun back() {
         val pane = panes.firstOrNull { it.web.hasFocus() } ?: panes.lastOrNull()
