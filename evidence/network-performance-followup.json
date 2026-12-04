@@ -3,6 +3,7 @@
   "kind": "development-network-performance-not-device-acceptance",
   "dateUtc": "2026-12-04",
   "androidVersion": "0.2.0",
+  "sourceCommit": "a97b79c792a7d10eb190b03cc0e18c0f53391b4c",
   "changes": {
     "transports": ["http", "https", "ws", "wss"],
     "routing": ["direct", "unauthenticated-http-proxy", "unauthenticated-socks5-proxy"],
@@ -33,8 +34,36 @@
     "routeInventories": "A and B checks passed; runtime remains unmeasured",
     "androidJvm": {"kotlinSourcesCompiledIncludingTests": 18, "passed": 41, "failed": 0, "command": "python apps/android/tests/check-host.py --jdk apps/android/app/build/compile-only/jdk-17.0.21.1+2 --libs apps/android/app/build/compile-only", "testJson": "org.json:json:20260814", "testJsonSha256": "7dd2de1533e766e2b6c07d8194da85145ad313a167a4760050f5c9b6839604fe"},
     "independentReview": "No confirmed new logic defects; final Android cancelled-read completion checked by added JVM tests",
-    "windowsCompile": null,
-    "androidActions": null
+    "linuxActions": {"runId": 47261044662, "jobId": 144800270424, "conclusion": "success", "rustPassed": 230, "nodePassed": 72, "releaseTests": {"total": 66, "skipped": 4}, "completedAtUtc": "2026-12-04T03:42:57Z"},
+    "windowsCompile": {"runId": 47261044662, "sourceCommit": "a97b79c792a7d10eb190b03cc0e18c0f53391b4c", "arm64": "success", "x64": "success", "coreTestsPerArchitecture": 238, "counting": "all-targets; excludes doc tests and duplicated child-process harness result", "x64NativeTests": {"passed": 45, "failed": 0, "ignored": 9, "ignoredScope": "7 WebView2 interactive-desktop tests, 1 Windows user-vault test and 1 interactive OS-monitor test"}, "ordinaryUserAcceptance": false},
+    "combinedCi": {"runId": 47261044662, "conclusion": "success", "completedAtUtc": "2026-12-04T03:58:45Z"},
+    "androidActions": {
+      "runId": 47261054411,
+      "runUrl": "https://github.com/TheFloodDragon/NarraFork-Connector/actions/runs/47261054411",
+      "conclusion": "success",
+      "completedAtUtc": "2026-12-04T03:47:41Z",
+      "artifactId": 15806652047,
+      "artifactName": "narrafork-connector-android-arm64-47261054411",
+      "artifactZipSha256": "c502ea5185533445d1336da1161df2f6782256f818b6c2e2a38fe25343db7b23",
+      "jvmTests": {"passed": 41, "failed": 0, "skipped": 0},
+      "apk": {
+        "localPath": "artifacts/android/actions-47261054411/NarraFork-Connector-0.2.0-arm64-debug.apk",
+        "package": "dev.narrafork.connector.debug", "versionCode": 2, "versionName": "0.2.0",
+        "bytes": 8379188, "sha256": "6f9b9e338512607f02f77cb28a109c7710c97f15b2a28225a094cf2c4bc03334",
+        "abi": "arm64-v8a", "minSdk": 26, "targetSdk": 36, "completeMainApp": true,
+        "nativeProfile": "release", "signing": "Android development certificate; APK v2",
+        "certificateSha256": "fe4a985a970db9ffa3b556912f6379b7ee3ce6284b25425c9ac3dab94a502875",
+        "previousApkBytes": 16587572, "sizeReductionPercent": 49.49,
+        "sameCertificateAsPreviousApk": false,
+        "upgradeNote": "Cannot replace the previously delivered package with a different certificate. Uninstalling removes its local settings and login/site data.",
+        "nativeLibraries": [
+          {"name": "lib/arm64-v8a/libconnector_app.so", "bytes": 6811512, "zipOffset": 1490944},
+          {"name": "lib/arm64-v8a/libnf_connector_jni.so", "bytes": 10504, "zipOffset": 8306688}
+        ]
+      },
+      "independentVerification": {"verifier": "Google apksig 9.5.3", "apkV2": true, "certificateMatchesActions": true, "warnings": 0, "sha256MatchesActions": true, "zipCrc": "passed", "elfAndZip16KiB": "passed"},
+      "deviceTested": false
+    }
   },
   "limitations": [
     "Manual proxies support no authentication; settings require fully closing and reopening the app.",

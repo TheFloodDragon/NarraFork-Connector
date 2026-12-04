@@ -4,7 +4,7 @@
 
 **当前是开发预览，不是三端签名正式版。** Windows、Android、商业 HarmonyOS 使用各自的原生工程和同一套 Rust 核心。能编译、能在某台设备运行、通过完整产品验收，是三件不同的事。见下方[支持范围](#支持范围)和[验收入口](#验证与发布)。
 
-本轮新增 **HTTP 连接、无认证 HTTP/SOCKS5 代理和网络/阅读器性能优化**。共享核心 **239/239**、Android JVM **41/41**、桌面界面 **72/72**、鸿蒙模型 **75/75** 已通过；具体命令与云端构建状态见[本轮验证记录](evidence/network-performance-followup.json)。
+本轮新增 **HTTP 连接、无认证 HTTP/SOCKS5 代理和网络/阅读器性能优化**。共享核心 **239/239**、Android JVM **41/41**、桌面界面 **72/72**、鸿蒙模型 **75/75** 已通过。完整 **0.2.0 Android APK** 已由 Actions 构建并独立验签，包体 **8,379,188 字节（7.99 MiB）**，较上一版缩小 **49.49%**；综合 CI 的 Android、Linux 与 Windows x64/ARM64 构建全部通过；Windows x64 原生测试 **45 通过、9 项交互/凭据库测试跳过**。具体命令、源码提交和验证范围见[本轮验证记录](evidence/network-performance-followup.json)。
 
 上一轮桌面修复通过 Windows 原生壳测试 **49/49**（含真实 WebView2 用例）、管理界面测试 **63/63** 和 Edge 离线走查；共享核心 **206/206** 为该轮基线。新 Windows x64 开发产物位于 `artifacts/windows/shell-gnu-x64-addf38d/`，EXE 为 **13,342,208 字节**；`connector-windows.exe` 与 `WebView2Loader.dll` 需保持同目录，运行前需要兼容的 WebView2。完整哈希、构建来源和验证范围见[本轮回执](evidence/windows-desktop-followup.json)。
 
@@ -123,7 +123,9 @@ rustup target add aarch64-linux-android
 
 Windows PowerShell 使用 `apps/android/gradlew.bat`。`:app` 是客户端，`:probe` 是独立、只使用本地夹具的诊断包。调试 APK 的预期位置是 `apps/android/app/build/outputs/apk/debug/app-debug.apk`；构建失败时不要使用旧文件。正式构建需要已审核许可清单并独立签发，见[构建配置](apps/android/app/build.gradle.kts)。收到证书或分区能力错误时，不要关闭证书检查或打开混合内容。
 
-也可在 GitHub Actions 手动运行 **Build installable Android APK**（[工作流](.github/workflows/android-apk.yml)）。它构建完整 `:app`，执行 JVM 测试，并核验开发签名、arm64 Rust/JNI 库和 16 KiB 页对齐。成功后在该次运行的 Artifacts 中下载 `narrafork-connector-android-arm64-<run-id>`，内含 APK、SHA256SUMS、签名和源码提交记录。包名是 `dev.narrafork.connector.debug`，支持 arm64 Android 8.0+；不是商店正式签名，云端构建成功不代替真机验收。首个成功主应用包及本地独立验签结果见 [APK 构建记录](evidence/android-actions-build.json)。
+也可在 GitHub Actions 手动运行 **Build installable Android APK**（[工作流](.github/workflows/android-apk.yml)）。它构建完整 `:app`，执行 JVM 测试，并核验开发签名、arm64 Rust/JNI 库和 16 KiB 页对齐。成功后在该次运行的 Artifacts 中下载 `narrafork-connector-android-arm64-<run-id>`，内含 APK、SHA256SUMS、签名和源码提交记录。包名是 `dev.narrafork.connector.debug`，支持 arm64 Android 8.0+；不是商店正式签名，云端构建成功不代替真机验收。首个成功主应用包及本地独立验签结果见 [0.1.0 APK 构建记录](evidence/android-actions-build.json)；当前 0.2.0 的运行、哈希和签名见[本轮构建回执](evidence/network-performance-followup.json)。
+
+**0.2.0 与之前交付的 0.1.0 开发签名不同，不能直接覆盖安装。** GitHub 托管构建生成的调试密钥没有跨运行固定；若选择卸载旧版再安装，本机设置、网站登录数据和阅读缓存会被删除。请先处理未提交内容并记录需要重新添加的服务器；这不等于删除服务器上的会话数据。正式稳定升级仍需维护者提供并持续保管同一签名密钥。
 
 ### 商业鸿蒙
 
