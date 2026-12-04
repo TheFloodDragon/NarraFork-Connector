@@ -78,8 +78,9 @@ def main():
         with (out / 'emulator.txt').open('w') as log:
             process = subprocess.Popen([str(emulator), '-avd', name, '-port', '5554',
                 '-no-window', '-no-audio', '-no-boot-anim', '-no-snapshot', '-no-metrics',
-                '-gpu', 'swiftshader_indirect', '-accel', 'on', '-memory', '2048',
-                '-partition-size', '2048'],
+                '-gpu', 'swiftshader_indirect', '-feature', '-Vulkan',
+                '-accel', 'on', '-memory', '3072', '-cores', '2',
+                '-camera-back', 'none', '-camera-front', 'none', '-partition-size', '2048'],
                 stdout=log, stderr=subprocess.STDOUT, env=env)
             deadline = time.monotonic() + 240
             while time.monotonic() < deadline:
@@ -96,8 +97,24 @@ def main():
             if api != '28' or 'x86_64' not in abi.split(','):
                 raise RuntimeError(f'Unexpected emulator identity API={api}, ABI={abi}')
             receipt.update(actualApi=int(api), actualAbis=abi.split(','))
-            (out / 'webview.txt').write_text(shell('shell', 'dumpsys', 'webviewupdate').stdout)
-            shell('shell', 'input', 'keyevent', '82', check=False)
+            # sys.boot_completed can precede a responsive package/window service on slow CI.
+            # Wait for the actual package service; do not inject input into a busy SystemUI.
+            ready_deadline = time.monotonic() + 120
+            while time.monotonic() < ready_deadline:
+                try:
+                    package_ready = shell('shell', 'pm', 'path', 'android', timeout=15, check=False)
+                    animation = shell('shell', 'getprop', 'init.svc.bootanim', timeout=10, check=False)
+                    if 'package:' in package_ready.stdout and animation.stdout.strip() == 'stopped':
+                        break
+                except subprocess.TimeoutExpired:
+                    pass
+                time.sleep(2)
+            else:
+                raise RuntimeError('API28 package service did not become ready after boot')
+            (out / 'webview.txt').write_text(shell('shell', 'dumpsys', 'webviewupdate', timeout=60).stdout)
+            shell('shell', 'settings', 'put', 'global', 'device_provisioned', '1', timeout=60)
+            shell('shell', 'settings', 'put', 'secure', 'user_setup_complete', '1', timeout=60)
+            shell('shell', 'wm', 'dismiss-keyguard', timeout=60)
             shell('logcat', '-c')
             installed = shell('install', '--no-incremental', str(apk), timeout=120)
             (out / 'install.txt').write_text(installed.stdout + installed.stderr)
