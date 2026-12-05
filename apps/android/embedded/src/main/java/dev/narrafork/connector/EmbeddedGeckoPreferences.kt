@@ -76,7 +76,7 @@ internal object EmbeddedGeckoPreferences {
         )
     }
 
-    fun write(context: Context, launch: EmbeddedLaunch, prefs: Map<String, Any>): File {
+    fun write(context: Context, launch: EmbeddedLaunch, prefs: Map<String, Any>) {
         check(EmbeddedBrowserProcess.lease != null)
         val profile = EmbeddedProfiles.profile(context, launch.server.profile)
         require(profile.isDirectory || profile.mkdirs())
@@ -86,14 +86,14 @@ internal object EmbeddedGeckoPreferences {
         val userJs = prefs.entries.joinToString("\n", postfix = "\n") {
             "user_pref(${JSONObject.quote(it.key)}, ${scalar(it.value)});"
         }
-        val yaml = "prefs:\n" + prefs.entries.joinToString("\n", postfix = "\n") {
-            "  ${JSONObject.quote(it.key)}: ${scalar(it.value)}"
-        }
         // prefs.js is Gecko-owned. Overwrite every owned proxy key in user.js, including empty
-        // values for previous modes; a default-branch YAML alone cannot override persisted users.
+        // values for previous modes; no private YAML is passed to Gecko's value-logging DebugConfig.
         EmbeddedProfiles.atomicWrite(File(profile, "user.js"), userJs)
-        EmbeddedProfiles.atomicWrite(config, yaml)
-        return config
+        // Remove configurations left by older builds while holding the runtime's global lease.
+        require(config.parentFile.canonicalFile == File(context.noBackupFilesDir.canonicalFile, "embedded-config"))
+        listOf(config, File(config.path + ".bak"), File(config.path + ".new")).forEach {
+            java.nio.file.Files.deleteIfExists(it.toPath())
+        }
     }
 
     private fun scalar(value: Any): String = when (value) {

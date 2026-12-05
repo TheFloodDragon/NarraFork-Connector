@@ -41,6 +41,8 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
     private var receiverRegistered = false
     private var browserPid: Int? = null
     private var currentLaunch: EmbeddedLaunch? = null
+    @Volatile private var allowedPreferenceNames: Set<String> = emptySet()
+    private val startupStates = ArrayList<EngineState>()
     private var selectedId: String? = null
     private var httpAbsolute = 0
     private var socksConnections = 0
@@ -53,9 +55,21 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != targetContext.packageName + ".embedded.STATE") return
-            val state = EngineState(intent.getStringExtra("profile").orEmpty(),
-                intent.getIntExtra("pid", -1), intent.getStringExtra("phase").orEmpty(),
-                intent.getBooleanExtra("prefsReady", false), intent.getBooleanExtra("guardReady", false))
+            val state = runCatching {
+                val phase = intent.getStringExtra("phase").orEmpty()
+                val reason = intent.getStringExtra("reason")
+                val keys = intent.getStringArrayListExtra("prefKeys").orEmpty()
+                val safeKeys = if (keys.size <= 96) keys.filter { key ->
+                    key.length in 1..120 && key in allowedPreferenceNames &&
+                        key.matches(Regex("[A-Za-z0-9_.-]+"))
+                }.distinct().sorted() else emptyList()
+                EngineState(intent.getStringExtra("profile").orEmpty(), intent.getIntExtra("pid", -1),
+                    phase.takeIf { it in ENGINE_PHASES } ?: "unknown",
+                    intent.getBooleanExtra("prefsReady", false), intent.getBooleanExtra("guardReady", false),
+                    intent.getBooleanExtra("guardEnabled", false),
+                    if (reason == null) "none" else reason.takeIf { it in ENGINE_REASONS } ?: "unknown",
+                    safeKeys)
+            }.getOrNull() ?: return
             if (!events.offer(state)) receiverOverflow = true
         }
     }
@@ -111,6 +125,13 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
             else {
                 putString("nf_failed_step", problem.step)
                 putString("nf_failure", failureCode(problem.error))
+                problem.states.lastOrNull()?.let {
+                    putString("nf_engine_phase", it.phase)
+                    putString("nf_engine_reason", it.reason)
+                    putBoolean("nf_engine_guard_enabled", it.guardEnabled)
+                    putString("nf_engine_pref_keys", it.prefKeys.joinToString(","))
+                }
+                problem.fixtureCounts.forEach { (key, count) -> putInt("nf_fixture_$key", count) }
                 putString("stream", failureText(problem))
             }
         }
@@ -419,10 +440,12 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
         val all = rows().map { if (it.id == actual.id) actual else it }
         requireSmoke(all.single { it.id == actual.id } == actual, "snapshot_current_server_mismatch")
         events.clear()
+        startupStates.clear()
         onMain {
             val intent = EmbeddedBrowserHost.intent(targetContext, actual, all, proxy)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             currentLaunch = EmbeddedLaunch.decode(requireNotNull(intent.getStringExtra(EmbeddedLaunch.EXTRA)))
+            allowedPreferenceNames = EmbeddedGeckoPreferences.expected(requireNotNull(currentLaunch)).keys.toSet()
             targetContext.startActivity(intent)
         }
         val deadline = SystemClock.elapsedRealtime() + 60_000
@@ -431,6 +454,8 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
             if (state.profile != actual.profile || state.pid <= 0 || state.pid in pids) continue
             requireSmoke(state.pid != Process.myPid(), "browser_runtime_in_manager")
             browserPid = state.pid
+            if (startupStates.size == 16) startupStates.removeAt(0)
+            startupStates.add(state)
             if (state.phase == "ready") {
                 requireSmoke(state.prefsReady && state.guardReady, "ready_without_config_readback_and_guard")
                 requireSmoke(browserProcesses().any { it.pid == state.pid }, "ready_process_not_alive")
@@ -439,7 +464,8 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
                 managerHasNoRuntime()
                 return state
             }
-            requireSmoke(state.phase !in setOf("shutdown", "closing", "load-error"), "runtime_failed_before_ready")
+            requireSmoke(state.phase !in setOf("failed", "shutdown", "closing", "load-error", "shutdown-timeout"),
+                "runtime_failed_before_ready")
         }
         throw SmokeFailure("config_readback_guard_ready_timeout")
     }
@@ -591,7 +617,8 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
         try { step(name, action) } catch (error: Throwable) { failure(error) }
     }
     private fun failure(error: Throwable) {
-        val value = Failure(currentStep, error)
+        val states = (startupStates + events.toList().filter { it.pid == browserPid }).takeLast(16)
+        val value = Failure(currentStep, error, states, fixture?.diagnosticCounts().orEmpty())
         if (failed == null) failed = value
         sendStatus(-2, status(currentStep, "FAIL").apply { putString("stream", failureText(value)) })
     }
@@ -602,15 +629,26 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
     private fun failureCode(error: Throwable): String = if (error is SmokeFailure) error.message ?: "assertion_failed" else "unexpected_exception"
     private fun failureText(value: Failure): String = buildString {
         append("\nNF_EMBEDDED_SMOKE_FAILED step=${value.step} code=${failureCode(value.error)} exception=${value.error.javaClass.name}\n")
+        value.states.forEach { state ->
+            append("  engine phase=${state.phase} reason=${state.reason} prefsReady=${state.prefsReady}" +
+                " guardEnabled=${state.guardEnabled} guardReady=${state.guardReady}" +
+                " prefKeys=${state.prefKeys.joinToString(",")}\n")
+        }
+        append("  fixture " + value.fixtureCounts.entries.joinToString(" ") { "${it.key}=${it.value}" } + "\n")
         value.error.stackTrace.take(16).forEach { append("  at $it\n") }
     }
     private fun requireSmoke(value: Boolean, code: String) { if (!value) throw SmokeFailure(code) }
     private class SmokeFailure(code: String) : AssertionError(code)
-    private data class Failure(val step: String, val error: Throwable)
-    private data class EngineState(val profile: String, val pid: Int, val phase: String, val prefsReady: Boolean, val guardReady: Boolean)
+    private data class Failure(val step: String, val error: Throwable, val states: List<EngineState>,
+        val fixtureCounts: Map<String, Int>)
+    private data class EngineState(val profile: String, val pid: Int, val phase: String, val prefsReady: Boolean,
+        val guardReady: Boolean, val guardEnabled: Boolean, val reason: String, val prefKeys: List<String>)
     private companion object {
         const val TEMP_PREFIX = "nf-embedded-smoke-"
         const val FAILURE_OBSERVATION_MS = 15_000L
+        val ENGINE_PHASES = setOf("starting", "prefs-ready", "guard-restarting", "guard-enabled", "guard-ready",
+            "ready", "loaded", "load-stopped", "load-error", "failed", "closing", "shutdown", "shutdown-timeout")
+        val ENGINE_REASONS = EmbeddedFailure.entries.map { it.code }.toSet()
         val REQUIRED = listOf("render", "direct", "mount_filter", "storage_isolation", "cold_restart", "http_cache_isolation",
             "targeted_clear", "clear_other_live", "stale_close", "active_clear", "http_proxy", "http_fail_closed",
             "socks_proxy", "socks_dns", "socks_fail_closed", "direct_recovery", "restricted_domains")

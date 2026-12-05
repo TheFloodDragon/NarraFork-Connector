@@ -56,6 +56,13 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
     val port: Int get() = listener.port
     val origin: String get() = "http://127.0.0.1:$port"
 
+    /** Fixed counters only: never return a request path, document body or marker. */
+    fun diagnosticCounts(): Map<String, Int> {
+        val stage = active.get()
+        return listOf("document", "script", "subresource", "cache", "fetch", "socket", "report", "blocked")
+            .associateWith { stage?.count(it) ?: 0 }
+    }
+
     fun begin(
         mount: String,
         storage: Boolean = false,
