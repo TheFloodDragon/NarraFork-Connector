@@ -3,7 +3,12 @@ use connector_profile_scope::Endpoint;
 use connector_service::ProxyConfig;
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::Serialize;
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Mutex, time::Duration};
+
+// Schema migration and the following journal-mode transition form one initialization unit.
+// Serialize local opens so one caller cannot change journal mode under another's migration.
+// Ordinary operations retain their own connections and SQLite transactions.
+static INITIALIZING: Mutex<()> = Mutex::new(());
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -92,6 +97,9 @@ pub(crate) struct Registry {
 
 impl Registry {
     pub fn open(dir: &Path) -> Result<Self> {
+        let _initialization = INITIALIZING
+            .lock()
+            .map_err(|_| "registryUnavailable".to_owned())?;
         let mut conn = Connection::open(dir.join("servers.sqlite3")).map_err(db)?;
         conn.busy_timeout(Duration::from_secs(5)).map_err(db)?;
         let tx = conn
