@@ -1,0 +1,22 @@
+{
+  "manifest_version": 2,
+  "name": "NarraFork Embedded Guard",
+  "version": "1.0.0",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "embedded-guard@narrafork.dev"
+    }
+  },
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "permissions": [
+    "webRequest",
+    "webRequestBlocking",
+    "<all_urls>",
+    "nativeMessaging",
+    "geckoViewAddons"
+  ],
+  "content_security_policy": "script-src 'self'; object-src 'none'"
+}

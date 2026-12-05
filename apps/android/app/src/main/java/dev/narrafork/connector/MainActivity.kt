@@ -74,7 +74,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         private set
 
     internal val webNetworkReady
-        get() = WebViewNetwork.ready(proxyOwner)
+        get() = BrowserEdition.ready(proxyOwner)
 
     private val network by lazy { getSystemService(ConnectivityManager::class.java) }
     private val wide
@@ -141,7 +141,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         ui = NativeUi(this)
         core = CoreClient(this)
-        proxyOwner = WebViewNetwork.claim()
+        proxyOwner = BrowserEdition.claim()
         secrets = PlatformSecrets(this)
         notifications = HostNotifications(this)
         files =
@@ -185,7 +185,7 @@ internal class MainActivity : Activity(), SitePane.Events {
                 ::back,
             )
         notifications.ensureChannel()
-        SitePane.sweepTemporary()
+        BrowserEdition.sweep(this)
         configureWebNetwork()
         render()
     }
@@ -208,8 +208,8 @@ internal class MainActivity : Activity(), SitePane.Events {
                 return@request
             }
             networkState = state
-            WebViewNetwork.ensure(proxyOwner, state.activeProxy) { error ->
-                if (isDestroyed || isFinishing) return@ensure
+            BrowserEdition.configure(this, proxyOwner, state.activeProxy) { error ->
+                if (isDestroyed || isFinishing) return@configure
                 proxyError = error
                 if (ready && screen == "home") {
                     render()
@@ -379,7 +379,8 @@ internal class MainActivity : Activity(), SitePane.Events {
         auth.abort()
         pages.invalidate()
         dropPanes(false)
-        WebViewNetwork.release(proxyOwner)
+        BrowserEdition.release(proxyOwner)
+        if (isFinishing && BrowserEdition.bundled) BrowserEdition.requestClose(this)
         files.close()
         facts()
         scopes()
@@ -591,6 +592,7 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     private fun maybeRestoreLayout(byUser: Boolean = false) {
+        if (BrowserEdition.bundled) return // A bundled runtime is opened by an explicit server action.
         if (
             checkingLayout ||
                 !ready ||
@@ -687,7 +689,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         val title =
             ui.text(
                 when (screen) {
-                    "home" -> "NarraFork"
+                    "home" -> BrowserEdition.label
                     "web" -> t("工作区", "Workspace")
                     "settings" -> t("设置", "Settings")
                     "network" -> t("网络与代理", "Network and proxy")
@@ -739,6 +741,10 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     private fun home(body: LinearLayout) {
         body.addView(ui.heading(t("服务器", "Connections")))
+        if (BrowserEdition.bundled) body.addView(ui.text(t(
+            "内置浏览器引擎 · 不依赖系统 WebView。每台服务器独立保存登录数据，一次打开一个网页窗口。",
+            "Bundled browser engine. Independent site storage for each server; one site window at a time.",
+        ), 14, false, true))
         val saved = savedLayout()
         if (saved.isNotEmpty())
             body.addView(
@@ -760,7 +766,7 @@ internal class MainActivity : Activity(), SitePane.Events {
             body.addView(ui.button(t("重试", "Retry")) { reload() })
             return
         }
-        if (!SitePane.available())
+        if (!BrowserEdition.available())
             body.addView(
                 ui.text(
                     t(
@@ -888,6 +894,8 @@ internal class MainActivity : Activity(), SitePane.Events {
                 }
             }
             options[t("断开连接", "Disconnect")] = {
+                generation++ // Invalidate an earlier asynchronous open before revoking this server.
+                BrowserEdition.requestClose(this, s.profile)
                 request(cmd("disconnect", "serverId" to s.id)) {
                     if (current == s.id) auth.abort()
                     files.cancelServer(s.id)
@@ -932,6 +940,8 @@ internal class MainActivity : Activity(), SitePane.Events {
                 ),
             label,
         ) {
+            generation++ // A stale open must not reserve the old profile after this action.
+            BrowserEdition.requestClose(this, s.profile)
             core.request(cmd(if (remove) "remove" else "logout", "serverId" to s.id)) { r ->
                 if (!r.optBoolean("ok")) error(r) else reload()
             }
@@ -940,37 +950,36 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     private fun cleanup(s: Server) {
         if (s.cleanup == null || !maintenance.add(s.id)) return
+        generation++
+        BrowserEdition.requestClose(this, s.profile)
         verified.removeIf { it.first == s.id }
         if (current == s.id) auth.abort()
         files.cancelServer(s.id)
         panes.filter { it.server.id == s.id }.forEach(::discard)
         val retiredEpoch = (s.epoch - 1).coerceAtLeast(0)
         core.nativeRequest(cmd("device.revoke", "serverId" to s.id, "authEpoch" to s.epoch))
-        val partitionGone = SitePane.deletePrivate(s.profile)
-        storage.execute {
-            val notificationsGone = notifications.cancelServer(s.id, retiredEpoch)
-            val vaultGone = runCatching { secrets.clear(s.id, retiredEpoch) }.getOrDefault(false)
-            main.post {
-                if (isDestroyed) return@post
-                if (!partitionGone || !vaultGone || !notificationsGone) {
-                    maintenance.remove(s.id)
-                    if (ready)
-                        notice(
-                            "清理尚未完成。关闭应用后重开可重试；旧分区不会挂载。",
-                            "Cleanup is pending. Restart to retry; the retired profile cannot open.",
+        // The bundled edition waits for the browser process to release its exclusive runtime lock.
+        // Only a completed, scoped deletion may acknowledge the core's persisted cleanup intent.
+        BrowserEdition.clear(this, s.profile) { partitionGone ->
+            if (isDestroyed) return@clear
+            storage.execute {
+                val notificationsGone = notifications.cancelServer(s.id, retiredEpoch)
+                val vaultGone = runCatching { secrets.clear(s.id, retiredEpoch) }.getOrDefault(false)
+                main.post {
+                    if (isDestroyed) return@post
+                    if (!partitionGone || !vaultGone || !notificationsGone) {
+                        maintenance.remove(s.id)
+                        if (ready) notice(
+                            "清理尚未完成。关闭网页后重试；旧分区不会挂载。",
+                            "Cleanup is pending. Close the site and retry; its retired profile cannot open.",
                         )
-                    return@post
-                }
-                core.nativeRequest(
-                    cmd(
-                        "cleaned",
-                        "serverId" to s.id,
-                        "authEpoch" to s.epoch,
-                        "profile" to s.profile,
-                    )
-                ) { r ->
-                    maintenance.remove(s.id)
-                    if (r.optBoolean("ok")) reload() else error(r)
+                        return@post
+                    }
+                    core.nativeRequest(cmd("cleaned", "serverId" to s.id,
+                        "authEpoch" to s.epoch, "profile" to s.profile)) { reply ->
+                        maintenance.remove(s.id)
+                        if (reply.optBoolean("ok")) reload() else error(reply)
+                    }
                 }
             }
         }
@@ -983,7 +992,7 @@ internal class MainActivity : Activity(), SitePane.Events {
             done()
             return
         }
-        if (!ready || !online || !sameBinding(s, servers[s.id]) || !SitePane.available()) {
+        if (!ready || !online || !sameBinding(s, servers[s.id]) || !BrowserEdition.available()) {
             notice(
                 "当前不能打开原页。请检查连接和 WebView。",
                 "Cannot open this site. Check the connection and WebView.",
@@ -1004,6 +1013,14 @@ internal class MainActivity : Activity(), SitePane.Events {
             try {
                 val now = Server.parse(r.getJSONObject("data"))
                 check(sameBinding(now, servers[s.id]))
+                if (BrowserEdition.bundled) {
+                    val active = networkState?.activeProxy
+                    if (active == null || !BrowserEdition.open(this, now, servers.values.toList(), active)) {
+                        notice("内置网页尚未退出或无法启动，请稍后重试。", "The bundled site is still closing or could not start. Retry shortly.")
+                    }
+                    done()
+                    return@request
+                }
                 if (screen == "reader") releaseReader()
                 pages.invalidate()
                 if (!beside || !wide) dropPanes(false)

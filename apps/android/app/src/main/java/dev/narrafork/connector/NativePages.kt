@@ -134,6 +134,7 @@ internal class NativePages(private val a: MainActivity) {
         )
         if (s != null) ui.transportWarning(s.url)?.let(box::addView)
         if (s == null) {
+            if (BrowserEdition.bundled) box.addView(ui.button(t("内置引擎与许可", "Bundled engine and licenses")) { BrowserEdition.showInfo(a) })
             box.addView(ui.button(t("网络与代理", "Network and proxy")) { a.navigate("network") })
             box.addView(
                 ui.button(t("系统通知权限", "System notification permission")) {
@@ -283,8 +284,12 @@ internal class NativePages(private val a: MainActivity) {
 
     fun networkChanged() {
         networkStatus?.text =
-            if (a.webNetworkReady) t("网页网络配置已生效。", "WebView network settings are active.")
-            else a.networkErrorText()
+            if (a.webNetworkReady) {
+                if (BrowserEdition.bundled) t(
+                    "内置引擎已取得当前配置，每次打开网页前会再核对实际代理与请求规则。",
+                    "The bundled engine has the active configuration; each site checks its proxy and request rules before loading.",
+                ) else t("网页网络配置已生效。", "WebView network settings are active.")
+            } else a.networkErrorText()
         networkRetry?.visibility =
             if (a.proxyError == null) android.view.View.GONE else android.view.View.VISIBLE
     }

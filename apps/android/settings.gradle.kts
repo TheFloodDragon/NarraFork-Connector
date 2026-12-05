@@ -19,6 +19,18 @@ dependencyResolutionManagement {
             }
             filter { includeModule("org.rustls", "rustls-platform-verifier") }
         }
+        if (providers.gradleProperty("nfEmbedded").orNull == "true") {
+            exclusiveContent {
+                forRepository {
+                    maven {
+                        name = "MozillaRelease"
+                        url = uri("https://maven.mozilla.org/maven2")
+                        mavenContent { releasesOnly() }
+                    }
+                }
+                filter { includeGroup("org.mozilla.geckoview") }
+            }
+        }
         google()
         mavenCentral()
     }
@@ -26,3 +38,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "narrafork-android-probe"
 include(":app", ":probe")
+if (providers.gradleProperty("nfEmbedded").orNull == "true") include(":embedded")
