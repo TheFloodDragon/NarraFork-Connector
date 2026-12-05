@@ -290,7 +290,13 @@ internal object FixtureHttp {
         require(headers["transfer-encoding"] == null)
         val length = headers["content-length"]?.toInt() ?: 0
         require(length in 0..65536)
-        return Request(parts[0], parts[1], URI(parts[1]), headers, readExactly(input, length))
+        // CONNECT uses authority-form, not a URI scheme. URI("127.0.0.1:port") fails
+        // before the proxy could establish the tunnel used by Gecko's ws transport.
+        val uri = if (parts[0] == "CONNECT") URI("http://${parts[1]}").also {
+            require(it.rawAuthority == parts[1] && it.host != null && it.port in 1..65535 &&
+                it.rawUserInfo == null && it.rawPath.isNullOrEmpty() && it.rawQuery == null && it.rawFragment == null)
+        } else URI(parts[1])
+        return Request(parts[0], parts[1], uri, headers, readExactly(input, length))
     }
 
     private fun line(input: InputStream, maximum: Int): String? {

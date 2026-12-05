@@ -2,10 +2,10 @@ package dev.narrafork.connector
 
 import java.io.Closeable
 import java.io.EOFException
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -26,6 +26,12 @@ internal class EmbeddedProxyFixture(val mode: String, private val originPort: In
     val socksDomains = AtomicInteger()
     val socksAddresses = AtomicInteger()
     val restrictedRequests = AtomicInteger()
+    val connectAttempts = AtomicInteger()
+    val connectAccepted = AtomicInteger()
+    val connectHttpRequests = AtomicInteger()
+    val websocketUpgrades = AtomicInteger()
+    val requestParseFailures = AtomicInteger()
+    val refusedDestinations = AtomicInteger()
     private val stopped = AtomicBoolean()
     private val upstreams = ConcurrentHashMap.newKeySet<Socket>()
     private val stages = ConcurrentHashMap<Int, Counts>()
@@ -41,6 +47,26 @@ internal class EmbeddedProxyFixture(val mode: String, private val originPort: In
 
     init { require(mode == "http" || mode == "socks5") }
     fun counts(stage: Int): Counts = stages.computeIfAbsent(stage) { Counts() }
+    fun diagnosticCounts(): Map<String, Int> = linkedMapOf(
+        "connections" to connections.get(), "absolute" to absoluteRequests.get(),
+        "documents" to documentRequests.get(), "connect_attempts" to connectAttempts.get(),
+        "connect_accepted" to connectAccepted.get(), "connect_http_requests" to connectHttpRequests.get(),
+        "ws_upgrades" to websocketUpgrades.get(), "parse_failures" to requestParseFailures.get(),
+        "refused_destinations" to refusedDestinations.get(), "socks_domains" to socksDomains.get(),
+        "socks_addresses" to socksAddresses.get(), "fault" to if (fault.get() == null) 0 else 1,
+    )
+
+    private fun readRequest(input: InputStream): FixtureHttp.Request? = try {
+        FixtureHttp.read(input)
+    } catch (error: java.net.URISyntaxException) {
+        requestParseFailures.incrementAndGet()
+        fault.compareAndSet(null, "proxy_request_parse_failed")
+        throw error
+    } catch (error: IllegalArgumentException) {
+        requestParseFailures.incrementAndGet()
+        fault.compareAndSet(null, "proxy_request_parse_failed")
+        throw error
+    }
 
     private fun allowed(host: String?, port: Int): Boolean =
         host in setOf("127.0.0.1", "nf-embedded.invalid", "addons.mozilla.org") && port == originPort
@@ -82,6 +108,7 @@ internal class EmbeddedProxyFixture(val mode: String, private val originPort: In
         val port = ((destination[0].toInt() and 0xff) shl 8) or (destination[1].toInt() and 0xff)
         if (host == "addons.mozilla.org") restrictedRequests.incrementAndGet()
         if (!allowed(host, port)) {
+            refusedDestinations.incrementAndGet()
             output.write(byteArrayOf(5, 2, 0, 1, 0, 0, 0, 0, 0, 0)); output.flush()
             return
         }
@@ -89,7 +116,7 @@ internal class EmbeddedProxyFixture(val mode: String, private val originPort: In
         val upstream = connect()
         upstream.use {
             output.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, 0, 0)); output.flush()
-            val request = FixtureHttp.read(input) ?: return@use
+            val request = readRequest(input) ?: return@use
             require(request.target.startsWith('/'))
             forward(client, upstream, request, absolute = false)
         }
@@ -97,11 +124,13 @@ internal class EmbeddedProxyFixture(val mode: String, private val originPort: In
     }
 
     private fun http(client: Socket) {
-        val request = FixtureHttp.read(client.getInputStream()) ?: return
+        val request = readRequest(client.getInputStream()) ?: return
         if (request.method == "CONNECT") {
-            val authority = URI("http://${request.target}")
+            connectAttempts.incrementAndGet()
+            val authority = request.uri
             if (authority.host == "addons.mozilla.org") restrictedRequests.incrementAndGet()
             if (!allowed(authority.host, authority.port)) {
+                refusedDestinations.incrementAndGet()
                 FixtureHttp.respond(client, 403, "fixture destination required")
                 return
             }
@@ -110,7 +139,10 @@ internal class EmbeddedProxyFixture(val mode: String, private val originPort: In
                 client.getOutputStream().apply {
                     write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII)); flush()
                 }
-                val tunneled = FixtureHttp.read(client.getInputStream()) ?: return@use
+                connectAccepted.incrementAndGet()
+                val tunneled = readRequest(client.getInputStream()) ?: return@use
+                require(tunneled.target.startsWith('/'))
+                connectHttpRequests.incrementAndGet()
                 forward(client, upstream, tunneled, absolute = false)
             }
             upstreams.remove(upstream)
@@ -119,6 +151,7 @@ internal class EmbeddedProxyFixture(val mode: String, private val originPort: In
         require(request.uri.scheme == "http" || request.uri.scheme == "ws")
         if (request.uri.host == "addons.mozilla.org") restrictedRequests.incrementAndGet()
         if (!allowed(request.uri.host, request.uri.port)) {
+            refusedDestinations.incrementAndGet()
             FixtureHttp.respond(client, 403, "fixture destination required")
             return
         }
@@ -155,6 +188,7 @@ internal class EmbeddedProxyFixture(val mode: String, private val originPort: In
             }
         }
         val websocket = request.headers["upgrade"]?.equals("websocket", true) == true
+        if (websocket) websocketUpgrades.incrementAndGet()
         val target = path + (request.uri.rawQuery?.let { "?$it" } ?: "")
         val header = buildString {
             append("${request.method} $target HTTP/1.1\r\n")

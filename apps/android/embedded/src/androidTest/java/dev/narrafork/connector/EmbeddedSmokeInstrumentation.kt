@@ -44,9 +44,7 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
     @Volatile private var allowedPreferenceNames: Set<String> = emptySet()
     private val startupStates = ArrayList<EngineState>()
     private var selectedId: String? = null
-    private var httpAbsolute = 0
-    private var socksConnections = 0
-    private var socksDomainConnections = 0
+    private var javascriptFailure: String? = null
     private var blockedObservations = 0
     private var liveBlockedObservations = 0
     private var restrictedDomainObservations = 0
@@ -113,9 +111,12 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
             putInt("nf_cold_processes", pids.size)
             putInt("nf_shutdown_broadcasts", shutdownBroadcasts)
             putInt("nf_shutdown_receipts", shutdownReceipts)
-            putInt("nf_http_absolute_requests", httpAbsolute)
-            putInt("nf_socks_connections", socksConnections)
-            putInt("nf_socks_domain_connections", socksDomainConnections)
+            putInt("nf_http_absolute_requests", proxies.filter { it.mode == "http" }.sumOf { it.absoluteRequests.get() })
+            putInt("nf_socks_connections", proxies.filter { it.mode == "socks5" }.sumOf { it.connections.get() })
+            putInt("nf_socks_domain_connections", proxies.filter { it.mode == "socks5" }.sumOf { it.socksDomains.get() })
+            proxies.forEach { proxy ->
+                proxy.diagnosticCounts().forEach { (key, count) -> putInt("nf_proxy_${proxy.mode}_$key", count) }
+            }
             putInt("nf_proxy_failure_observations", blockedObservations)
             putInt("nf_proxy_live_failure_observations", liveBlockedObservations)
             putInt("nf_restricted_domain_observations", restrictedDomainObservations)
@@ -129,6 +130,7 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
             else {
                 putString("nf_failed_step", problem.step)
                 putString("nf_failure", failureCode(problem.error))
+                putString("nf_javascript_error", problem.javascriptCode ?: "none")
                 problem.states.lastOrNull()?.let {
                     putString("nf_engine_phase", it.phase)
                     putString("nf_engine_reason", it.reason)
@@ -229,7 +231,6 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
         runProxy("network.socks_resolves_invalid_domain", domain, socksConfig, socks)
         step("network.socks_remote_dns_observed") {
             requireSmoke(socks.socksDomains.get() > domainsBefore, "socks_domain_not_sent_to_proxy")
-            socksDomainConnections = socks.socksDomains.get()
         }
         completed.add("socks_dns")
         step("network.socks_stop_real_listener") { socks.close() }
@@ -373,10 +374,8 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
             if (proxy.mode == "http") {
                 requireSmoke(relay.absoluteDocuments.get() > absoluteBefore && counts.absolute.get() >= 3,
                     "http_absolute_form_not_observed")
-                httpAbsolute = relay.absoluteRequests.get()
             } else {
                 requireSmoke(relay.socksAddresses.get() + relay.socksDomains.get() > 0, "socks_handshake_not_observed")
-                socksConnections = relay.connections.get()
             }
             healthyFixture()
         }
@@ -446,6 +445,7 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
         requireSmoke(all.single { it.id == actual.id } == actual, "snapshot_current_server_mismatch")
         events.clear()
         startupStates.clear()
+        javascriptFailure = null
         onMain {
             val intent = EmbeddedBrowserHost.intent(targetContext, actual, all, proxy)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -541,6 +541,9 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
     private fun report(stage: EmbeddedFixture.Stage): JSONObject {
         val value = stage.reports.poll(35, TimeUnit.SECONDS) ?: throw SmokeFailure("document_javascript_report_timeout")
         requireSmoke(value.optInt("stage", -1) == stage.sequence, "stale_document_report")
+        if (value.optString("phase") == "javascript-error") {
+            javascriptFailure = value.optString("code").takeIf { it in JAVASCRIPT_ERRORS } ?: "unknown"
+        }
         requireSmoke(value.optString("phase") == "complete", "document_javascript_failed")
         return value
     }
@@ -644,7 +647,8 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
     }
     private fun failure(error: Throwable) {
         val states = (startupStates + events.toList().filter { it.pid == browserPid }).takeLast(16)
-        val value = Failure(currentStep, error, states, fixture?.diagnosticCounts().orEmpty())
+        val value = Failure(currentStep, error, states, fixture?.diagnosticCounts().orEmpty(),
+            javascriptFailure, proxies.associate { it.mode to it.diagnosticCounts() })
         if (failed == null) failed = value
         sendStatus(-2, status(currentStep, "FAIL").apply { putString("stream", failureText(value)) })
     }
@@ -660,13 +664,17 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
                 " guardEnabled=${state.guardEnabled} guardReady=${state.guardReady}" +
                 " prefKeys=${state.prefKeys.joinToString(",")}\n")
         }
+        append("  javascript code=${value.javascriptCode ?: "none"}\n")
         append("  fixture " + value.fixtureCounts.entries.joinToString(" ") { "${it.key}=${it.value}" } + "\n")
+        value.proxyCounts.forEach { (mode, counts) ->
+            append("  proxy $mode " + counts.entries.joinToString(" ") { "${it.key}=${it.value}" } + "\n")
+        }
         value.error.stackTrace.take(16).forEach { append("  at $it\n") }
     }
     private fun requireSmoke(value: Boolean, code: String) { if (!value) throw SmokeFailure(code) }
     private class SmokeFailure(code: String) : AssertionError(code)
     private data class Failure(val step: String, val error: Throwable, val states: List<EngineState>,
-        val fixtureCounts: Map<String, Int>)
+        val fixtureCounts: Map<String, Int>, val javascriptCode: String?, val proxyCounts: Map<String, Map<String, Int>>)
     private data class EngineState(val profile: String, val pid: Int, val phase: String, val prefsReady: Boolean,
         val guardReady: Boolean, val guardEnabled: Boolean, val reason: String, val prefKeys: List<String>)
     private companion object {
@@ -675,6 +683,8 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
         val ENGINE_PHASES = setOf("starting", "prefs-ready", "guard-restarting", "guard-enabled", "guard-ready",
             "ready", "loaded", "load-stopped", "load-error", "failed", "closing", "shutdown", "shutdown-timeout")
         val ENGINE_REASONS = EmbeddedFailure.entries.map { it.code }.toSet()
+        val JAVASCRIPT_ERRORS = setOf("indexeddb_open", "indexeddb_blocked", "indexeddb_transaction", "indexeddb_abort",
+            "indexeddb_open_timeout", "websocket_error", "websocket_timeout", "report_rejected", "javascript_failed")
         val REQUIRED = listOf("render", "direct", "mount_filter", "storage_isolation", "cold_restart", "http_cache_isolation",
             "targeted_clear", "clear_other_live", "stale_close", "active_clear", "http_proxy", "http_fail_closed",
             "socks_proxy", "socks_dns", "socks_fail_closed", "direct_recovery", "restricted_domains")
