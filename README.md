@@ -85,7 +85,8 @@ Android 阅读器在内容未变时保留原有文本视图、滚动位置和选
 | 平台 | 工程与前提 | 已知边界 |
 | --- | --- | --- |
 | Windows x64 / ARM64 | Tauri 2 本地管理界面 + 原生 WebView2；每个 NF 有独立持久用户数据目录。正式安装按 CPU 分包。 | x64 的 Server/RDP 合成引擎试验不代表普通用户 Win11；ARM64、真实 A/B 会话、安装升级及系统通知须各自验收。原页未经在线身份交接时，不会恢复私人布局。 |
-| Android armeabi-v7a / arm64-v8a / x86_64 | Kotlin + AndroidX WebKit + JNI；minSdk 26；需要 WebView provider 真正支持 `MULTI_PROFILE`，不要求 GMS。 | 不支持分区的 provider 不会回退到共享存储。安全交付不了的 Blob 或下载不会通过第二次请求“补取”票据。已由 Actions 生成开发签名 APK；不同 provider 及真机前后台验收待做。 |
+| Android 普通版：armeabi-v7a / arm64-v8a / x86_64 | Kotlin + AndroidX WebKit + JNI；minSdk 26；需要 WebView provider 真正支持 `MULTI_PROFILE`，不要求 GMS。 | 不支持分区的 provider 不会回退到共享存储。安全交付不了的 Blob 或下载不会通过第二次请求“补取”票据。已由 Actions 生成开发签名 APK；不同 provider 及真机前后台验收待做。 |
+| Android 内置引擎版：三种架构分别打包 | 随包 GeckoView 161 + Rust/JNI；minSdk 26；独立包名与数据目录，不依赖系统 WebView 的两项可选能力。 | API28 x86_64 已通过 17 项真实引擎场景；ARM 两包只验构建与字节。首版单网页窗，弹窗、外部身份提供者和网页文件选择/下载暂不支持；ARM32 引擎仅 4 KiB 页。 |
 | 商业 HarmonyOS 7 arm64 | ArkUI、N-API、系统安全存储和通知适配；匹配商业 SDK 26、OHOS Rust 目标。 | 缺商业 SDK、正式 profile 和真机证据。**正式宿主未启用远程 ArkWeb 原页**：应用分身、隐私窗口或两个 controller 不能证明每个 NF 有独占、可恢复、可独立清除的分区。不会改用共享网站数据，也不会把系统浏览器记为壳内通过。 |
 
 没有在本仓提供可冒充正式签发的 APK/HAP、私钥、生产账号、Chromium 或 NarraFork 服务端。Windows 标准包需要已有兼容 WebView2，或由使用者同意通过微软引导器安装；缺引擎且不能访问公网，应选**同架构的完整离线套件**。离线套件解决安装依赖，不意味着没有业务网络时可以在线编辑。两个分发档必须分别核算体积。
@@ -132,6 +133,34 @@ Windows PowerShell 使用 `apps/android/gradlew.bat`。`:app` 是客户端，`:p
 成功后下载 `narrafork-connector-android-universal-<run-id>`，内含 APK、SHA256SUMS、签名、源码及 `android9-install.json`。包名为 `dev.narrafork.connector.debug`；不是商店正式签名，x86_64 模拟器成功不代表用户 ARM 手机或旧 WebView 已验收。构建与模拟器在独立 runner 上运行，输入主包及测试包均校验哈希；填入可选 `source_run` 可复用同一仓库已有成功构建任务的产物，记录会分别保存构建与验证提交。`android9-unverified-input-*` 仅为中间产物，不能作为已实装通过的交付包。当前 [0.2.1 回执](evidence/android9-install.json)与历史回执 [0.1.0](evidence/android-actions-build.json)、[0.2.0](evidence/network-performance-followup.json)分别保留。
 
 **0.2.1 与之前交付的 0.2.0、0.1.0 开发签名不同，不能直接覆盖安装。** GitHub 托管构建生成的调试密钥没有跨运行固定；若选择卸载旧版再安装，本机设置、网站登录数据和阅读缓存会被删除。请先处理未提交内容并记录需要重新添加的服务器；这不等于删除服务器上的会话数据。正式稳定升级仍需维护者提供并持续保管同一签名密钥。
+
+### Android 内置引擎特别版
+
+**0.3.0-engine 已通过 Android 9 的完整引擎验收：17 项场景、19 次浏览进程冷启、55 个验证步骤。** 同源服务器存储隔离、Cookie/localStorage/IndexedDB 重开保留、独立缓存、只清本服，以及 HTTP/SOCKS5、WebSocket 与断代理无直连均有真实网页和代理端计数。运行的是 x86_64 模拟器；ARM 两包完成编译、完整引擎字节审计和验签，不冒充 ARM 真机结果。详情见[特别版验证回执](evidence/android-embedded-engine.json)。
+
+系统 WebView 不支持独立持久分区或统一网络设置时，可使用单独的 **NarraFork 内置引擎版**。特别版直接携带 Mozilla GeckoView `161.0.20261130185826` 的完整引擎、资源和 Rust/JNI，包名为 `dev.narrafork.connector.embedded.debug`。它可与普通版并装，保留普通版数据；不会安装 Firefox、更换系统 provider，也不需要 root 或首启下载引擎。新版本第一次使用需要重新添加服务器和登录，不自动搬运另一应用的凭据。
+
+特别版使用相同的连接管理、原生验证、阅读器和代理设置。一次打开一个服务器网页，在关闭该网页的独立浏览进程后再切换；每个服务器有独占的持久 profile 与缓存目录，包括同源不同挂载。关页保留已经写入的 Cookie、localStorage 和 IndexedDB；退出本服会等待浏览进程结束后只清对应目录，失败保持“待清理”。没有可靠交接的弹窗、外部身份提供者、网页文件选择与下载暂不支持，界面会明确提示。
+
+设置中的直连、无认证 HTTP/SOCKS5 配置来自共享核心的 `activeProxy`。每次打开网页前都会核对引擎的实际偏好和随包请求规则。TLS 校验、挂载边界、Android 沙箱和权限仍然有效；内置引擎不等于绕过操作系统。网络验收针对普通页面的文档、子资源、fetch、WebSocket 和代理失败行为，不宣称是全进程 VPN 或全设备流量接管。
+
+特别版按架构分发，避免手机同时携带三套完整引擎：
+
+| 文件标识 | 设备架构 | 引擎页大小 |
+| --- | --- | --- |
+| `arm64`（211.2 MB） | 64 位 ARM（`arm64-v8a`） | 全部原生库校验 16 KiB。 |
+| `armv7`（168.6 MB） | 32 位 ARM（`armeabi-v7a`） | Mozilla 的 ARM32 引擎为 4 KiB，不能声称支持 16 KiB。 |
+| `x86_64`（231.5 MB） | 64 位 x86 设备或模拟器 | 全部原生库校验 16 KiB；Android 9 行为验收使用此架构。 |
+
+特别版编译另需 SDK `37.2`；最低运行系统仍为 API 26。普通版不解析特别版依赖，原构建入口保持有效：
+
+```sh
+./apps/android/gradlew -p apps/android -PnfEmbedded=true -PnfAbis=arm64-v8a :embedded:assembleDebug
+```
+
+[特别版工作流](.github/workflows/android-embedded.yml)逐 ABI 构建并核对官方 AAR 字节、全套原生库、`omni.ja`、许可、签名及包名，再在独立 Android 9 模拟器运行真实网页测试。只有隔离、冷启、按服清理和实际代理流量的必跑检查全部通过，才生成 `narrafork-embedded-<ABI>-<run-id>` 交付产物。`embedded-candidate-*` 是尚未完成运行验收的中间包。
+
+在“设置 → 内置引擎与许可”可离线查看引擎来源、MPL-2.0 和更新说明。[引擎锁定清单](apps/android/embedded/engine-lock.json)记录官方来源、完整源代码修订、校验和与更新步骤。引擎安全补丁由新的特别版 APK 提供，不能依赖系统 WebView 更新；开发签名也不构成稳定的商店升级身份。本轮各架构由独立托管任务签发，签名证书不同；应选择匹配设备的架构，切换架构包或安装今后的开发构建不保证能覆盖升级。普通版与特别版包名不同，安装特别版不需要卸载普通版。
 
 ### 商业鸿蒙
 
