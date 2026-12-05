@@ -64,7 +64,7 @@ def result_fields(output):
     if fields.get('nf_api') != '28':
         raise RuntimeError('Instrumentation did not run on API28')
     counts = {}
-    for key in ('cold_processes', 'http_absolute_requests', 'socks_connections',
+    for key in ('cold_processes', 'shutdown_broadcasts', 'shutdown_receipts', 'http_absolute_requests', 'socks_connections',
                 'socks_domain_connections', 'proxy_failure_observations',
                 'proxy_live_failure_observations', 'proxy_load_errors', 'restricted_domain_observations',
                 'restricted_domain_proxy_requests', 'proxy_observation_ms', 'passed_steps'):
@@ -74,6 +74,8 @@ def result_fields(output):
         counts[key] = int(raw)
     if counts['cold_processes'] < 19 or counts['http_absolute_requests'] < 4:
         raise RuntimeError('Missing cold-process or HTTP wire evidence')
+    if counts['shutdown_broadcasts'] + counts['shutdown_receipts'] != counts['cold_processes']:
+        raise RuntimeError('Each cold browser process requires its real shutdown callback evidence')
     if counts['socks_connections'] < 2 or counts['socks_domain_connections'] < 1:
         raise RuntimeError('Missing SOCKS5 handshake or proxy DNS evidence')
     if (counts['proxy_failure_observations'] != 2 or

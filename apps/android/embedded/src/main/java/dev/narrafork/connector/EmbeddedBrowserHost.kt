@@ -126,6 +126,34 @@ internal object EmbeddedBrowserHost {
 
     fun isIdle(context: Context): Boolean =
         runCatching { EmbeddedProfiles.idle(context) }.getOrDefault(false)
+
+    /** Readable only after the browser process is gone and its global lease is free. */
+    fun readShutdownReceipt(context: Context): EmbeddedShutdownReceipt? =
+        runCatching { EmbeddedProfiles.readShutdownReceipt(context) }.getOrNull()
+}
+
+internal data class EmbeddedShutdownReceipt(
+    val profile: String,
+    val nonce: String,
+    val pid: Int,
+    val status: String,
+) {
+    init {
+        require(opaqueId.matches(profile) && opaqueId.matches(nonce) && pid > 0 && status == "shutdown")
+    }
+
+    companion object {
+        fun parse(record: JSONObject): EmbeddedShutdownReceipt {
+            EmbeddedLaunch.exactKeys(record, setOf("version", "profile", "nonce", "pid", "status"))
+            require(record.get("version") == 1)
+            return EmbeddedShutdownReceipt(
+                record.get("profile") as? String ?: throw IllegalArgumentException(),
+                record.get("nonce") as? String ?: throw IllegalArgumentException(),
+                record.get("pid") as? Int ?: throw IllegalArgumentException(),
+                record.get("status") as? String ?: throw IllegalArgumentException(),
+            )
+        }
+    }
 }
 
 /** A close request is tied to one launch, never a future instance of the same profile. */
@@ -295,6 +323,7 @@ internal object EmbeddedProfiles {
     private const val RESERVATION_MILLIS = 30000L
     private var localLease: EmbeddedProfileLease? = null
     private fun state(context: Context) = File(context.noBackupFilesDir, "embedded-engine-state.json")
+    private fun shutdownReceipt(context: Context) = File(context.noBackupFilesDir, "embedded-engine-shutdown.json")
     fun profile(context: Context, id: String): File {
         require(opaqueId.matches(id))
         return File(File(context.noBackupFilesDir, "embedded-profiles"), id)
@@ -404,8 +433,35 @@ internal object EmbeddedProfiles {
         val record = requireNotNull(readState(context))
         check(pending(context) && record.getString("nonce") == launch.nonce)
         check(record.getString("profile") == launch.server.profile)
+        AtomicFile(shutdownReceipt(context)).delete()
         record.put("claimed", true).put("pid", Process.myPid())
         atomicWrite(state(context), record.toString())
+    }
+
+    /** Only the real GeckoRuntime.Delegate.onShutdown callback calls this writer. */
+    fun recordShutdown(context: Context, launch: EmbeddedLaunch) {
+        check(inBrowserProcess(context) && EmbeddedBrowserProcess.lease != null)
+        val record = requireNotNull(readState(context))
+        check(record.opt("profile") == launch.server.profile && record.opt("nonce") == launch.nonce)
+        check(record.opt("pid") == Process.myPid() && record.getBoolean("claimed"))
+        atomicWrite(shutdownReceipt(context), JSONObject().put("version", 1)
+            .put("profile", launch.server.profile).put("nonce", launch.nonce)
+            .put("pid", Process.myPid()).put("status", "shutdown").toString())
+    }
+
+    fun readShutdownReceipt(context: Context): EmbeddedShutdownReceipt? {
+        if (inBrowserProcess(context)) return null
+        val lease = tryLease(context) ?: return null
+        return lease.use {
+            if (!browserGone(context) || pending(context)) return@use null
+            val file = shutdownReceipt(context)
+            if (!file.exists() && !File(file.path + ".bak").exists()) return@use null
+            val receipt = AtomicFile(file).openRead().use { EmbeddedShutdownReceipt.parse(readRecord(it)) }
+            val state = readState(context)
+            if (state != null && (state.opt("profile") != receipt.profile ||
+                    state.opt("nonce") != receipt.nonce || state.opt("pid") != receipt.pid)) return@use null
+            receipt
+        }
     }
 
     fun cancel(context: Context, nonce: String) {

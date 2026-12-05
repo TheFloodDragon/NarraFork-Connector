@@ -51,6 +51,8 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
     private var liveBlockedObservations = 0
     private var restrictedDomainObservations = 0
     private var loadErrors = 0
+    private var shutdownBroadcasts = 0
+    private var shutdownReceipts = 0
     @Volatile private var receiverOverflow = false
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -109,6 +111,8 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
             putInt("nf_passed_steps", passed)
             putInt("nf_api", Build.VERSION.SDK_INT)
             putInt("nf_cold_processes", pids.size)
+            putInt("nf_shutdown_broadcasts", shutdownBroadcasts)
+            putInt("nf_shutdown_receipts", shutdownReceipts)
             putInt("nf_http_absolute_requests", httpAbsolute)
             putInt("nf_socks_connections", socksConnections)
             putInt("nf_socks_domain_connections", socksDomainConnections)
@@ -242,6 +246,7 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
         step("evidence.all_required_cases_ran") {
             requireSmoke(completed.containsAll(REQUIRED), "required_case_missing")
             requireSmoke(pids.size >= 19, "insufficient_cold_processes")
+            requireSmoke(shutdownBroadcasts + shutdownReceipts == pids.size, "cold_process_shutdown_evidence_missing")
             managerHasNoRuntime()
             healthyFixture()
         }
@@ -472,13 +477,20 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
 
     private fun closeBrowser() {
         val previous = browserPid
+        val closingLaunch = currentLaunch
         var gracefulShutdown = false
+        var durableShutdown = false
         fun drainShutdownEvents() {
             while (true) {
                 val event = events.poll() ?: break
                 if (event.pid != previous) continue
+                if (startupStates.size == 16) startupStates.removeAt(0)
+                startupStates.add(event)
                 requireSmoke(event.phase != "shutdown-timeout", "gecko_shutdown_forced_after_timeout")
-                if (event.phase == "shutdown") gracefulShutdown = true
+                if (event.phase == "shutdown") {
+                    requireSmoke(event.profile == closingLaunch?.server?.profile, "shutdown_broadcast_profile_mismatch")
+                    gracefulShutdown = true
+                }
             }
         }
         if (!EmbeddedBrowserHost.isIdle(targetContext)) {
@@ -491,11 +503,25 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
         if (previous in pids) {
             await(5_000, "gecko_graceful_shutdown_not_observed") {
                 drainShutdownEvents()
-                gracefulShutdown
+                if (!gracefulShutdown) {
+                    // Only the production onShutdown callback writes this atomic receipt. The host
+                    // exposes it only after process death and while it can acquire the OS lock.
+                    val receipt = EmbeddedBrowserHost.readShutdownReceipt(targetContext)
+                    if (receipt != null) {
+                        requireSmoke(closingLaunch != null && receipt.profile == closingLaunch.server.profile &&
+                            receipt.nonce == closingLaunch.nonce && receipt.pid == previous && receipt.status == "shutdown",
+                            "shutdown_receipt_binding_mismatch")
+                        durableShutdown = true
+                    }
+                }
+                gracefulShutdown || durableShutdown
             }
         }
-        requireSmoke(browserProcesses().isEmpty(), "browser_process_survived_close")
+        requireSmoke(EmbeddedBrowserHost.isIdle(targetContext) && browserProcesses().isEmpty(), "browser_process_survived_close")
         if (previous != null) requireSmoke(!File("/proc/$previous").exists(), "old_browser_pid_still_exists")
+        if (previous in pids) {
+            if (gracefulShutdown) shutdownBroadcasts++ else if (durableShutdown) shutdownReceipts++
+        }
         browserPid = null
     }
 

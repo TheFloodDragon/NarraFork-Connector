@@ -55,6 +55,7 @@ internal enum class EmbeddedFailure(val code: String) {
     GUARD_CONFIG_SEND("guard_config_send"),
     SESSION_OPEN("session_open"),
     CONTENT_CRASH("content_crash"),
+    SHUTDOWN_RECEIPT_WRITE("shutdown_receipt_write"),
 }
 
 /** One Activity, one disk profile, one runtime, and one lifetime of :embeddedbrowser. */
@@ -189,6 +190,13 @@ class EmbeddedBrowserActivity : Activity() {
             val engine = GeckoRuntime.create(applicationContext, settings)
             runtime = engine
             engine.setDelegate {
+                // This callback runs only after nativeRun returns. A close request, clean OS exit,
+                // or our timeout is not allowed to manufacture a completed-shutdown receipt.
+                try {
+                    EmbeddedProfiles.recordShutdown(this, snapshot)
+                } catch (_: Exception) {
+                    failureReason = EmbeddedFailure.SHUTDOWN_RECEIPT_WRITE
+                }
                 emitState("shutdown")
                 main.removeCallbacks(shutdownTimeout)
                 finish()

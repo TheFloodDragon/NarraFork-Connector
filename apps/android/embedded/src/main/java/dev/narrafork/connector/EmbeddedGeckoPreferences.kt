@@ -13,6 +13,8 @@ internal object EmbeddedGeckoPreferences {
         return linkedMapOf(
             "narrafork.embedded.profile" to launch.server.profile,
             "narrafork.embedded.launch" to launch.nonce,
+            // Release Gecko otherwise _exit(0)s before nativeRun returns and Delegate.onShutdown.
+            "toolkit.shutdown.fastShutdownStage" to 0,
             "network.proxy.type" to if (proxy.mode == "direct") 0 else 1,
             "network.proxy.http" to if (http) requireNotNull(proxy.host) else "",
             "network.proxy.http_port" to if (http) requireNotNull(proxy.port) else 0,
