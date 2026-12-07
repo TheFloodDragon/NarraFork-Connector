@@ -5,6 +5,8 @@ mod registry;
 mod secrets;
 use connector_policy::PolicyStore;
 pub use connector_service::ProxyConfig;
+#[cfg(windows)]
+pub use connector_service::download;
 pub use registry::Server;
 use registry::{Registry, Result};
 use serde_json::{json, Value};

@@ -67,12 +67,42 @@ def hap_identity(file, version):
     must(app['bundleName'] == 'org.narrafork.connector' and app['versionName'] == version, 'signed HAP identity/version differs from candidate')
 
 
-def make_kit(out, standard, runtime):
+def nsis_signing_inputs(root, component_policy, records, arch, tier, verify):
+    # Tauri timestamps the generated uninstaller and several plugin DLLs at bundle
+    # time. Fresh timestamps cannot match independently approved final byte hashes.
+    from package_audit import auxiliary_refs
+    members = auxiliary_refs(component_policy, arch, tier)
+    signed_plugins = {'system.dll', 'startmenu.dll', 'nsdialogs.dll', 'nsis_tauri_utils.dll'}
+    required = {m for m in members if m.rsplit('/', 1)[-1].lower() in signed_plugins | {'uninstall.exe'}}
+    must(isinstance(records, list) and len(records) == len(required), 'missing separately approved NSIS signing inputs')
+    rows, seen, hashes = [], set(), set()
+    for rec in records:
+        name = rec['member']
+        must(name in required and name not in seen, 'wrong tier or duplicate pre-signed NSIS member')
+        seen.add(name)
+        file = pinned(root, rec)
+        raw = checked(rec['unsigned_sha256'])
+        leaf = name.rsplit('/', 1)[-1].lower()
+        must(file.name.lower() == leaf and raw not in hashes and rec['sha256'] == members[name] and raw != rec['sha256'],
+             'pre-signed NSIS file does not match approved member or unsigned input')
+        hashes.add(raw)
+        verify(file)  # Authenticode publisher/leaf, chain, timestamp, not just SHA.
+        rows.append({'leaf':leaf, 'unsigned_sha256':raw, 'sha256':rec['sha256'], 'source':str(file)})
+    return {'members':rows}
+
+
+def runtime_version(value):
+    must(isinstance(value, str) and re.fullmatch(r'[0-9]{1,5}(?:\.[0-9]{1,5}){3}', value) and
+         tuple(map(int, value.split('.'))) >= (132, 0, 0, 0), 'reviewed standalone runtime below minimum or invalid')
+    return value
+
+
+def make_kit(out, baseline):
     must(out.suffix == '.zip' and not out.exists(), 'new offline output required')
+    must(out.name.endswith('-offline.zip') and baseline.name == out.name.removesuffix('-offline.zip') + '-baseline.exe', 'wrong Baseline filename')
     with zipfile.ZipFile(out, 'x', compression=zipfile.ZIP_STORED, allowZip64=False) as z:
-        for path in (standard, runtime):
-            z.write(path, arcname=path.name)
-        z.writestr('SHA256SUMS', ''.join(f'{digest(path)}  {path.name}\n' for path in (standard, runtime)))
+        z.write(baseline, arcname=baseline.name)
+        z.writestr('SHA256SUMS', f'{digest(baseline)}  {baseline.name}\n')
 
 
 class Build:
@@ -145,6 +175,16 @@ class Build:
         must(audit['status'] == 'pass' and audit['kind'] == form and audit['sha256'] == actual, 'package audit did not verify these bytes')
         must(audit['components']['notices']['sha256'] == digest(self.notices), 'packaged notices differ from resolved license inventory')
         must(signatures.get('status') == 'verified' and signatures.get('sha256') == actual and signatures.get('cert_sha256') == self.signer, 'no verified signature for these bytes')
+        if self.platform == 'windows':
+            parts = audit['components']
+            signed = signatures if channel == 'standard' else signatures['baseline']
+            if channel == 'offline':
+                must(signed['sha256'] == parts['baseline']['sha256'] and signed['cert_sha256'] == self.signer,
+                     'offline media does not contain the separately signed Baseline')
+            roles = ('loader', 'bootstrapper' if channel == 'standard' else 'runtime')
+            must(parts['app']['sha256'] == signed['application']['sha256'] and
+                 all(parts[role]['sha256'] == self.sources[role]['sha256'] for role in roles),
+                 'application or Microsoft components differ from the authenticated inputs')
         # The standalone scanner does not verify signatures. Join its report with independent native-tool verification.
         audit['signature_status'] = 'verified'
         audit['signature'] = signatures
@@ -164,7 +204,8 @@ class Build:
                      *(['-Microsoft'] if microsoft else []), capture=True)
         import json
         record = json.loads(output.splitlines()[-1])
-        must(record['sha256'] == digest(file) and record['cert_sha256'] == (cert or self.signer), 'native signature report does not match')
+        must(record.get('status') == 'verified' and record.get('timestamped') is True and record['sha256'] == digest(file)
+             and record['cert_sha256'] == (cert or self.signer), 'native signature report does not match')
         return record
 
     def windows(self):
@@ -184,7 +225,8 @@ class Build:
         must(re.fullmatch('[0-9a-fA-F]{40}', os.environ['NF_WINDOWS_CERT_STORE_SHA1']), 'invalid certificate store selector')
         os.environ['NF_WINDOWS_TIMESTAMP_URL'] = approved_url(self.policy['timestamp_url'])
         os.environ['NF_EXPECTED_CERT_SHA256'] = self.signer
-        names = {'bootstrapper':'MicrosoftEdgeWebview2Setup.exe', 'runtime':'MicrosoftEdgeWebView2RuntimeInstaller' + self.arch.upper() + '.exe'}
+        from package_audit import BOOT, LOADER, MACHINE, MIB, pe
+        names = {'bootstrapper': BOOT, 'runtime': 'MicrosoftEdgeWebView2RuntimeInstaller' + self.arch.upper() + '.exe', 'loader': LOADER}
         refs = {}
         for role, name in names.items():
             d = self.policy[role]
@@ -192,36 +234,67 @@ class Build:
             must(file.name == name and d['arch'] == ('any' if role == 'bootstrapper' else self.arch), 'wrong WebView2 distribution kind/architecture')
             source = approved_url(d['source_url'], microsoft=True)
             sig = self.authenticode(file, checked(d['cert_sha256']), microsoft=True)
+            with file.open('rb') as src:
+                machine = pe(src.read(MIB), file.stat().st_size)
+            must(role != 'loader' or machine == MACHINE[self.arch], 'wrong app-local WebView2Loader.dll machine')
+            must(role != 'runtime' or machine in (0x14c, MACHINE[self.arch]), 'wrong standalone runtime wrapper machine')
             self.sources[role] = {**sig, 'source_url':source, 'bytes':file.stat().st_size, 'arch':d['arch'], 'name':name}
+            if role == 'runtime':
+                # Microsoft wrappers may be x86 and have an Edge Update file version instead of the engine version.
+                # The pinned redistribution review binds the actual payload architecture and engine version to these bytes.
+                self.sources[role]['version'] = runtime_version(d['version'])
             refs[role] = file
-        shutil.copyfile(refs['bootstrapper'], inputs / names['bootstrapper'])
-        config = self.temp / 'signing.json'
-        dump(config, {'bundle': {'windows': {'signCommand': {'cmd': 'powershell.exe', 'args': [
-            '-NoProfile','-NonInteractive','-File',str(HERE / 'authenticode.ps1'),'-Mode','Sign','-File','%1']}}}})
+            shutil.copyfile(file, inputs / name)
+        must(len({s['sha256'] for s in self.sources.values()}) == len(names), 'Microsoft input roles must use distinct files')
+        must(cfg['bundle']['windows']['webviewInstallMode'] == {'type': 'skip'} and
+             not cfg['bundle']['windows'].get('minimumWebview2Version') and
+             cfg['bundle']['windows']['nsis']['installMode'] == 'currentUser', 'unexpected Tauri runtime, updater or elevation mode')
         target_dir = self.temp / 'tauri-target'
         os.environ['CARGO_TARGET_DIR'] = str(target_dir)
-        run('cargo', 'tauri', 'build', '--config', config, '--target', self.triple, '--bundles', 'nsis', '--', '--locked', cwd=shell)
-        built = target_dir / self.triple / 'release'
-        binary = built / 'connector-windows.exe'
-        app_sig = self.authenticode(binary)
-        installers = list((built / 'bundle/nsis').glob('*-setup.exe'))
-        must(len(installers) == 1, 'expected exactly one freshly built NSIS installer')
-        standard = self.out / f'narrafork-{self.version}-windows-{self.arch}-setup.exe'
-        shutil.copyfile(installers[0], standard)
-        std_sig = self.authenticode(standard)
-        std_sig['application'] = app_sig
-        opts = ['--seven-zip', self.tool('sevenzip'), '--verified-app', binary, '--bootstrapper', refs['bootstrapper'],
-                '--nsis-components', pinned(self.root, self.policy['nsis_components'])]
-        self.collect('standard', standard, self.target + '-standard', opts, std_sig)
-        offline = self.out / f'narrafork-{self.version}-windows-{self.arch}-offline.zip'
-        make_kit(offline, standard, refs['runtime'])
+        name = f'narrafork-{self.version}-{self.target}'
+        standard, baseline = self.out / (name + '-setup.exe'), self.temp / (name + '-baseline.exe')
+        app_refs, signatures = {}, {}
+        policies = {tier: pinned(self.root, self.policy[key]) for tier, key in
+                    [('standard', 'nsis_components'), ('baseline', 'baseline_nsis_components')]}
+        for tier, dest in [('standard', standard), ('baseline', baseline)]:
+            config = self.temp / (tier + '.json')
+            app_ref = self.temp / (tier + '-app.exe')
+            os.environ['NF_SIGNED_APP_REFERENCE'] = str(app_ref)
+            mapping = self.temp / (tier + '-signing-inputs.json')
+            dump(mapping, nsis_signing_inputs(self.root, policies[tier], self.policy['nsis_presigned'][tier],
+                                               self.arch, tier, self.authenticode))
+            os.environ['NF_PRESIGNED_NSIS_MAP'] = str(mapping)
+            windows = {'signCommand': {'cmd': 'powershell.exe', 'args': ['-NoProfile', '-NonInteractive', '-File',
+                       str(HERE / 'authenticode.ps1'), '-Mode', 'Sign', '-File', '%1']}}
+            if tier == 'baseline':
+                windows['nsis'] = {'installerHooks': str(shell / 'installer/baseline.nsh')}
+            dump(config, {'bundle': {'windows': windows}})
+            opts = ['--config', config, '--target', self.triple, '--bundles', 'nsis']
+            if tier == 'standard':
+                run('cargo', 'tauri', 'build', *opts, '--', '--locked', cwd=shell)
+            else:
+                # Re-bundle the same locked native build, not a second application build.
+                run('cargo', 'tauri', 'bundle', *opts, cwd=shell)
+            installers = list((target_dir / self.triple / 'release/bundle/nsis').glob('*-setup.exe'))
+            must(len(installers) == 1, 'expected exactly one freshly built NSIS installer')
+            shutil.move(str(installers[0]), dest)
+            app_refs[tier] = app_ref
+            signatures[tier] = {**self.authenticode(dest), 'application': self.authenticode(app_ref)}
+        opts = ['--seven-zip', self.tool('sevenzip'), '--verified-app', app_refs['standard'], '--bootstrapper', refs['bootstrapper'],
+                '--loader', refs['loader'], '--nsis-components', pinned(self.root, self.policy['nsis_components'])]
+        self.collect('standard', standard, self.target + '-standard', opts, signatures['standard'])
+        offline = self.out / (name + '-offline.zip')
+        make_kit(offline, baseline)
         cms = run('powershell.exe','-NoProfile','-NonInteractive','-File',HERE/'offline_signature.ps1','-Mode','Sign',
                   '-Archive',offline,'-ExpectedCert',self.signer,capture=True)
         import json
         kit_sig = json.loads(cms.splitlines()[-1])
         kit_sig['manifest'] = offline.name + '.sha256'
         kit_sig['detached_signature'] = offline.name + '.sha256.p7s'
-        self.collect('offline', offline, self.target + '-offline', [*opts, '--standard', standard, '--runtime', refs['runtime']], kit_sig)
+        kit_sig['baseline'] = signatures['baseline']
+        self.collect('offline', offline, self.target + '-offline', [*opts, '--standard', standard, '--runtime', refs['runtime'],
+                     '--baseline-installer', baseline, '--baseline-app', app_refs['baseline'],
+                     '--baseline-nsis-components', pinned(self.root, self.policy['baseline_nsis_components'])], kit_sig)
 
     def android(self):
         must(os.name == 'posix', 'controlled Linux Android build image required')

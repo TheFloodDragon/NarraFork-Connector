@@ -8,7 +8,9 @@
   const cleanText = (s, max) => typeof s === 'string' && s.length > 0 && s.length <= max*2 && [...s].length <= max && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(s);
   const fields = Object.freeze({
     list: [], panes: [], paneGeometry: [], takeNotice: [], 'diagnostics.export': [], add: ['url','name'], rename: ['serverId','name'], connect: ['serverId'], disconnect: ['serverId'],
-    logout: ['serverId'], remove: ['serverId'], open: ['serverId','slot'], closePane: ['paneId'], focusPane: ['paneId'],
+    logout: ['serverId'], remove: ['serverId'], open: ['serverId','slot','mode'], closePane: ['paneId'], focusPane: ['paneId'],
+    focusManager: [], managerForeground: [], attachTab:['paneId'], 'downloads.list':[], 'downloads.clear':[], 'downloads.cancel':['id'], 'downloads.reveal':['id'],
+    'sound.preview':['kind','serverId'],
     back: ['paneId'], tile: ['ratio'], movePane: ['paneId','slot'], detachPane: ['paneId'], nativeLogin: ['serverId'],
     nativeRestore: ['serverId'], nativeMfa: ['serverId','method'], 'layout.get': [], 'layout.save': ['revision','layout'],
     'layout.reset': ['revision'], 'layout.savePreset':['revision','slot'], 'layout.restorePreset':['revision','slot'], 'layout.removePreset':['revision','slot'],
@@ -29,7 +31,10 @@
   function client(invoke) {
     return async (op, args = {}) => {
       if (!Object.hasOwn(fields, op) || !plain(args) || Object.keys(args).some(k => !fields[op].includes(k))) throw fail('invalidRequest');
-      for (const k of ['serverId','paneId','actionId']) if (Object.hasOwn(args, k) && !id(args[k])) throw fail('invalidId');
+      for (const k of ['serverId','paneId','actionId','id']) if (Object.hasOwn(args, k) && !id(args[k])) throw fail('invalidId');
+      if ((op === 'downloads.cancel' || op === 'downloads.reveal') && !id(args.id)) throw fail('invalidId');
+      if (op === 'sound.preview' && !['done','waiting','chat','review','error','download'].includes(args.kind)) throw fail('invalidRequest');
+      if (Object.hasOwn(args,'mode') && (!['tab','window'].includes(args.mode) || Object.hasOwn(args,'slot'))) throw fail('invalidRequest');
       const preset = op === 'layout.savePreset' || op === 'layout.restorePreset' || op === 'layout.removePreset';
       if (preset && (!Number.isInteger(args.slot) || args.slot < 1 || args.slot > 8 || !number(args.revision))) throw fail('invalidRequest');
       if (!preset && Object.hasOwn(args,'slot') && !['left','right'].includes(args.slot)) throw fail('invalidRequest');
@@ -107,7 +112,7 @@
   }
   function paneView(x) {
     if (!record(x) || !id(x.serverId) || !id(x.paneId) || !['left','right'].includes(x.slot) || typeof x.ready !== 'boolean' || (x.detached !== undefined && typeof x.detached !== 'boolean')) throw fail('invalidCoreReply');
-    return {paneId:x.paneId, serverId:x.serverId, authEpoch:number(x.authEpoch) && x.authEpoch > 0 ? x.authEpoch : null, slot:x.slot, ready:x.ready, detached:x.detached === true, failed:Boolean(x.error), downloadFailed:typeof x.downloadError === 'string' && x.downloadError.startsWith('DOWNLOAD_')};
+    return {paneId:x.paneId, serverId:x.serverId, authEpoch:number(x.authEpoch) && x.authEpoch > 0 ? x.authEpoch : null, slot:x.slot, ready:x.ready, detached:x.detached === true, mainTab:x.mainTab === true, active:x.active === true, failed:Boolean(x.error), downloadFailed:typeof x.downloadError === 'string' && x.downloadError.startsWith('DOWNLOAD_')};
   }
   function paneMatchesServer(p,s) { return !!s && s.id === p.serverId && s.selected === true && s.cleanup === null && number(p.authEpoch) && p.authEpoch > 0 && p.authEpoch === s.authEpoch; }
   function viewList(xs, fn, key, max) {
@@ -144,14 +149,15 @@
   function layoutFromPanes(rows, all, ratio = 50, focused = null) {
     if (!Number.isInteger(ratio) || ratio < 20 || ratio > 80) throw fail('invalidRequest');
     const known = new Map(all.map(s => [s.id, s]));
-    const slots = {left:[], right:[]}; const detached = []; let focus = null;
+    const slots = {left:[], right:[]}; const detached = [], main = []; let focus = null, activeTab = null;
     rows.forEach((p, i) => {
       const s = known.get(p.serverId);
       if (!paneMatchesServer(p,s) || !s.userId) throw fail('unverified_layout_context');
       if (p.failed || !p.ready) throw fail('paneNotReady');
       const tab = {id:i + 1, serverId:s.id, route:'/'};
       if (p.paneId === focused) focus = tab.id;
-      if (p.detached) detached.push({tab,slot:p.slot}); else slots[p.slot].push(tab);
+      if (p.mainTab) { main.push(tab); if (p.active) activeTab = tab.id; }
+      else if (p.detached) detached.push({tab,slot:p.slot}); else slots[p.slot].push(tab);
     });
     function group(tabs, id) { return tabs.length ? {type:'group', id, active:tabs.find(t => t.id === focus)?.id || tabs[0].id, tabs} : null; }
     const left = group(slots.left,1), right = group(slots.right,2);
@@ -159,6 +165,11 @@
     // Window 1 is the common workspace even when absent. Odd/even leaf IDs preserve left/right for lone or detached panes.
     const windows = root ? [{id:1,root}] : [];
     detached.forEach(({tab,slot},i) => windows.push({id:i+2,root:group([tab],(i+2)*2+(slot === 'left' ? 1 : 2))}));
+    if (main.length) {
+      const root = group(main, 1000000);
+      root.active = main.some(t => t.id === focus) ? focus : (activeTab ?? root.active);
+      windows.push({id:1000000,root});
+    }
     // Only reconstruct the mount home. Never read a remote URL, draft, query, credential or page title.
     return { version:1, windows, focusedPane:focus };
   }

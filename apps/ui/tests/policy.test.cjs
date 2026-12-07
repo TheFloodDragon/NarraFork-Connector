@@ -198,6 +198,8 @@ test("stale revision blocks all further writes; reload is an explicit read only"
   await element(h.root, "BUTTON", "Reload settings").fire("click");
   assert.deepEqual(h.calls.map(x => x[0]), ["policy.get", "policy.set", "policy.get"]);
   assert.match(h.root.textContent, /Device default/);
+  assert.match(h.root.textContent, /Unsaved: On/);
+  assert.ok(element(h.root,'BUTTON','Apply this draft'));
   assert.equal(h.notifications.length, 0);
 });
 

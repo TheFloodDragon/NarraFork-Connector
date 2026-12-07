@@ -69,7 +69,7 @@ jobs:
             release-out/*.hap
           sbom-path: release-out/primary.spdx.json
           create-storage-record: false
-      - name: Bind full offline medium to its distinct delivery SBOM
+      - name: Bind the offline ZIP (signed one-click Baseline and checksums) to its own SBOM
         if: startsWith(matrix.target, 'windows-')
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:

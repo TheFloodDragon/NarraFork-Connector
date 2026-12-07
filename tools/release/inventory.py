@@ -23,7 +23,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 PLATFORMS = {
     'windows': ('apps/windows/shell/Cargo.toml', 'x86_64-pc-windows-msvc', {
-        'windows-sdk': 'build', 'webview2-bootstrapper': 'distributed', 'webview2-redistributable': 'distributed', 'nsis': 'build',
+        'windows-sdk': 'build', 'webview2-bootstrapper': 'distributed', 'webview2-redistributable': 'distributed', 'webview2-loader': 'distributed', 'nsis': 'build',
         'nsis-plugin': 'distributed', 'tauri-bundler': 'build', 'rust-stdlib': 'distributed'}),
     'android': ('crates/connector-app/Cargo.toml', 'aarch64-linux-android', {
         'android-sdk': 'build', 'android-build-tools': 'build', 'android-ndk': 'build', 'cmake': 'build',
@@ -619,7 +619,8 @@ def harmony_components(inv, catalog, input_dir, repo, roles, locks):
 
 
 def record_locks(repo, platform, catalog, locks):
-    paths = {'windows': ['apps/windows/shell/tauri.conf.json'], 'android': ['apps/android/prepare-verifier.py',
+    paths = {'windows': ['apps/windows/shell/tauri.conf.json', 'apps/windows/shell/installer/hooks.nsh',
+        'apps/windows/shell/installer/baseline.nsh', 'apps/windows/shell/installer/notification.nsh'], 'android': ['apps/android/prepare-verifier.py',
         'apps/android/app/build.gradle.kts', 'apps/android/settings.gradle.kts', 'apps/android/gradle/wrapper/gradle-wrapper.properties'],
         'harmony': ['apps/harmony/hvigorfile.ts', 'apps/harmony/entry/hvigorfile.ts']}[platform]
     if platform == 'android':
@@ -644,23 +645,27 @@ def verify_windows(inv, catalog, root, platform_target, roles):
     check(policy['target'] == target and policy['version'] == inv.facts['version'] and
           policy['inventory_sha256'] == inv.facts['review']['catalogSha256'], 'Windows target policy does not authorize this catalog')
     inv.facts['review']['targetPolicySha256'] = digest(file)
-    for policy_role, role, file_arch in [('bootstrapper', 'webview2-bootstrapper', 'any'), ('runtime', 'webview2-redistributable', arch)]:
+    for policy_role, role, file_arch in [('bootstrapper', 'webview2-bootstrapper', 'any'), ('runtime', 'webview2-redistributable', arch),
+                                         ('loader', 'webview2-loader', arch)]:
         pinned = policy[policy_role]; check(pinned.get('arch') == file_arch, f'{role}: wrong architecture')
         items = [inv.items['external:' + r['id']] for r in catalog['components'] if r['role'] == role]
         check(len(items) == 1, f'{role}: expected exactly one independently reviewed binary')
         c = items[0]
         check(c.sha == measured(file_at(root, pinned['file']), pinned['sha256'], role) and c.source == pinned['source_url'],
               f'{role}: binary or original public source differs from packaging inputs')
-    aux = policy['nsis_components']; aux_file = file_at(root, aux['file']); measured(aux_file, aux['sha256'], 'NSIS component policy')
-    spec = jread(aux_file); check(spec.get('kind') == target + '-standard' and spec.get('schema_version') == 1, 'wrong NSIS member policy')
-    dlls = {k: hexsha(v, k) for k, v in obj(spec.get('members'), 'NSIS packaging members').items() if k.lower().endswith('.dll')}
-    plugins = {k for k in dlls if k.lower().startswith('$pluginsdir/')}
+        if policy_role == 'runtime':
+            check(c.version == pinned['version'], 'standalone runtime version differs from the redistribution review')
     declared = unique([r for r in catalog['components'] if r.get('role') in ('nsis-plugin', 'webview2-loader')],
                       lambda r: string(r.get('member'), 'installer DLL member name'), 'installer DLL members')
-    check(plugins and declared.keys() == dlls.keys(), 'review did not cover every actual NSIS/WebView2 auxiliary DLL')
-    for member, row in declared.items():
-        check(row['scope'] == 'distributed' and row['role'] == ('nsis-plugin' if member in plugins else 'webview2-loader') and
-              inv.items['external:' + row['id']].sha == dlls[member], f'{member}: packaging policy and license review do not describe the same DLL')
+    for tier, key in [('standard', 'nsis_components'), ('baseline', 'baseline_nsis_components')]:
+        aux = policy[key]; aux_file = file_at(root, aux['file']); measured(aux_file, aux['sha256'], 'NSIS component policy')
+        spec = jread(aux_file); check(spec.get('kind') == target + '-' + tier and spec.get('schema_version') == 1, 'wrong NSIS member policy')
+        dlls = {k: hexsha(v, k) for k, v in obj(spec.get('members'), 'NSIS packaging members').items() if k.lower().endswith('.dll')}
+        plugins = {k for k in dlls if k.lower().startswith('$pluginsdir/')}
+        check(plugins and declared.keys() == dlls.keys(), 'review did not cover every actual NSIS/WebView2 auxiliary DLL')
+        for member, row in declared.items():
+            check(row['scope'] == 'distributed' and row['role'] == ('nsis-plugin' if member in plugins else 'webview2-loader') and
+                  inv.items['external:' + row['id']].sha == dlls[member], f'{member}: packaging policy and license review do not describe the same DLL')
     tauri = run(['cargo', 'tauri', '--version'], ROOT / 'apps/windows/shell')
     m = re.fullmatch(r'(?:tauri-cli|cargo-tauri) ([\w.+-]+)', tauri)
     check(m, 'could not measure cargo-tauri version'); role_version(roles, 'tauri-bundler', m[1]); inv.facts['tools']['tauri-bundler'] = m[1]

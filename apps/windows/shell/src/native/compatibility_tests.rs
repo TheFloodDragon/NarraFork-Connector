@@ -25,7 +25,11 @@ const q=new URLSearchParams(location.search), which=q.get('case');
 const finish=(x)=>document.title='compat:'+x;
 const bridge=()=>{try{window.chrome?.webview?.postMessage('synthetic-must-not-arrive');}catch{}};
 bridge();
-if(which==='frames') {
+if(which==='sound') {
+  window.addEventListener('narrafork:connector-sound-owner-v1',event=>{
+    if(event.detail==='waiting') { event.preventDefault(); finish('sound:yielded'); }
+  });
+} else if(which==='frames') {
   const seen=new Set(), frames=[];
   const markup=label=>'<script>let denied=false;try{localStorage.setItem("synthetic-forbidden","yes")}catch{denied=true;}try{window.chrome?.webview?.postMessage("synthetic-must-not-arrive")}catch{};parent.postMessage({label:"'+label+'",denied},"*");</scr'+'ipt>';
   window.addEventListener('message',e=>{
@@ -163,14 +167,24 @@ fn original_sandbox_frames_workers_and_reviewed_routes_load_without_host_ipc() {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
     }
     let root = run_directory();
-    let profile = root.join("compat");
+    let profile_id = uuid::Uuid::new_v4().simple().to_string();
+    let profile = root.join(&profile_id);
     fs::create_dir(&profile).unwrap();
     let hwnd = test_window();
     let (pane, events) = open(hwnd, &profile);
     pane.set_bounds(0, 0, 700, 400).unwrap();
     ready(&[(&pane, &events)]);
     let fixture = Fixture::install(&pane);
+    use crate::notices::SoundKind::{Chat, Waiting};
+    assert!(!sound_owner::may_play(&profile_id, Waiting));
+    fixture.visit(&pane, "?case=sound", "compat:sound:yielded");
+    pump_until(|| sound_owner::may_play(&profile_id, Waiting));
+    assert!(!sound_owner::may_play(&profile_id, Chat));
     fixture.visit(&pane, "?case=frames", "compat:frames:ok");
+    assert!(
+        !sound_owner::may_play(&profile_id, Waiting),
+        "navigation must restore legacy ownership"
+    );
     assert_eq!(
         fixture
             .requests
@@ -210,6 +224,7 @@ fn original_sandbox_frames_workers_and_reviewed_routes_load_without_host_ipc() {
     assert_eq!(fixture.messages.get(), 0);
     drop(pane);
     pump_until(|| exited(&events));
+    assert!(sound_owner::may_play(&profile_id, Waiting));
     unsafe {
         DestroyWindow(hwnd).unwrap();
         CoUninitialize();

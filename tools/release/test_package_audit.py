@@ -282,28 +282,42 @@ class AuditTests(unittest.TestCase):
             with self.assertRaisesRegex(a.AuditError, 'same platform'):
                 a.budget_gate(dict(report, bytes=100), wrong, None)
 
-    def windows_fixture(self, arch='x64', extra=None, omit=None, changed=None, attr=None):
+    def windows_fixture(self, arch='x64', extra=None, omit=None, changed=None, attr=None, baseline_changes=None):
         app = self.write('app.exe', pe(arch, 2))
         boot = self.write(a.BOOT, pe('x86', 3))
-        standard = self.write('connector-setup.exe', nsis(cert=True))
-        files = {a.APP: app.read_bytes(), '$PLUGINSDIR/'+a.BOOT: boot.read_bytes(), a.NOTICE: NOTICE, **(extra or {})}
+        standard = self.write('connector-'+arch+'-setup.exe', nsis(cert=True))
+        loader = self.write(a.LOADER, pe(arch, 8))
+        files = {a.APP: app.read_bytes(), a.LOADER: loader.read_bytes(), '$PLUGINSDIR/'+a.BOOT: boot.read_bytes(), a.NOTICE: NOTICE, **(extra or {})}
         if omit:
             del files[omit]
         files.update(changed or {})
-        def seven(args, cwd, cap):
+        rt_name = 'MicrosoftEdgeWebView2RuntimeInstaller'+arch.upper()+'.exe'
+        base_files = {k:v for k,v in files.items() if k != '$PLUGINSDIR/'+a.BOOT}
+        base_files['$PLUGINSDIR/'+rt_name] = pe('x86', 4)
+        for name, value in (baseline_changes or {}).items():
+            if value is None:
+                del base_files[name]
+            else:
+                base_files[name] = value
+        def seven(args, cwd, cap, timeout=60, sink=None):
             self.assertIn('-tNsis', args)
             self.assertIn('-spd', args)
             view = Path(args[args.index('--')+1])
             self.assertEqual(view.parent, Path(cwd))
             self.assertEqual(view.read_bytes(), nsis(cert=True)[:-16])
+            members = base_files if view.name == 'baseline-nsis.exe' else files
             if args[1] == 'l':
                 rows = ['Type = Nsis', '----------']
-                for name, data in files.items():
+                for name, data in members.items():
                     rows.extend(['Path = '+name, 'Size = '+str(len(data)), 'Attributes = '+(attr or 'A'), ''])
                 return '\n'.join(rows).encode()
             self.assertEqual(args[1:3], ['x', '-so'])
-            return files[args[-1]]
-        opts = ['--seven-zip', sys.executable, '--bootstrapper', boot, '--verified-app', app]
+            data = members[args[-1]]
+            if sink:
+                sink(data)
+                return b''
+            return data
+        opts = ['--seven-zip', sys.executable, '--bootstrapper', boot, '--verified-app', app, '--loader', loader]
         return standard, opts, seven
 
     def test_windows_x86_stub_is_not_the_app_x64_or_arm64(self):
@@ -353,24 +367,41 @@ class AuditTests(unittest.TestCase):
         for arch in ('x64', 'arm64'):
             p, opts, seven = self.windows_fixture(arch)
             rt = self.write('MicrosoftEdgeWebView2RuntimeInstaller'+arch.upper()+'.exe', pe('x86', 4))
-            opts += ['--standard', p, '--runtime', rt]
-            sums = (f'{sha(p.read_bytes())}  {p.name}\r\n{sha(rt.read_bytes())} *{rt.name}\r\n').encode()
-            rows = {p.name:p.read_bytes(), rt.name:rt.read_bytes(), a.SUMS:sums}
+            entry = self.write('connector-'+arch+'-baseline.exe', nsis(cert=True))
+            opts += ['--standard', p, '--runtime', rt, '--baseline-app', self.root/'app.exe', '--baseline-installer', entry]
+            sums = f'{sha(entry.read_bytes())}  {entry.name}\r\n'.encode()
+            rows = {entry.name:entry.read_bytes(), a.SUMS:sums}
             def run(rows, ok):
-                return self.cli('windows-'+arch+'-offline', self.write('kit.zip', archive(rows)), *opts, success=ok)
+                return self.cli('windows-'+arch+'-offline', self.write('connector-'+arch+'-offline.zip', archive(rows)), *opts, success=ok)
             with self.subTest(arch=arch), mock.patch.object(a, 'bounded_tool', side_effect=seven):
                 r = run(rows, True)
-                self.assertEqual(r['limit_bytes'], len(rows[p.name])+len(rows[rt.name])+5*a.MIB)
-                self.assertEqual(r['components']['runtime']['sha256'], sha(rows[rt.name]))
+                self.assertEqual(r['limit_bytes'], p.stat().st_size+rt.stat().st_size+5*a.MIB)
+                self.assertEqual(r['components']['runtime']['sha256'], sha(rt.read_bytes()))
+                self.assertEqual(r['components']['loader']['machine'], arch)
+                self.assertNotIn('bootstrapper', r['components'])
                 self.assertEqual(r['components']['notices']['sha256'], sha(NOTICE))
-                self.assertEqual(r['nested_standard']['nsis_stub_machine'], 'x86')
+                self.assertEqual(r['nested_baseline']['nsis_stub_machine'], 'x86')
                 for changes in ({a.SUMS:b'junk'}, {a.SUMS:sums+sums}, {rt.name:pe('x86', 77)},
-                                {p.name:nsis()}, {'extra.jar':b'inert'}, {a.SUMS:sums.replace(b'  ', b' ../')}):
+                                {entry.name:nsis()}, {'extra.jar':b'inert'}, {a.SUMS:sums.replace(b'  ', b' ../')}):
                     run({**rows, **changes}, False)
-                run({k:v for k,v in rows.items() if k != a.SUMS}, False)
-                other = {**rows, 'nested/'+rt.name:rows[rt.name]}
-                del other[rt.name]
-                run(other, False)
+                run({entry.name:rows[entry.name]}, False)
+                run({p.name:p.read_bytes(), rt.name:rt.read_bytes(), a.SUMS:sums}, False)
+            for change in ({'$PLUGINSDIR/'+a.BOOT:pe('x86', 3)}, {a.LOADER:None}, {a.LOADER:pe('x86', 8)},
+                           {a.APP:pe('x86', 2)}, {'$PLUGINSDIR/'+rt.name:None}, {'$PLUGINSDIR/'+rt.name:pe('x86', 77)}):
+                _, _, seven = self.windows_fixture(arch, baseline_changes=change)
+                with self.subTest(arch=arch, change=list(change)), mock.patch.object(a, 'bounded_tool', side_effect=seven):
+                    run(rows, False)
+
+    def test_streamed_tool_output_remains_bounded_and_mismatch_fails(self):
+        command = [sys.executable, '-c', "import sys; sys.stdout.buffer.write(b'x'*200000)"]
+        chunks = []
+        self.assertEqual(a.bounded_tool(command, self.root, 200000, sink=lambda block: chunks.append(len(block))), b'')
+        self.assertEqual(sum(chunks), 200000)
+        self.assertLessEqual(max(chunks), a.CHUNK)
+        with self.assertRaisesRegex(a.AuditError, 'output limit'):
+            a.bounded_tool(command, self.root, 100, sink=lambda _: None)
+        with self.assertRaisesRegex(a.AuditError, 'different'):
+            a.bounded_tool(command, self.root, 200000, sink=lambda block: a.require(block == b'y', 'different'))
 
     def test_trusted_process_output_nonzero_timeout_and_limit(self):
         self.assertEqual(a.bounded_tool([sys.executable, '-c', "print('ok')"], self.root, 8).strip(), b'ok')
@@ -425,14 +456,48 @@ class AuditTests(unittest.TestCase):
                          'makensis and a full NSIS-capable 7z not installed')
     def test_real_compiled_nsis_with_7z_stdout(self):
         app, boot = self.write(a.APP, pe('x64', 2)), self.write(a.BOOT, pe('x86', 3))
+        loader = self.write(a.LOADER, pe('x64', 8))
         self.write(a.NOTICE, NOTICE)
         body = '\n'.join(['Name "Fixture"', 'OutFile "setup.exe"', 'RequestExecutionLevel user',
                           'SetCompressor /SOLID lzma', 'Section', 'SetOutPath "$INSTDIR"',
-                          *[f'File "{name}"' for name in (a.APP, a.BOOT, a.NOTICE)], 'SectionEnd', ''])
+                          *[f'File "{name}"' for name in (a.APP, a.BOOT, a.LOADER, a.NOTICE)], 'SectionEnd', ''])
         script = self.write('fixture.nsi', body.encode())
         a.bounded_tool([shutil.which('makensis'), str(script)], self.root, a.MIB)
         self.cli('windows-x64-standard', self.root/'setup.exe', '--seven-zip', shutil.which('7z') or shutil.which('7zz'),
-                 '--verified-app', app, '--bootstrapper', boot)
+                 '--verified-app', app, '--bootstrapper', boot, '--loader', loader)
+
+        # Compile the actual release hooks with inert input bytes, not a mock of the
+        # NSIS preprocessor. Deliberately withhold the other tier's runtime entirely.
+        hooks = self.root/'installer'
+        shutil.copytree(Path(__file__).resolve().parents[2]/'apps/windows/shell/installer', hooks)
+        inputs = self.root/'release-inputs'; inputs.mkdir()
+        shutil.copyfile(self.root/a.NOTICE, inputs/a.NOTICE)
+        seven = shutil.which('7z') or shutil.which('7zz')
+        for arch in ('x64', 'arm64'):
+            (inputs/a.LOADER).write_bytes(pe(arch, 8))
+            rt = 'MicrosoftEdgeWebView2RuntimeInstaller'+arch.upper()+'.exe'
+            for tier, hook, payload, absent in [('baseline', 'baseline.nsh', rt, a.BOOT), ('standard', 'hooks.nsh', a.BOOT, rt)]:
+                with self.subTest(arch=arch, tier=tier):
+                    (inputs/absent).unlink(missing_ok=True)
+                    (inputs/payload).write_bytes(pe('x86', 3 if tier == 'standard' else 4))
+                    exe = tier+'-'+arch+'.exe'
+                    body = '\n'.join(['Unicode true', 'Name "Hook fixture"', f'OutFile "{exe}"', 'RequestExecutionLevel user',
+                        '!include LogicLib.nsh', '!include x64.nsh', '!include WordFunc.nsh',
+                        f'!include "installer/{hook}"', f'!define ARCH "{arch}"', '!define PRODUCTNAME "Fixture"',
+                        '!define MAINBINARYNAME "connector-windows"', '!define INSTALLWEBVIEW2MODE ""',
+                        '!define MINIMUMWEBVIEW2VERSION ""', 'Var AppStartMenuFolder', 'Section',
+                        '!insertmacro NSIS_HOOK_PREINSTALL', '!insertmacro NSIS_HOOK_POSTINSTALL', 'SectionEnd', ''])
+                    script.write_text(body, encoding='utf-8')
+                    a.bounded_tool([shutil.which('makensis'), str(script)], self.root, a.MIB)
+                    opts = ['-tNsis', '-sccUTF-8', '-bd', '-bsp0', '-spd', '--', str(self.root/exe)]
+                    listing = a.parse_slt(a.bounded_tool([seven, 'l', '-slt', *opts], self.root, a.MIB))
+                    names = {r['Path'].replace('\\', '/') for r in listing}
+                    member = '$PLUGINSDIR/'+payload
+                    self.assertIn(member, names)
+                    self.assertFalse(any(n.split('/')[-1] == absent for n in names))
+                    self.assertTrue(names.intersection({a.LOADER, '$INSTDIR/'+a.LOADER}))
+                    raw = next(r['Path'] for r in listing if r['Path'].replace('\\', '/') == member)
+                    self.assertEqual(a.bounded_tool([seven, 'x', '-so', *opts, raw], self.root, a.MIB), (inputs/payload).read_bytes())
 
 
 if __name__ == '__main__':

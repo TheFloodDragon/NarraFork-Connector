@@ -379,8 +379,13 @@ impl PolicyStore {
             return Ok(no());
         }
         let claimed=self.db.execute("UPDATE notices SET presented=1 WHERE aid=? AND presented=0 AND resolved=0 AND seen=0",[aid]).map_err(db_err)?==1;
+        if !claimed {
+            return Ok(no());
+        }
+        // kind is local delivery metadata, not part of the OS activation payload.
         Ok(
-            json!({"presentable":claimed,"sound":claimed&&self.cfg.b(s,"sound"),"notification":if claimed{json!({"actionId":aid})}else{Value::Null}}),
+            json!({"presentable":true,"sound":self.cfg.b(s,"sound"),"kind":n.kind,
+            "notification":{"actionId":aid}}),
         )
     }
     fn withdraw(&mut self, aid: &str) -> PResult<()> {

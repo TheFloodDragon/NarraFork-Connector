@@ -28,6 +28,12 @@ fn stage_ui() -> Result<(), Box<dyn std::error::Error>> {
         "reader.js",
         "workbench.js",
         "workbench.css",
+        "desktop-tabs.js",
+        "desktop-tabs.css",
+        "downloads.js",
+        "downloads.css",
+        "shortcuts.js",
+        "shortcuts.css",
         "LICENSE",
     ] {
         copy(Path::new(name))?;

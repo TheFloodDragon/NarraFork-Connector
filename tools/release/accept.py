@@ -62,6 +62,15 @@ def bind(directory, target, version, source, run_id, attempt, repo, ref, policy_
         expected.update((filename,rec['size_report'],sbom_file))
         if ch == 'offline':
             must(sig['manifest'] == filename + '.sha256' and sig['detached_signature'] == filename + '.sha256.p7s', 'offline media signature missing')
+            parts, inner = size['components'], sig['baseline']
+            anchor = entries['standard']
+            must(size['standard_budget_reference'] == {'bytes': anchor['bytes'], 'sha256': anchor['sha256']}, 'offline size budget used another standard installer')
+            must(parts['baseline']['path'] == filename.removesuffix('-offline.zip') + '-baseline.exe' and
+                 inner['status'] == 'verified' and inner['timestamped'] is True and inner['cert_sha256'] == signer and
+                 inner['sha256'] == parts['baseline']['sha256'] and inner['application']['sha256'] == parts['app']['sha256'] and
+                 inner['application']['status'] == 'verified' and inner['application']['timestamped'] is True and inner['application']['cert_sha256'] == signer and
+                 'bootstrapper' not in parts and all(parts[r]['sha256'] == header['external_sources'][r]['sha256'] for r in ('loader', 'runtime')),
+                 'offline entry or its authenticated payloads do not match the audit')
             expected.update((sig['manifest'],sig['detached_signature']))
         artifacts += ['--artifact', f'{ch}={rec["sha256"]}']
     must(set(files) == expected, 'unclassified distribution files')

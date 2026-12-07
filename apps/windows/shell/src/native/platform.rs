@@ -15,6 +15,38 @@ use windows::{
 
 pub(super) type Result<T> = std::result::Result<T, &'static str>;
 
+/// Execute only host-authored page adapters. WebView2 ExecuteScript can confer transient
+/// activation even on load, which makes a subsequent timer look like a user popup.
+pub(super) fn evaluate_without_gesture(
+    view: &ICoreWebView2,
+    source: &str,
+    done: impl FnOnce(u8) + 'static,
+) -> ComResult<()> {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    let params = serde_json::json!({"expression":source,"userGesture":false,"silent":true,"returnByValue":true,"awaitPromise":false});
+    let args: Vec<_> = params.to_string().encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        view.CallDevToolsProtocolMethod(
+            windows::core::w!("Runtime.evaluate"),
+            PCWSTR(args.as_ptr()),
+            &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| {
+                let v = (hr.is_ok() && json.len() <= 256)
+                    .then(|| serde_json::from_str::<serde_json::Value>(&json).ok())
+                    .flatten();
+                let n = v
+                    .filter(|v| {
+                        v.get("exceptionDetails").is_none() && v["result"]["type"] == "number"
+                    })
+                    .and_then(|v| v["result"]["value"].as_u64())
+                    .filter(|n| *n <= 15)
+                    .unwrap_or(0);
+                done(n as u8);
+                Ok(())
+            })),
+        )
+    }
+}
+
 /// Registry values under the WebView2 policy branch can override even the folder passed to
 /// the loader. Do not read (much less log) values, or opt in to debugging/extension policy.
 pub(super) fn runtime_allowed() -> bool {

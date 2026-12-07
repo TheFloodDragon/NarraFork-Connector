@@ -38,6 +38,134 @@ impl Mount {
         })
     }
 
+    /// Candidates for a user-initiated OS handoff. Private and unclassified links stay blocked;
+    /// the directory of all configured mounts is checked again immediately before launching.
+    pub(super) fn external(&self, raw: &str) -> Option<Url> {
+        if raw.len() > 4096
+            || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+            || raw.contains(char::from(92))
+        {
+            return None;
+        }
+        let (_, authority_path) = raw.split_once("://")?;
+        let authority_path = authority_path.split(['?', '#']).next()?;
+        let (authority, path) = authority_path
+            .split_once('/')
+            .unwrap_or((authority_path, ""));
+        if authority.is_empty()
+            || authority.contains(['@', '%'])
+            || authority.ends_with(':')
+            || !unambiguous_path(path)
+        {
+            return None;
+        }
+        let url = Url::parse(raw).ok()?;
+        let url::Host::Domain(host) = url.host()? else {
+            return None;
+        };
+        let labels: Vec<_> = host.split('.').collect();
+        let suffix = *labels.last()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.port() == Some(0)
+            || labels.len() < 2
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || host.trim_end_matches('.') == self.0.host_str()?.trim_end_matches('.')
+            || !(2..=63).contains(&suffix.len())
+            || !(suffix.bytes().all(|b| b.is_ascii_alphabetic()) || suffix.starts_with("xn--"))
+            || matches!(
+                suffix,
+                "localhost"
+                    | "local"
+                    | "internal"
+                    | "intranet"
+                    | "private"
+                    | "home"
+                    | "lan"
+                    | "corp"
+                    | "test"
+                    | "invalid"
+                    | "example"
+                    | "onion"
+                    | "arpa"
+            )
+            || labels.iter().any(|s| {
+                s.is_empty()
+                    || s.starts_with('-')
+                    || s.ends_with('-')
+                    || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    || matches!(
+                        *s,
+                        "localhost"
+                            | "intranet"
+                            | "internal"
+                            | "auth"
+                            | "sso"
+                            | "oauth"
+                            | "api"
+                            | "admin"
+                    )
+            })
+        {
+            return None;
+        }
+        for part in url.path_segments()? {
+            let name = decoded(part)?;
+            if !legible(&name)
+                || sensitive(&name)
+                || !name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-._~ ".contains(c))
+            {
+                return None;
+            }
+        }
+        if let Some(fragment) = url.fragment() {
+            let anchor = decoded(fragment)?;
+            if !legible(&anchor)
+                || sensitive(&anchor)
+                || !anchor
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-._~ ".contains(c))
+            {
+                return None;
+            }
+        }
+        if let Some(query) = url.query() {
+            if query.len() > 512 || query.split('&').count() > 12 {
+                return None;
+            }
+            for (k, v) in url.query_pairs() {
+                if k.is_empty()
+                    || !k
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+                    || sensitive(&k)
+                    || matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "code"
+                            | "state"
+                            | "next"
+                            | "target"
+                            | "dest"
+                            | "destination"
+                            | "continue"
+                            | "access"
+                            | "credential"
+                    )
+                    || !legible(&v)
+                    || sensitive(&v)
+                    || !v
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "-._~ ".contains(c))
+                {
+                    return None;
+                }
+            }
+        }
+        Some(url)
+    }
+
     /// Frame documents inherit the site's own CSP and sandbox. They never get host objects
     /// or web-message IPC. Top-level navigation continues to use the stricter route table.
     pub(super) fn frame_document(&self, raw: &str) -> bool {
@@ -101,6 +229,140 @@ impl Mount {
             && !public_path(url.path()))
         .then_some(url)
     }
+}
+
+fn decoded(raw: &str) -> Option<String> {
+    let mut chars = raw.bytes();
+    let mut result = Vec::with_capacity(raw.len());
+    while let Some(b) = chars.next() {
+        result.push(if b == b'%' {
+            hex(chars.next()?)? * 16 + hex(chars.next()?)?
+        } else {
+            b
+        });
+    }
+    String::from_utf8(result).ok()
+}
+
+fn legible(s: &str) -> bool {
+    !s.chars()
+        .any(|c| c.is_control() || matches!(c as u32,0x202a..=0x202e|0x2066..=0x2069))
+        && s.chars().count() <= 200
+        && !s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+            w.len() >= 24
+                && (w.bytes().any(|b| b.is_ascii_digit())
+                    || w.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        && !(s.len() == 36
+            && s.bytes().enumerate().all(|(i, c)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    c == b'-'
+                } else {
+                    c.is_ascii_hexdigit()
+                }
+            }))
+}
+
+fn sensitive(s: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "auth",
+        "oauth",
+        "oauth2",
+        "sso",
+        "login",
+        "signin",
+        "logout",
+        "password",
+        "passwd",
+        "credential",
+        "secret",
+        "token",
+        "ticket",
+        "key",
+        "signature",
+        "signed",
+        "sig",
+        "bearer",
+        "jwt",
+        "session",
+        "csrf",
+        "xsrf",
+        "nonce",
+        "redirect",
+        "return",
+        "callback",
+        "url",
+        "invite",
+        "share",
+        "shared",
+        "shares",
+        "private",
+        "download",
+        "api",
+        "ipc",
+        "admin",
+        "narrators",
+        "chapters",
+        "panels",
+        "workspaces",
+    ];
+    let lower = s.to_ascii_lowercase();
+    lower
+        .split(['-', '_', '.', ' '])
+        .any(|w| WORDS.contains(&w))
+        || [
+            "accesstoken",
+            "refreshtoken",
+            "apikey",
+            "clientsecret",
+            "redirecturi",
+            "redirecturl",
+            "returnto",
+            "sessionid",
+            "samlresponse",
+        ]
+        .contains(&lower.as_str())
+}
+
+pub(super) fn confirm_external(url: &Url) -> bool {
+    url.port().is_some()
+        || url
+            .host_str()
+            .is_some_and(|h| h.split('.').any(|s| s.starts_with("xn--")))
+        || url.query_pairs().any(|(k, _)| {
+            !matches!(
+                k.as_ref(),
+                "q" | "query"
+                    | "page"
+                    | "lang"
+                    | "locale"
+                    | "version"
+                    | "sort"
+                    | "order"
+                    | "filter"
+                    | "view"
+                    | "tab"
+            )
+        })
+}
+
+pub(super) fn outside_directory(target: &Url, mounts: &[String]) -> bool {
+    let Some(target) = target.host_str() else {
+        return false;
+    };
+    !mounts.is_empty()
+        && mounts.iter().all(|s| {
+            Url::parse(s).ok().is_some_and(|u| {
+                u.host_str().is_some_and(|h| {
+                    let h = h.trim_end_matches('.');
+                    // Never send an NF host (even on another port, scheme, or outside its mount),
+                    // or its subdomains, to the default browser. A malformed directory fails closed.
+                    !h.is_empty()
+                        && target != h
+                        && !target.strip_suffix(h).is_some_and(|s| s.ends_with('.'))
+                })
+            })
+        })
 }
 
 fn management_host(url: &Url) -> bool {
@@ -238,6 +500,81 @@ mod tests {
             "x".repeat(MAX_BROWSER_URL)
         )));
         assert!(!mount.frame_document(&format!("about:srcdoc#{}", "x".repeat(MAX_BROWSER_URL))));
+    }
+
+    #[test]
+    fn handoff_only_accepts_ordinary_public_http_documents_outside_the_directory() {
+        let m = Mount::new(&Url::parse("https://nf.example.org/office/").unwrap()).unwrap();
+        let mounts = vec![m.entry().into(), "http://lab.example.net:8070/home/".into()];
+        for good in [
+            "https://www.example.com/",
+            "http://docs.example.com/docs/install",
+            "https://learn.microsoft.com/en-us/microsoft-edge/webview2/",
+            "https://github.com/owner/repo",
+            "https://example.org/products/widget",
+            "https://example.org/文档/入门#安装",
+            "https://example.org/products/widget#details",
+            "https://example.org/search?q=普通示例&page=2",
+        ] {
+            let u = m.external(good).unwrap();
+            assert!(outside_directory(&u, &mounts));
+            assert!(!confirm_external(&u));
+            assert!(!m.document(good));
+        }
+        for bad in [
+            "https://nf.example.org/other/",
+            "http://nf.example.org/docs",
+            "https://nf.example.org:8000/docs",
+            "https://tauri.localhost/",
+            "http://127.0.0.1/",
+            "http://[::1]/docs",
+            "http://intranet/",
+            "http://app.local/",
+            "https://user:pass@site.com/",
+            "https://site.com/docs?token=test",
+            "https://site.com/docs#token",
+            "https://site.com/new-private-route",
+            "https://site.com/docs/auth",
+            "https://site.com/docs/../about",
+            "https://site.com/docs/%73hare",
+            "https://site.com/docs/%2f",
+            "https://site.com/nf/api/fs/download?ticket=private",
+            "file:///C:/test",
+            "javascript:alert(1)",
+            "mailto:sample@site.com",
+            "blob:https://site.com/x",
+            "about:blank",
+        ] {
+            assert!(m.external(bad).is_none(), "{bad}");
+        }
+        for bad in ["http://lab.example.net/docs", "https://a.lab.example.net/"] {
+            assert!(
+                !outside_directory(&m.external(bad).unwrap(), &mounts),
+                "{bad}"
+            );
+        }
+        let url = m.external("https://www.example.com/docs").unwrap();
+        assert!(confirm_external(
+            &m.external("https://example.org/products/widget?color=blue")
+                .unwrap()
+        ));
+        assert!(confirm_external(
+            &m.external("https://example.org:8443/docs").unwrap()
+        ));
+        for sensitive in [
+            "https://example.org/p?%74oken=abc",
+            "https://example.org/entry?code=secret",
+            "https://example.org/entry?state=proof",
+            "https://example.org/entry?next=https%3A%2F%2Fnf.example.org",
+            "https://example.org/p#access_token=secret",
+            "https://example.org/sso/callback",
+            "https://example.org/docs/%252Ftoken",
+            "https://nf.example.org/unknown-private-path",
+        ] {
+            assert!(m.external(sensitive).is_none());
+        }
+        assert!(!outside_directory(&url, &[]));
+        assert!(!outside_directory(&url, &["unparseable mount".into()]));
     }
 
     #[test]

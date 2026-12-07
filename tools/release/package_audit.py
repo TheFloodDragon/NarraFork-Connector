@@ -12,6 +12,7 @@ import binascii
 import hashlib
 import io
 import json
+import mmap
 import os
 import re
 import stat
@@ -38,6 +39,7 @@ MAX_RATIO = 1000
 NOTICE = 'THIRD-PARTY-NOTICES.txt'
 APP = 'connector-windows.exe'
 BOOT = 'MicrosoftEdgeWebview2Setup.exe'
+LOADER = 'WebView2Loader.dll'
 SUMS = 'SHA256SUMS'
 KINDS = tuple(f'windows-{a}-{tier}' for tier in ('standard', 'offline') for a in ('x64', 'arm64')) + ('android-arm64', 'harmony-arm64')
 MACHINE = {'x64': 0x8664, 'arm64': 0xaa64}
@@ -327,11 +329,11 @@ def key_container(data):
 def forbidden_bytes(data, role):
     require(not SECRET.search(data) and not key_container(data)
             and not data.startswith((b'\xfe\xed\xfe\xed', b'\xce\xce\xce\xce')), 'private key/credential material found in member')
-    if role not in ('modules', 'app', 'bootstrapper', 'auxiliary-pe'):
+    if role not in ('modules', 'app', 'bootstrapper', 'runtime', 'loader', 'auxiliary-pe'):
         require(not data.startswith(ARCHIVE_MAGIC) and data[257:263] not in (b'ustar\x00', b'ustar ')
                 and not (b'PK\x05\x06' in data and zipfile.is_zipfile(io.BytesIO(data))),
                 'unexpected archive inside member')
-    if role not in ('app', 'bootstrapper', 'auxiliary-pe'):
+    if role not in ('app', 'bootstrapper', 'runtime', 'loader', 'auxiliary-pe'):
         require(not data.startswith(b'MZ'), 'unapproved embedded Windows executable')
     if role != 'native':
         require(not data.startswith(b'\x7fELF'), 'ELF appears outside approved ABI library path')
@@ -629,23 +631,23 @@ def tool_path(path):
     return str(path)
 
 
-def bounded_tool(args, cwd, cap, timeout=60):
+def bounded_tool(args, cwd, cap, timeout=60, sink=None):
     """No shell, interactive prompts or extraction to archive-controlled paths."""
     proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     buffers, errors = [bytearray(), bytearray()], []
-    def drain(pipe, dest, maximum):
+    def drain(pipe, consume, maximum):
+        count = 0
         try:
             with pipe:
                 for chunk in iter(lambda: pipe.read(CHUNK), b''):
-                    if len(dest)+len(chunk) > maximum:
-                        errors.append('trusted tool exceeded output limit')
-                        proc.kill()
-                        break
-                    dest.extend(chunk)
-        except OSError:
-            errors.append('unable to read trusted tool output')
-    threads = [threading.Thread(target=drain, args=(pipe, buf, lim), daemon=True)
-               for pipe, buf, lim in zip((proc.stdout, proc.stderr), buffers, (cap, CHUNK))]
+                    count += len(chunk)
+                    require(count <= maximum, 'trusted tool exceeded output limit')
+                    consume(chunk)
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
+            proc.kill()
+    threads = [threading.Thread(target=drain, args=(pipe, consume, lim), daemon=True)
+               for pipe, consume, lim in ((proc.stdout, sink or buffers[0].extend, cap), (proc.stderr, buffers[1].extend, CHUNK))]
     for t in threads:
         t.start()
     try:
@@ -706,12 +708,12 @@ NSIS_AUX = re.compile(r'(?:\$INSTDIR/)?(?:Uninstall\.exe|WebView2Loader\.dll)|\[
 NSIS_UI_BITMAPS = {'$PLUGINSDIR/modern-wizard.bmp', '$PLUGINSDIR/modern-header.bmp'}
 
 
-def auxiliary_refs(path, arch):
+def auxiliary_refs(path, arch, tier):
     if not path:
         return {}
     policy = load_json(path, CHUNK)
     require(isinstance(policy, dict) and set(policy) == {'schema_version', 'kind', 'members'}
-            and policy['schema_version'] == 1 and policy['kind'] == f'windows-{arch}-standard'
+            and policy['schema_version'] == 1 and policy['kind'] == f'windows-{arch}-{tier}'
             and isinstance(policy['members'], dict) and len(policy['members']) <= 16, 'invalid NSIS component policy')
     for name, sha in policy['members'].items():
         safe_path(name)
@@ -720,10 +722,15 @@ def auxiliary_refs(path, arch):
     return policy['members']
 
 
-def nsis_role(name, refs):
+def nsis_role(name, refs, runtime_name):
     if name in (APP, '$INSTDIR/'+APP):
         return 'app'
-    if name in (BOOT, '$INSTDIR/'+BOOT, '$PLUGINSDIR/'+BOOT, '$TEMP/'+BOOT):
+    if name in (LOADER, '$INSTDIR/'+LOADER):
+        return 'loader'
+    if runtime_name:
+        if name == '$PLUGINSDIR/'+runtime_name:
+            return 'runtime'
+    elif name in (BOOT, '$INSTDIR/'+BOOT, '$PLUGINSDIR/'+BOOT, '$TEMP/'+BOOT):
         return 'bootstrapper'
     if name in (NOTICE, '$INSTDIR/'+NOTICE):
         return 'notices'
@@ -769,17 +776,24 @@ def assert_reference(data, path, name):
         require(not src.read(1), f'{name} reference changed during comparison')
 
 
-def windows_standard(path, arch, args, work, components, inventory):
+def windows_installer(path, arch, args, work, components, inventory, baseline=False):
     tool = tool_path(args.seven_zip)
-    app, boot = regular(args.verified_app, MAX_MEMBER), regular(args.bootstrapper, MAX_MEMBER)
-    refs = auxiliary_refs(args.nsis_components, arch)
-    original = path.read_bytes()
-    machine, archive_end = check_nsis_image(original)
-    # Authenticode follows the NSIS archive. Present precisely the checked archive
-    # bytes to 7z so a legitimate certificate tail does not suppress real warnings.
-    view = Path(work) / 'nsis.exe'
-    with view.open('xb') as dst:
-        dst.write(memoryview(original)[:archive_end])
+    tier = 'baseline' if baseline else 'standard'
+    app = regular(args.baseline_app if baseline else args.verified_app, MAX_MEMBER)
+    loader = regular(args.loader, MAX_MEMBER)
+    payload = regular(args.runtime, MAX_RUNTIME) if baseline else regular(args.bootstrapper, MAX_MEMBER)
+    runtime_name = f'MicrosoftEdgeWebView2RuntimeInstaller{arch.upper()}.exe' if baseline else None
+    require(not baseline or payload.name == runtime_name, 'incorrect standalone reference filename/architecture')
+    refs = auxiliary_refs(args.baseline_nsis_components if baseline else args.nsis_components, arch, tier)
+    payload_role = 'runtime' if baseline else 'bootstrapper'
+    independent = {'app': app, 'loader': loader, payload_role: payload}
+    # Do not allocate the full offline image. Exclude only the checked Authenticode
+    # tail from the 7z view; the signed delivery itself is always hashed unchanged.
+    view = Path(work) / (tier + '-nsis.exe')
+    with path.open('rb') as src, mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ) as image, view.open('xb') as dst:
+        machine, archive_end = check_nsis_image(image)
+        for off in range(0, archive_end, CHUNK):
+            dst.write(image[off:min(off+CHUNK, archive_end)])
     opts = ['-tNsis', '-sccUTF-8', '-bd', '-bsp0', '-spd', '--']
     rows = parse_slt(bounded_tool([tool, 'l', '-slt', *opts, str(view)], work, MIB))
     names, files, dirs, used = Names(), [], [], set()
@@ -796,46 +810,64 @@ def windows_standard(path, arch, args, work, components, inventory):
             require(row.get('Size') in (None, '', '0'), 'nonempty NSIS directory')
             dirs.append(name)
             continue
-        role = nsis_role(name, refs)
+        role = nsis_role(name, refs, runtime_name)
         size = row.get('Size', '')
         require(size == '' or re.fullmatch('[0-9]{1,10}', size), 'invalid 7z member size')
         files.append((name, raw, role, int(size) if size else None))
     require(all(any(n.startswith(d+'/') for n, *_ in files) for d in dirs), 'unapproved empty NSIS directory')
-    budget = Budget(MAX_STANDARD_EXPANDED)
+    budget = Budget(MAX_STANDARD_EXPANDED + (payload.stat().st_size if baseline else 0), MAX_RUNTIME if baseline else MAX_MEMBER)
     for d in dirs:
         budget.reserve(0)
     for name, raw, role, declared in files:
-        limit = min(budget.limit-budget.expanded, budget.per_file)
+        limit = min(budget.limit-budget.expanded, payload.stat().st_size if role == 'runtime' else MAX_MEMBER)
         if declared is not None:
             require(declared <= limit, 'NSIS listing exceeds expanded limit')
-        # NSIS solid archives can omit or estimate member sizes. Bound actual stdout independently.
-        data = bounded_tool([tool, 'x', '-so', *opts, str(view), raw], work, limit)
+        # NSIS solid archives may omit member sizes. Bound and compare actual extraction.
+        command = [tool, 'x', '-so', *opts, str(view), raw]
+        if role == 'runtime':
+            h = hashlib.sha256()
+            with payload.open('rb') as src:
+                m = pe(src.read(MIB), payload.stat().st_size)
+                require(m in (MACHINE[arch], 0x14c), 'standalone runtime wrapper has opposite 64-bit machine')
+                src.seek(0)
+                def compare(block):
+                    require(block == src.read(len(block)), 'embedded standalone runtime differs from independent reference')
+                    h.update(block)
+                bounded_tool(command, work, limit, timeout=300, sink=compare)
+                n = src.tell()
+                require(n and not src.read(1) and declared in (None, n), 'truncated/mismatched standalone runtime')
+            budget.reserve(n)
+            rec = dict(path=name, bytes=n, sha256=h.hexdigest(), matches_reference=True, wrapper_machine=PE_NAMES[m])
+            record_component(components, role, rec)
+            inventory.append(rec)
+            continue
+        data = bounded_tool(command, work, limit)
         require(data and (declared is None or len(data) == declared), f'empty/mismatched 7z extracted member: {name}')
         budget.reserve(len(data))
         forbidden_bytes(data, role)
         rec = member(name, data)
-        if role in ('app', 'bootstrapper', 'auxiliary-pe'):
+        if role in ('app', 'bootstrapper', 'loader', 'auxiliary-pe'):
             m = pe(data)
             rec['machine'] = PE_NAMES[m]
-            if role == 'app' or name.casefold().endswith('webview2loader.dll'):
+            if role in ('app', 'loader'):
                 require(m == MACHINE[arch], f'wrong PE machine in {name}')
         if role == 'notices':
             check_notice(data)
         if role == 'auxiliary-bitmap':
             require(54 <= len(data) <= 2*MIB and data[:2] == b'BM' and int.from_bytes(data[2:6], 'little') == len(data)
                     and 14 < int.from_bytes(data[10:14], 'little') <= len(data), 'invalid NSIS wizard bitmap')
-        if role in ('app', 'bootstrapper'):
-            assert_reference(data, app if role == 'app' else boot, name)
+        if role in independent:
+            assert_reference(data, independent[role], name)
             rec['matches_reference'] = True
-        if role.startswith('auxiliary'):
+        if role.startswith('auxiliary') or (role == 'loader' and name in refs):
             require(rec['sha256'] == refs[name], f'NSIS auxiliary member differs from protected digest: {name}')
             used.add(name)
-        else:
+        if not role.startswith('auxiliary'):
             record_component(components, role, rec)
         inventory.append(rec)
-    require({'app', 'bootstrapper', 'notices'} <= components.keys(), 'missing application, bootstrapper or third-party notices')
-    require(components['app']['sha256'] != components['bootstrapper']['sha256'] and used == refs.keys(),
-            'missing NSIS policy member or indistinguishable application/bootstrapper')
+    require({'app', 'loader', payload_role, 'notices'} <= components.keys(), 'missing application, loader, WebView2 installer or third-party notices')
+    require(len({components[k]['sha256'] for k in independent}) == len(independent) and used == refs.keys(),
+            'missing NSIS policy member or indistinguishable Windows components')
     return dict(entry_count=budget.entries, expanded_bytes=budget.expanded, nsis_stub_machine=PE_NAMES[machine])
 
 
@@ -856,21 +888,22 @@ def top(inventory):
 
 def windows_offline(path, arch, args, work, components, inventory):
     standard, runtime = regular(args.standard, 20*MIB), regular(args.runtime, MAX_RUNTIME)
-    rname = f'MicrosoftEdgeWebView2RuntimeInstaller{arch.upper()}.exe'
-    require(standard.suffix.lower() == '.exe' and runtime.name == rname, 'incorrect offline reference filename/architecture')
-    safe_path(standard.name)
-    require(standard.name.casefold() not in (rname.casefold(), SUMS.casefold()), 'ambiguous offline file names')
+    require(standard.name.endswith(f'-{arch}-setup.exe') and
+            runtime.name == f'MicrosoftEdgeWebView2RuntimeInstaller{arch.upper()}.exe', 'incorrect offline reference filename/architecture')
     cap = standard.stat().st_size + runtime.stat().st_size + 5*MIB
     require(path.stat().st_size <= cap, 'offline suite exceeds exact reference bytes + 5 MiB')
-    refs = {standard.name: standard, rname: runtime}
+    entry = regular(args.baseline_installer, cap)
+    prefix = standard.name.removesuffix('-setup.exe')
+    require(path.name == prefix+'-offline.zip' and entry.name == prefix+'-baseline.exe', 'wrong Baseline filename/architecture')
+    safe_path(entry.name)
     expected, manifest = {}, None
-    budget = Budget(standard.stat().st_size+runtime.stat().st_size+4096, MAX_RUNTIME)
+    budget = Budget(entry.stat().st_size+4096, cap)
     with path.open('rb') as src:
         rows = zip_layout(src, budget, None)
-        require(len(rows) == 3 and {r[0] for r in rows} == {standard.name, rname, SUMS},
-                'offline ZIP must contain exactly the standard, runtime, and checksum file at root')
+        require(len(rows) == 2 and {r[0] for r in rows} == {entry.name, SUMS},
+                'offline ZIP must contain exactly the signed Baseline and checksum file at root')
         for name, directory, offset, info in rows:
-            require(not directory, 'directory found in offline suite')
+            require(not directory and info.compress_type == zipfile.ZIP_STORED, 'non-stored or directory entry found in offline suite')
             chunks = zip_stream(src, offset, info)
             if name == SUMS:
                 require(info.file_size <= 4096, 'oversized checksum manifest')
@@ -878,33 +911,33 @@ def windows_offline(path, arch, args, work, components, inventory):
                 rec = member(name, manifest)
                 record_component(components, 'checksum_manifest', rec)
             else:
-                ref = refs[name]
-                require(info.file_size == ref.stat().st_size, f'{name} differs from reference length')
+                require(info.file_size == entry.stat().st_size, f'{name} differs from reference length')
                 h = hashlib.sha256()
-                with ref.open('rb') as other:
+                with entry.open('rb') as other:
                     for block in chunks:
                         require(block == other.read(len(block)), f'{name} differs from independent reference')
                         h.update(block)
                     require(not other.read(1), 'offline reference changed during comparison')
                 expected[name] = h.hexdigest()
                 rec = dict(path=name, bytes=info.file_size, sha256=h.hexdigest(), matches_reference=True)
-                record_component(components, 'runtime' if name == rname else 'standard', rec)
+                record_component(components, 'baseline', rec)
             rec['packed_bytes'] = info.compress_size
             inventory.append(rec)
     checksums(manifest, expected)
-    with runtime.open('rb') as src:
-        wrapper = pe(src.read(MIB), runtime.stat().st_size)
-    require(wrapper in (MACHINE[arch], 0x14c), 'standalone runtime wrapper has opposite 64-bit machine')
-    components['runtime']['wrapper_machine'] = PE_NAMES[wrapper]
+    # The small, independently audited standard installer remains the budget anchor;
+    # it is not executed or shipped inside the offline medium.
+    standard_parts, standard_files = {}, []
+    windows_installer(standard, arch, args, work, standard_parts, standard_files)
     inner, nested = {}, []
-    inside = windows_standard(standard, arch, args, work, inner, nested)
-    require(digest_file(standard) == expected[standard.name] and expected[rname] not in
-            (expected[standard.name], inner['app']['sha256'], inner['bootstrapper']['sha256']),
-            'offline references changed or runtime substituted by another component')
+    inside = windows_installer(entry, arch, args, work, inner, nested, baseline=True)
+    require(digest_file(entry) == expected[entry.name] and inner['runtime']['sha256'] != standard_parts['bootstrapper']['sha256']
+            and all(inner[k]['sha256'] == standard_parts[k]['sha256'] for k in ('loader', 'notices')),
+            'Baseline reference changed or contains the incorrect WebView2 distribution, loader or notices')
     for key, rec in inner.items():
-        components[key] = dict(rec, path=standard.name+'!/'+rec['path'])
+        components[key] = dict(rec, path=entry.name+'!/'+rec['path'])
     return dict(entry_count=budget.entries, expanded_bytes=budget.expanded, limit_bytes=cap,
-                nested_standard=dict(**inside, bytes=standard.stat().st_size, sha256=expected[standard.name], top10=top(nested)))
+                standard_budget_reference=dict(bytes=standard.stat().st_size, sha256=digest_file(standard)),
+                nested_baseline=dict(**inside, bytes=entry.stat().st_size, sha256=expected[entry.name], top10=top(nested)))
 
 
 def budget_gate(report, baseline, explanation):
@@ -946,9 +979,10 @@ def inspect(args, report):
     if not offline:
         require(n <= report['limit_bytes'], 'artifact exceeds hard release limit')
     components, inventory = report['components'], []
+    offline_refs = (args.standard, args.runtime, args.baseline_installer, args.baseline_app, args.baseline_nsis_components)
     with tempfile.TemporaryDirectory(prefix='connector-audit-') as work:
         if mobile:
-            require(not any((args.standard, args.runtime, args.seven_zip, args.nsis_components, args.verified_app, args.bootstrapper)),
+            require(not any((*offline_refs, args.loader, args.seven_zip, args.nsis_components, args.verified_app, args.bootstrapper)),
                     'unexpected Windows reference for mobile candidate')
             require(android or not args.zipalign, 'zipalign is only used for APKs')
             budget = mobile_archive(path, android, components, inventory)
@@ -962,8 +996,8 @@ def inspect(args, report):
             if offline:
                 report.update(windows_offline(path, arch, args, work, components, inventory))
             else:
-                require(not args.standard and not args.runtime, 'standalone runtime does not belong in a standard audit')
-                report.update(windows_standard(path, arch, args, work, components, inventory))
+                require(not any(offline_refs), 'offline input does not belong in a standard audit')
+                report.update(windows_installer(path, arch, args, work, components, inventory))
     report['top10'] = top(inventory)
     require(path.stat().st_size == n and digest_file(path) == report['sha256'], 'artifact changed during inspection')
     budget_gate(report, args.baseline, args.explanation)
@@ -980,6 +1014,10 @@ def parser():
     p.add_argument('--seven-zip', help='trusted absolute 7z executable, required for both Windows tiers')
     p.add_argument('--verified-app', help='independently signed, protected same-architecture application PE')
     p.add_argument('--bootstrapper', help='separately authenticated Microsoft Evergreen bootstrapper reference')
+    p.add_argument('--loader', help='separately authenticated app-local Microsoft loader for this architecture')
+    p.add_argument('--baseline-installer', help='independently signed Baseline NSIS reference (offline only)')
+    p.add_argument('--baseline-app', help='independently signed application from the offline bundling pass')
+    p.add_argument('--baseline-nsis-components', help='protected Baseline-specific NSIS auxiliary policy')
     p.add_argument('--nsis-components', help='optional protected path/hash policy for known NSIS auxiliaries')
     p.add_argument('--standard', help='matching signed standard installer reference (offline only)')
     p.add_argument('--runtime', help='Microsoft-signed architecture-specific standalone installer reference (offline only)')
@@ -992,6 +1030,7 @@ def main(argv=None):
     target = Path(args.output).absolute()
     try:
         inputs = (args.artifact, args.standard, args.runtime, args.baseline, args.verified_app, args.bootstrapper,
+                  args.loader, args.baseline_installer, args.baseline_app, args.baseline_nsis_components,
                   args.nsis_components, args.zipalign, args.seven_zip)
         require(not target.is_symlink() and all(target.resolve() != Path(v).resolve() for v in inputs if v),
                 'report destination overlaps an input or is a link')

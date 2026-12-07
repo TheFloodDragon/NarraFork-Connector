@@ -53,6 +53,12 @@ function fixture(props = {}) {
   }});
 }
 const click = (h, label) => h.button(label).fire("click");
+test('main native tabs are not represented as split slot A and may be explicitly reattached', async()=>{
+  const h=fixture({panes:[{...left,mainTab:true},{...right,detached:true}]});renderMap(h.ctx);
+  assert.match(h.by(n=>n.className==='slot main')[0].textContent,/Office/);
+  assert.doesNotMatch(h.by(n=>n.className==='slot left')[0].textContent,/Office/);
+  await click(h,'Attach as main tab: Personal');assert.deepEqual(h.calls,[['attachTab',{paneId:right.paneId}]]);
+});
 const ops = h => h.calls.map(c => c[0]);
 const [capture, load, clear] = ["Store saved layout in preset", "Replace saved layout from preset", "Clear preset"];
 async function choose(h, value) { const select = h.by(e => e.tag === "select")[0]; select.value = String(value); await select.fire("change"); return select; }

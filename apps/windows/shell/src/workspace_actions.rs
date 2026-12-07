@@ -44,13 +44,17 @@ pub struct Placement {
     pub server: String,
     pub slot: Slot,
     pub detached: bool,
+    pub main_tab: bool,
     pub key: u64,
 }
 pub struct Restore {
     pub slots: Vec<Placement>,
     pub ratio: u32,
     pub focus: Option<u64>,
+    pub active_tab: Option<u64>,
 }
+// Reserved manager window/group IDs, outside the legacy split/detached range.
+const MANAGER_GROUP: u64 = 1_000_000;
 impl Restore {
     pub fn parse(snapshot: &Value, revision: u64) -> Result<Self, String> {
         if snapshot["revision"].as_u64() != Some(revision) {
@@ -68,34 +72,52 @@ impl Restore {
             slots: vec![],
             ratio: 50,
             focus: layout["focusedPane"].as_u64(),
+            active_tab: None,
         };
-        fn group(r: &mut Restore, g: &Value, slot: Slot, detached: bool) -> Result<(), String> {
+        fn group(
+            r: &mut Restore,
+            g: &Value,
+            slot: Slot,
+            detached: bool,
+            main: bool,
+        ) -> Result<(), String> {
             if g["type"] != "group" {
                 return Err("unsupportedLayoutShape".into());
             }
             let tabs = g["tabs"].as_array().ok_or("invalid_layout")?;
-            // Each native slot carries one bound control; additional tabs remain separate HWNDs.
-            if tabs.len() != 1 {
+            if tabs.is_empty() || (!main && tabs.len() != 1) {
                 return Err("unsupportedLayoutShape".into());
             }
-            let t = &tabs[0];
-            let id = t["serverId"]
-                .as_str()
-                .filter(|s| valid_id(s))
-                .ok_or("invalid_layout")?;
-            let k = t["id"]
-                .as_u64()
-                .filter(|v| *v > 0)
-                .ok_or("invalid_layout")?;
-            if t["route"] != "/" || r.slots.iter().any(|p| p.key == k) {
-                return Err("unsupportedLayoutRoute".into());
+            if r.slots.len().saturating_add(tabs.len()) > 6 {
+                return Err("paneLimit".into());
             }
-            r.slots.push(Placement {
-                server: id.into(),
-                slot,
-                detached,
-                key: k,
-            });
+            for t in tabs {
+                let id = t["serverId"]
+                    .as_str()
+                    .filter(|s| valid_id(s))
+                    .ok_or("invalid_layout")?;
+                let key = t["id"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .ok_or("invalid_layout")?;
+                if t["route"] != "/" || r.slots.iter().any(|p| p.key == key) {
+                    return Err("unsupportedLayoutRoute".into());
+                }
+                r.slots.push(Placement {
+                    server: id.into(),
+                    slot,
+                    detached,
+                    main_tab: main,
+                    key,
+                });
+            }
+            if main {
+                let active = g["active"]
+                    .as_u64()
+                    .filter(|k| tabs.iter().any(|t| t["id"].as_u64() == Some(*k)))
+                    .ok_or("invalid_layout")?;
+                r.active_tab = Some(active);
+            }
             Ok(())
         }
         let mut last = 0;
@@ -106,7 +128,12 @@ impl Restore {
                 .filter(|id| *id > last)
                 .ok_or("unsupportedLayoutShape")?;
             last = id;
-            if id == 1 && root["type"] == "split" {
+            if id == MANAGER_GROUP {
+                if root["id"].as_u64() != Some(MANAGER_GROUP) {
+                    return Err("unsupportedLayoutShape".into());
+                }
+                group(&mut result, root, Slot::Left, false, true)?;
+            } else if id == 1 && root["type"] == "split" {
                 if root["axis"] != "horizontal" {
                     return Err("unsupportedLayoutShape".into());
                 }
@@ -118,8 +145,8 @@ impl Restore {
                     return Err("unsupportedLayoutShape".into());
                 }
                 result.ratio = (bp / 100) as u32;
-                group(&mut result, &root["first"], Slot::Left, false)?;
-                group(&mut result, &root["second"], Slot::Right, false)?;
+                group(&mut result, &root["first"], Slot::Left, false, false)?;
+                group(&mut result, &root["second"], Slot::Right, false, false)?;
             } else {
                 let offset = if id == 1 {
                     0
@@ -132,7 +159,7 @@ impl Restore {
                     Some(2) => Slot::Right,
                     _ => return Err("unsupportedLayoutShape".into()),
                 };
-                group(&mut result, root, slot, id != 1)?;
+                group(&mut result, root, slot, id != 1, false)?;
             }
         }
         if result.slots.len() > 6 {
@@ -172,5 +199,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v, json!({"status":"revalidate"}))
+    }
+
+    #[test]
+    fn manager_tabs_have_their_own_group_alongside_legacy_windows() {
+        let tab = |id: u64| json!({"id":id,"serverId":"a".repeat(32),"route":"/"});
+        let group = |id: u64, active: u64, tabs: Vec<Value>| json!({"type":"group","id":id,"active":active,"tabs":tabs});
+        let snap = |w: Value| json!({"revision":1,"withheld":false,"layout":{"version":1,"windows":w,"focusedPane":4}});
+        let old = json!({"id":1,"root":{"type":"split","id":3,"axis":"horizontal","ratioBp":3700,"first":group(1,1,vec![tab(1)]),"second":group(2,2,vec![tab(2)])}});
+        let detached = json!({"id":2,"root":group(5,3,vec![tab(3)])});
+        let manager = json!({"id":MANAGER_GROUP,"root":group(MANAGER_GROUP,4,vec![tab(4),tab(5)])});
+        let r = Restore::parse(&snap(json!([old, detached, manager])), 1).unwrap();
+        assert_eq!(r.ratio, 37);
+        assert_eq!(r.active_tab, Some(4));
+        assert_eq!(
+            r.slots
+                .iter()
+                .map(|p| (p.main_tab, p.detached))
+                .collect::<Vec<_>>(),
+            [
+                (false, false),
+                (false, false),
+                (false, true),
+                (true, false),
+                (true, false)
+            ]
+        );
+        for invalid in [
+            group(2, 4, vec![tab(4), tab(5)]),
+            group(MANAGER_GROUP, 6, vec![tab(4), tab(5)]),
+            group(MANAGER_GROUP, 4, vec![tab(4), tab(4)]),
+        ] {
+            assert!(
+                Restore::parse(&snap(json!([{"id":MANAGER_GROUP,"root":invalid}])), 1).is_err()
+            );
+        }
+        assert!(
+            Restore::parse(
+                &snap(json!([{"id":1,"root":group(1,4,vec![tab(4),tab(5)])}])),
+                1
+            )
+            .is_err()
+        );
     }
 }

@@ -187,6 +187,38 @@ async fn off_unselected_and_old_epoch_send_zero_business_requests() {
 }
 
 #[tokio::test]
+async fn tray_pause_with_zero_windows_stops_reads_without_erasing_instance_consent() {
+    let e = Env::new(true); // verified instance, zero visible panes, foreground=false
+    let mut schedule = Default::default();
+    let pause = |enabled| {
+        let mut policy = e.policy();
+        let rev = policy.dispatch(&json!({"op":"policy.get","scope":"global"})).unwrap()["revision"].clone();
+        policy.dispatch(&json!({"op":"policy.set","scope":"global","expectedRevision":rev,"patch":{"pauseAll":enabled}})).unwrap();
+    };
+    let reads = || e.net.reads.lock().unwrap().len();
+    e.tick(&mut schedule, 0).await;
+    let before = reads();
+    assert!(before > 0);
+    pause(true);
+    e.add("paused", "tool", "request");
+    e.f.hint("human_attention_changed");
+    e.tick(&mut schedule, 20).await;
+    e.tick(&mut schedule, 660).await;
+    assert_eq!(reads(), before);
+    assert!(e.inbox().is_empty());
+    pause(false);
+    e.tick(&mut schedule, 700).await;
+    assert!(reads() > before);
+    assert_eq!(e.inbox().len(), 1);
+    assert!(e.f.system_actions().is_empty()); // resume establishes a quiet baseline
+    let resumed = reads();
+    e.policy().dispatch_native(&json!({"op":"device.update","locked":true,"foreground":false,"eligible":false})).unwrap();
+    e.f.hint("notification_center_changed");
+    let _ = worker::cycle(&e.f.binding, &mut schedule, e.t + Duration::from_secs(1100)).await;
+    assert_eq!(reads(), resumed);
+}
+
+#[tokio::test]
 async fn recipient_and_attention_must_match_and_only_live_new_events_ring() {
     let e = Env::new(true);
     let mut s = Default::default();
@@ -220,7 +252,12 @@ async fn recipient_and_attention_must_match_and_only_live_new_events_ring() {
     e.tick(&mut s, 16).await;
     let ids = e.f.system_notifications();
     assert_eq!(ids.len(), 1);
-    assert!(opaque(&ids[0].0) && ids[0].1);
+    assert!(opaque(&ids[0].action_id) && ids[0].sound);
+    assert_eq!(ids[0].kind, "waiting");
+    assert_eq!(
+        serde_json::to_value(&ids[0]).unwrap(),
+        json!({"actionId":ids[0].action_id,"sound":true,"kind":"waiting"})
+    );
     assert!(e.f.system_notifications().is_empty());
     assert_eq!(e.inbox().len(), 2);
     e.f.hint("human_attention_changed");

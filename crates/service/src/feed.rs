@@ -54,6 +54,14 @@ impl Transport for Server {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SystemNotice {
+    pub action_id: String,
+    pub sound: bool,
+    pub kind: &'static str,
+}
+
 struct Known {
     domain: &'static str,
     target: String,
@@ -337,8 +345,8 @@ impl Feed {
         }
     }
     /// No URL, credential, private title, text, target or server identifier reaches the OS.
-    /// Use the returned sound bit (and a generic title) or present silently.
-    pub(crate) fn system_notifications(&self) -> Vec<(String, bool)> {
+    /// The enum-like category is for local audio selection only, never the OS payload.
+    pub(crate) fn system_notifications(&self) -> Vec<SystemNotice> {
         let b = &self.binding;
         let Ok(mut p) = b.policy() else { return vec![] };
         if b.live().is_err() {
@@ -360,12 +368,23 @@ impl Feed {
             ) else {
                 continue;
             };
+            let kind = match v["kind"].as_str() {
+                Some("done") => "done",
+                Some("waiting") => "waiting",
+                Some("chat") => "chat",
+                Some("review") => "review",
+                _ => continue,
+            };
             if !visible
                 && v["presentable"] == true
                 && v["notification"]["actionId"].as_str() == Some(&aid)
                 && b.live().is_ok()
             {
-                out.push((aid, v["sound"] == true));
+                out.push(SystemNotice {
+                    action_id: aid,
+                    sound: v["sound"] == true,
+                    kind,
+                });
             }
         }
         out
@@ -374,7 +393,7 @@ impl Feed {
     pub(crate) fn system_actions(&self) -> Vec<String> {
         self.system_notifications()
             .into_iter()
-            .map(|(id, _)| id)
+            .map(|n| n.action_id)
             .collect()
     }
     pub(crate) fn status(&self) -> Value {

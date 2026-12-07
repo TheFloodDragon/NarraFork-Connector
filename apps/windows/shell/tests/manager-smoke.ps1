@@ -26,8 +26,10 @@ $ErrorActionPreference = 'Stop'
 $report = [ordered]@{ scenario = 'offline-empty-manager'; status = 'blocked'; phase = 'preflight';
     checks = [ordered]@{}; blockers = @(); binarySha256 = $null; webView2Version = $null;
     started = $false; managerDocument = $false; addOpened = $false; addCancelled = $false;
-    closedByWindowPattern = $false; processExitCode = $null; forcedCleanup = $false }
+    closedByWindowPattern = $false; residentWithoutWindow = $false; restoredBySecondLaunch = $false;
+    explicitExit = $false; processExitCode = $null; forcedCleanup = $false }
 $child = $null
+$second = $null
 $file = $null
 $exitCode = 2
 
@@ -111,6 +113,23 @@ function Find-Button($Document, [string]$Id) {
 }
 function Invoke-Button($Button) {
     $Button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
+function Get-CloseCommand([int]$Id) {
+    # Only the native command links belonging to the process we launched, never a browser/foreign modal.
+    $a = [System.Windows.Automation.AutomationElement]
+    $scope = [System.Windows.Automation.TreeScope]
+    $pidTest = [System.Windows.Automation.PropertyCondition]::new($a::ProcessIdProperty, [int]$child.Id)
+    $dialog = [System.Windows.Automation.PropertyCondition]::new($a::ClassNameProperty, "#32770")
+    $byId = [System.Windows.Automation.PropertyCondition]::new($a::AutomationIdProperty, [string]$Id)
+    $type = [System.Windows.Automation.PropertyCondition]::new($a::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+    $button = [System.Windows.Automation.AndCondition]::new($byId, $type)
+    foreach ($top in $a::RootElement.FindAll($scope::Children, $pidTest)) {
+        $native = if ($top.Current.ClassName -ceq "#32770") { $top } else { $top.FindFirst($scope::Descendants, $dialog) }
+        if ($null -eq $native -or $native.Current.ProcessId -ne $child.Id) { continue }
+        $result = $native.FindFirst($scope::Descendants, $button)
+        if ($null -ne $result -and $result.Current.ProcessId -eq $child.Id -and -not $result.Current.IsOffscreen -and $result.Current.IsEnabled) { return $result }
+    }
 }
 
 try {
@@ -203,6 +222,20 @@ try {
         $window = Wait-ForUi { Get-ManagerWindow }
         $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
         $report.closedByWindowPattern = $true
+        $report.phase = "chooseBackground"
+        Invoke-Button (Wait-ForUi { Get-CloseCommand 100 })
+        [void](Wait-ForUi { $child.Refresh(); $child.MainWindowHandle -eq [IntPtr]::Zero })
+        $report.residentWithoutWindow = $true
+        $report.phase = "restorePrimaryFromSecondLaunch"
+        $second = [Diagnostics.Process]::Start($start)
+        $second.BeginOutputReadLine(); $second.BeginErrorReadLine()
+        if (-not $second.WaitForExit($TimeoutSeconds * 1000) -or $second.ExitCode -ne 0) { throw "secondLaunchFailed" }
+        $window = Wait-ForUi { Get-ManagerWindow } # checks the ORIGINAL PID
+        $report.restoredBySecondLaunch = $true
+        $report.phase = "explicitExit"
+        $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+        Invoke-Button (Wait-ForUi { Get-CloseCommand 101 })
+        $report.explicitExit = $true
         if (-not $child.WaitForExit($TimeoutSeconds * 1000)) { throw 'exitTimeout' }
         $report.processExitCode = $child.ExitCode
         if ($child.ExitCode -ne 0 -or -not (Test-Disconnected)) { throw 'uncleanExit' }
@@ -213,6 +246,10 @@ try {
     $report['exceptionType'] = $_.Exception.GetType().Name
     if ($report.phase -eq 'preflight') { $report.blockers += 'preflightError' }
 } finally {
+    if ($null -ne $second) {
+        try { if (-not $second.HasExited) { $second.Kill(); $report.forcedCleanup = $true; [void]$second.WaitForExit(3000) } }
+        finally { $second.Dispose() }
+    }
     if ($null -ne $child) {
         try {
             if (-not $child.HasExited) {

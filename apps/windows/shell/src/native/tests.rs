@@ -115,12 +115,12 @@ fn facts(pane: &NativePane) -> (u32, PathBuf, PathBuf) {
     }
 }
 
-struct StoragePage {
-    loaded: Rc<RefCell<Vec<bool>>>,
+pub(super) struct StoragePage {
+    pub(super) loaded: Rc<RefCell<Vec<bool>>>,
 }
 
 impl StoragePage {
-    fn install(pane: &NativePane) -> Self {
+    pub(super) fn install(pane: &NativePane) -> Self {
         use webview2_com::{NavigationCompletedEventHandler, WebResourceRequestedEventHandler};
         use windows::Win32::{Foundation::E_POINTER, UI::Shell::SHCreateMemStream};
         const HTML: &[u8] = br#"<!doctype html><meta charset=utf-8><title>loading</title><script src="marker.js"></script>"#;
@@ -171,7 +171,7 @@ impl StoragePage {
         Self { loaded }
     }
 
-    fn visit(&self, pane: &NativePane, action: &str, marker: &str) {
+    pub(super) fn visit(&self, pane: &NativePane, action: &str, marker: &str) {
         let before = self.loaded.borrow().len();
         let url = format!("{ENTRY}{action}");
         let core = unsafe { pane.0.current().unwrap().CoreWebView2().unwrap() };

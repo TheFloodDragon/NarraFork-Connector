@@ -1,9 +1,15 @@
 //! The outbox is a local drain. Only a fresh OS activation can reach service.notice.
+#[path = "notice_audio.rs"]
+mod audio;
+#[path = "notice_player.rs"]
+mod player;
 use crate::{
     app::{Host, Server, core},
     os,
     partition::valid_id,
 };
+pub(crate) use audio::Cue;
+pub use audio::SoundKind;
 use connector_app::Engine;
 use serde_json::{Value, json};
 use std::{
@@ -65,7 +71,7 @@ fn selected(engine: &Engine) -> Option<Owners> {
 
 #[derive(Default)]
 struct Ledger {
-    primed: BTreeSet<Owner>,
+    primed: BTreeMap<Owner, Option<u64>>,
     // Includes failed OS withdrawals so that a retry never has to clear another server.
     tags: BTreeMap<String, (Owner, bool)>,
 }
@@ -73,7 +79,7 @@ struct Ledger {
 impl Ledger {
     fn reconcile(&mut self, live: &Owners) {
         let current = |o: &Owner| live.get(&o.server) == Some(o);
-        self.primed.retain(&current);
+        self.primed.retain(|owner, _| current(owner));
         for (o, retire) in self.tags.values_mut() {
             *retire |= !current(o);
         }
@@ -154,7 +160,7 @@ struct Delivery {
     lock_cleared: bool,
 }
 impl Delivery {
-    fn update(&mut self, shared: &Shared, drain: bool) {
+    fn update(&mut self, shared: &Shared, drain: bool, audio: &player::Sender) {
         let lifecycle = shared.host.generation.load(Ordering::SeqCst);
         if self
             .lifecycle
@@ -201,6 +207,7 @@ impl Delivery {
             if !shared.current(owner, lifecycle) {
                 continue;
             }
+            let audio_epoch = crate::native::sound_owner::epoch(&owner.profile);
             let Ok(data) = core(
                 &shared.engine,
                 json!({"op":"service.actions","serverId":owner.server,"authEpoch":owner.epoch}),
@@ -229,9 +236,12 @@ impl Delivery {
             self.book.retry(|id| os::withdraw_notification(id).is_ok());
             // Never reconstruct OS notifications from inbox/history. Discard the initial local
             // backlog after boot, lock or a change of binding/permission, including its sound bits.
-            if self.book.primed.insert(owner.clone()) {
+            let Some(previous) = self.book.primed.insert(owner.clone(), audio_epoch) else {
                 continue;
-            }
+            };
+            // A page may have already sounded a newly drained claim before closing/yielding.
+            // One silent batch at handoff; the toast still goes through normally.
+            let stable_epoch = audio_epoch.filter(|e| previous == Some(*e));
             for row in notices {
                 let (Some(id), Some(sound)) = (
                     row["actionId"].as_str().filter(|s| valid_id(s)),
@@ -249,13 +259,19 @@ impl Delivery {
                     break;
                 }
                 if matches!(
-                    os::present_notification(id, sound),
+                    os::present_notification(id),
                     Ok(os::ToastSubmission::Submitted)
                 ) {
-                    self.book.tags.insert(
-                        id.to_owned(),
-                        (owner.clone(), !shared.current(owner, lifecycle)),
-                    );
+                    let stale = !shared.current(owner, lifecycle);
+                    self.book.tags.insert(id.to_owned(), (owner.clone(), stale));
+                    if !stale
+                        && sound
+                        && let Some(epoch) = stable_epoch
+                        && let Some(kind) = row["kind"].as_str().and_then(SoundKind::parse)
+                        && !kind.host_event()
+                    {
+                        audio.claimed(owner, lifecycle, kind, epoch);
+                    }
                 }
             }
             self.book.retry(|id| os::withdraw_notification(id).is_ok());
@@ -336,18 +352,11 @@ fn activate(app: &AppHandle, shared: &Arc<Shared>, click: Click) -> Option<()> {
     app.run_on_main_thread(move || {
         let ok = s.active(lifecycle)
             && Instant::now() < expires
-            && ui.get_webview_window("manager").is_some_and(|w| {
-                w.label() == "manager"
-                    && w.url().is_ok_and(|u| {
-                        matches!(
-                            u.as_str(),
-                            "https://tauri.localhost/" | "https://tauri.localhost/index.html"
-                        )
-                    })
-                    && w.show().is_ok()
-                    && w.unminimize().is_ok()
-                    && w.set_focus().is_ok()
-            });
+            && crate::app::show_manager(&ui, &s.host, false)
+            && ui
+                .get_webview_window("manager")
+                .is_some_and(|w| w.is_focused().unwrap_or(false))
+            && s.active(lifecycle);
         let _ = shown.try_send(ok);
     })
     .ok()?;
@@ -388,6 +397,7 @@ fn activate(app: &AppHandle, shared: &Arc<Shared>, click: Click) -> Option<()> {
 pub struct NoticePump {
     shared: Arc<Shared>,
     wake: mpsc::SyncSender<()>,
+    player: player::Player,
     runtime: Option<Early>,
     poller: Option<thread::JoinHandle<()>>,
 }
@@ -567,6 +577,8 @@ pub fn start(
             })
             .ok()?;
     }
+    let player = player::Player::start(shared.clone());
+    let audio = player.sender();
     let (wake, rx) = mpsc::sync_channel(1);
     let s = shared.clone();
     let poller = thread::Builder::new()
@@ -576,7 +588,7 @@ pub fn start(
             let mut next = Instant::now();
             while !s.stop.load(Ordering::Acquire) {
                 let drain = Instant::now() >= next;
-                delivery.update(&s, drain);
+                delivery.update(&s, drain, &audio);
                 if drain {
                     next = Instant::now() + POLL;
                 }
@@ -591,6 +603,7 @@ pub fn start(
     Some(NoticePump {
         shared,
         wake,
+        player,
         runtime,
         poller: Some(poller),
     })
@@ -633,7 +646,7 @@ mod tests {
         let mut l = Ledger::default();
         for (key, o) in [(&x, &a), (&y, &b)] {
             l.tags.insert(key.clone(), (o.clone(), false));
-            l.primed.insert(o.clone());
+            l.primed.insert(o.clone(), Some(1));
         }
         l.retire(&a, &y);
         assert!(!l.tags[&y].1);
@@ -647,7 +660,7 @@ mod tests {
         l.retry(|_| false);
         assert!(l.tags[&x].1);
         assert!(!l.tags[&y].1);
-        assert!(!l.primed.contains(&a));
+        assert!(!l.primed.contains_key(&a));
         l.retry(|id| id == x);
         assert!(!l.tags.contains_key(&x));
         assert!(l.tags.contains_key(&y));

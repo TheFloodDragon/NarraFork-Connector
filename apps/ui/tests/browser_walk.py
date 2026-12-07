@@ -30,6 +30,11 @@ FIXTURE = """(() => {
     switch(q.op){
       case 'list':return window.directoryUnavailable ? {ok:false,error:'registryUnavailable'} : ok(window.fixtureMismatch ? records.map(s=>s.id===B ? {...s,authEpoch:8} : s) : records);
       case 'panes':return ok(panes);
+      case 'focusManager':return ok(null);
+      case 'managerForeground':return ok(true);
+      case 'downloads.list':return ok({items:window.fakeDownload?[window.fakeDownload]:[]});
+      case 'downloads.cancel':if(q.id!==window.fakeDownload?.id)throw Error('wrong task');window.fakeDownload.status='canceled';return ok(null);
+      case 'downloads.clear':if(window.fakeDownload?.status==='canceled')window.fakeDownload=null;return ok(null);
       case 'paneGeometry':return ok({ratio,focusedPane:null});
       case 'takeNotice':{const pending=window.fixtureNotice??null;window.fixtureNotice=null;return ok(pending);}
       case 'diagnostics.export':{
@@ -197,6 +202,17 @@ def management_fixture(browser, output):
     expect(page.locator('.slot.right')).to_contain_text('https://fixture.invalid/b/')
     assert set(page.evaluate('fixtureCalls')) == {'list', 'panes', 'paneGeometry', 'policy.get', 'takeNotice'}
     capture(page, output, 'synthetic-pair')
+    page.evaluate("window.fakeDownload={id:'e'.repeat(32),serverId:'a'.repeat(32),name:'notes.pdf',kind:'blob',status:'receiving',received:3072,total:null}")
+    page.locator('#downloads-top').click()
+    expect(page.locator('#page-title')).to_have_text('Download center')
+    expect(page.locator('.download-meta')).to_contain_text('Studio A')
+    expect(page.locator('.download-progress')).to_be_visible()
+    assert page.locator('.download-progress').get_attribute('value') is None
+    page.get_by_role('button',name='Cancel download：notes.pdf').click()
+    expect(page.locator('.download-state')).to_have_text('Canceled')
+    page.get_by_role('button',name='Clear finished records').click()
+    expect(page.locator('.download-ledger')).to_contain_text('No downloads yet.')
+    assert page.evaluate("fixtureCalls.filter(x=>x==='downloads.cancel').length") == 1
     diagnostics_fixture(page, output)
     network_fixture(page, output)
     page.locator('#nav-layout').click()

@@ -59,6 +59,16 @@
   }
 
   const groups = [
+    ['desktop', '窗口与托盘', 'Windows and tray', [
+      ['keepRunningOnClose', '关闭窗口后仍在后台运行', 'Keep running after closing the last window'],
+      ['askOnClose', '关闭最后一个窗口前询问', 'Ask before closing the last window'],
+      ['openMode', '默认打开方式', 'Default opening mode']
+    ]],
+    ['keys', '快捷键', 'Shortcuts', [
+      ['keySave','保存设置','Save settings'], ['keySearch','叙述者搜索','Search narrator'],
+      ['keyNextTab','下一个标签','Next tab'], ['keyPrevTab','上一个标签','Previous tab'],
+      ['keyCloseTab','关闭标签','Close tab'], ['keyDownloads','打开下载中心','Open download center']
+    ]],
     ['appearance', '外观与窗口', 'Appearance and windows', [
       ['language', '界面语言', 'Interface language'], ['theme', '主题', 'Theme'],
       ['reduceMotion', '减弱动效', 'Reduce motion'], ['shortcutMode', '键盘快捷键', 'Keyboard shortcuts'],
@@ -92,6 +102,12 @@
       ['retentionDays', '消息保留天数', 'Message retention (days)'],
       ['offlineLeaseMinutes', '离线可读时限（分钟）', 'Offline reading limit (minutes)']
     ]],
+    ['sounds', '提醒音效', 'Alert sounds', [
+      ['soundMasterMuted','全部提醒静音','Mute all alerts'], ['soundMasterVolume','主音量','Master volume'],
+      ...[['Done','任务完成','Completion'],['Waiting','叙述者等待','Waiting'],['Chat','聊天','Chat'],['Review','审核','Review'],['Error','错误','Error'],['Download','下载完成','Download']].flatMap(([id, zh, en]) => [
+        ['soundVolume'+id, zh+'音量', en+' volume'], ['soundTone'+id, zh+'音色', en+' tone']
+      ])
+    ]],
     ['limits', '同步数量与间隔', 'Sync limits and intervals', [
       ['hotLimit', '正文会话数上限', 'Message session limit'], ['activityLimit', '状态会话数上限', 'Status session limit'],
       ['gitLimit', 'Git 工作区数上限', 'Git workspace limit'], ['gitIntervalSeconds', 'Git 摘要间隔（秒）', 'Git summary interval (seconds)'],
@@ -100,12 +116,14 @@
   ];
   const labels = new Map(groups.flatMap(group => group[3].map(([key, zh, en]) => [key, [zh, en]])));
   const appearance = ['language', 'theme', 'reduceMotion', 'shortcutMode', 'restoreLayout', 'maxPanes'];
-  const sync = new Set(groups[1][3].map(row => row[0]));
+  const sync = new Set(groups.find(group => group[0] === 'sync')[3].map(row => row[0]));
+  const volumeKey = key => key === 'soundMasterVolume' || key.startsWith('soundVolume');
   const timeKey = key => key === 'quietStart' || key === 'quietEnd';
   const enumLabels = {
     system: ['跟随系统', 'System'], light: ['浅色', 'Light'], dark: ['深色', 'Dark'],
     'zh-CN': ['简体中文', 'Simplified Chinese'], en: ['英语', 'English'],
-    standard: ['标准', 'Standard'], disabled: ['停用', 'Disabled']
+    standard: ['标准', 'Standard'], disabled: ['停用', 'Disabled'], tab:['主窗口标签','Main window tab'], window:['独立窗口','Separate window'],
+    chime:['和弦','Chime'], bell:['铃声','Bell'], pulse:['短音','Pulse']
   };
   const sources = { builtin: ['内置默认', 'Built-in default'], global: ['本机全局', 'Device default'], server: ['此 NF 覆盖', 'Server override'] };
   const reasons = {
@@ -127,6 +145,7 @@
   function rules(row) {
     const { type } = row;
     if (type === 'boolean') return { type };
+    if (type === 'shortcut' && globalThis.NFShortcuts) return { type };
     if (type === 'integer') {
       const { min, max } = row;
       if (!uint(min) || !uint(max) || min > max) throw invalidReply();
@@ -140,6 +159,7 @@
     throw invalidReply();
   }
   function validValue(rule, value) {
+    if (rule.type === 'shortcut') return value === '' || globalThis.NFShortcuts.valid(value);
     if (rule.type === 'choice') return rule.opts.includes(value);
     return rule.type === 'integer' ? uint(value) : typeof value === 'boolean';
   }
@@ -159,7 +179,7 @@
           (rule.type === 'integer' && (r.value < rule.min || r.value > rule.max)) ||
           (r.override !== null && !validValue(rule, r.override)) ||
           (r.override !== null) !== (r.source === scope.scope) || (scope.scope === 'global' && r.source === 'server')) throw invalidReply();
-      rows.set(key, { value: r.value, parentValue: r.parentValue, override: r.override, source: r.source,
+      rows.set(key, { value: r.value, parentValue: r.parentValue, override: r.override, source: r.source, scope:r.scope,
         active: r.active, blockedReasons: r.blockedReasons, rule });
     }
     if (!rows.size) throw invalidReply();
@@ -167,6 +187,8 @@
   }
   function clock(n) { return `${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`; }
   function display(t, key, v) {
+    if (key.startsWith('key')) return v || t('未绑定', 'Unassigned');
+    if (volumeKey(key)) return `${v}%`;
     if (typeof v === 'boolean') return v ? t('开启', 'On') : t('关闭', 'Off');
     if (typeof v === 'string') return t(...enumLabels[v]);
     return timeKey(key) ? clock(v) : String(v);
@@ -187,7 +209,7 @@
       option('custom', t('自定义', 'Custom'));
       number = node('input', 'field');
       const isTime = timeKey(key);
-      number.type = isTime ? 'time' : 'number';
+      number.type = isTime ? 'time' : volumeKey(key) ? 'range' : 'number';
       number.min = isTime ? clock(rule.min) : String(rule.min);
       number.max = isTime ? clock(rule.max) : String(rule.max);
       number.step = isTime ? '60' : '1';
@@ -227,7 +249,7 @@
         number.disabled = mode.value !== 'custom';
         number.hidden = number.disabled;
         hint.hidden = number.disabled;
-        hint.textContent = read() === undefined ? t(`请输入范围内的值：${range}`, `Enter a value in the range ${range}`) : t(`范围：${range}`, `Range: ${range}`);
+        hint.textContent = volumeKey(key) ? `${number.value}%` : read() === undefined ? t(`请输入范围内的值：${range}`, `Enter a value in the range ${range}`) : t(`范围：${range}`, `Range: ${range}`);
         number.setAttribute('aria-invalid', String(!number.disabled && read() === undefined));
       }
       const v = read();
@@ -268,9 +290,9 @@
       body.append(scopeInfo(p, server), message(t('未连接原生宿主，无法读取或保存本机策略。', 'Native host unavailable. Device policies cannot be read or saved.')));
       return;
     }
-    let model, editing = null, busy = false;
+    let model, editing = null, draft = null, busy = false;
     const sections = new Map();
-    const opened = new Map([['appearance', !server], ['sync', Boolean(server)]]);
+    const opened = new Map([['desktop', !server], ['sync', Boolean(server)]]);
     const reloadLabel = t('重新读取设置', 'Reload settings');
     async function load() {
       if (!current() || busy) return;
@@ -280,6 +302,11 @@
         const data = await ctx.call('policy.get', scope);
         if (!current()) return;
         model = snapshot(data, scope);
+        if (draft) {
+          const row = model.rows.get(draft.key);
+          if (row && (draft.value === null || validValue(row.rule, draft.value))) editing = draft.key;
+          else draft = null;
+        }
         draw();
       } catch (e) {
         if (current()) problem(p, e, load, reloadLabel);
@@ -302,14 +329,17 @@
         const saved = snapshot(reply, scope);
         if (saved.revision <= expectedRevision) throw invalidReply();
         model = saved;
+        draft = null;
+        ctx.onSettings?.(reply.settings);
         const focusKey = editing;
         editing = null;
         draw(focusKey);
-        if (!server && appearance.every(k => saved.rows.has(k))) {
+        if (!server && (!patch || Object.keys(patch).some(k => appearance.includes(k))) && appearance.every(k => saved.rows.has(k))) {
           ctx.onAppearance(Object.fromEntries(appearance.map(k => [k, saved.rows.get(k).value])));
         }
         if (current()) ctx.notify('本机设置已保存。', 'Device settings saved.');
       } catch (e) {
+        if (e?.code === 'revisionConflict' && editing && patch && own(patch,editing)) draft={key:editing,value:patch[editing]};
         editing = null;
         if (current()) problem(p, e, load, reloadLabel);
       } finally { busy = false; }
@@ -332,7 +362,9 @@
           const label = t(zhLabel, enLabel), value = display(t, key, r.value);
           const item = node('div', 'setting-row'), info = node('div', 'setting-info');
           const valueLine = node('div', 'actions');
-          valueLine.append(node('span', '', t(`当前值：${value}`, `Effective value: ${value}`)), node('span', 'tag', t(...sources[r.source])));
+          const source = server && r.override === null ? t('继承全局', 'Device default (inherited)') : t(...sources[r.source]);
+          valueLine.append(node('span', '', t(`当前值：${value}`, `Effective value: ${value}`)), node('span', server && r.override !== null ? 'tag selected' : 'tag', source));
+          if (!server && r.scope === 'globalOnly') valueLine.append(node('small', 'subtle', t('仅本机全局', 'Device only')));
           info.append(node('strong', '', label), valueLine);
           if (r.override !== null && r.override !== r.value) info.append(node('p', 'subtle', t(`已保存的覆盖：${display(t, key, r.override)}`, `Saved override: ${display(t, key, r.override)}`)));
           if (sync.has(key)) {
@@ -344,15 +376,43 @@
           }
           if (key === 'allowApprove') info.append(node('p', 'subtle', t('不授予审批权限。批准仍须在线核权和原生确认。', 'Does not grant approval rights. Approval still requires online authorization and native confirmation.')));
           item.append(info);
+          if (key.startsWith('soundTone')) {
+            const kind=key.slice('soundTone'.length).toLowerCase();
+            const preview=button(t('试听'+zhLabel,'Preview '+enLabel),async()=>{
+              if (busy || preview.disabled || !current()) return;
+              preview.disabled=true;
+              try {
+                const result=await ctx.call('sound.preview',server?{serverId:server.id,kind}:{kind});
+                if(!current())return;
+                const states={played:['已播放试听音。','Preview played.'],muted:['提醒已静音。','Alerts are muted.'],busy:['另一个提醒正在播放。','Another sound is playing.'],unavailable:['当前无法播放提醒。','Alert playback is unavailable.']};
+                if(!own(states,result?.status))throw invalidReply();
+                ctx.notify(...states[result.status]);
+              }catch(e){if(current()){const text=ctx.error(e);ctx.notify(text,text);}}
+              finally{if(current())preview.disabled=false;}
+            },'radio-tower',false,true);
+            item.append(preview);
+          }
           section.append(item);
           if (editing === key) {
-            const ed = editor(p, key, r, server, v => change({ [key]: v }), () => { if (!busy) { editing = null; draw(key); } });
+            const editField = r.rule.type === 'shortcut' ? globalThis.NFShortcuts.editor : editor;
+            const ed = editField(p, key, r, server, v => change({ [key]: v }), () => { if (!busy) { editing = null; draft=null; draw(key); } }, model.rows);
             section.append(ed.box);
             focus = ed.mode;
+            if (draft?.key === key) {
+              const attempted=draft.value;
+              const pending=node('div','actions');
+              pending.append(node('span','subtle',t('未保存：','Unsaved: ')+(attempted===null?t('恢复继承','Inherit'):display(t,key,attempted))));
+              pending.append(button(t('应用此草稿','Apply this draft'),()=>change({[key]:attempted}),'save'));
+              section.append(pending);
+            }
           } else {
             const edit = button(t(`编辑${zhLabel}`, `Edit ${enLabel}`), () => { if (!busy) { editing = key; draw(); } }, 'pencil', false, true);
             edit.disabled = editing !== null;
             item.append(edit);
+            if (server && r.override !== null) {
+              const inherit=button(t('恢复继承：'+zhLabel,'Restore inheritance: '+enLabel),()=>change({[key]:null}),'rotate-ccw',false,true);
+              inherit.disabled=editing!==null;item.append(inherit);
+            }
             if (focusKey === key) focus = edit;
           }
         }

@@ -1,23 +1,22 @@
-//! Only this UI-thread registry owns COM controllers and child HWNDs.
+//! UI-STA registry. Tauri owns the window and local manager; each remote pane owns a separate native clipping HWND and WebView2 controller.
 use crate::{
     app::{Host, Job, Server},
-    native::{NativeEvent, NativePane},
+    native::{
+        NativeEvent, NativePane,
+        desktop::Surface,
+        shortcuts::{Action, Bindings},
+    },
 };
 use serde::Serialize;
 use std::{cell::RefCell, collections::BTreeMap, path::Path, sync::atomic::Ordering};
 use tauri::{AppHandle, Manager, Window, WindowBuilder};
-use windows_sys::Win32::{
-    Foundation::HWND,
-    Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject},
-    UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos,
-        WM_SETFONT, WS_CHILD, WS_VISIBLE,
-    },
-};
 
 type R<T> = Result<T, &'static str>;
 pub const WORK: &str = "workspace";
+pub const MANAGER: &str = "manager";
 const ERR: &str = "nativeWindowUnavailable";
+// Shared with the fixed CSS track in desktop-tabs.css. A remote controller has no API for this inset.
+const TAB_STRIP_DIP: f64 = 44.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -43,79 +42,85 @@ pub struct Info {
     pub auth_epoch: u64,
     pub slot: Slot,
     pub detached: bool,
+    pub main_tab: bool,
+    pub active: bool,
     pub ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download_error: Option<&'static str>,
 }
-
-struct Badge(HWND);
-impl Badge {
-    fn new(win: &Window, title: &str) -> R<Self> {
-        let parent = win.hwnd().map_err(|_| ERR)?.0;
-        let name: Vec<_> = title.encode_utf16().chain(Some(0)).collect();
-        let class: Vec<_> = "STATIC\0".encode_utf16().collect();
-        let h = unsafe {
-            CreateWindowExW(
-                0,
-                class.as_ptr(),
-                name.as_ptr(),
-                WS_CHILD | WS_VISIBLE | 0x80 | 0x200 | 0x4000,
-                0,
-                0,
-                0,
-                0,
-                parent,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        if h.is_null() {
-            return Err(ERR);
-        }
-        unsafe { SendMessageW(h, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1) };
-        Ok(Self(h))
-    }
-    fn size(&self, x: i32, w: u32, h: u32) -> R<()> {
-        let ok = unsafe {
-            SetWindowPos(
-                self.0,
-                std::ptr::null_mut(),
-                x,
-                0,
-                w as i32,
-                h as i32,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            )
-        };
-        if ok == 0 { Err(ERR) } else { Ok(()) }
-    }
-}
-impl Drop for Badge {
-    fn drop(&mut self) {
-        unsafe { DestroyWindow(self.0) };
-    }
-}
-
 struct Pane {
     info: Info,
     window: Window,
     server: Server,
-    view: Option<NativePane>,
-    badge: Badge,
+    view: Option<NativePane>, // must drop before the clipping HWND
+    surface: Surface,
+    host: Host,
+    proxy: crate::network::BrowserProxy,
     generation: u64,
 }
-#[derive(Default)]
+impl Pane {
+    fn live(&self) -> bool {
+        self.host.active(self.generation)
+    }
+    fn visible(&self) -> bool {
+        self.live()
+            && self.info.ready
+            && self.view.is_some()
+            && self.surface.shown()
+            && (!self.info.main_tab || self.info.active)
+    }
+}
 struct Panes {
     items: BTreeMap<String, Pane>,
+    order: Vec<String>,
+    focus: Option<String>,
     ratio: u32,
 }
-thread_local! {static UI:RefCell<Panes>=RefCell::new(Panes{items:BTreeMap::new(),ratio:50});}
-
-fn title(s: &Server, slot: Slot) -> String {
-    let filtered = |v: &str| {
+thread_local! {static UI:RefCell<Panes>=const { RefCell::new(Panes{items:BTreeMap::new(), order:Vec::new(), focus:None, ratio:50}) };}
+impl Panes {
+    fn select(&mut self, id: Option<&str>) {
+        for (key, p) in &mut self.items {
+            if p.info.main_tab {
+                p.info.active = Some(key.as_str()) == id;
+            }
+        }
+        self.focus = id.map(str::to_owned);
+    }
+    fn tab_ids(&self) -> Vec<String> {
+        self.order
+            .iter()
+            .filter(|id| self.items.get(*id).is_some_and(|p| p.info.main_tab))
+            .cloned()
+            .collect()
+    }
+    fn fallback(&mut self, old: &[String], removed: Option<&str>) {
+        if let Some(id) = removed {
+            let adjacent = neighbour(old, id, |k| {
+                self.items.get(k).is_some_and(|p| p.info.main_tab)
+            });
+            self.select(adjacent.as_deref());
+        }
+        if self
+            .focus
+            .as_ref()
+            .is_some_and(|k| !self.items.contains_key(k))
+        {
+            self.focus = None;
+        }
+    }
+}
+fn neighbour(tabs: &[String], removed: &str, keep: impl Fn(&str) -> bool) -> Option<String> {
+    let index = tabs.iter().position(|t| t == removed)?;
+    tabs[index + 1..]
+        .iter()
+        .chain(tabs[..index].iter().rev())
+        .find(|t| keep(t))
+        .cloned()
+}
+fn title(s: &Server, slot: Slot, main_tab: bool) -> String {
+    let clean = |v: &str| {
         v.chars()
             .filter(|c| {
                 !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
@@ -123,22 +128,29 @@ fn title(s: &Server, slot: Slot) -> String {
             .take(96)
             .collect::<String>()
     };
+    let location = if main_tab {
+        "NF"
+    } else if slot == Slot::Left {
+        "A"
+    } else {
+        "B"
+    };
+    let account = s
+        .user_id
+        .as_deref()
+        .map(|u| format!("Connector account: {}  |  ", clean(u)))
+        .unwrap_or_default();
     format!(
-        "  {}  |  {}  |  {}",
-        if slot == Slot::Left { "A" } else { "B" },
-        filtered(&s.name),
-        s.user_id
-            .as_ref()
-            .map(|u| format!(
-                "Connector account: {} | Page identity unverified",
-                filtered(u)
-            ))
-            .unwrap_or_else(|| "Page identity unverified".to_string())
+        "  {location}  |  {}  |  {account}Page identity unverified",
+        clean(&s.name)
     )
 }
 pub fn make_window(app: &AppHandle, label: &str) -> R<Window> {
     if let Some(w) = app.get_window(label) {
         return Ok(w);
+    }
+    if label == MANAGER {
+        return Err(ERR);
     }
     WindowBuilder::new(app, label)
         .title("NarraFork Connector | Workspace")
@@ -167,29 +179,47 @@ fn geometry(
     let top = header.min(h);
     (x, width, top, h - top)
 }
+fn inset(label: &str, h: u32, dpi: f64) -> u32 {
+    if label == MANAGER {
+        ((TAB_STRIP_DIP * dpi).ceil() as u32).min(h)
+    } else {
+        0
+    }
+}
 fn layout(s: &Panes, w: &Window) -> R<()> {
     let size = w.inner_size().map_err(|_| ERR)?;
-    let header = (31. * w.scale_factor().map_err(|_| ERR)?)
-        .round()
-        .clamp(22., 160.) as u32;
+    let scale = w.scale_factor().map_err(|_| ERR)?;
+    let y = inset(w.label(), size.height, scale);
+    let usable = size.width > 0 && size.height > y && !w.is_minimized().unwrap_or(true);
+    let h = size.height - y;
+    let header = (31. * scale).round().clamp(1., 256.) as u32;
     let members: Vec<_> = s
         .items
         .values()
-        .filter(|v| v.window.label() == w.label())
+        .filter(|p| p.window.label() == w.label())
         .collect();
-    for p in &members {
-        let (x, width, top, height) = geometry(
+    let selected = |p: &Pane| usable && p.live() && (!p.info.main_tab || p.info.active);
+    // A hidden tab must have both a hidden native window and zero controller bounds. Do this
+    // before showing its successor, including while async controller creation is still pending.
+    for p in members.iter().filter(|p| !selected(p)) {
+        p.surface.hide();
+        if let Some(v) = &p.view {
+            let _ = v.hide_on(&p.surface);
+        }
+    }
+    for p in members.iter().filter(|p| selected(p)) {
+        let (x, width, badge, height) = geometry(
             size.width,
-            size.height,
+            h,
             s.ratio,
-            members.len() > 1,
+            w.label() == WORK && members.len() > 1,
             p.info.slot,
             header,
         );
-        p.badge.size(x, width, top)?;
         if let Some(v) = &p.view {
-            v.set_bounds(x, top as i32, width, height)?;
+            v.set_bounds(0, badge as i32, width, height)?;
         }
+        p.surface.place(x, y, width, h, badge)?;
     }
     Ok(())
 }
@@ -203,23 +233,150 @@ pub fn relayout(w: &Window) {
                 }
             }
         }
-    })
+    });
 }
 pub fn geometry_state() -> serde_json::Value {
-    UI.with(|c| serde_json::json!({"ratio":c.borrow().ratio,"focusedPane":null}))
+    UI.with(|c| {
+        let s = c.borrow();
+        serde_json::json!({"ratio":s.ratio,"focusedPane":s.focus})
+    })
 }
 pub fn list() -> Vec<Info> {
-    UI.with(|c| c.borrow().items.values().map(|p| p.info.clone()).collect())
+    UI.with(|c| {
+        let s = c.borrow();
+        s.order
+            .iter()
+            .filter_map(|k| s.items.get(k).map(|p| p.info.clone()))
+            .collect()
+    })
 }
-pub fn slot_occupied(slot: Slot) -> bool {
+pub fn has_panes(label: &str) -> bool {
+    UI.with(|c| c.borrow().items.values().any(|p| p.window.label() == label))
+}
+pub fn visible_panes_for(server_id: &str) -> usize {
     UI.with(|c| {
         c.borrow()
             .items
             .values()
-            .any(|p| !p.info.detached && p.info.slot == slot)
+            .filter(|p| p.server.id == server_id && p.visible())
+            .count()
     })
 }
-
+pub fn source_visible(host: &Host, id: &str) -> bool {
+    UI.with(|c| {
+        c.try_borrow().is_ok_and(|s| {
+            s.items
+                .get(id)
+                .is_some_and(|p| host.active(p.generation) && p.visible() && p.surface.foreground())
+        })
+    })
+}
+pub fn for_each_view(mut f: impl FnMut(&str, &NativePane)) {
+    UI.with(|c| {
+        let s = c.borrow();
+        for p in s.items.values() {
+            if let Some(v) = &p.view {
+                f(&p.server.id, v)
+            }
+        }
+    });
+}
+pub fn set_pane_shortcuts(id: &str, bindings: Bindings) -> R<()> {
+    UI.with(|c| {
+        let s = c.borrow();
+        let p = s.items.get(id).ok_or("paneClosed")?;
+        if !p.live() {
+            return Err("deviceLocked");
+        }
+        p.view.as_ref().ok_or(ERR)?.set_shortcuts(bindings);
+        Ok(())
+    })
+}
+pub fn pane_server(id: &str) -> Option<String> {
+    UI.with(|c| {
+        c.borrow()
+            .items
+            .get(id)
+            .filter(|p| p.live())
+            .map(|p| p.server.id.clone())
+    })
+}
+fn changed(w: &Window) {
+    // This is a constant invalidation signal to the bundled local view only. It carries no
+    // data, and the remote controllers have neither script injection nor a Tauri event bus.
+    if let Some(v) = w.app_handle().get_webview(MANAGER) {
+        let _ = v.eval("window.dispatchEvent(new Event('connector:tabs-changed'))");
+    }
+}
+fn notify(host: Host, ticket: String, epoch: u64) -> impl Fn(NativeEvent) -> bool {
+    move |e| {
+        let accepted = !matches!(
+            e,
+            NativeEvent::BrowserStarted(_)
+                | NativeEvent::Ready
+                | NativeEvent::PopupRequested(_)
+                | NativeEvent::ExternalRequested(_)
+                | NativeEvent::Shortcut(_)
+        ) || host.active(epoch);
+        host.tx.send(Job::Native(ticket.clone(), e)).is_ok() && accepted
+    }
+}
+fn record(
+    win: Window,
+    host: Host,
+    id: String,
+    srv: Server,
+    slot: Slot,
+    surface: Surface,
+    view: NativePane,
+    epoch: u64,
+    bindings: Bindings,
+    proxy: &crate::network::BrowserProxy,
+) {
+    let owner = host.clone();
+    view.bind_downloads(&srv.id, proxy, move || owner.active(epoch));
+    let gate = host.clone();
+    view.set_shortcut_guard(move || gate.active(epoch));
+    view.set_shortcuts(bindings);
+    let main_tab = win.label() == MANAGER;
+    let detached = !main_tab && win.label() != WORK;
+    let info = Info {
+        pane_id: id.clone(),
+        server_id: srv.id.clone(),
+        auth_epoch: srv.auth_epoch,
+        slot,
+        main_tab,
+        detached,
+        active: !main_tab,
+        ready: false,
+        error: None,
+        download_error: None,
+    };
+    UI.with(|c| {
+        let mut s = c.borrow_mut();
+        s.order.push(id.clone());
+        s.items.insert(
+            id.clone(),
+            Pane {
+                info,
+                window: win.clone(),
+                server: srv,
+                view: Some(view),
+                surface,
+                host: host.clone(),
+                proxy: proxy.clone(),
+                generation: epoch,
+            },
+        );
+        if main_tab {
+            s.select(Some(&id));
+        } else {
+            s.focus = Some(id);
+        }
+    });
+    let _ = host.tx.send(Job::Visibility);
+    changed(&win);
+}
 pub fn create(
     win: Window,
     host: Host,
@@ -229,86 +386,60 @@ pub fn create(
     path: &Path,
     epoch: u64,
     proxy: &crate::network::BrowserProxy,
+    bindings: Bindings,
 ) -> R<()> {
     if !host.active(epoch) {
         return Err("deviceLocked");
     }
     let url = url::Url::parse(&srv.url).map_err(|_| "invalidEndpoint")?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.has_host()
-        || url.port() == Some(0)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !url.path().ends_with('/')
-    {
-        return Err("invalidEndpoint");
-    }
-    let badge = Badge::new(&win, &title(&srv, slot))?;
-    let sender = host.clone();
-    let ticket = id.clone();
-    let view = NativePane::create(&win, path, &url, proxy, move |event| {
-        let gated = matches!(
-            event,
-            NativeEvent::BrowserStarted(_) | NativeEvent::Ready | NativeEvent::PopupRequested(_)
-        );
-        if gated && !sender.active(epoch) {
-            let _ = sender.tx.send(Job::Native(ticket.clone(), event));
-            return false;
-        }
-        sender.tx.send(Job::Native(ticket.clone(), event)).is_ok()
-    })?;
-    let state = Pane {
-        info: Info {
-            pane_id: id.clone(),
-            server_id: srv.id.clone(),
-            auth_epoch: srv.auth_epoch,
-            slot,
-            detached: win.label() != WORK,
-            ready: false,
-            error: None,
-            download_error: None,
-        },
-        window: win.clone(),
-        server: srv,
-        view: Some(view),
-        badge,
-        generation: epoch,
-    };
-    UI.with(|p| -> R<()> {
-        let mut map = p.borrow_mut();
-        map.items.insert(id.clone(), state);
-        if let Err(e) = layout(&map, &win) {
-            map.items.remove(&id);
-            return Err(e);
-        }
-        Ok(())
-    })?;
+    let surface = Surface::new(&win, &title(&srv, slot, win.label() == MANAGER))?;
+    let view = NativePane::create_on(
+        &surface,
+        path,
+        &url,
+        proxy,
+        notify(host.clone(), id.clone(), epoch),
+    )?;
+    record(
+        win.clone(),
+        host.clone(),
+        id.clone(),
+        srv,
+        slot,
+        surface,
+        view,
+        epoch,
+        bindings,
+        proxy,
+    );
     if !host.active(epoch) {
-        drop_where(|i| i.pane_id == id);
+        drop_where(|p| p.pane_id == id);
         return Err("deviceLocked");
     }
+    UI.with(|c| layout(&c.borrow(), &win))?;
+    win.unminimize().map_err(|_| ERR)?;
     win.show().map_err(|_| ERR)?;
     let _ = win.set_focus();
     Ok(())
 }
-/// Resolve only the native ticket. Neither a page URL nor COM objects leave the UI thread.
+/// The requested document, COM objects and WebView2 deferral never leave the UI STA.
 pub fn popup_context(host: &Host, id: &str, nonce: u128) -> R<(Server, u64)> {
     UI.with(|c| {
         let s = c.borrow();
-        let pane = s.items.get(id).ok_or("paneClosed")?;
-        if !host.active(pane.generation) {
+        let p = s.items.get(id).ok_or("paneClosed")?;
+        if !host.active(p.generation) {
             return Err("deviceLocked");
         }
-        if !pane.info.ready || !pane.view.as_ref().is_some_and(|v| v.popup_pending(nonce)) {
+        if !p.visible()
+            || !p.surface.foreground()
+            || !p.view.as_ref().is_some_and(|v| v.popup_pending(nonce))
+        {
             return Err("popupExpired");
         }
-        Ok((pane.server.clone(), pane.generation))
+        Ok((p.server.clone(), p.generation))
     })
 }
-
-/// An Err here means controller creation was never invoked, so the prepared lease may be removed.
+/// An error here means no controller creation was invoked, so the prepared lease may be removed.
 pub fn create_popup(
     win: Window,
     host: Host,
@@ -318,9 +449,11 @@ pub fn create_popup(
     srv: Server,
     path: &Path,
     epoch: u64,
+    bindings: Bindings,
 ) -> R<()> {
     let (current, generation) = popup_context(&host, &opener, nonce)?;
-    if generation != epoch
+    if !win.label().starts_with("popup-")
+        || generation != epoch
         || current.profile != srv.profile
         || current.auth_epoch != srv.auth_epoch
         || current.url != srv.url
@@ -328,8 +461,8 @@ pub fn create_popup(
         return Err("popupExpired");
     }
     let slot = Slot::Left;
-    let badge = Badge::new(&win, &title(&srv, slot))?;
-    let size = UI
+    let surface = Surface::new(&win, &title(&srv, slot, false))?;
+    let (width, height) = UI
         .with(|c| {
             c.borrow()
                 .items
@@ -338,67 +471,61 @@ pub fn create_popup(
                 .and_then(|v| v.popup_size(nonce))
         })
         .ok_or("popupExpired")?;
-    win.set_size(tauri::LogicalSize::new(size.0, size.1))
+    win.set_size(tauri::LogicalSize::new(width, height))
         .map_err(|_| ERR)?;
-    let sender = host.clone();
-    let ticket = id.clone();
-    let view = UI.with(|c| {
+    let (view, proxy) = UI.with(|c| -> R<_> {
         let s = c.borrow();
-        s.items
-            .get(&opener)
-            .and_then(|p| p.view.as_ref())
-            .ok_or("paneClosed")?
-            .create_popup(nonce, &win, path, move |event| {
-                let gated = matches!(
-                    event,
-                    NativeEvent::BrowserStarted(_)
-                        | NativeEvent::Ready
-                        | NativeEvent::PopupRequested(_)
-                );
-                if gated && !sender.active(epoch) {
-                    let _ = sender.tx.send(Job::Native(ticket.clone(), event));
-                    return false;
-                }
-                sender.tx.send(Job::Native(ticket.clone(), event)).is_ok()
-            })
+        let p = s.items.get(&opener).ok_or("paneClosed")?;
+        let view = p.view.as_ref().ok_or("paneClosed")?.create_popup_on(
+            nonce,
+            &surface,
+            path,
+            notify(host.clone(), id.clone(), epoch),
+        )?;
+        Ok((view, p.proxy.clone()))
     })?;
-    UI.with(|c| {
-        c.borrow_mut().items.insert(
-            id.clone(),
-            Pane {
-                info: Info {
-                    pane_id: id.clone(),
-                    server_id: srv.id.clone(),
-                    auth_epoch: srv.auth_epoch,
-                    slot,
-                    detached: true,
-                    ready: false,
-                    error: None,
-                    download_error: None,
-                },
-                window: win.clone(),
-                server: srv,
-                view: Some(view),
-                badge,
-                generation: epoch,
-            },
-        );
-    });
-    // Once COM creation starts, failures must retain the browser lease until BrowserExited.
-    let result = if !host.active(epoch) {
-        Err("deviceLocked")
-    } else {
-        UI.with(|c| layout(&c.borrow(), &win))
-            .and_then(|_| win.show().map_err(|_| ERR))
-    };
-    if let Err(error) = result {
-        fail(&id, error);
-    } else {
-        let _ = win.set_focus();
+    record(
+        win.clone(),
+        host.clone(),
+        id.clone(),
+        srv,
+        slot,
+        surface,
+        view,
+        epoch,
+        bindings,
+        &proxy,
+    );
+    // Show the independent window only once the native NewWindow deferral is attached. Do not
+    // steal focus from the opener while it is being revalidated, and never expose a blank popup.
+    if !host.active(epoch) {
+        fail(&id, "deviceLocked");
+    } else if let Err(e) = UI.with(|c| layout(&c.borrow(), &win)) {
+        fail(&id, e);
     }
     Ok(())
 }
-
+pub fn launch_external(host: &Host, id: &str, nonce: u128, mounts: &[String]) -> R<()> {
+    let (url, epoch) = UI.with(|c| {
+        let s = c.borrow();
+        let p = s.items.get(id).ok_or("paneClosed")?;
+        if !host.active(p.generation) || !p.visible() || !p.surface.foreground() {
+            return Err("NATIVE_NOT_VISIBLE");
+        }
+        Ok((
+            p.view
+                .as_ref()
+                .and_then(|v| v.take_external(nonce, mounts))
+                .ok_or("externalExpired")?,
+            p.generation,
+        ))
+    })?;
+    if !host.active(epoch) {
+        return Err("deviceLocked");
+    }
+    // Confirmation can pump UI messages. Check the host epoch and identity again afterwards.
+    url.launch(|| host.active(epoch) && source_visible(host, id))
+}
 pub fn navigate(host: &Host, id: &str) -> R<()> {
     UI.with(|c| {
         let s = c.borrow();
@@ -410,55 +537,152 @@ pub fn navigate(host: &Host, id: &str) -> R<()> {
     })
 }
 pub fn ready(id: &str) {
-    UI.with(|c| {
-        if let Some(p) = c.borrow_mut().items.get_mut(id) {
-            p.info.ready = true;
+    let win = UI.with(|c| {
+        let mut s = c.borrow_mut();
+        let p = s.items.get_mut(id)?;
+        if !p.live() || p.view.is_none() {
+            return None;
         }
-    })
+        p.info.ready = true;
+        Some(p.window.clone())
+    });
+    if let Some(win) = win {
+        if win.label().starts_with("popup-") {
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        changed(&win);
+    }
 }
 pub fn fail(id: &str, why: &'static str) {
-    UI.with(|c| {
-        if let Some(p) = c.borrow_mut().items.get_mut(id) {
-            p.info.ready = false;
-            p.info.error = Some(why);
-            let _ = p.view.take();
-        }
-    })
+    let stale = UI.with(|c| {
+        let mut s = c.borrow_mut();
+        let p = s.items.get_mut(id)?;
+        p.info.ready = false;
+        p.info.error = Some(why);
+        p.surface.failed();
+        Some((p.window.clone(), p.view.take()))
+    });
+    if let Some((w, view)) = stale {
+        drop(view);
+        changed(&w);
+    }
 }
 pub fn download_failed(id: &str, why: &'static str) {
     UI.with(|c| {
         if let Some(p) = c.borrow_mut().items.get_mut(id) {
-            p.info.download_error = Some(why);
+            p.info.download_error = Some(why)
         }
     });
 }
 pub fn download_completed(id: &str) {
     UI.with(|c| {
         if let Some(p) = c.borrow_mut().items.get_mut(id) {
-            p.info.download_error = None;
+            p.info.download_error = None
         }
     });
 }
 pub fn back(id: &str) -> R<()> {
     UI.with(|c| {
-        c.borrow()
-            .items
-            .get(id)
-            .ok_or("paneClosed")?
-            .view
-            .as_ref()
-            .ok_or(ERR)?
-            .go_back()
+        let s = c.borrow();
+        let p = s.items.get(id).ok_or("paneClosed")?;
+        if !p.live() {
+            return Err("deviceLocked");
+        }
+        p.view.as_ref().ok_or(ERR)?.go_back()
     })
 }
-pub fn focus(id: &str) -> R<()> {
+pub fn page_shortcut(id: &str, action: Action) -> R<()> {
     UI.with(|c| {
         let s = c.borrow();
         let p = s.items.get(id).ok_or("paneClosed")?;
-        p.window.unminimize().map_err(|_| ERR)?;
-        p.window.set_focus().map_err(|_| ERR)?;
-        p.view.as_ref().ok_or(ERR)?.focus()
+        if !p.visible() || !p.surface.foreground() {
+            return Err("NATIVE_NOT_VISIBLE");
+        }
+        p.view.as_ref().ok_or(ERR)?.page_shortcut(action)
     })
+}
+pub fn focus(id: &str) -> R<()> {
+    let (w, host, epoch) = UI.with(|c| {
+        let mut s = c.borrow_mut();
+        let p = s.items.get(id).ok_or("paneClosed")?;
+        if !p.live() {
+            return Err("deviceLocked");
+        }
+        let data = (p.window.clone(), p.host.clone(), p.generation);
+        if p.info.main_tab {
+            s.select(Some(id));
+        } else {
+            s.focus = Some(id.to_owned());
+        }
+        Ok(data)
+    })?;
+    w.unminimize().map_err(|_| ERR)?;
+    if !host.active(epoch) {
+        return Err("deviceLocked");
+    }
+    w.show().map_err(|_| ERR)?;
+    UI.with(|c| layout(&c.borrow(), &w))?;
+    w.set_focus().map_err(|_| ERR)?;
+    let _ = host.tx.send(Job::Visibility);
+    changed(&w);
+    UI.with(|c| {
+        let s = c.borrow();
+        let p = s.items.get(id).ok_or("paneClosed")?;
+        if p.visible() {
+            p.view.as_ref().ok_or(ERR)?.focus()
+        } else {
+            Ok(())
+        }
+    })
+}
+pub fn focus_manager() -> R<()> {
+    let manager = UI.with(|c| {
+        let mut s = c.borrow_mut();
+        s.select(None);
+        s.items
+            .values()
+            .find(|p| p.info.main_tab)
+            .map(|p| (p.window.clone(), p.host.clone(), p.generation))
+    });
+    if let Some((w, host, epoch)) = manager {
+        UI.with(|c| layout(&c.borrow(), &w))?;
+        let _ = host.tx.send(Job::Visibility);
+        changed(&w);
+        if !host.active(epoch) {
+            return Err("deviceLocked");
+        }
+        if let Some(v) = w.app_handle().get_webview(MANAGER) {
+            v.set_focus().map_err(|_| ERR)?;
+        }
+    }
+    Ok(())
+}
+pub fn cycle_tab(source: Option<&str>, forward: bool) -> R<()> {
+    let next = UI.with(|c| {
+        let s = c.borrow();
+        let tabs = s.tab_ids();
+        if tabs.is_empty() {
+            return Err("NO_OTHER_TAB");
+        }
+        if let Some(k) = source {
+            let p = s.items.get(k).ok_or("paneClosed")?;
+            if !p.info.main_tab || !p.visible() || !p.surface.foreground() {
+                return Err("NO_OTHER_TAB");
+            }
+        }
+        let active = tabs
+            .iter()
+            .position(|id| s.items[id].info.active)
+            .map_or(0, |i| i + 1);
+        let total = tabs.len() + 1;
+        let next = (active + if forward { 1 } else { total - 1 }) % total;
+        Ok(next.checked_sub(1).map(|i| tabs[i].clone()))
+    })?;
+    match next {
+        Some(id) => focus(&id),
+        None => focus_manager(),
+    }
 }
 pub fn tile(ratio: u32) -> R<()> {
     UI.with(|c| {
@@ -467,68 +691,115 @@ pub fn tile(ratio: u32) -> R<()> {
             return Err("invalidRatio");
         }
         s.ratio = ratio;
-        if let Some(p) = s.items.values().find(|p| !p.info.detached) {
+        if let Some(p) = s.items.values().find(|p| p.window.label() == WORK) {
             layout(&s, &p.window)?;
         }
         Ok(())
     })
 }
-
 pub fn move_to(id: &str, target: Window, slot: Slot) -> R<()> {
-    UI.with(|c| {
+    let (old, empty, host, epoch) = UI.with(|c| {
         let mut s = c.borrow_mut();
-        if s.items
-            .iter()
-            .any(|(k, p)| k != id && p.window.label() == target.label() && p.info.slot == slot)
+        let tabs = s.tab_ids();
+        if target.label() != MANAGER
+            && s.items
+                .iter()
+                .any(|(k, p)| k != id && p.window.label() == target.label() && p.info.slot == slot)
         {
             return Err("slotOccupied");
         }
         let p = s.items.get_mut(id).ok_or("paneClosed")?;
-        let old = p.window.clone();
-        let new_badge = Badge::new(&target, &title(&p.server, slot))?;
-        p.view.as_ref().ok_or(ERR)?.set_parent(&target)?;
-        p.window = target.clone();
-        p.badge = new_badge;
-        p.info.slot = slot;
-        p.info.detached = target.label() != WORK;
-        layout(&s, &target)?;
-        if old.label() != target.label() {
-            if s.items.values().any(|p| p.window.label() == old.label()) {
-                layout(&s, &old)?;
-            } else {
-                let _ = old.destroy();
-            }
+        if !p.live() {
+            return Err("deviceLocked");
         }
-        target.show().map_err(|_| ERR)?;
-        let _ = target.set_focus();
-        Ok(())
-    })
+        let old = p.window.clone();
+        let main = target.label() == MANAGER;
+        let lost = p.info.main_tab && p.info.active && !main;
+        let host = p.host.clone();
+        let epoch = p.generation;
+        let view = p.view.as_ref().ok_or(ERR)?;
+        view.hide_on(&p.surface)?;
+        if let Err(e) = p.surface.reparent(&target, &title(&p.server, slot, main)) {
+            let _ = layout(&s, &old);
+            return Err(e);
+        }
+        p.window = target.clone();
+        p.info.main_tab = main;
+        p.info.detached = !main && target.label() != WORK;
+        p.info.slot = slot;
+        p.info.active = !main;
+        let _ = view.parent_moved();
+        if lost {
+            s.fallback(&tabs, Some(id));
+        }
+        if main {
+            s.select(Some(id));
+        } else {
+            s.focus = Some(id.to_owned());
+        }
+        let empty = !s.items.values().any(|p| p.window.label() == old.label());
+        Ok((old, empty, host, epoch))
+    })?;
+    if old.label() != target.label() {
+        if empty && old.label() != MANAGER {
+            let _ = old.destroy();
+        } else {
+            relayout(&old);
+        }
+    }
+    let _ = host.tx.send(Job::Visibility);
+    changed(&target);
+    if !host.active(epoch) {
+        return Err("deviceLocked");
+    }
+    target.unminimize().map_err(|_| ERR)?;
+    target.show().map_err(|_| ERR)?;
+    UI.with(|c| layout(&c.borrow(), &target))?;
+    let _ = target.set_focus();
+    Ok(())
 }
-// Release COM and the badge before destroying their HWND. Do not clear site data.
+// Release COM before destroying its HWND; a manager with zero tabs is still the local application.
 pub fn drop_where(pred: impl Fn(&Info) -> bool) {
-    let wins = UI.with(|c| {
+    let (removed, wins) = UI.with(|c| {
         let mut s = c.borrow_mut();
-        let windows: BTreeMap<_, _> = s
+        let tabs = s.tab_ids();
+        let active = tabs.iter().find(|k| s.items[*k].info.active).cloned();
+        let ids: Vec<_> = s
             .items
-            .values()
-            .filter(|p| pred(&p.info))
-            .map(|p| (p.window.label().to_owned(), p.window.clone()))
+            .iter()
+            .filter(|(_, p)| pred(&p.info))
+            .map(|(id, _)| id.clone())
             .collect();
-        s.items.retain(|_, p| !pred(&p.info));
-        windows
-            .into_values()
-            .map(|w| {
-                let empty = !s.items.values().any(|p| p.window.label() == w.label());
-                (w, empty)
-            })
-            .collect::<Vec<_>>()
+        let removed: Vec<_> = ids.iter().filter_map(|id| s.items.remove(id)).collect();
+        s.order.retain(|id| !ids.contains(id));
+        s.fallback(
+            &tabs,
+            active.as_deref().filter(|k| ids.iter().any(|id| id == k)),
+        );
+        let mut windows = BTreeMap::new();
+        for p in &removed {
+            let key = p.window.label();
+            windows.entry(key.to_owned()).or_insert_with(|| {
+                (
+                    p.window.clone(),
+                    !s.items.values().any(|p| p.window.label() == key),
+                )
+            });
+        }
+        (removed, windows)
     });
-    for (w, empty) in wins {
-        if empty {
+    let host = removed.first().map(|p| (p.host.clone(), p.window.clone()));
+    drop(removed);
+    for (w, empty) in wins.into_values() {
+        if empty && w.label() != MANAGER {
             let _ = w.destroy();
         } else {
-            relayout(&w)
+            relayout(&w);
         }
+    }
+    if let Some((h, w)) = host {
+        let _ = h.tx.send(Job::Visibility);
+        changed(&w);
     }
 }
 pub fn drop_window(label: &str) {
@@ -540,7 +811,7 @@ pub fn drop_window(label: &str) {
             .map(|p| p.info.pane_id.clone())
             .collect::<Vec<_>>()
     });
-    drop_where(|p| ids.contains(&p.pane_id))
+    drop_where(|p| ids.contains(&p.pane_id));
 }
 pub fn lock_visibility(host: &Host) {
     host.unlocked.store(false, Ordering::SeqCst);
@@ -558,15 +829,28 @@ mod tests {
                 let r = geometry(w, 900, ratio, true, Slot::Right, 34);
                 assert!(l.1 <= r.0 as u32);
                 assert_eq!(r.0 as u32 + r.1, w);
-                assert_eq!(l.2 + l.3, 900)
+                assert_eq!(l.2 + l.3, 900);
             }
         }
     }
     #[test]
-    fn single_view_uses_full_client_width() {
-        assert_eq!(
-            geometry(500, 200, 30, false, Slot::Right, 30),
-            (0, 500, 30, 170)
-        );
+    fn only_manager_reserves_uncoverable_tab_strip() {
+        for scale in [1., 1.25, 1.5, 2., 3.] {
+            for height in [0, 1, 40, 600] {
+                let y = inset(MANAGER, height, scale);
+                assert_eq!(y, height.min((44. * scale).ceil() as u32));
+                let (_, w, b, h) = geometry(521, height - y, 50, false, Slot::Left, 31);
+                assert_eq!(w, 521);
+                assert_eq!(y + b + h, height);
+                assert_eq!(inset(WORK, height, scale), 0);
+            }
+        }
+    }
+    #[test]
+    fn closing_or_detaching_active_chooses_next_then_previous() {
+        let tabs = vec!["a".into(), "b".into(), "c".into()];
+        assert_eq!(neighbour(&tabs, "b", |_| true).as_deref(), Some("c"));
+        assert_eq!(neighbour(&tabs, "c", |k| k == "a").as_deref(), Some("a"));
+        assert_eq!(neighbour(&tabs, "a", |_| false), None);
     }
 }

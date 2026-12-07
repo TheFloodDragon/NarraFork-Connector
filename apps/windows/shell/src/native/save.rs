@@ -1,8 +1,18 @@
-//! Consume only the existing WebView2 Blob download. Never fetch or reopen its URI.
+//! All choices, WebView2 operations and manager records belong to this UI STA.
+#[path = "save/http.rs"]
+mod http;
+#[path = "save/protection.rs"]
+mod protection;
+#[path = "save/queue.rs"]
+mod queue;
 use super::{
-    NativeEvent, State,
+    NativeEvent, NativePane, State,
     platform::{folder, string},
 };
+pub(super) use http::guard_requests;
+pub(super) use http::ticket_navigation;
+pub(crate) use protection::reveal;
+use queue::{Item, Status};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -30,7 +40,7 @@ use windows::{
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         UI::{
             Shell::*,
-            WindowsAndMessaging::{KillTimer, SetTimer},
+            WindowsAndMessaging::{GA_ROOT, GetAncestor, KillTimer, SetTimer},
         },
     },
     core::{HRESULT, PCWSTR, Result, w},
@@ -40,6 +50,146 @@ const MAX_BYTES: i64 = 1024 * 1024 * 1024;
 const MAX_TIME: Duration = Duration::from_secs(30 * 60);
 const CLEANUP_TIME: Duration = Duration::from_secs(10);
 
+pub(crate) struct Scope {
+    server: String,
+    active: Box<dyn Fn() -> bool>,
+    proxy: crate::network::BrowserProxy,
+    frames: Cell<usize>,
+}
+
+impl NativePane {
+    pub(crate) fn bind_downloads(
+        &self,
+        server: &str,
+        proxy: &crate::network::BrowserProxy,
+        active: impl Fn() -> bool + 'static,
+    ) {
+        let mut scope = self.0.download_scope.borrow_mut();
+        if scope.is_none() && crate::partition::valid_id(server) {
+            *scope = Some(Scope {
+                server: server.to_owned(),
+                active: Box::new(active),
+                proxy: proxy.clone(),
+                frames: Cell::new(0),
+            });
+        }
+    }
+}
+
+fn authorized(t: &State) -> bool {
+    !t.closed.get()
+        && t.download_scope
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| (s.active)())
+}
+
+pub(crate) fn list() -> serde_json::Value {
+    queue::list()
+}
+pub(crate) fn clear() {
+    queue::clear();
+}
+
+pub(crate) fn has_active() -> bool {
+    live_count() != 0
+}
+
+// Cancel -> wait for writer handles and temporary-file cleanup -> exit. Keep pumping the
+// STA, including a nested picker, instead of sleeping in Quit or blocking a COM callback.
+type Drain = (Instant, Box<dyn FnOnce(bool)>);
+thread_local! { static DRAINS: RefCell<BTreeMap<usize,Drain>> = const {RefCell::new(BTreeMap::new())};
+static CLEANUP_FAILED: Cell<bool> = const { Cell::new(false) }; }
+
+pub(crate) fn after_cleanup(done: impl FnOnce(bool) + 'static) {
+    if !has_active() {
+        done(!CLEANUP_FAILED.with(Cell::get));
+        return;
+    }
+    let id = unsafe { SetTimer(None, 0, 50, Some(drain_tick)) };
+    if id == 0 {
+        done(false);
+        return;
+    }
+    DRAINS.with(|d| {
+        d.borrow_mut().insert(id, (Instant::now(), Box::new(done)));
+    });
+}
+unsafe extern "system" fn drain_tick(_: HWND, _: u32, id: usize, _: u32) {
+    let clean = !has_active();
+    if !clean
+        && !DRAINS.with(|d| {
+            d.borrow()
+                .get(&id)
+                .is_some_and(|(at, _)| at.elapsed() > CLEANUP_TIME + Duration::from_secs(1))
+        })
+    {
+        return;
+    }
+    unsafe {
+        let _ = KillTimer(None, id);
+    }
+    let job = DRAINS.with(|d| d.borrow_mut().remove(&id));
+    if let Some((_, done)) = job {
+        done(clean && !CLEANUP_FAILED.with(Cell::get));
+    }
+}
+
+pub(crate) fn forget_server(server: &str) {
+    forget(Some(server));
+}
+pub(crate) fn forget_all() {
+    forget(None);
+}
+
+fn forget(server: Option<&str>) {
+    // Remove records before canceling. Reentrant callbacks cannot republish a forgotten item.
+    queue::forget(server);
+    http::forget(server);
+    let matches = |item: &Item| server.is_none_or(|s| item.server_id == s);
+    let pending: Vec<_> = PENDING.with(|m| {
+        m.borrow()
+            .values()
+            .filter(|p| matches(&p.item))
+            .cloned()
+            .collect()
+    });
+    let active: Vec<_> = ACTIVE.with(|m| {
+        m.borrow()
+            .values()
+            .filter(|p| matches(&p.item))
+            .cloned()
+            .collect()
+    });
+    for p in pending {
+        p.stop("DOWNLOAD_SOURCE_CLOSED");
+    }
+    for j in active {
+        j.cancel("DOWNLOAD_SOURCE_CLOSED");
+        j.poll();
+    }
+}
+
+pub(crate) fn cancel_task(id: &str) -> std::result::Result<(), &'static str> {
+    let item = queue::lookup(id).ok_or("downloadNotFound")?;
+    if item.status.get().terminal() || item.status.get() == Status::Canceling {
+        return Ok(());
+    }
+    if http::cancel_id(id) {
+        return Ok(());
+    }
+    let pending = PENDING.with(|j| j.borrow().values().find(|p| p.item.id == id).cloned());
+    if let Some(p) = pending {
+        p.stop("DOWNLOAD_USER_CANCELED");
+    }
+    let job = ACTIVE.with(|j| j.borrow().values().find(|j| j.item.id == id).cloned());
+    if let Some(j) = job {
+        j.cancel("DOWNLOAD_USER_CANCELED");
+        j.poll();
+    }
+    Ok(())
+}
+
 // All COM state lives on the UI STA. No map/RefCell borrow survives a COM call.
 // Timer callbacks run after DownloadStarting/StateChanged, never a modal loop in them.
 thread_local! {
@@ -47,25 +197,74 @@ thread_local! {
     static ACTIVE: RefCell<BTreeMap<usize, Rc<Transfer>>> = const { RefCell::new(BTreeMap::new()) };
 }
 
-fn report(owner: &Weak<State>, reason: &'static str) {
-    if let Some(t) = owner.upgrade() {
-        (t.notify)(NativeEvent::DownloadFailed(reason));
+fn finish(owner: &Weak<State>, item: &Item, status: Status, reason: Option<&'static str>) {
+    if reason == Some("DOWNLOAD_CLEANUP_FAILED") {
+        CLEANUP_FAILED.with(|v| v.set(true));
+    }
+    if item.finish(status, reason)
+        && queue::lookup(&item.id).is_some()
+        && let Some(t) = owner.upgrade().filter(|t| authorized(t))
+    {
+        if status == Status::Failed {
+            (t.notify)(NativeEvent::DownloadFailed(
+                reason.unwrap_or("DOWNLOAD_SAVE_FAILED"),
+            ));
+        } else if status == Status::Completed {
+            (t.notify)(NativeEvent::DownloadCompleted);
+        }
     }
 }
 
 struct Pending {
+    item: Rc<Item>,
     owner: Weak<State>,
     epoch: u64,
     args: ICoreWebView2DownloadStartingEventArgs,
     operation: ICoreWebView2DownloadOperation,
     defer: RefCell<Option<ICoreWebView2Deferral>>,
     canceled: Cell<bool>,
+    stopped: Cell<Option<&'static str>>,
     showing: Cell<bool>,
     created: Instant,
     expected: i64,
 }
 
 impl Pending {
+    fn stop(&self, why: &'static str) {
+        if self.canceled.replace(true) {
+            return;
+        }
+        self.stopped.set(Some(why));
+        self.item.status.set(Status::Canceling);
+        if self.complete(false).is_err() {
+            finish(
+                &self.owner,
+                &self.item,
+                Status::Failed,
+                Some("DOWNLOAD_CANCEL_FAILED"),
+            );
+        } else {
+            finish(
+                &self.owner,
+                &self.item,
+                if why == "DOWNLOAD_TIMEOUT" {
+                    Status::Failed
+                } else {
+                    Status::Canceled
+                },
+                Some(why),
+            );
+        }
+        if let Some(t) = self.owner.upgrade() {
+            let picker = t.picker.borrow().clone();
+            if let Some(d) = picker {
+                unsafe {
+                    let _ = d.Close(E_ABORT);
+                }
+            }
+        }
+    }
+
     fn complete(&self, allow: bool) -> Result<()> {
         let Some(defer) = self.defer.borrow_mut().take() else {
             return Ok(());
@@ -82,9 +281,7 @@ impl Drop for Pending {
         if let Some(t) = self.owner.upgrade() {
             t.picking.set(false);
         }
-        if self.complete(false).is_err() {
-            report(&self.owner, "DOWNLOAD_CANCEL_FAILED");
-        }
+        let _ = self.complete(false);
     }
 }
 
@@ -93,39 +290,96 @@ pub(super) fn start(
     args: ICoreWebView2DownloadStartingEventArgs,
     op: ICoreWebView2DownloadOperation,
 ) -> Result<()> {
-    unsafe { args.SetCancel(true).and_then(|_| args.SetHandled(true)) }
-        .inspect_err(|_| report(&Rc::downgrade(owner), "DOWNLOAD_SAVE_FAILED"))?;
-    if owner.picking.get()
-        || ACTIVE.with(|jobs| {
-            jobs.borrow()
-                .values()
-                .filter(|job| job.owner.ptr_eq(&Rc::downgrade(owner)))
-                .count()
-                >= 4
-        })
-    {
+    unsafe {
+        args.SetCancel(true)?;
+        args.SetHandled(true)?;
+    }
+    if !current(owner, owner.doc.get()) || !owner.visible_bounds() || !no_frames(owner) {
         return Ok(());
     }
-    // Defend this entry as well as guard.rs: an unknown/network source must never be resumed.
+    let uri = string(|p| unsafe { op.Uri(p) })?;
+    let server = owner
+        .download_scope
+        .borrow()
+        .as_ref()
+        .map(|s| s.server.clone())
+        .ok_or(E_FAIL)?;
+    if !owner.mount.blob(&uri) {
+        // The browser may already have sent a GET for an unreviewed URL. Never send a
+        // second one. Local firewall 403s for the two supported ticket routes are not jobs.
+        if owner.mount.resource(&uri, false)
+            && !http::resource_candidate(owner, &uri)
+            && let Some(item) = Item::new(&server, "http", "download.bin".into(), None)
+        {
+            finish(
+                &Rc::downgrade(owner),
+                &item,
+                Status::Failed,
+                Some("DOWNLOAD_UNSUPPORTED_RESPONSE"),
+            );
+        }
+        return Ok(());
+    }
+    let mime = string(|p| unsafe { op.MimeType(p) })?;
+    if !safe_mime(&mime) {
+        if let Some(item) = Item::new(&server, "blob", "download.bin".into(), None) {
+            finish(
+                &Rc::downgrade(owner),
+                &item,
+                Status::Failed,
+                Some("DOWNLOAD_NOT_ATTACHMENT"),
+            );
+        }
+        return Ok(());
+    }
     let mut expected = -1;
-    if !string(|p| unsafe { op.Uri(p) }).is_ok_and(|s| owner.mount.blob(&s)) {
+    unsafe {
+        op.TotalBytesToReceive(&mut expected)?;
+    }
+    let hint = string(|p| unsafe { args.ResultFilePath(p) }).unwrap_or_default();
+    let name = Path::new(&hint)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| safe_name(s))
+        .unwrap_or("download.bin")
+        .to_owned();
+    let Some(item) = Item::new(
+        &server,
+        "blob",
+        name,
+        (0..=MAX_BYTES).contains(&expected).then_some(expected),
+    ) else {
+        return Ok(());
+    };
+    let weak = Rc::downgrade(owner);
+    if !protection::allowed() {
+        finish(
+            &weak,
+            &item,
+            Status::Failed,
+            Some("DOWNLOAD_POLICY_BLOCKED"),
+        );
         return Ok(());
     }
-    unsafe { op.TotalBytesToReceive(&mut expected) }
-        .inspect_err(|_| report(&Rc::downgrade(owner), "DOWNLOAD_STATE_FAILED"))?;
-    if !(0..=MAX_BYTES).contains(&expected) {
-        report(&Rc::downgrade(owner), "DOWNLOAD_SIZE_LIMIT");
+    if owner.picking.get() || live_count() >= 4 {
+        finish(&weak, &item, Status::Failed, Some("DOWNLOAD_BUSY"));
+        return Ok(());
+    }
+    if !(-1..=MAX_BYTES).contains(&expected) {
+        finish(&weak, &item, Status::Failed, Some("DOWNLOAD_SIZE_LIMIT"));
         return Ok(());
     }
     let defer = unsafe { args.GetDeferral() }
-        .inspect_err(|_| report(&Rc::downgrade(owner), "DOWNLOAD_SAVE_FAILED"))?;
+        .inspect_err(|_| finish(&weak, &item, Status::Failed, Some("DOWNLOAD_SAVE_FAILED")))?;
     let task = Rc::new(Pending {
-        owner: Rc::downgrade(owner),
+        item,
+        owner: weak,
         epoch: owner.doc.get(),
         args,
         operation: op,
         defer: RefCell::new(Some(defer)),
         canceled: Cell::new(false),
+        stopped: Cell::new(None),
         showing: Cell::new(false),
         created: Instant::now(),
         expected,
@@ -133,24 +387,75 @@ pub(super) fn start(
     owner.picking.set(true);
     let id = unsafe { SetTimer(None, 0, 100, Some(pick_tick)) };
     if id == 0 {
-        report(&task.owner, "DOWNLOAD_SAVE_FAILED");
+        finish(
+            &task.owner,
+            &task.item,
+            Status::Failed,
+            Some("DOWNLOAD_SAVE_FAILED"),
+        );
         return Err(E_FAIL.into());
     }
     owner.timer.set(Some(id));
     PENDING.with(|jobs| {
         jobs.borrow_mut().insert(id, task);
     });
+    (owner.notify)(NativeEvent::DownloadStarted);
     Ok(())
 }
 
+fn no_frames(t: &State) -> bool {
+    t.download_scope
+        .borrow()
+        .as_ref()
+        .is_some_and(|s| s.frames.get() == 0)
+}
+
+fn live_count() -> usize {
+    PENDING.with(|m| m.borrow().len()) + ACTIVE.with(|m| m.borrow().len()) + http::count()
+}
+
+fn valid_progress(expected: Option<i64>, previous: i64, total: i64, bytes: i64) -> bool {
+    (-1..=MAX_BYTES).contains(&total)
+        && (0..=MAX_BYTES).contains(&bytes)
+        && bytes >= previous
+        && expected.is_none_or(|e| total == e)
+        && (total == -1 || bytes <= total)
+}
+
+fn safe_mime(raw: &str) -> bool {
+    let kind = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        kind.as_str(),
+        "application/octet-stream"
+            | "application/zip"
+            | "application/x-zip-compressed"
+            | "application/pdf"
+            | "application/json"
+            | "application/jsonl"
+            | "application/x-ndjson"
+            | "text/plain"
+            | "text/markdown"
+            | "text/csv"
+            | "image/png"
+            | "image/jpeg"
+            | "image/webp"
+    )
+}
+
 pub(super) fn cancel(owner: &State) {
+    http::cancel_owner(owner);
     if let Some(id) = owner.timer.take() {
         unsafe {
             let _ = KillTimer(None, id);
         }
         let task = PENDING.with(|jobs| jobs.borrow_mut().remove(&id));
         if let Some(task) = task {
-            task.canceled.set(true);
+            task.stop("DOWNLOAD_SOURCE_CLOSED");
         }
     }
     let picker = owner.picker.borrow_mut().take();
@@ -167,7 +472,7 @@ pub(super) fn cancel(owner: &State) {
             .collect()
     });
     for job in active {
-        job.abort(None);
+        job.cancel("DOWNLOAD_SOURCE_CLOSED");
         job.poll();
     }
 }
@@ -177,16 +482,14 @@ unsafe extern "system" fn pick_tick(_: HWND, _: u32, id: usize, _: u32) {
     let Some(task) = task else { return };
     // Show pumps messages. Its repeated timer can only cancel an expired picker.
     if task.showing.replace(true) {
-        if task.created.elapsed() >= MAX_TIME && !task.canceled.replace(true) {
-            if let Some(t) = task.owner.upgrade() {
-                let picker = t.picker.borrow().clone();
-                if let Some(d) = picker {
-                    unsafe {
-                        let _ = d.Close(E_ABORT);
-                    }
-                }
-            }
-            report(&task.owner, "DOWNLOAD_TIMEOUT");
+        if task.created.elapsed() >= MAX_TIME {
+            task.stop("DOWNLOAD_TIMEOUT");
+        } else if !task
+            .owner
+            .upgrade()
+            .is_some_and(|t| authorized(&t) && t.visible_bounds() && t.doc.get() == task.epoch)
+        {
+            task.stop("DOWNLOAD_SOURCE_CLOSED");
         }
         return;
     }
@@ -207,31 +510,50 @@ unsafe extern "system" fn pick_tick(_: HWND, _: u32, id: usize, _: u32) {
                 if let Some(job) = job {
                     job.abort(Some("DOWNLOAD_SAVE_FAILED"));
                 } else {
-                    report(&task.owner, "DOWNLOAD_CANCEL_FAILED");
+                    finish(
+                        &task.owner,
+                        &task.item,
+                        Status::Failed,
+                        Some("DOWNLOAD_CANCEL_FAILED"),
+                    );
                 }
+            } else if job.is_none() {
+                finish(
+                    &task.owner,
+                    &task.item,
+                    Status::Canceled,
+                    Some(task.stopped.get().unwrap_or("DOWNLOAD_USER_CANCELED")),
+                );
             }
         }
         Err(_) => {
             let _ = task.complete(false);
-            report(&task.owner, "DOWNLOAD_SAVE_FAILED");
+            finish(
+                &task.owner,
+                &task.item,
+                Status::Failed,
+                Some("DOWNLOAD_SAVE_FAILED"),
+            );
         }
     }
 }
 
 fn current(t: &State, epoch: u64) -> bool {
-    !t.closed.get()
+    authorized(t)
         && t.navigated.get()
-        && t.visible_bounds()
         && t.doc.get() == epoch
         && t.current()
             .and_then(|c| unsafe { c.CoreWebView2().ok() })
             .is_some_and(|core| {
                 string(|p| unsafe { core.Source(p) }).is_ok_and(|s| t.mount.document(&s))
             })
+        && authorized(t)
+        && t.doc.get() == epoch
 }
 
 fn choose(task: &Pending, t: &Rc<State>) -> Result<Option<Rc<Transfer>>> {
-    if task.canceled.get() || !current(t, task.epoch) {
+    if task.canceled.get() || !t.visible_bounds() || !current(t, task.epoch) {
+        task.stopped.set(Some("DOWNLOAD_SOURCE_CLOSED"));
         return Ok(None);
     }
     #[cfg(test)]
@@ -241,6 +563,14 @@ fn choose(task: &Pending, t: &Rc<State>) -> Result<Option<Rc<Transfer>>> {
             None => Ok(None),
         };
     }
+    let hint = task.item.name.borrow().clone();
+    match pick_file(t, &hint)? {
+        Some(path) => accept(task, t, &path),
+        None => Ok(None),
+    }
+}
+
+fn pick_file(t: &State, hint: &str) -> Result<Option<PathBuf>> {
     unsafe {
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
@@ -253,22 +583,13 @@ fn choose(task: &Pending, t: &Rc<State>) -> Result<Option<Rc<Transfer>>> {
                 | FOS_DONTADDTORECENT,
         )?;
         dialog.SetTitle(w!("Save download as a new file"))?;
-        let hint = string(|p| task.args.ResultFilePath(p)).unwrap_or_default();
-        let hint = Path::new(&hint)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| safe_name(n))
-            .unwrap_or("download.bin");
         let wide: Vec<u16> = hint.encode_utf16().chain(Some(0)).collect();
         dialog.SetFileName(PCWSTR(wide.as_ptr()))?;
         t.picker.replace(Some(dialog.clone()));
-        let shown = dialog.Show(Some(t.parent.get()));
+        let shown = dialog.Show(Some(GetAncestor(t.parent.get(), GA_ROOT)));
         t.picker.borrow_mut().take();
         if let Err(e) = shown {
-            return if task.canceled.get()
-                || e.code() == E_ABORT
-                || e.code() == HRESULT::from_win32(ERROR_CANCELLED.0)
-            {
+            return if e.code() == E_ABORT || e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
                 Ok(None)
             } else {
                 Err(e)
@@ -277,26 +598,16 @@ fn choose(task: &Pending, t: &Rc<State>) -> Result<Option<Rc<Transfer>>> {
         let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
         let _owned = CoTaskMemPWSTR::from(name);
         let selected = name.to_string().map_err(|_| E_FAIL)?;
-        accept(task, t, Path::new(&selected))
+        Ok(Some(PathBuf::from(selected)))
     }
 }
 
 fn accept(task: &Pending, t: &Rc<State>, path: &Path) -> Result<Option<Rc<Transfer>>> {
-    if task.canceled.get() || !current(t, task.epoch) {
+    if task.canceled.get() || !t.visible_bounds() || !current(t, task.epoch) {
+        task.stopped.set(Some("DOWNLOAD_SOURCE_CLOSED"));
         return Ok(None);
     }
-    let parent = folder(path.parent().ok_or(E_FAIL)?).map_err(|_| E_FAIL)?;
-    if t.expected
-        .parent()
-        .and_then(Path::parent)
-        .is_none_or(|private| parent.starts_with(private))
-    {
-        return Err(E_FAIL.into());
-    }
-    let staged = Staged::new(path)?;
-    if staged.destination.parent() != Some(parent.as_path()) {
-        return Err(E_FAIL.into());
-    }
+    let staged = stage(t, path)?;
     let temporary_path = browser_path(&staged.temporary)?;
     let dos = PathBuf::from(std::ffi::OsString::from_wide(
         &temporary_path[..temporary_path.len() - 1],
@@ -305,6 +616,7 @@ fn accept(task: &Pending, t: &Rc<State>, path: &Path) -> Result<Option<Rc<Transf
         return Err(E_FAIL.into());
     }
     let job = Rc::new(Transfer {
+        item: task.item.clone(),
         owner: Rc::downgrade(t),
         epoch: task.epoch,
         operation: task.operation.clone(),
@@ -318,8 +630,8 @@ fn accept(task: &Pending, t: &Rc<State>, path: &Path) -> Result<Option<Rc<Transf
         busy: Cell::new(false),
         token: Cell::new(None),
         timer: Cell::new(None),
-        progress: RefCell::new(None),
         failure: Cell::new(None),
+        cancellation: Cell::new("DOWNLOAD_USER_CANCELED"),
         last_received: Cell::new(0),
     });
     let result = (|| {
@@ -340,15 +652,7 @@ fn accept(task: &Pending, t: &Rc<State>, path: &Path) -> Result<Option<Rc<Transf
                             if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
                                 && job.phase.get() == Phase::Receiving
                             {
-                                let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
-                                let user = op.InterruptReason(&mut reason).is_ok()
-                                    && reason
-                                        == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
-                                job.abort(if user {
-                                    None
-                                } else {
-                                    Some("DOWNLOAD_INTERRUPTED")
-                                });
+                                job.abort(interruption(&op));
                             }
                         } else if job.phase.get() == Phase::Receiving {
                             job.failure.set(Some("DOWNLOAD_STATE_FAILED"));
@@ -360,22 +664,8 @@ fn accept(task: &Pending, t: &Rc<State>, path: &Path) -> Result<Option<Rc<Transf
             )?;
         }
         job.token.set(Some(token));
-        // The browser UI would advertise the temporary name as a completed/openable file.
-        // Use a nonmodal OS progress/cancel dialog, ending it only after our commit/cleanup.
-        let progress: IProgressDialog =
-            unsafe { CoCreateInstance(&CLSID_ProgressDialog, None, CLSCTX_INPROC_SERVER)? };
-        job.progress.replace(Some(progress.clone()));
+        // The manager owns progress and cancellation. Never expose the temporary name.
         unsafe {
-            progress.SetTitle(w!("Saving download"))?;
-            let filename = wide(path.file_name().ok_or(E_FAIL)?.as_ref());
-            progress.SetLine(1, PCWSTR(filename.as_ptr()), false, None)?;
-            progress.SetCancelMsg(w!("Canceling download and removing temporary files"), None)?;
-            progress.StartProgressDialog(
-                Some(t.parent.get()),
-                None,
-                PROGDLG_NOTIME | PROGDLG_NOMINIMIZE,
-                None,
-            )?;
             task.args
                 .SetResultFilePath(PCWSTR(temporary_path.as_ptr()))?;
         }
@@ -391,14 +681,38 @@ fn accept(task: &Pending, t: &Rc<State>, path: &Path) -> Result<Option<Rc<Transf
         Ok(())
     })();
     if let Err(e) = result {
-        job.abort(None);
+        job.abort(Some("DOWNLOAD_SAVE_FAILED"));
         return Err(e);
     }
     if task.canceled.get() || !current(t, task.epoch) {
-        job.abort(None);
+        job.cancel("DOWNLOAD_SOURCE_CLOSED");
         return Ok(None);
     }
+    task.item.name.replace(
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(E_FAIL)?
+            .to_owned(),
+    );
+    task.item.status.set(Status::Receiving);
     Ok(Some(job))
+}
+
+fn stage(t: &State, path: &Path) -> Result<Staged> {
+    let parent = folder(path.parent().ok_or(E_FAIL)?).map_err(|_| E_FAIL)?;
+    if t.expected
+        .parent()
+        .and_then(Path::parent)
+        .is_none_or(|private| parent.starts_with(private))
+        || !protection::local_disk(&parent)
+    {
+        return Err(E_FAIL.into());
+    }
+    let staged = Staged::new(path)?;
+    if staged.destination.parent() != Some(parent.as_path()) {
+        return Err(E_FAIL.into());
+    }
+    Ok(staged)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -409,6 +723,7 @@ enum Phase {
 }
 
 struct Transfer {
+    item: Rc<Item>,
     owner: Weak<State>,
     epoch: u64,
     operation: ICoreWebView2DownloadOperation,
@@ -422,12 +737,19 @@ struct Transfer {
     busy: Cell<bool>,
     token: Cell<Option<i64>>,
     timer: Cell<Option<usize>>,
-    progress: RefCell<Option<IProgressDialog>>,
     failure: Cell<Option<&'static str>>,
+    cancellation: Cell<&'static str>,
     last_received: Cell<i64>,
 }
 
 impl Transfer {
+    fn cancel(&self, why: &'static str) {
+        if self.phase.get() == Phase::Receiving {
+            self.cancellation.set(why);
+        }
+        self.abort(None);
+    }
+
     fn abort(&self, reason: Option<&'static str>) {
         if self.phase.get() != Phase::Receiving {
             return;
@@ -436,6 +758,7 @@ impl Transfer {
             self.failure.set(Some(reason));
         }
         self.phase.set(Phase::Canceling(Instant::now()));
+        self.item.status.set(Status::Canceling);
         #[cfg(test)]
         tests::observe_failure(self, reason);
         if unsafe { self.operation.Cancel() }.is_err() && self.failure.get().is_none() {
@@ -467,15 +790,8 @@ impl Transfer {
                 .upgrade()
                 .is_some_and(|t| current(&t, self.epoch))
             {
-                self.abort(None);
+                self.cancel("DOWNLOAD_SOURCE_CLOSED");
             }
-        }
-        let progress = self.progress.borrow().clone();
-        if progress
-            .as_ref()
-            .is_some_and(|p| unsafe { p.HasUserCancelled().as_bool() })
-        {
-            self.abort(None);
         }
         let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
         let state_result = unsafe { self.operation.State(&mut state) };
@@ -483,37 +799,29 @@ impl Transfer {
             if state_result.is_err() {
                 self.abort(Some("DOWNLOAD_STATE_FAILED"));
             } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
-                let user = unsafe { self.operation.InterruptReason(&mut reason) }.is_ok()
-                    && reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
-                self.abort(if user {
-                    None
-                } else {
-                    Some("DOWNLOAD_INTERRUPTED")
-                });
+                self.abort(interruption(&self.operation));
             } else {
                 let (mut bytes, mut total) = (-1, -1);
                 let valid = unsafe {
                     self.operation.BytesReceived(&mut bytes).is_ok()
                         && self.operation.TotalBytesToReceive(&mut total).is_ok()
-                } && total == self.expected
-                    && bytes >= self.last_received.get()
-                    && bytes <= total;
+                } && valid_progress(
+                    self.item.total.get(),
+                    self.last_received.get(),
+                    total,
+                    bytes,
+                );
                 if !valid {
-                    self.abort(Some("DOWNLOAD_SIZE_MISMATCH"));
+                    self.abort(Some(if bytes > MAX_BYTES || total > MAX_BYTES {
+                        "DOWNLOAD_SIZE_LIMIT"
+                    } else {
+                        "DOWNLOAD_SIZE_MISMATCH"
+                    }));
                 } else {
                     self.last_received.set(bytes);
-                    if let Some(p) = progress.as_ref() {
-                        if unsafe {
-                            p.SetProgress64(
-                                (bytes as u64).min((total as u64).saturating_sub(1)),
-                                (total as u64).max(1),
-                            )
-                        }
-                        .is_err()
-                        {
-                            self.abort(Some("DOWNLOAD_SAVE_FAILED"));
-                        }
+                    self.item.received.set(bytes);
+                    if total >= 0 {
+                        self.item.total.set(Some(total));
                     }
                     if self.phase.get() == Phase::Receiving
                         && state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
@@ -525,13 +833,16 @@ impl Transfer {
                             .upgrade()
                             .is_some_and(|t| current(&t, self.epoch));
                         if !current || self.phase.get() != Phase::Receiving {
-                            self.abort(None);
-                        } else if bytes != total {
+                            self.cancel("DOWNLOAD_SOURCE_CLOSED");
+                        } else if !protection::allowed() {
+                            self.abort(Some("DOWNLOAD_POLICY_BLOCKED"));
+                        } else if total >= 0 && bytes != total {
                             self.abort(Some("DOWNLOAD_SIZE_MISMATCH"));
                         } else {
                             let since = self.commit_started.get().unwrap_or_else(|| {
                                 let now = Instant::now();
                                 self.commit_started.set(Some(now));
+                                self.item.status.set(Status::Checking);
                                 now
                             });
                             let committed = self
@@ -539,7 +850,13 @@ impl Transfer {
                                 .borrow_mut()
                                 .as_mut()
                                 .ok_or_else(|| windows::core::Error::from(E_FAIL))
-                                .and_then(|f| f.commit(total as u64));
+                                .and_then(|f| {
+                                    f.commit_if(bytes as u64, || {
+                                        self.owner.upgrade().is_some_and(|t| {
+                                            authorized(&t) && t.doc.get() == self.epoch
+                                        }) && self.phase.get() == Phase::Receiving
+                                    })
+                                });
                             match committed {
                                 Ok(()) => {
                                     self.finish();
@@ -593,18 +910,26 @@ impl Transfer {
         self.detach();
         let file = self.file.borrow_mut().take();
         let committed = file.as_ref().is_some_and(|file| file.committed);
+        if committed && let Some(file) = &file {
+            self.item.remember_folder(file);
+        }
         drop(file);
         if let Some(t) = self.owner.upgrade() {
             let mut tracked = std::mem::take(&mut *t.downloads.borrow_mut());
             tracked.retain(|op| op != &self.operation);
             t.downloads.borrow_mut().extend(tracked);
         }
-        if let Some(reason) = self.failure.take() {
-            report(&self.owner, reason);
-        } else if committed {
-            if let Some(owner) = self.owner.upgrade() {
-                (owner.notify)(NativeEvent::DownloadCompleted);
-            }
+        if committed {
+            finish(&self.owner, &self.item, Status::Completed, None);
+        } else if let Some(reason) = self.failure.take() {
+            finish(&self.owner, &self.item, Status::Failed, Some(reason));
+        } else {
+            finish(
+                &self.owner,
+                &self.item,
+                Status::Canceled,
+                Some(self.cancellation.get()),
+            );
         }
         if let Some(id) = self.timer.take() {
             unsafe {
@@ -621,12 +946,6 @@ impl Transfer {
                 self.failure.set(Some("DOWNLOAD_STATE_FAILED"));
             }
         }
-        let progress = self.progress.borrow_mut().take();
-        if let Some(p) = progress {
-            if unsafe { p.StopProgressDialog() }.is_err() {
-                self.failure.set(Some("DOWNLOAD_SAVE_FAILED"));
-            }
-        }
     }
 }
 
@@ -636,9 +955,20 @@ impl Drop for Transfer {
             self.abort(None);
         }
         self.detach();
-        if let Some(reason) = self.failure.take() {
-            report(&self.owner, reason);
+    }
+}
+
+fn interruption(op: &ICoreWebView2DownloadOperation) -> Option<&'static str> {
+    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+    if unsafe { op.InterruptReason(&mut reason) }.is_err() {
+        return Some("DOWNLOAD_STATE_FAILED");
+    }
+    match reason {
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED => None,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY => {
+            Some("DOWNLOAD_POLICY_BLOCKED")
         }
+        _ => Some("DOWNLOAD_INTERRUPTED"),
     }
 }
 
@@ -693,6 +1023,7 @@ struct Staged {
     // Deny FILE_SHARE_DELETE on every ancestor. A checked path cannot be swapped for a
     // junction/renamed directory while WebView2 writes or we commit/delete by path.
     _directories: Vec<File>,
+    initial: Option<(u32, u32, u32)>,
     committed: bool,
 }
 
@@ -707,24 +1038,7 @@ impl Staged {
             return Err(E_FAIL.into());
         }
         let parent = folder(path.parent().ok_or(E_FAIL)?).map_err(|_| E_FAIL)?;
-        let mut directories = Vec::new();
-        for ancestor in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
-            let file = disk(
-                OpenOptions::new()
-                    .access_mode(FILE_GENERIC_READ.0)
-                    .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
-                    .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
-                    .open(ancestor),
-            )?;
-            let meta = disk(file.metadata())?;
-            if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
-                return Err(E_FAIL.into());
-            }
-            directories.push(file);
-        }
-        if folder(&parent).map_err(|_| E_FAIL)? != parent {
-            return Err(E_FAIL.into());
-        }
+        let directories = Self::pin(&parent)?;
         let destination = parent.join(path.file_name().ok_or(E_FAIL)?);
         if !absent(&destination) {
             return Err(E_FAIL.into());
@@ -742,11 +1056,68 @@ impl Staged {
             temporary,
             partial,
             _directories: directories,
+            initial: None,
             committed: false,
         })
     }
 
+    fn pin(parent: &Path) -> Result<Vec<File>> {
+        let mut directories = Vec::new();
+        for ancestor in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let file = disk(
+                OpenOptions::new()
+                    .access_mode(FILE_GENERIC_READ.0)
+                    .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+                    .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+                    .open(ancestor),
+            )?;
+            let meta = disk(file.metadata())?;
+            if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+                return Err(E_FAIL.into());
+            }
+            directories.push(file);
+        }
+        if folder(parent).map_err(|_| E_FAIL)? != parent {
+            return Err(E_FAIL.into());
+        }
+        Ok(directories)
+    }
+
+    fn writer(&mut self) -> Result<File> {
+        let file = disk(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(&self.temporary),
+        )?;
+        let meta = disk(file.metadata())?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe {
+            GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
+        }
+        if !meta.is_file()
+            || meta.file_attributes() & 0x400 != 0
+            || meta.len() != 0
+            || info.nNumberOfLinks != 1
+        {
+            return Err(E_FAIL.into());
+        }
+        self.initial = Some((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ));
+        Ok(file)
+    }
+
+    #[cfg(test)]
     fn commit(&mut self, expected: u64) -> Result<()> {
+        self.commit_if(expected, || true)
+    }
+
+    fn commit_if(&mut self, expected: u64, permitted: impl FnOnce() -> bool) -> Result<()> {
         if self.committed {
             return Ok(());
         }
@@ -771,11 +1142,21 @@ impl Staged {
             || meta.len() != expected
             || expected > MAX_BYTES as u64
             || info.nNumberOfLinks != 1
+            || self.initial.is_some_and(|id| {
+                id != (
+                    info.dwVolumeSerialNumber,
+                    info.nFileIndexHigh,
+                    info.nFileIndexLow,
+                )
+            })
             || !absent(&self.partial)
         {
             return Err(E_FAIL.into());
         }
         disk(file.sync_all())?;
+        if !permitted() {
+            return Err(E_ABORT.into());
+        }
         let name = wide(&self.destination);
         let bytes = offset_of!(FILE_RENAME_INFO, FileName) + name.len() * 2;
         // u64 provides the structure's pointer alignment on both Windows target architectures.

@@ -23,6 +23,20 @@ test('preset slots are small integers, not native left/right window positions',a
   for(const op of ['layout.savePreset','layout.restorePreset','layout.removePreset']){await c(op,{slot:8,revision:2});for(const slot of [0,9,'left','1',1.5])await assert.rejects(c(op,{slot,revision:2}));}
   assert.equal(queued.length,3);await assert.rejects(c('open',{serverId:A,slot:3}));
 });
+test('tab/window intent cannot smuggle a split or arbitrary URL; downloads take only their local task id',async()=>{
+  const requests=[],client=m.client(async(_,v)=>{requests.push(v.request);return {ok:true,data:null};});
+  await client('open',{serverId:A,mode:'tab'});await client('open',{serverId:A,mode:'window'});
+  await client('downloads.cancel',{id:X});await client('downloads.clear');await client('focusManager');
+  for(const args of [{serverId:A,mode:'tab',slot:'right'},{serverId:A,mode:'other'},{serverId:A,mode:'tab',url:'https://example.invalid'}])await assert.rejects(client('open',args));
+  for(const args of [{},{id:'x'},{id:X,path:'C:/secret'}])await assert.rejects(client('downloads.cancel',args));
+  assert.equal(requests.length,5);
+});
+test('download and sound controls accept identities and actions, never paths or links',async()=>{
+  const client=m.client(async()=>({ok:true,data:null}));
+  await client('downloads.reveal',{id:X});await client('sound.preview',{kind:'chat',serverId:A});
+  for(const args of [{},{id:'https://arbitrary.invalid'},{id:X,path:'C:/bad'}])await assert.rejects(client('downloads.reveal',args));
+  await assert.rejects(client('sound.preview',{kind:'file',path:'C:/bad'}));
+});
 test('diagnostics uses one explicit, argument-free command and exports only schema 1 aggregate fields',async()=>{
   const data={schema:1,version:'0.1.0',platform:'harmony',architecture:'aarch64',capturedAt:1700000100,counts:{servers:3,selected:1,pendingCleanup:0},signedReleaseVerified:null};
   const extra={...data,hostPath:'not-for-export',url:'not-for-export',accounts:[],counts:{...data.counts,secret:'not-for-export'}};
@@ -100,6 +114,12 @@ test('unsafe or stale capture fails closed and cannot overwrite unknown panes',(
   for(const authEpoch of [null,undefined,0,1,3,'2'])assert.throws(()=>m.layoutFromPanes([{...pane(),authEpoch}],[server()]),{code:'unverified_layout_context'});
   for(const p of [{...pane(),ready:false},{...pane(),failed:true}])assert.throws(()=>m.layoutFromPanes([p],[server()]),{code:'paneNotReady'});
   assert.throws(()=>m.layoutFromPanes([],[],101));assert.throws(()=>m.countSaved({version:2,windows:[]}));
+});
+test('main-window tabs keep their own group and active page alongside traditional split panes',()=>{
+  const rows=m.panes([pane(Z,A,'right'),{...pane(X,A),mainTab:true,active:false},{...pane(Y,B),mainTab:true,active:true}]);
+  const data=m.layoutFromPanes(rows,[server(A),server(B)],55,Y);
+  assert.deepEqual(data.windows.map(w=>w.id),[1,1000000]);assert.equal(data.windows[1].root.active,3);
+  assert.deepEqual(data.windows[1].root.tabs.map(t=>t.serverId),[A,B]);assert.equal(data.focusedPane,3);
 });
 test('appearance is local and bounded; system language and preference overrides are independent',()=>{
   assert.equal(m.lang('system','zh-Hans-CN'),'zh-CN');assert.equal(m.lang('system','fr-CA'),'en');assert.equal(m.lang('en','zh-CN'),'en');

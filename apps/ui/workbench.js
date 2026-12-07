@@ -16,7 +16,8 @@
   applyPrefs(prefs);
   const selected=()=>state.servers.find(s=>s.id===state.selected) || null;
   const tabs={details:['概览','Overview'],reader:['只读记录','Reader'],inbox:['收件箱','Inbox'],assets:['公共资源','Assets'],settings:['此 NF 的设置','NF settings']};
-  const pages={servers:['连接管理','Connection manager'],layout:['窗口布局','Window layout'],settings:['全局设置','Device settings'],appearance:['外观与键盘','Appearance and keyboard']};
+  const pages={servers:['连接管理','Connection manager'],layout:['窗口布局','Window layout'],downloads:['下载中心','Download center'],settings:['全局设置','Device settings'],appearance:['外观与键盘','Appearance and keyboard']};
+  let keyBindings = {...globalThis.NFShortcuts?.defaults};
   const nameOf=x=>t(...x), preview=()=>t('浏览器预览','Browser preview');
   const messages={
     preview:['请在桌面连接器中完成此操作。','Open the desktop connector to do this.'],
@@ -24,6 +25,7 @@
     invalidEndpoint:['核心未接受此挂载地址。请检查 HTTP/HTTPS、主机和挂载路径。','The connector rejected this mount. Check the HTTP/HTTPS scheme, host and path.'],
     invalidProxy:['代理配置无效。请检查方式、主机和端口。','Invalid proxy configuration. Check the mode, host and port.'],
     invalidName:['显示名称须为 1 到 96 个字符，且不能包含控制字符。','Use a name of 1 to 96 characters without control characters.'],
+    shortcutConflict:['此组合键已被另一项操作使用。请先解除冲突的绑定。','This shortcut is already used. Change the conflicting binding first.'],
     paneLimit:['已达本机活窗上限。请先关闭不需要的窗格。','The live-pane limit has been reached. Close an unused pane first.'],
     paneClosed:['这个窗格已关闭。请刷新窗格列表。','That pane has closed. Refresh the pane list.'],
     slotOccupied:['此栏已有窗格。请先将原窗格分离后再移入。','The group is occupied. Detach its pane before moving another here.'],
@@ -61,10 +63,10 @@
     const ticket=state.view, side=server?.id, epoch=server?.authEpoch;
     return {root,server,native, registryKnown:state.known,servers:state.servers,panes:state.panes,ratio:state.ratio,maxPanes:prefs.maxPanes,restoreEnabled:prefs.restoreLayout,
       focusedPane:state.focus,focusPaneId:id=>{state.focus=id;},setRatio:r=>{state.ratio=r;},goLayout:()=>navigate('layout'),
-      t,notify,error,confirm:ask,model:M,refresh:()=>refresh(),openOriginal:()=>openOriginal(server,'left'),
+      t,notify,error,confirm:ask,model:M,refresh:()=>refresh(),openOriginal:()=>openOriginal(server),
       call:(op,args)=>call(op,args),onDispose:f=>{if(typeof f==='function' && state.view===ticket)state.disposers.push(f);},
       current:()=>ticket===state.view && !state.masked && (!side || state.servers.some(s=>s.id===side && s.authEpoch===epoch && !s.cleanup)),
-      onAppearance:v=>{applyPrefs(v);queueDraw();}
+      onAppearance:v=>{applyPrefs(v);queueDraw();}, onSettings:s=>{if(!server)applyBindings(s);}
     };
   }
   function queueDraw(){if(redrawQueued)return;redrawQueued=true;queueMicrotask(()=>{redrawQueued=false;draw();});}
@@ -83,11 +85,11 @@
   async function refresh({appearance=false}={}) {
     if (!native || document.hidden) { if(!native)draw(); return; }
     const ticket=++state.load;
-    const [ss,pp,pref,geometry]=await Promise.allSettled([call('list').then(M.servers),call('panes').then(M.panes),appearance?call('policy.get',{scope:'global'}).then(M.policyAppearance):Promise.resolve(null),call('paneGeometry')]);
+    const [ss,pp,pref,geometry]=await Promise.allSettled([call('list').then(M.servers),call('panes').then(M.panes),appearance?call('policy.get',{scope:'global'}):Promise.resolve(null),call('paneGeometry')]);
     if (ticket!==state.load || document.hidden || state.masked) return;
     // Release interests under their original identity, before replacing the authoritative records.
     dispose();
-    if(pref.status==='fulfilled' && pref.value)applyPrefs(pref.value);
+    if(pref.status==='fulfilled' && pref.value){applyPrefs(M.policyAppearance(pref.value));applyBindings(pref.value.settings);}
     state.loadError=ss.status==='rejected'?ss.reason:null;state.known=ss.status==='fulfilled';state.servers=state.known?ss.value:[];
     // Native panes and registry are separate snapshots. Never drop a live pane to make them agree.
     state.paneError=pp.status==='rejected'?pp.reason:null;state.panesKnown=pp.status==='fulfilled';
@@ -121,17 +123,19 @@
     }
   }
   function chrome(){
+    globalThis.NFDesktopTabs?.render({root:$('desktop-tabs'),t,panes:state.panes,servers:state.servers,masked:state.masked,call,refresh,onError:warn});
     document.documentElement.dataset.screen=state.screen;
     $('skip').textContent=t('跳至工作区','Skip to workspace');$('skip').onclick=()=>{if(state.screen==='servers' && matchMedia('(max-width:47rem)').matches)navigate('layout');else $('workspace').focus();};
     $('host-label').replaceChildren(icon(native?'monitor':'globe'),document.createTextNode(native?t('本机管理','Local manager'):preview()));
     fillButton($('appearance-top'),t('外观与键盘','Appearance and keyboard'),'contrast',()=>navigate('appearance'),true);
+    fillButton($('downloads-top'),nameOf(pages.downloads),'archive-restore',openDownloads,true);
     $('rail-title').textContent=t('服务器','Servers');$('rail').setAttribute('aria-label',t('服务器','Servers'));$('server-list').setAttribute('aria-label',t('已保存的服务器','Saved servers'));
     $('rail-nav').setAttribute('aria-label',t('本机工作台','Local workspace'));$('crumbs').setAttribute('aria-label',t('位置','Location'));
     fillButton($('add-server'),t('添加服务器','Add server'),'plus',()=>serverDialog(null));
     fillButton($('rail-search'),t('筛选服务器','Filter servers'),'search',()=>{const box=$('filter-box');box.hidden=!box.hidden;$('rail-search').setAttribute('aria-expanded',String(!box.hidden));if(!box.hidden)$('filter').focus();else{state.query='';$('filter').value='';railList();}},true);
     $('rail-search').setAttribute('aria-controls','filter-box');$('rail-search').setAttribute('aria-expanded',String(!$('filter-box').hidden));$('filter').placeholder=t('名称或挂载地址','Name or mount address');$('filter').setAttribute('aria-label',t('筛选服务器','Filter servers'));
     railList(); const nav=$('rail-nav');nav.replaceChildren();
-    for(const [key,image] of [['servers','server'],['layout','columns-2'],['settings','settings-2'],['appearance','palette']]) {
+    for(const [key,image] of [['servers','server'],['layout','columns-2'],['downloads','archive-restore'],['settings','settings-2'],['appearance','palette']]) {
       const label=key==='servers'?t('服务器列表','Server list'):nameOf(pages[key]);const b=button(label,image,()=>navigate(key),'rail-link'); b.id='nav-'+key;if(state.screen===key)b.setAttribute('aria-current','page');nav.append(b);
     }
     $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!native?preview():state.masked?t('私有内容已隐藏','Private content hidden'):t('本机工作台','Local workspace')));
@@ -149,7 +153,8 @@
       if(!native)root.append(offlineStrip());
       const region=el('div','section');root.append(region); if(native&&!state.panesKnown){region.append(note(state.paneError?error(state.paneError):t('正在读取原生窗格。','Reading native panes.')));return;}
       delegate(globalThis.NFPanes?.renderLayout,region,null);
-    }else if(screen==='appearance') drawAppearance(root);
+    }else if(screen==='downloads') delegate(globalThis.NFDownloads?.mount,root,null);
+    else if(screen==='appearance') drawAppearance(root);
     else if(screen==='settings') {
       subtitle.textContent=t('作用范围：本机默认值','Scope: defaults for this device');subtitle.hidden=false;
       const exportButton=button(t('导出诊断摘要','Export diagnostic summary'),'hard-drive',diagnosticsDialog);exportButton.id='diagnostics-export';$('head-actions').append(exportButton);
@@ -190,7 +195,10 @@
     const details=section(t('连接信息','Connection details'));details.firstChild.append(button(t('重命名','Rename'),'pencil',()=>serverDialog(s),'icon-btn',true));details.append(facts([[t('挂载地址','Mount address'),s.url],[t('绑定身份','Bound account'),account(s)],[t('当前选择','Selection'),status(s)]]));root.append(details);
     if(s.url.startsWith('http://'))details.append(note(t('HTTP 服务：未加密，仅用于可信网络。','HTTP service: unencrypted; use only on trusted networks.'),'warning'));
     const web=section(t('原站工作区','Original site'));web.append(el('p','subtle',t('关闭原页不会退出账号或清除网站数据。','Closing the original page keeps its account and site data.')));const actions=el('div','actions');
-    for(const [slot,label] of [['left',t('在左窗格打开','Open in left pane')],['right',t('在右窗格打开','Open in right pane')]]){const b=button(label,slot==='left'?'external-link':'columns-2',()=>openOriginal(s,slot),slot==='left'?'btn primary':'btn');b.disabled=!s.selected;actions.append(b);}web.append(actions);root.append(web);
+    const openBtn=button(t('打开原页','Open site'),'globe',()=>openOriginal(s),'btn primary');openBtn.disabled=!s.selected;actions.append(openBtn);
+    for(const [mode,label] of [['tab',t('直接打开（主窗口）','Open in main window')],['window',t('在独立窗口打开','Open in separate window')]]){const b=button(label,mode==='tab'?'panels-top-left':'external-link',()=>openOriginal(s,mode));b.disabled=!s.selected;actions.append(b);}web.append(actions);
+    const split=el('details','split-options');split.append(el('summary',null,t('分栏打开','Split workspace')));const choices=el('div','actions');
+    for(const [slot,label] of [['left',t('在左窗格打开','Open in left pane')],['right',t('在右窗格打开','Open in right pane')]]){const b=button(label,'columns-2',()=>openOriginal(s,slot));b.disabled=!s.selected;choices.append(b);}split.append(choices);web.append(split);root.append(web);
     const auth=section(t('账号','Account'));auth.append(el('p','subtle',t('密码和验证码仅在原生窗口或原站输入。','Enter passwords and verification codes only in the native dialog or on the original site.')));const a=el('div','actions');
     for(const [op,img,label] of [['nativeLogin','key-round',t('登录','Sign in')],['nativeRestore','shield-check',t('验证已存会话','Verify saved session')]]){const b=button(label,img,()=>authAction(op,s));b.disabled=!s.selected;a.append(b);}
     a.append(button(t('退出此账号','Sign out of this account'),'log-out',()=>serverAction('logout',s),'btn danger'));auth.append(a);root.append(auth);
@@ -201,7 +209,15 @@
     if(actionBusy){warn(M.fail('busy'));return;}actionBusy=true;
     try {await call(op,{serverId:s.id,...extra});}catch(e){if(!document.hidden)warn(e);}finally{actionBusy=false;if(!state.masked)await refresh();}
   }
-  async function openOriginal(s,slot){if(!s?.selected||s.cleanup)return;return serverAction('open',s,{slot});}
+  async function openOriginal(s,mode){if(!s?.selected||s.cleanup)return;return serverAction('open',s,mode==='left'||mode==='right'?{slot:mode}:mode?{mode}:{});}
+  async function openDownloads(){
+    if(native){try{await call('focusManager');}catch(e){warn(e);return;}if(document.hidden)return;state.masked=false;}
+    navigate('downloads');
+  }
+  function applyBindings(settings){
+    const defaults=globalThis.NFShortcuts?.defaults || {};
+    keyBindings=Object.fromEntries(Object.entries(defaults).map(([key,value])=>[key,settings?.[key]?.value ?? value]));
+  }
   async function authAction(op,s,method) {
     if(actionBusy||!s.selected||s.cleanup||selected()?.id!==s.id)return;actionBusy=true;
     let outcome;try{const data=await call(op,{serverId:s.id,...(method?{method}:{})});outcome=data?.status;}catch(e){warn(e);}finally{actionBusy=false;if(!state.masked)await refresh();}
@@ -284,8 +300,38 @@
   $('dialog').addEventListener('cancel',e=>{e.preventDefault();closeDialog(false);});
   $('filter').addEventListener('input',e=>{state.query=e.target.value;railList();});
   $('filter').addEventListener('keydown',e=>{if(e.key==='Escape')$('rail-search').click();});
-  document.addEventListener('keydown',e=>{if($('dialog').open)return;const action=M.shellShortcut(e,prefs.shortcutMode);if(!action)return;e.preventDefault();if(action==='add')serverDialog(null);else navigate(action);});
-  window.addEventListener('blur',maskPrivate);window.addEventListener('focus',regain);
+  document.addEventListener('keydown',e=>{
+    if($('dialog').open || state.masked)return;
+    const cmd=globalThis.NFShortcuts?.match(e,keyBindings,prefs.shortcutMode);
+    if(cmd==='keyDownloads'){e.preventDefault();openDownloads();return;}
+    if(native && (cmd==='keyNextTab'||cmd==='keyPrevTab') && state.panes.some(p=>p.mainTab)){
+      e.preventDefault();const tabs=[null,...state.panes.filter(p=>p.mainTab)], index=Math.max(0,tabs.findIndex(p=>p?.active));
+      const next=tabs[(index+(cmd==='keyNextTab'?1:tabs.length-1))%tabs.length];
+      (next?call('focusPane',{paneId:next.paneId}):call('focusManager')).then(()=>refresh()).catch(warn);return;
+    }
+    if(native && cmd==='keyCloseTab'){const p=state.panes.find(p=>p.mainTab&&p.active);if(p){e.preventDefault();call('closePane',{paneId:p.paneId}).then(()=>refresh()).catch(warn);}return;}
+    const action=M.shellShortcut(e,prefs.shortcutMode);if(!action)return;e.preventDefault();if(action==='add')serverDialog(null);else navigate(action);
+  });
+  window.addEventListener('connector:open-downloads',openDownloads);
+  window.addEventListener('connector:download-started',()=>{if(state.masked||document.hidden)return;const b=$('downloads-top');b.classList.remove('download-arrival');void b.offsetWidth;b.classList.add('download-arrival');});
+  window.addEventListener('connector:shortcut-unavailable',()=>notify('此页面未提供该操作。','This page does not expose that action.'));
+  let focusCheck=0, focusTimer;
+  function stopFocusCheck(){++focusCheck;clearTimeout(focusTimer);delete document.documentElement.dataset.checkFocus;}
+  async function checkFocus(){
+    if(!native)return;
+    clearTimeout(focusTimer);const ticket=++focusCheck;
+    if(document.hidden || !state.panes.some(p=>p.mainTab && p.active)){maskPrivate();return;}
+    if(document.hasFocus()){stopFocusCheck();return;}
+    document.documentElement.dataset.checkFocus='true';
+    let own=false;try{own=(await call('managerForeground'))===true;}catch{}
+    if(ticket!==focusCheck)return;
+    delete document.documentElement.dataset.checkFocus;
+    if(!own || document.hidden){maskPrivate();return;}
+    // A native child controller owns keyboard focus. Keep the tab strip available, but
+    // do not infer the next top-level focus change from this Web document's blur alone.
+    focusTimer=setTimeout(checkFocus,500);
+  }
+  window.addEventListener('blur',checkFocus);window.addEventListener('focus',()=>{stopFocusCheck();regain();});
   document.addEventListener('visibilitychange',()=>document.hidden?maskPrivate():regain());
   window.addEventListener('pagehide',maskPrivate);window.addEventListener('pageshow',e=>{if(e.persisted)regain();});
   window.addEventListener('languagechange',()=>{applyPrefs(prefs);draw();});

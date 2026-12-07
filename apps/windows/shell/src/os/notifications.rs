@@ -9,7 +9,8 @@ use std::{
 };
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::UI::Notifications::{
-    NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotifier,
+    NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotificationMode,
+    ToastNotifier,
 };
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::WinRT::{
@@ -24,6 +25,8 @@ use windows_sys::Win32::UI::Shell::*;
 
 #[path = "notifications/activation.rs"]
 mod activation;
+#[path = "notifications/audio_permission.rs"]
+mod audio_permission;
 #[path = "notifications/identity.rs"]
 mod identity;
 pub use activation::NotificationRuntime;
@@ -185,20 +188,46 @@ pub enum ToastSubmission {
     Suppressed,
 }
 
-fn content(id: &str, sound: bool) -> io::Result<String> {
+fn content(id: &str) -> io::Result<String> {
     tags(id)?;
-    let audio = if sound {
-        ""
-    } else {
-        r#"<audio silent="true"/>"#
-    };
     Ok(format!(
-        r#"<toast activationType="foreground" launch="{id}"><visual><binding template="ToastGeneric"><text>NarraFork Connector</text><text>Open your inbox.</text></binding></visual>{audio}</toast>"#
+        r#"<toast activationType="foreground" launch="{id}"><visual><binding template="ToastGeneric"><text>NarraFork Connector</text><text>Open your inbox.</text></binding></visual><audio silent="true"/></toast>"#
     ))
 }
 
+/// A successful Show does not mean that the OS allows an audible interruption.
+/// On systems without a readable DND mode, visual toasts still work; audio fails closed.
+pub fn notification_audio_allowed() -> bool {
+    let facts = notification_facts();
+    facts.native_delivery_enabled
+        && facts.system_interruptible == Some(true)
+        && current_desktop() == DesktopState::Unlocked
+        && audio_permission::user_allows_sound()
+        && RtApartment::enter().is_ok_and(|_rt| {
+            ToastNotificationManager::GetDefault()
+                .and_then(|m| m.NotificationMode())
+                .is_ok_and(|m| m == ToastNotificationMode::Unrestricted)
+        })
+}
+
+/// Synchronous WinMM playback of host-generated PCM; used only on the audio worker.
+pub fn play_notification_cue(cue: crate::notices::Cue) -> bool {
+    use windows_sys::Win32::Media::Audio::{
+        PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_NOSTOP, SND_SYNC, SND_SYSTEM,
+    };
+    // Never hand this length-less Windows API a buffer constructed by the caller.
+    let wave = cue.wave();
+    unsafe {
+        PlaySoundW(
+            wave.as_ptr().cast(),
+            null_mut(),
+            SND_MEMORY | SND_SYNC | SND_NODEFAULT | SND_NOSTOP | SND_SYSTEM,
+        ) != 0
+    }
+}
+
 /// Submitted only means Show returned success. Windows can still defer or suppress display.
-pub fn present_notification(action_id: &str, sound: bool) -> io::Result<ToastSubmission> {
+pub fn present_notification(action_id: &str) -> io::Result<ToastSubmission> {
     let (tag, group) = tags(action_id)?;
     if READY.load(Ordering::Acquire) != 2 || elevated() != Some(false) {
         return Ok(ToastSubmission::Suppressed);
@@ -215,7 +244,7 @@ pub fn present_notification(action_id: &str, sound: bool) -> io::Result<ToastSub
         return Ok(ToastSubmission::Suppressed);
     }
     let doc = XmlDocument::new().map_err(platform)?;
-    doc.LoadXml(&HSTRING::from(content(action_id, sound)?))
+    doc.LoadXml(&HSTRING::from(content(action_id)?))
         .map_err(platform)?;
     let toast = ToastNotification::CreateToastNotification(&doc).map_err(platform)?;
     toast.SetTag(&HSTRING::from(tag)).map_err(platform)?;
@@ -295,10 +324,10 @@ mod tests {
         assert_eq!(setting(NotificationSetting(20)), None);
         let id = "0123456789abcdef0123456789abcdef";
         assert_eq!(
-            present_notification(id, false).unwrap(),
+            present_notification(id).unwrap(),
             ToastSubmission::Suppressed
         );
-        assert!(present_notification("https://example.org", true).is_err());
+        assert!(present_notification("https://example.org").is_err());
     }
 
     #[test]
@@ -308,7 +337,7 @@ mod tests {
         let (tag, group) = tags(id).unwrap();
         assert_eq!((tag.len(), group.len()), (16, 16));
         assert_eq!(format!("{tag}{group}"), id);
-        let xml = content(id, false).unwrap();
+        let xml = content(id).unwrap();
         let doc = XmlDocument::new().unwrap();
         doc.LoadXml(&HSTRING::from(&xml)).unwrap();
         let toast = ToastNotification::CreateToastNotification(&doc).unwrap();
@@ -318,7 +347,7 @@ mod tests {
         assert_eq!(toast.Group().unwrap().to_string(), group);
         assert!(xml.contains(r#"activationType="foreground""#) && xml.contains(r#"silent="true""#));
         assert!(!xml.contains("protocol") && !xml.contains("http") && !xml.contains("<actions"));
-        assert!(!content(id, true).unwrap().contains("<audio"));
+        assert_eq!(xml.matches("<audio").count(), 1);
         for bad in [
             "a",
             "0123456789ABCDEFedcba98765432100",
@@ -326,7 +355,7 @@ mod tests {
             "<action/>",
             "0123456789abcdefedcba98765432100 extra",
         ] {
-            assert!(content(bad, false).is_err());
+            assert!(content(bad).is_err());
         }
         // Deliberately do not call Show here: creating a toast is not delivery evidence.
     }

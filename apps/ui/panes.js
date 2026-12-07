@@ -52,8 +52,8 @@
     if (!known) box.append(el("p", "subtle", ctx.native ? t("窗格状态未知，请刷新。", "Pane status is unknown. Refresh to check.") : t("结构预览：未连接原生宿主。", "Structure preview: no native host is connected.")));
     else if (Number.isInteger(ctx.maxPanes)) head.append(el("span", "tag", t(`已打开 ${rows.length} / ${ctx.maxPanes}`, `${rows.length} / ${ctx.maxPanes} panes open`)));
     const grid = el("div", "slot-map"); box.append(grid);
-    const names = { left: t("A 左栏", "A Left group"), right: t("B 右栏", "B Right group"), detached: t("分离窗口", "Detached windows") };
-    const place = pane => pane.detached ? "detached" : pane.slot;
+    const names = { main:t("主窗口标签", "Main window tabs"), left: t("A 左栏", "A Left group"), right: t("B 右栏", "B Right group"), detached: t("分离窗口", "Detached windows") };
+    const place = pane => pane.mainTab ? "main" : pane.detached ? "detached" : pane.slot;
 
     function command(paneId, op, extra = {}) {
       if (!byId.has(paneId) || !owner(byId.get(paneId))) return;
@@ -66,7 +66,7 @@
     }
     function move(pane, dest) {
       if (!pane || !usable(pane) || place(pane) === dest) return;
-      return dest === "detached" ? command(pane.paneId, "detachPane") : command(pane.paneId, "movePane", { slot: dest });
+      return dest === "main" ? command(pane.paneId, "attachTab") : dest === "detached" ? command(pane.paneId, "detachPane") : command(pane.paneId, "movePane", { slot: dest });
     }
     function clearDrag() { drag = null; for (const slot of slots.values()) slot.removeAttribute("data-drop"); }
     function rowFor(pane) {
@@ -82,9 +82,9 @@
       const add = (label, pic, fn, allowed = usable(pane)) => actions.append(button(label, pic, fn, true, () => !!s && allowed, label + t("：", ": ") + name));
       add(t("聚焦窗格", "Focus pane"), "monitor", () => command(pane.paneId, "focusPane"));
       add(t("返回上一页", "Go back"), "arrow-left", () => command(pane.paneId, "back"));
-      for (const dest of ["left", "right", "detached"].filter(d => d !== place(pane))) {
-        const label = dest === "detached" ? t("分离为独立窗口", "Detach to window") : dest === "left" ? t("移入左栏", "Move to left group") : t("移入右栏", "Move to right group");
-        add(label, dest === "detached" ? "external-link" : dest === "left" ? "panel-left" : "between-horizontal-start", () => move(pane, dest));
+      for (const dest of Object.keys(names).filter(d => d !== place(pane))) {
+        const label = dest === "main" ? t("移入主窗口标签", "Attach as main tab") : dest === "detached" ? t("分离为独立窗口", "Detach to window") : dest === "left" ? t("移入左栏", "Move to left group") : t("移入右栏", "Move to right group");
+        add(label, dest === "main" ? "layers" : dest === "detached" ? "external-link" : dest === "left" ? "panel-left" : "between-horizontal-start", () => move(pane, dest));
       }
       add(t("请求关闭窗格", "Request to close pane"), "x", () => command(pane.paneId, "closePane"), true); row.append(actions);
       row.addEventListener("dragstart", e => {
@@ -96,12 +96,12 @@
     }
     for (const dest of Object.keys(names)) {
       const slot = el("section", "slot " + dest), bar = el("div", "slot-heading"), title = el("h3"); slots.set(dest, slot);
-      title.append(dest === "detached" ? icon("external-link") : el("span", "slot-key"), el("span", "", names[dest])); bar.append(title); slot.append(bar);
+      title.append(dest === "main" ? icon("layers") : dest === "detached" ? icon("external-link") : el("span", "slot-key"), el("span", "", names[dest])); bar.append(title); slot.append(bar);
       const members = rows.filter(r => place(r) === dest);
       if (known) bar.append(el("span", "tag", String(members.length)));
       if (members.length) { const list = el("div"); list.setAttribute("role", "list"); list.setAttribute("aria-label", names[dest]); list.append(...members.map(rowFor)); slot.append(list); }
       else {
-        const empty = el("div", "slot-empty"), label = !known ? t("原生窗格位置", "Native pane position") : dest === "detached" ? t("暂无分离窗口", "No detached windows") : t("空标签组", "Empty tab group");
+        const empty = el("div", "slot-empty"), label = !known ? t("原生窗格位置", "Native pane position") : dest === "main" ? t("暂无业务标签", "No NF tabs") : dest === "detached" ? t("暂无分离窗口", "No detached windows") : t("空标签组", "Empty tab group");
         empty.append(icon(dest === "detached" ? "square" : "panels-top-left"), el("span", "", label)); slot.append(empty);
       }
       const local = e => p.current() && !p.busy() && byId.has(drag?.id) && place(byId.get(drag.id)) !== dest && e.dataTransfer?.types?.includes(mime);
@@ -111,7 +111,7 @@
         e.preventDefault(); const pane = local(e) && e.dataTransfer.getData(mime) === drag.token ? byId.get(drag.id) : null;
         clearDrag(); if (pane) return move(pane, dest);
       });
-      if (dest === "detached") { const separate = el("div", "section"); separate.append(slot); box.append(separate); } else grid.append(slot);
+      if (dest === "detached" || dest === "main") { const separate = el("div", "section"); separate.append(slot); box.append(separate); } else grid.append(slot);
     }
   }
 

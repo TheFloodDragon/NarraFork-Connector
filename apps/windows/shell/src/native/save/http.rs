@@ -1,0 +1,464 @@
+//! Cancel the browser-owned request *before* the wire, then redeem exactly once using a
+//! fixed-purpose NF ticket client. Neither a WebView2 download URI nor a redirect is fetched.
+use super::*;
+use connector_app::download::{Ticket, TicketError, TicketEvent, TicketReader};
+use std::{
+    collections::{HashSet, hash_map::RandomState},
+    hash::BuildHasher,
+};
+use windows::core::{BOOL, Interface};
+
+thread_local! {
+    static JOBS: RefCell<BTreeMap<usize,Rc<Job>>> = const { RefCell::new(BTreeMap::new()) };
+    // No bearer or URL retained. Exhaustion intentionally requires a fresh app session;
+    // clearing visible history must never make a live ticket redeemable a second time.
+    static SPENT: RefCell<(RandomState,RandomState,HashSet<(u64,u64)>)> = RefCell::new((RandomState::new(),RandomState::new(),HashSet::new()));
+}
+
+fn claim(raw: &str) -> bool {
+    SPENT.with(|s| {
+        let mut s = s.borrow_mut();
+        let key = (s.0.hash_one(raw), s.1.hash_one(raw));
+        s.2.len() < 8192 && s.2.insert(key)
+    })
+}
+
+struct Job {
+    owner: Weak<State>,
+    epoch: u64,
+    item: Rc<Item>,
+    reader: TicketReader,
+    timer: Cell<usize>,
+    busy: Cell<bool>,
+    selecting: Cell<bool>,
+    done: Cell<bool>,
+    stop: Cell<Option<(Status, &'static str)>>,
+    staged: RefCell<Option<Staged>>,
+    created: Instant,
+}
+
+fn candidate(t: &State, raw: &str) -> bool {
+    raw.strip_prefix(t.mount.entry())
+        .and_then(|s| s.split_once('?'))
+        .is_some_and(|(route, q)| {
+            matches!(route, "api/fs/download" | "api/storage/export/download")
+                && q.split('&').any(|k| k.starts_with("ticket="))
+        })
+}
+
+pub(in crate::native) fn ticket_navigation(
+    t: &Rc<State>,
+    sender: Option<&ICoreWebView2>,
+    args: &ICoreWebView2NavigationStartingEventArgs,
+) -> Result<bool> {
+    let raw = zeroize::Zeroizing::new(string(|p| unsafe { args.Uri(p) })?);
+    if !candidate(t, &raw) {
+        return Ok(false);
+    }
+    unsafe {
+        args.SetCancel(true)?;
+    }
+    let (mut redirect, mut gesture) = (BOOL::default(), BOOL::default());
+    unsafe {
+        args.IsRedirected(&mut redirect)?;
+        args.IsUserInitiated(&mut gesture)?;
+    }
+    let source = sender.and_then(|c| string(|p| unsafe { c.Source(p) }).ok());
+    if !redirect.as_bool()
+        && gesture.as_bool()
+        && source.as_deref().is_some_and(|s| t.mount.document(s))
+    {
+        begin(t, &raw);
+    }
+    Ok(true)
+}
+
+// Handles <a download> which need not raise NavigationStarting. The caller has already
+// installed a local response so neither the browser nor its download retries can own this GET.
+pub(in crate::native) fn resource_candidate(t: &State, raw: &str) -> bool {
+    candidate(t, raw)
+}
+
+pub(in crate::native) fn guard_requests(
+    t: &Rc<State>,
+    core: &ICoreWebView2,
+    env: &ICoreWebView2Environment,
+) -> Result<()> {
+    use webview2_com::{
+        FrameCreatedEventHandler, FrameDestroyedEventHandler, WebResourceRequestedEventHandler,
+    };
+    let owner = Rc::downgrade(t);
+    unsafe {
+        core.cast::<ICoreWebView2_4>()?.add_FrameCreated(
+            &FrameCreatedEventHandler::create(Box::new(move |_, a| {
+                if let Some(t) = owner.upgrade()
+                    && let Some(s) = t.download_scope.borrow().as_ref()
+                {
+                    s.frames.set(s.frames.get().saturating_add(1));
+                }
+                let owner = owner.clone();
+                a.ok_or(E_FAIL)?.Frame()?.add_Destroyed(
+                    &FrameDestroyedEventHandler::create(Box::new(move |_, _| {
+                        if let Some(t) = owner.upgrade()
+                            && let Some(s) = t.download_scope.borrow().as_ref()
+                        {
+                            s.frames.set(s.frames.get().saturating_sub(1));
+                        }
+                        Ok(())
+                    })),
+                    &mut 0,
+                )
+            })),
+            &mut 0,
+        )?;
+        let owner = Rc::downgrade(t);
+        let blocked=env.CreateWebResourceResponse(None,403,w!("Forbidden"),w!("Content-Length: 0\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff"))?;
+        core.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |sender, a| {
+                let Some(t) = owner.upgrade() else {
+                    return Ok(());
+                };
+                let a = a.ok_or(E_FAIL)?;
+                let uri = zeroize::Zeroizing::new(string(|p| a.Request()?.Uri(p))?);
+                if !resource_candidate(&t, &uri) {
+                    return Ok(());
+                }
+                if let Err(e) = a.SetResponse(&blocked) {
+                    t.fail("RUNTIME_RESOURCE_POLICY_FAILED");
+                    return Err(e);
+                }
+                if let Some(core) = sender
+                    && no_frames(&t)
+                {
+                    resource(&t, &core, &a, &uri)?;
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )
+    }
+}
+
+pub(in crate::native) fn resource(
+    t: &Rc<State>,
+    core: &ICoreWebView2,
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+    raw: &str,
+) -> Result<()> {
+    let req = unsafe { args.Request()? };
+    let mut kind = COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS::default();
+    unsafe {
+        args.cast::<ICoreWebView2WebResourceRequestedEventArgs2>()?
+            .RequestedSourceKind(&mut kind)?;
+    }
+    if kind != COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT
+        || string(|p| unsafe { req.Method(p) })? != "GET"
+    {
+        return Ok(());
+    }
+    let now = string(|p| unsafe { core.Source(p) })?;
+    // Browser-supplied referrer is corroboration of the initiating private NF page. No
+    // Authorization or Cookie value is accessed; an absent/stripped referrer is not authority.
+    let headers = unsafe { req.Headers()? };
+    let referrer = string(|p| unsafe { headers.GetHeader(w!("Referer"), p) }).unwrap_or_default();
+    if t.mount.document(&now)
+        && t.mount.document(&referrer)
+        && now.split('#').next() == referrer.split('#').next()
+    {
+        begin(t, raw);
+    }
+    Ok(())
+}
+
+fn begin(t: &Rc<State>, raw: &str) {
+    let epoch = t.doc.get();
+    if !current(t, epoch) || !t.visible_bounds() || !t.mount.resource(raw, false) {
+        return;
+    }
+    let Some(ticket) = Ticket::parse(t.mount.entry(), raw) else {
+        return;
+    };
+    let Some((server, proxy)) = t
+        .download_scope
+        .borrow()
+        .as_ref()
+        .map(|s| (s.server.clone(), s.proxy.download_route()))
+    else {
+        return;
+    };
+    if !claim(raw) {
+        return;
+    }
+    let Some(item) = Item::new(&server, "http", "download.bin".into(), None) else {
+        return;
+    };
+    let owner = Rc::downgrade(t);
+    let fail = |code| finish(&owner, &item, Status::Failed, Some(code));
+    if !protection::allowed() {
+        fail("DOWNLOAD_POLICY_BLOCKED");
+        return;
+    }
+    if live_count() >= 4 || t.picking.get() {
+        fail("DOWNLOAD_BUSY");
+        return;
+    }
+    let timer = unsafe { SetTimer(None, 0, 100, Some(tick)) };
+    if timer == 0 {
+        fail("DOWNLOAD_SAVE_FAILED");
+        return;
+    }
+    let Ok(reader) = ticket.start(proxy) else {
+        unsafe {
+            let _ = KillTimer(None, timer);
+        }
+        fail("DOWNLOAD_INTERRUPTED");
+        return;
+    };
+    let job = Rc::new(Job {
+        owner,
+        epoch,
+        item,
+        reader,
+        timer: Cell::new(timer),
+        busy: Cell::new(false),
+        selecting: Cell::new(false),
+        done: Cell::new(false),
+        stop: Cell::new(None),
+        staged: RefCell::default(),
+        created: Instant::now(),
+    });
+    JOBS.with(|j| {
+        j.borrow_mut().insert(timer, job);
+    });
+    (t.notify)(NativeEvent::DownloadStarted);
+}
+
+pub(super) fn count() -> usize {
+    JOBS.with(|j| j.borrow().len())
+}
+fn jobs(f: impl Fn(&Job) -> bool) -> Vec<Rc<Job>> {
+    JOBS.with(|m| m.borrow().values().filter(|j| f(j)).cloned().collect())
+}
+pub(super) fn cancel_id(id: &str) -> bool {
+    let mut found = false;
+    for j in jobs(|j| j.item.id == id) {
+        found = true;
+        j.stop(Status::Canceled, "DOWNLOAD_USER_CANCELED");
+    }
+    found
+}
+pub(super) fn cancel_owner(t: &State) {
+    for j in jobs(|j| std::ptr::eq(j.owner.as_ptr(), t)) {
+        j.stop(Status::Canceled, "DOWNLOAD_SOURCE_CLOSED");
+    }
+}
+pub(super) fn forget(server: Option<&str>) {
+    for j in jobs(|j| server.is_none_or(|s| j.item.server_id == s)) {
+        j.stop(Status::Canceled, "DOWNLOAD_SOURCE_CLOSED");
+    }
+}
+unsafe extern "system" fn tick(_: HWND, _: u32, id: usize, _: u32) {
+    let j = JOBS.with(|m| m.borrow().get(&id).cloned());
+    if let Some(j) = j {
+        j.poll();
+    }
+}
+
+impl Job {
+    fn stop(&self, status: Status, why: &'static str) {
+        if self.done.get() || self.stop.get().is_some() {
+            return;
+        }
+        self.stop.set(Some((status, why)));
+        self.item.status.set(Status::Canceling);
+        self.reader.cancel();
+        if self.selecting.get()
+            && let Some(t) = self.owner.upgrade()
+        {
+            let picker = t.picker.borrow().clone();
+            if let Some(p) = picker {
+                unsafe {
+                    let _ = p.Close(E_ABORT);
+                }
+            }
+        }
+    }
+
+    fn poll(&self) {
+        if self.done.get() {
+            return;
+        }
+        let owner = self.owner.upgrade();
+        if self.created.elapsed() >= MAX_TIME {
+            self.stop(Status::Failed, "DOWNLOAD_TIMEOUT");
+        }
+        if owner.as_ref().is_none_or(|t| {
+            !authorized(t)
+                || t.doc.get() != self.epoch
+                || self.selecting.get() && !t.visible_bounds()
+        }) {
+            self.stop(Status::Canceled, "DOWNLOAD_SOURCE_CLOSED");
+        }
+        if self.busy.replace(true) {
+            return;
+        }
+        struct Idle<'a>(&'a Cell<bool>);
+        impl Drop for Idle<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _idle = Idle(&self.busy);
+        self.item.received.set(self.reader.received() as i64);
+        match self.reader.poll() {
+            Ok(None) => {}
+            Ok(Some(TicketEvent::Headers(meta, ready))) => {
+                if self.stop.get().is_some() {
+                    return;
+                }
+                let Some(t) = owner else {
+                    self.stop(Status::Canceled, "DOWNLOAD_SOURCE_CLOSED");
+                    return;
+                };
+                if !current(&t, self.epoch) || !t.visible_bounds() {
+                    self.stop(Status::Canceled, "DOWNLOAD_SOURCE_CLOSED");
+                    return;
+                }
+                let hint = meta
+                    .filename
+                    .as_deref()
+                    .filter(|s| safe_name(s))
+                    .unwrap_or("download.bin");
+                self.item.name.replace(hint.to_owned());
+                self.item.total.set(meta.total.map(|n| n as i64));
+                if t.picking.replace(true) {
+                    self.stop(Status::Failed, "DOWNLOAD_BUSY");
+                    return;
+                }
+                self.selecting.set(true);
+                #[cfg(test)]
+                let selection = tests::selection()
+                    .map(Ok)
+                    .unwrap_or_else(|| pick_file(&t, hint));
+                #[cfg(not(test))]
+                let selection = pick_file(&t, hint);
+                self.selecting.set(false);
+                t.picking.set(false);
+                if self.stop.get().is_some() {
+                    return;
+                }
+                let path = match selection {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        self.stop(Status::Canceled, "DOWNLOAD_USER_CANCELED");
+                        return;
+                    }
+                    Err(_) => {
+                        self.stop(Status::Failed, "DOWNLOAD_SAVE_FAILED");
+                        return;
+                    }
+                };
+                if !current(&t, self.epoch) || !t.visible_bounds() {
+                    self.stop(Status::Canceled, "DOWNLOAD_SOURCE_CLOSED");
+                    return;
+                }
+                let result = (|| -> Result<()> {
+                    let mut staged = stage(&t, &path)?;
+                    let writer = staged.writer()?;
+                    self.item.name.replace(
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .ok_or(E_FAIL)?
+                            .to_owned(),
+                    );
+                    self.staged.replace(Some(staged));
+                    ready.accept(writer).map_err(|_| E_FAIL)?;
+                    Ok(())
+                })();
+                if result.is_err() {
+                    self.stop(Status::Failed, "DOWNLOAD_SAVE_FAILED");
+                } else {
+                    self.item.status.set(Status::Receiving);
+                }
+            }
+            Ok(Some(TicketEvent::End(result))) => {
+                if let Some((status, why)) = self.stop.get() {
+                    self.end(status, Some(why));
+                    return;
+                }
+                if let Err(e) = result {
+                    self.end(Status::Failed, Some(reason(e)));
+                    return;
+                }
+                let Some(t) = owner.filter(|t| current(t, self.epoch)) else {
+                    self.end(Status::Canceled, Some("DOWNLOAD_SOURCE_CLOSED"));
+                    return;
+                };
+                self.item.status.set(Status::Checking);
+                let Some(mut staged) = self.staged.borrow_mut().take() else {
+                    self.end(Status::Failed, Some("DOWNLOAD_SAVE_FAILED"));
+                    return;
+                };
+                let origin = url::Url::parse(t.mount.entry())
+                    .ok()
+                    .map(|u| u.origin().ascii_serialization());
+                let checked = protection::allowed()
+                    && origin.is_some_and(|s| protection::scan(&staged, &s).is_ok());
+                let outcome = if let Some(stop) = self.stop.get() {
+                    (stop.0, Some(stop.1))
+                } else if !current(&t, self.epoch) {
+                    (Status::Canceled, Some("DOWNLOAD_SOURCE_CLOSED"))
+                } else if !checked {
+                    (Status::Failed, Some("DOWNLOAD_POLICY_BLOCKED"))
+                } else if staged
+                    .commit_if(self.reader.received(), || {
+                        authorized(&t) && t.doc.get() == self.epoch && self.stop.get().is_none()
+                    })
+                    .is_err()
+                {
+                    (Status::Failed, Some("DOWNLOAD_SAVE_FAILED"))
+                } else {
+                    self.item.remember_folder(&staged);
+                    (Status::Completed, None)
+                };
+                self.staged.replace(Some(staged));
+                self.end(outcome.0, outcome.1);
+            }
+            Err(e) => {
+                let (status, why) = self.stop.get().unwrap_or((Status::Failed, reason(e)));
+                self.end(status, Some(why));
+            }
+        }
+    }
+    fn end(&self, mut status: Status, mut why: Option<&'static str>) {
+        if self.done.replace(true) {
+            return;
+        }
+        let timer = self.timer.replace(0);
+        unsafe {
+            let _ = KillTimer(None, timer);
+        }
+        let removed = JOBS.with(|j| j.borrow_mut().remove(&timer));
+        drop(removed);
+        if let Some(mut stage) = self.staged.borrow_mut().take()
+            && stage.cleanup().is_err()
+        {
+            status = Status::Failed;
+            why = Some("DOWNLOAD_CLEANUP_FAILED");
+        }
+        finish(&self.owner, &self.item, status, why);
+    }
+}
+
+fn reason(e: TicketError) -> &'static str {
+    match e {
+        TicketError::Limit => "DOWNLOAD_SIZE_LIMIT",
+        TicketError::Timeout => "DOWNLOAD_TIMEOUT",
+        TicketError::WrongContentType | TicketError::HttpStatus(_) | TicketError::Redirect => {
+            "DOWNLOAD_NOT_ATTACHMENT"
+        }
+        TicketError::Protocol => "DOWNLOAD_SIZE_MISMATCH",
+        TicketError::ServiceUnavailable => "DOWNLOAD_SAVE_FAILED",
+        _ => "DOWNLOAD_INTERRUPTED",
+    }
+}

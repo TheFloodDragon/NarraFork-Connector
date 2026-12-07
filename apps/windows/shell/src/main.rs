@@ -2,6 +2,7 @@
 
 mod app;
 mod auth;
+mod lifecycle;
 mod native;
 mod network;
 mod notices;

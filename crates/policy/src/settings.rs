@@ -3,12 +3,25 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
+#[path = "shortcut.rs"]
+mod shortcut;
+const KEY_BINDINGS: [&str; 6] = [
+    "keySave",
+    "keySearch",
+    "keyNextTab",
+    "keyPrevTab",
+    "keyCloseTab",
+    "keyDownloads",
+];
+const TONES: &[&str] = &["chime", "bell", "pulse"];
+
 const MOBILE: bool = cfg!(any(target_os = "android", target_env = "ohos"));
 #[derive(Clone, Copy)]
 enum ValueType {
     Bool(bool),
     Int(u64, u64, u64),
     Choice(&'static str, &'static [&'static str]),
+    Shortcut(&'static str),
 }
 #[derive(Clone, Copy)]
 struct Def {
@@ -37,8 +50,31 @@ const fn cap(key: &'static str, typ: ValueType) -> Def {
         ..both(key, typ)
     }
 }
-use ValueType::{Bool, Choice, Int};
+use ValueType::{Bool, Choice, Int, Shortcut};
 const DEFS: &[Def] = &[
+    global("keepRunningOnClose", Bool(false)),
+    global("askOnClose", Bool(true)),
+    both("openMode", Choice("tab", &["tab", "window"])),
+    both("keySave", Shortcut("Ctrl+S")),
+    both("keySearch", Shortcut("Ctrl+F")),
+    global("keyNextTab", Shortcut("Ctrl+Tab")),
+    global("keyPrevTab", Shortcut("Ctrl+Shift+Tab")),
+    global("keyCloseTab", Shortcut("Ctrl+W")),
+    global("keyDownloads", Shortcut("Ctrl+J")),
+    global("soundMasterMuted", Bool(false)),
+    global("soundMasterVolume", Int(80, 0, 100)),
+    both("soundVolumeDone", Int(100, 0, 100)),
+    both("soundVolumeWaiting", Int(100, 0, 100)),
+    both("soundVolumeChat", Int(100, 0, 100)),
+    both("soundVolumeReview", Int(100, 0, 100)),
+    both("soundVolumeError", Int(100, 0, 100)),
+    both("soundVolumeDownload", Int(100, 0, 100)),
+    both("soundToneDone", Choice("chime", TONES)),
+    both("soundToneWaiting", Choice("bell", TONES)),
+    both("soundToneChat", Choice("pulse", TONES)),
+    both("soundToneReview", Choice("bell", TONES)),
+    both("soundToneError", Choice("pulse", TONES)),
+    both("soundToneDownload", Choice("chime", TONES)),
     global("restoreSelected", Bool(false)),
     global("pauseAll", Bool(false)),
     global("unmeteredOnly", Bool(false)),
@@ -100,6 +136,7 @@ impl Def {
             Bool(v) => json!(v),
             Int(v, ..) => json!(v),
             Choice(v, _) => json!(v),
+            Shortcut(v) => json!(v),
         }
     }
     fn validate(&self, v: &Value) -> PResult<()> {
@@ -107,6 +144,9 @@ impl Def {
             Bool(_) => v.is_boolean(),
             Int(_, lo, hi) => v.as_u64().is_some_and(|n| (lo..=hi).contains(&n)),
             Choice(_, opts) => v.as_str().is_some_and(|s| opts.contains(&s)),
+            Shortcut(_) => v
+                .as_str()
+                .is_some_and(|s| s.is_empty() || shortcut::valid(s)),
         };
         if valid {
             Ok(())
@@ -248,6 +288,7 @@ impl Config {
             let mut row = json!({"value":effective,"source":source,"override":local,"parentValue":parent,"scope":if d.global_only{"globalOnly"}else{"both"},"active":active,"blockedReasons":reasons});
             match d.typ {
                 Bool(_) => row["type"] = json!("boolean"),
+                Shortcut(_) => row["type"] = json!("shortcut"),
                 Int(_, min, max) => {
                     row["type"] = json!("integer");
                     row["min"] = json!(min);
@@ -342,6 +383,26 @@ impl Config {
         )
         .map_err(db_err)?;
         let updated = Self::from_conn(&tx)?;
+        // A device edit may collide with a binding pinned by another server. Check
+        // effective combinations before committing so a rejected edit changes nothing.
+        if reset
+            || req["patch"]
+                .as_object()
+                .is_some_and(|p| KEY_BINDINGS.iter().any(|k| p.contains_key(*k)))
+        {
+            let valid = |scope: &str| {
+                let mut seen = std::collections::BTreeSet::new();
+                KEY_BINDINGS.iter().all(|k| {
+                    let binding = updated.val(scope, k);
+                    binding
+                        .as_str()
+                        .is_some_and(|s| s.is_empty() || seen.insert(s.to_owned()))
+                })
+            };
+            if !valid(&scope) || (scope.is_empty() && !updated.rows.keys().all(|s| valid(s))) {
+                return Err(bad("shortcutConflict"));
+            }
+        }
         tx.commit().map_err(db_err)?;
         Ok((scope, updated))
     }

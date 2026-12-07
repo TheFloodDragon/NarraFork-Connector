@@ -2,6 +2,8 @@
 #[cfg(test)]
 #[path = "native/compatibility_tests.rs"]
 mod compatibility_tests;
+#[path = "native/desktop.rs"]
+pub(crate) mod desktop;
 #[path = "native/guard.rs"]
 mod guard;
 #[path = "native/platform.rs"]
@@ -11,7 +13,11 @@ mod policy;
 #[path = "native/popup.rs"]
 pub mod popup;
 #[path = "native/save.rs"]
-mod save;
+pub(crate) mod save;
+#[path = "native/shortcuts.rs"]
+pub(crate) mod shortcuts;
+#[path = "native/sound_owner.rs"]
+pub(crate) mod sound_owner;
 #[cfg(test)]
 #[path = "native/tests.rs"]
 mod tests;
@@ -43,8 +49,11 @@ pub enum NativeEvent {
     CloseRequested,
     BrowserExited,
     DownloadFailed(&'static str),
+    DownloadStarted,
     DownloadCompleted,
     PopupRequested(u128),
+    ExternalRequested(u128),
+    Shortcut(shortcuts::Action),
 }
 
 pub fn runtime_allowed() -> bool {
@@ -56,6 +65,7 @@ pub struct NativePane(Rc<State>);
 struct State {
     notify: Box<dyn Fn(NativeEvent) -> bool>,
     mount: Mount,
+    sound: sound_owner::Lease,
     expected: PathBuf,
     parent: Cell<HWND>,
     bounds: Cell<RECT>,
@@ -66,6 +76,8 @@ struct State {
     controller: RefCell<Option<ICoreWebView2Controller>>,
     popup: RefCell<Option<Rc<popup::Request>>>,
     downloads: RefCell<Vec<ICoreWebView2DownloadOperation>>,
+    download_scope: RefCell<Option<save::Scope>>,
+    shortcuts: shortcuts::Router,
     browser: RefCell<Option<BrowserHandle>>,
     picker: RefCell<Option<windows::Win32::UI::Shell::IFileSaveDialog>>,
     picking: Cell<bool>,
@@ -174,6 +186,7 @@ impl State {
         Rc::new(Self {
             notify: Box::new(on_event),
             mount,
+            sound: sound_owner::Lease::new(&expected),
             expected,
             parent: Cell::new(parent),
             bounds: Cell::default(),
@@ -184,6 +197,8 @@ impl State {
             controller: RefCell::default(),
             popup: RefCell::default(),
             downloads: RefCell::default(),
+            download_scope: RefCell::default(),
+            shortcuts: shortcuts::Router::default(),
             browser: RefCell::default(),
             exit: RefCell::default(),
             picker: RefCell::default(),
@@ -427,6 +442,7 @@ impl State {
     }
     fn close(&self) {
         self.closed.set(true);
+        self.sound.reset(None);
         popup::cancel(self);
         let popup = self.popup.borrow_mut().take();
         drop(popup);
@@ -444,8 +460,14 @@ impl State {
                 if let Ok(view) = controller.CoreWebView2() {
                     let _ = view.Stop();
                 }
-                let _ = controller.Close();
+                if controller.Close().is_ok() {
+                    self.sound.closed();
+                } else {
+                    self.sound.close_failed();
+                }
             }
+        } else {
+            self.sound.closed();
         }
     }
     fn fail(&self, why: &'static str) {

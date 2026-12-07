@@ -68,6 +68,47 @@ fn ev(p: &mut PolicyStore, e: &str, fields: Value) -> Value {
     r["event"] = json!(e);
     native(p, "work.event", r)
 }
+#[test]
+fn desktop_lifetime_and_server_preferences_have_independent_scopes() {
+    let (_dir, mut p) = rig();
+    let settings = &get(&mut p, "")["settings"];
+    assert_eq!(settings["keepRunningOnClose"]["value"], false);
+    assert_eq!(settings["askOnClose"]["value"], true);
+    assert_eq!(settings["openMode"]["value"], "tab");
+    assert_eq!(settings["background"]["value"], false);
+    set(
+        &mut p,
+        "",
+        json!({"keepRunningOnClose":true,"soundVolumeChat":60}),
+    );
+    set(&mut p, A, json!({"openMode":"window","soundVolumeChat":60}));
+    set(&mut p, "", json!({"soundVolumeChat":30}));
+    let a = get(&mut p, A);
+    assert_eq!(a["settings"]["soundVolumeChat"]["source"], "server");
+    assert_eq!(a["settings"]["soundVolumeChat"]["value"], 60);
+    assert_eq!(get(&mut p, B)["settings"]["soundVolumeChat"]["value"], 30);
+    assert_eq!(
+        set(&mut p, A, json!({"soundVolumeChat":null}))["settings"]["soundVolumeChat"]["value"],
+        30
+    );
+    let rev = get(&mut p, A)["revision"].clone();
+    assert!(p.dispatch(&json!({"op":"policy.set","scope":"server","serverId":A,"expectedRevision":rev,"patch":{"keepRunningOnClose":false}})).is_err());
+    assert_eq!(get(&mut p, A)["settings"]["background"]["value"], false);
+}
+#[test]
+fn global_shortcut_edits_cannot_silently_break_an_instance_binding() {
+    let (_dir, mut p) = rig();
+    set(&mut p, A, json!({"keySave":"Ctrl+G"}));
+    let old = get(&mut p, "");
+    let err=p.dispatch(&json!({"op":"policy.set","scope":"global","expectedRevision":old["revision"],"patch":{"keyDownloads":"Ctrl+G","askOnClose":false}}));
+    assert!(err.is_err());
+    assert_eq!(get(&mut p, ""), old);
+    set(&mut p, A, json!({"keySave":""}));
+    assert_eq!(
+        set(&mut p, "", json!({"keyDownloads":"Ctrl+G"}))["settings"]["keyDownloads"]["value"],
+        "Ctrl+G"
+    );
+}
 fn caps(p: &mut PolicyStore, d: Value) {
     ev(p, "capabilities", json!({"domains":d}));
 }

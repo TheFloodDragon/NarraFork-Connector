@@ -4,6 +4,8 @@
 #![deny(unsafe_code)] // Only the checked, synchronous HarmonyOS verification FFI opts in.
 
 mod auth;
+#[cfg(any(windows, test))]
+pub mod download;
 #[cfg(any(test, all(debug_assertions, feature = "test-fixtures")))]
 pub mod fixtures;
 mod http;

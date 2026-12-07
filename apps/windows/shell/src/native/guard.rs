@@ -32,22 +32,67 @@ pub(super) fn install(
         st.cast::<ICoreWebView2Settings8>()?
             .SetIsReputationCheckingRequired(true)?;
         let mut token = 0;
+        // Same-window NavigationStarting has no OriginalSourceFrameInfo. Do not attribute
+        // a subframe targeting _top to the main document. NewWindow uses actual frame IDs.
+        let frames = Rc::new(std::cell::Cell::new(0usize));
+        let children = frames.clone();
+        core.cast::<ICoreWebView2_4>()?.add_FrameCreated(
+            &FrameCreatedEventHandler::create(Box::new(move |_, args| {
+                children.set(children.get().saturating_add(1));
+                let count = children.clone();
+                // Failure to observe destruction intentionally leaves this path closed.
+                args.ok_or(E_POINTER)?.Frame()?.add_Destroyed(
+                    &FrameDestroyedEventHandler::create(Box::new(move |_, _| {
+                        count.set(count.get().saturating_sub(1));
+                        Ok(())
+                    })),
+                    &mut 0,
+                )
+            })),
+            &mut token,
+        )?;
         let ticket = Rc::downgrade(owner);
         core.add_NavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                 let a = args.ok_or(E_POINTER)?;
-                let allowed = ticket.upgrade().is_some_and(|t| {
-                    !t.closed.get()
-                        && t.navigated.get()
-                        && string(|p| a.Uri(p)).is_ok_and(|s| t.mount.document(&s))
-                });
-                if !allowed {
-                    a.SetCancel(true)?;
-                } else if let Some(t) = ticket.upgrade() {
+                let target = string(|p| a.Uri(p)).ok();
+                let owner = ticket
+                    .upgrade()
+                    .filter(|t| !t.closed.get() && t.navigated.get());
+                if let Some(t) = owner
+                    .as_ref()
+                    .filter(|t| target.as_deref().is_some_and(|s| t.mount.document(s)))
+                {
                     t.doc.set(t.doc.get().saturating_add(1));
-                    // Complete an old window.open before the new document starts executing.
-                    super::popup::cancel(&t);
-                    super::save::cancel(&t);
+                    let mut navigation = 0;
+                    t.sound
+                        .reset(a.NavigationId(&mut navigation).ok().map(|_| navigation));
+                    super::popup::cancel(t);
+                    super::save::cancel(t);
+                } else {
+                    if frames.get() == 0
+                        && let Some(t) = &owner
+                        && super::save::ticket_navigation(t, sender.as_ref(), &a)?
+                    {
+                        return Ok(());
+                    }
+                    // Cancel before looking at a shell handoff: never load this URL in the remote profile.
+                    a.SetCancel(true)?;
+                    if let (Some(t), Some(raw), Some(sender)) = (owner, target, sender) {
+                        let (mut user, mut redirect) = (
+                            windows::core::BOOL::default(),
+                            windows::core::BOOL::default(),
+                        );
+                        if frames.get() == 0
+                            && a.IsUserInitiated(&mut user).is_ok()
+                            && user.as_bool()
+                            && a.IsRedirected(&mut redirect).is_ok()
+                            && !redirect.as_bool()
+                            && let Ok(source) = string(|p| sender.Source(p))
+                        {
+                            super::desktop::offer(&t, source, &raw);
+                        }
+                    }
                 }
                 Ok(())
             })),
@@ -113,8 +158,14 @@ pub(super) fn install(
         )?;
         let ticket = Rc::downgrade(owner);
         core.add_ProcessFailed(
-            &ProcessFailedEventHandler::create(Box::new(move |_, _| {
-                if let Some(t) = ticket.upgrade() {
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                let known = args.is_some_and(|a| a.ProcessFailedKind(&mut kind).is_ok());
+                // GPU/utility crashes and temporary hangs do not revoke the document or
+                // its sandbox. Do not close every sibling tab and discard its draft.
+                if terminal_failure(known.then_some(kind))
+                    && let Some(t) = ticket.upgrade()
+                {
                     t.fail("RUNTIME_PROCESS_FAILED");
                 }
                 Ok(())
@@ -170,7 +221,64 @@ pub(super) fn install(
     if owner.popup.borrow().is_none() {
         resources(owner, core, env)?;
     }
+    super::shortcuts::install(owner, c, core)?;
+    // Only install the narrow NF file-tab adapter in a verified remote top document.
+    let weak = Rc::downgrade(owner);
+    unsafe {
+        core.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(
+            &DOMContentLoadedEventHandler::create(Box::new(move |view, _| {
+                if let (Some(t), Some(view)) = (weak.upgrade(), view)
+                    && t.allowed.get()
+                    && t.secured.get()
+                    && t.navigated.get()
+                    && !t.closed.get()
+                    && string(|p| view.Source(p)).is_ok_and(|s| t.mount.document(&s))
+                {
+                    let adapter = format!(
+                        "{}({})",
+                        include_str!("download_intent.js"),
+                        serde_json::json!(t.mount.entry())
+                    );
+                    let _ = super::platform::evaluate_without_gesture(&view, &adapter, |_| {});
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+    }
+    // Optional cooperation must never prevent an old page from opening.
+    let _ = super::sound_owner::install(owner, core);
     downloads(owner, core)
+}
+
+fn terminal_failure(kind: Option<COREWEBVIEW2_PROCESS_FAILED_KIND>) -> bool {
+    !matches!(
+        kind,
+        Some(
+            COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
+                | COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED
+                | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+                | COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
+        )
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn only_terminal_failures_close_the_controller() {
+    assert!(terminal_failure(None));
+    assert!(terminal_failure(Some(
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+    )));
+    assert!(terminal_failure(Some(
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+    )));
+    assert!(!terminal_failure(Some(
+        COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
+    )));
+    assert!(!terminal_failure(Some(
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+    )));
 }
 
 pub(super) fn resources(
@@ -178,6 +286,9 @@ pub(super) fn resources(
     core: &ICoreWebView2,
     env: &ICoreWebView2Environment,
 ) -> Result<()> {
+    // A popup replaces its underlying contents. Install the ticket firewall here, with
+    // the normal all-source-kinds filter, after SetNewWindow and before allowing the page.
+    super::save::guard_requests(owner, core, env)?;
     let ticket = Rc::downgrade(owner);
     unsafe {
         // One immutable empty denial response. Never read a request body/header or fetch a URL.
@@ -236,7 +347,13 @@ fn downloads(owner: &Rc<State>, core: &ICoreWebView2) -> Result<()> {
         core.cast::<ICoreWebView2_4>()?.add_DownloadStarting(
             &DownloadStartingEventHandler::create(Box::new(move |sender, args| {
                 let a = args.ok_or(E_POINTER)?;
-                a.SetCancel(true)?;
+                if let Err(e) = a.SetCancel(true) {
+                    if let Some(t) = ticket.upgrade() {
+                        t.fail("DOWNLOAD_CANCEL_FAILED");
+                    }
+                    return Err(e);
+                }
+                a.SetHandled(true)?;
                 let Some(t) = ticket
                     .upgrade()
                     .filter(|t| !t.closed.get() && t.navigated.get() && t.visible_bounds())
@@ -249,34 +366,9 @@ fn downloads(owner: &Rc<State>, core: &ICoreWebView2) -> Result<()> {
                 {
                     return Ok(());
                 }
+                // Only the existing origin-bound Blob may use this operation. HTTP tickets
+                // use the pre-request firewall; never reopen a DownloadStarting URI.
                 let operation = a.DownloadOperation()?;
-                // Straight HTTP downloads can reissue Range/restart requests after interruption, per
-                // ICoreWebView2DownloadOperation::CanResume. Only a Blob already owned by this exact
-                // origin is eligible; never fetch a ticket, read bytes, or hand an address to the OS.
-                if !string(|p| operation.Uri(p)).is_ok_and(|s| t.mount.blob(&s)) {
-                    return Ok(());
-                }
-                let mime = string(|p| operation.MimeType(p))?;
-                if matches!(
-                    mime.split(';')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "text/html" | "application/xhtml+xml"
-                ) {
-                    return Ok(());
-                }
-                let mut tracked = t.downloads.borrow_mut();
-                tracked.retain(|d| {
-                    let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
-                    d.State(&mut state).is_err() || state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS
-                });
-                if tracked.len() >= 4 {
-                    return Ok(());
-                }
-                drop(tracked);
                 super::save::start(&t, a, operation)
             })),
             &mut 0,

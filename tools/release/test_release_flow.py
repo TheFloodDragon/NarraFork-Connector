@@ -97,18 +97,47 @@ class ReleaseControls(unittest.TestCase):
         candidate.hap_identity(file, '1.2.3')
         with self.assertRaises(GateError): candidate.hap_identity(file, '1.2.4')
 
+    def test_presigned_nsis_members_require_both_pins_and_native_verification(self):
+        file = self._write('System.dll', b'fixture approved signed DLL')
+        member = '$PLUGINSDIR/System.dll'
+        policy = self.temp/'members.json'
+        dump(policy, {'schema_version':1, 'kind':'windows-x64-baseline', 'members':{member:digest(file)}})
+        rec = {'member':member, 'file':file.name, 'sha256':digest(file), 'unsigned_sha256':POLICY}
+        seen = []
+        def run(records, verify=seen.append):
+            return candidate.nsis_signing_inputs(self.temp, policy, records, 'x64', 'baseline', verify)
+        self.assertEqual(run([rec])['members'][0]['source'], str(file.resolve()))
+        self.assertEqual(seen, [file.resolve()])
+        for records in ([], [dict(rec, sha256=SIGNER)], [dict(rec, member='$PLUGINSDIR/Unknown.dll')],
+                        [dict(rec, unsigned_sha256='')], [dict(rec, unsigned_sha256=digest(file))], [rec, rec]):
+            with self.assertRaises(ValueError): run(records)
+        def reject(_):
+            raise GateError('not trusted')
+        with self.assertRaisesRegex(GateError, 'not trusted'): run([rec], reject)
+
+    def test_baseline_runtime_review_has_a_strict_minimum(self):
+        for v in ('132.0.0.0', '132.0.2957.45', '150.1.2.3'):
+            self.assertEqual(candidate.runtime_version(v), v)
+        for v in ('131.9999.9999.9999', '150', '150.1.2.beta', '150.1.2.3 ', '999999.1.2.3', '', None):
+            with self.subTest(v=v), self.assertRaises(GateError):
+                candidate.runtime_version(v)
+
     def test_offline_kit_exact_bytes_and_delivery_scope(self):
-        std = self._write('app.exe',b'fixture standard'); rt = self._write('runtime.exe',b'fixture runtime'); kit=self.temp/'kit.zip'
-        candidate.make_kit(kit,std,rt)
+        entry = self._write('app-x64-baseline.exe',b'fixture offline installer'); kit=self.temp/'app-x64-offline.zip'
+        candidate.make_kit(kit,entry)
         with zipfile.ZipFile(kit) as z:
-            self.assertEqual(set(z.namelist()),{std.name,rt.name,'SHA256SUMS'})
-            self.assertEqual(z.read(std.name),std.read_bytes())
-            self.assertIn(digest(rt).encode(),z.read('SHA256SUMS'))
+            self.assertEqual(set(z.namelist()),{entry.name,'SHA256SUMS'})
+            self.assertEqual(z.read(entry.name),entry.read_bytes())
+            self.assertEqual(z.read('SHA256SUMS'), f'{digest(entry)}  {entry.name}\n'.encode())
+            self.assertTrue(all(i.compress_type == zipfile.ZIP_STORED for i in z.infolist()))
         inventory=self.temp/'sbom.spdx.json'
         dump(inventory, {'spdxVersion':'SPDX-2.3','documentDescribes':['SPDXRef-Release'],'documentNamespace':'urn:uuid:00000000-0000-0000-0000-000000000001','creationInfo':{'created':'2025-01-01T00:00:00Z'}})
-        names={'standard':std.name,'runtime':rt.name,'app':std.name+'!/connector-windows.exe'}
+        inner = {'runtime':'MicrosoftEdgeWebView2RuntimeInstallerX64.exe','app':'connector-windows.exe','loader':'WebView2Loader.dll','notices':'THIRD-PARTY-NOTICES.txt'}
+        names={'baseline':entry.name, 'checksum_manifest':'SHA256SUMS', **{k:entry.name+'!/'+v for k,v in inner.items()}}
         doc=delivery_sbom.delivery_document(kit,'1.0.0','offline',{'status':'pass','sha256':digest(kit),'components':{k:{'path':v,'sha256':SIGNER} for k,v in names.items()}},inventory)
-        self.assertEqual({f['fileName'] for f in doc['files']},{'./app.exe','./runtime.exe'})
+        self.assertEqual({f['fileName'] for f in doc['files']},{'./'+v for v in names.values()})
+        containment = [r for r in doc['relationships'] if r['relationshipType'] == 'CONTAINS']
+        self.assertEqual(sum(r['spdxElementId'] == 'SPDXRef-Delivery' for r in containment),2)
         self.assertEqual(doc['packages'][0]['checksums'][0]['checksumValue'],digest(kit))
 
     def test_signed_candidate_bindings_and_tamper(self):

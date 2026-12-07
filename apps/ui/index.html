@@ -9,7 +9,13 @@
   <title>NarraFork Connector</title>
   <link rel="icon" href="icons/layers.svg" type="image/svg+xml">
   <link rel="stylesheet" href="workbench.css">
+  <link rel="stylesheet" href="desktop-tabs.css">
+  <link rel="stylesheet" href="shortcuts.css">
+  <link rel="stylesheet" href="downloads.css">
   <script defer src="model.js"></script>
+  <script defer src="shortcuts.js"></script>
+  <script defer src="desktop-tabs.js"></script>
+  <script defer src="downloads.js"></script>
   <script defer src="policy.js"></script>
   <script defer src="network.js"></script>
   <script defer src="reader.js"></script>
@@ -17,10 +23,11 @@
   <script defer src="workbench.js"></script>
 </head>
 <body>
+  <nav id="desktop-tabs" hidden></nav>
   <button id="skip" class="skip" type="button">跳至工作区</button>
   <header class="appbar">
     <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i></span><span>NarraFork<span class="brand-product">Connector</span></span></div>
-    <div class="app-actions"><span class="host-label" id="host-label"></span><button type="button" class="icon-btn" id="appearance-top"></button></div>
+    <div class="app-actions"><span class="host-label" id="host-label"></span><button type="button" class="icon-btn" id="downloads-top"></button><button type="button" class="icon-btn" id="appearance-top"></button></div>
   </header>
   <div class="shell">
     <aside class="rail" id="rail" aria-label="服务器">

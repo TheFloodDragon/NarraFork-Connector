@@ -1,5 +1,6 @@
 use crate::{
     auth,
+    lifecycle::{self, Choice, Close, Request},
     native::{self, NativeEvent},
     os::{self, DesktopState, OsMonitor},
     partition::{Partitions, valid_id},
@@ -44,20 +45,44 @@ pub struct Host {
     pub generation: Arc<AtomicU64>,
     pub unlocked: Arc<AtomicBool>,
     manager_ready: Arc<AtomicBool>,
+    manager_wanted: Arc<AtomicBool>,
+    resident: Arc<AtomicBool>,
+    exiting: Arc<AtomicBool>,
+    pending_close: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    visibility_queued: Arc<AtomicBool>,
+    device_write: Arc<Mutex<()>>,
     inflight: Arc<AtomicUsize>,
 }
 impl Host {
     pub fn active(&self, n: u64) -> bool {
-        self.unlocked.load(Ordering::SeqCst) && self.generation.load(Ordering::SeqCst) == n
+        !self.exiting.load(Ordering::SeqCst)
+            && self.unlocked.load(Ordering::SeqCst)
+            && self.generation.load(Ordering::SeqCst) == n
+    }
+    fn visibility(&self) {
+        if !self.visibility_queued.swap(true, Ordering::AcqRel) {
+            let _ = self.tx.send(Job::Visibility);
+        }
+    }
+    fn want_manager(&self) {
+        self.manager_wanted.store(true, Ordering::SeqCst);
+        self.resident.store(false, Ordering::SeqCst);
     }
 }
 pub enum Job {
-    Call(Value, mpsc::SyncSender<Value>),
+    Call(Value, u64, mpsc::SyncSender<Value>),
     Native(String, NativeEvent),
     Device,
     Visibility,
+    CloseWindow {
+        label: String,
+        hwnd: isize,
+        generation: u64,
+    },
+    Tray(os::tray::Action, u64),
     Pending,
-    Quit,
+    StopServices,
+    Quit(i32),
 }
 fn envelope(r: Reply) -> Value {
     match r {
@@ -103,7 +128,10 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
     let op = q["op"].as_str().ok_or("invalidRequest")?;
     let fields: &[&str] = match op {
         "list" | "panes" | "paneGeometry" | "notificationFacts" | "takeNotice" | "layout.get"
-        | "diagnostics.export" | "network.get" => &[],
+        | "diagnostics.export" | "network.get" | "focusManager" | "managerForeground"
+        | "downloads.list" | "downloads.clear" => &[],
+        "downloads.cancel" | "downloads.reveal" => &["id"],
+        "sound.preview" => &["kind", "serverId"],
         "network.set" => &["proxy"],
         "layout.reset" | "restoreLayout" => &["revision"],
         "layout.save" => &["revision", "layout"],
@@ -117,8 +145,8 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
             &["serverId"]
         }
         "nativeMfa" => &["serverId", "method"],
-        "open" => &["serverId", "slot"],
-        "back" | "closePane" | "focusPane" | "detachPane" => &["paneId"],
+        "open" => &["serverId", "slot", "mode"],
+        "back" | "closePane" | "focusPane" | "detachPane" | "attachTab" => &["paneId"],
         "movePane" => &["paneId", "slot"],
         "tile" => &["ratio"],
         "policy.get" => &["scope", "serverId"],
@@ -135,7 +163,24 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
     {
         return Err("invalidArguments");
     }
-    for key in ["serverId", "paneId", "actionId"] {
+    if op == "open"
+        && (obj.contains_key("mode")
+            && (!matches!(q["mode"].as_str(), Some("tab" | "window")) || obj.contains_key("slot")))
+    {
+        return Err("invalidArguments");
+    }
+    if matches!(op, "downloads.cancel" | "downloads.reveal") && !obj.contains_key("id") {
+        return Err("invalidId");
+    }
+    if op == "sound.preview"
+        && q["kind"]
+            .as_str()
+            .and_then(crate::notices::SoundKind::parse)
+            .is_none()
+    {
+        return Err("invalidArguments");
+    }
+    for key in ["serverId", "paneId", "actionId", "id"] {
         if let Some(v) = obj.get(key) {
             if !v.as_str().is_some_and(valid_id) {
                 return Err("invalidId");
@@ -174,6 +219,10 @@ async fn connector(window: WebviewWindow, request: Value) -> Value {
     if let Err(e) = validate(&request) {
         return envelope(Err(e.into()));
     }
+    let generation = host.generation.load(Ordering::SeqCst);
+    if !host.active(generation) || !host.manager_wanted.load(Ordering::Acquire) {
+        return envelope(Err("managerUnavailable".into()));
+    }
     if host
         .inflight
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -188,7 +237,7 @@ async fn connector(window: WebviewWindow, request: Value) -> Value {
         let (tx, rx) = mpsc::sync_channel(1);
         let result = host
             .tx
-            .send(Job::Call(request, tx))
+            .send(Job::Call(request, generation, tx))
             .is_ok()
             .then(|| rx.recv().ok())
             .flatten()
@@ -212,6 +261,67 @@ fn ui<T: Send + 'static>(
     rx.recv().map_err(|_| "uiUnavailable".into())
 }
 
+// These functions run on the UI thread so native visibility, pane ownership and tray state agree.
+fn has_surface(w: &tauri::Window) -> bool {
+    w.inner_size().is_ok_and(|s| {
+        lifecycle::has_surface(
+            w.is_visible().unwrap_or(false),
+            w.is_minimized().unwrap_or(true),
+            s.width,
+            s.height,
+        )
+    })
+}
+pub(crate) fn show_manager(app: &AppHandle, host: &Host, downloads: bool) -> bool {
+    let generation = host.generation.load(Ordering::SeqCst);
+    if !host.manager_ready.load(Ordering::Acquire) || !host.active(generation) {
+        return false;
+    }
+    let Some(w) = app
+        .get_webview_window("manager")
+        .filter(|w| w.url().is_ok_and(|u| trusted(&u)))
+    else {
+        return false;
+    };
+    if workspace::focus_manager().is_err() || !host.active(generation) {
+        return false;
+    }
+    host.want_manager();
+    if w.show().is_err() || w.unminimize().is_err() {
+        return false;
+    }
+    let _ = w.set_focus(); // Windows can deny a foreground steal; the taskbar window is still recoverable.
+    if !host.active(generation) {
+        let _ = w.hide();
+        return false;
+    }
+    if downloads {
+        let _ = w.eval("window.dispatchEvent(new Event('connector:open-downloads'))");
+    }
+    true
+}
+fn begin_exit(app: &AppHandle, host: &Host) {
+    if host.exiting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    host.manager_ready.store(false, Ordering::Release);
+    workspace::lock_visibility(host);
+    let _ = host.tx.send(Job::StopServices);
+    native::save::forget_all();
+    workspace::drop_where(|_| true);
+    if let Some(w) = app.get_window("manager") {
+        let _ = w.hide();
+    }
+    let app = app.clone();
+    let tx = host.tx.clone();
+    native::save::after_cleanup(move |clean| {
+        os::tray::remove();
+        if tx.send(Job::Quit(i32::from(!clean))).is_err() {
+            app.exit(1);
+        }
+    });
+}
+
 struct Worker {
     app: AppHandle,
     host: Host,
@@ -223,6 +333,49 @@ struct Worker {
     auth_busy: Arc<AtomicBool>,
 }
 impl Worker {
+    fn server_policy(&self, id: &str) -> Reply {
+        core(
+            &self.engine,
+            json!({"op":"policy.get","scope":"server","serverId":id}),
+            false,
+        )
+    }
+    fn bindings(settings: &Value) -> native::shortcuts::Bindings {
+        let rows = &settings["settings"];
+        let keys = [
+            "keySave",
+            "keySearch",
+            "keyNextTab",
+            "keyPrevTab",
+            "keyCloseTab",
+            "keyDownloads",
+        ];
+        native::shortcuts::Bindings::new(
+            rows["shortcutMode"]["value"] == "standard",
+            keys.map(|k| rows[k]["value"].as_str().unwrap_or("").to_owned()),
+        )
+    }
+    fn refresh_bindings(&self, only: Option<&str>) {
+        let Ok(panes) = ui(&self.app, workspace::list) else {
+            return;
+        };
+        let mut sets = std::collections::BTreeMap::new();
+        for pane in panes {
+            let id = pane.server_id;
+            if !only.is_some_and(|one| one != id) && !sets.contains_key(&id) {
+                if let Ok(s) = self.server_policy(&id) {
+                    sets.insert(id, Self::bindings(&s));
+                }
+            }
+        }
+        let _ = ui(&self.app, move || {
+            workspace::for_each_view(|id, view| {
+                if let Some(b) = sets.get(id) {
+                    view.set_shortcuts(b.clone());
+                }
+            })
+        });
+    }
     fn confirm(&self, op: &'static str, srv: Option<Server>) -> Result<(), String> {
         let app = self.app.clone();
         let allowed = ui(&self.app, move || {
@@ -249,6 +402,7 @@ impl Worker {
         let plan = crate::workspace_actions::Restore::parse(&snapshot, revision)?;
         let mut created = std::collections::BTreeSet::<String>::new();
         let mut focus = None;
+        let mut active_tab = None;
         let result = (|| -> Reply {
             for place in &plan.slots {
                 if !self.host.active(generation) || latest()? != snapshot {
@@ -257,7 +411,13 @@ impl Worker {
                 if selected(&self.engine, &place.server)?.user_id.is_none() {
                     return Err("unverified_layout_context".into());
                 }
-                self.dispatch(json!({"op":"open","serverId":place.server,"slot":place.slot}))?;
+                let mut open = json!({"op":"open","serverId":place.server});
+                if place.main_tab {
+                    open["mode"] = json!("tab");
+                } else {
+                    open["slot"] = json!(place.slot);
+                }
+                self.dispatch(open)?;
                 let rows = ui(&self.app, workspace::list)?;
                 let p = rows
                     .into_iter()
@@ -267,6 +427,9 @@ impl Worker {
                 if place.detached && !p.detached {
                     self.dispatch(json!({"op":"detachPane","paneId":p.pane_id}))?;
                 }
+                if plan.active_tab == Some(place.key) {
+                    active_tab = Some(p.pane_id.clone());
+                }
                 if plan.focus == Some(place.key) {
                     focus = Some(p.pane_id);
                 }
@@ -274,9 +437,16 @@ impl Worker {
             if latest()? != snapshot || !self.host.active(generation) {
                 return Err("layout_withheld".into());
             }
-            self.dispatch(json!({"op":"tile","ratio":plan.ratio}))?;
+            if plan.slots.iter().any(|p| !p.main_tab && !p.detached) {
+                self.dispatch(json!({"op":"tile","ratio":plan.ratio}))?;
+            }
+            if let Some(active) = active_tab {
+                self.dispatch(json!({"op":"focusPane","paneId":active}))?;
+            }
             if let Some(p) = focus {
                 let _ = self.dispatch(json!({"op":"focusPane","paneId":p}));
+            } else if plan.active_tab.is_some() {
+                self.dispatch(json!({"op":"focusManager"}))?;
             }
             Ok(json!({"restored":created.len(),"revision":revision}))
         })();
@@ -293,7 +463,61 @@ impl Worker {
         let pane = q["paneId"].as_str().unwrap_or("").to_owned();
         match op {
             "panes" => Ok(json!(ui(&self.app, workspace::list)?)),
+            "managerForeground" => {
+                let app = self.app.clone();
+                let gate = self.host.clone();
+                Ok(json!(ui(&self.app, move || gate
+                    .unlocked
+                    .load(Ordering::Acquire)
+                    && app
+                        .get_window("manager")
+                        .and_then(|w| w.hwnd().ok())
+                        .is_some_and(|h| unsafe {
+                            windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
+                                == h.0
+                        }))?))
+            }
+            "downloads.list" | "downloads.clear" | "downloads.cancel" | "downloads.reveal" => {
+                let host = self.host.clone();
+                let generation = host.generation.load(Ordering::Acquire);
+                let task = q["id"].as_str().map(str::to_owned);
+                let clear = op == "downloads.clear";
+                let reveal = op == "downloads.reveal";
+                ui(&self.app, move || -> Reply {
+                    if !host.active(generation) {
+                        return Err("deviceLocked".into());
+                    }
+                    if let Some(task) = task {
+                        if reveal {
+                            native::save::reveal(&task)?
+                        } else {
+                            native::save::cancel_task(&task)?
+                        };
+                        Ok(Value::Null)
+                    } else if clear {
+                        native::save::clear();
+                        Ok(Value::Null)
+                    } else {
+                        Ok(native::save::list())
+                    }
+                })?
+            }
+            "focusManager" => {
+                ui(&self.app, workspace::focus_manager)??;
+                Ok(Value::Null)
+            }
             "notificationFacts" => Ok(json!(os::notification_facts())),
+            "sound.preview" => {
+                let kind = q["kind"]
+                    .as_str()
+                    .and_then(crate::notices::SoundKind::parse)
+                    .ok_or("invalidArguments")?;
+                if let Some(pump) = &self.notices {
+                    pump.preview(q["serverId"].as_str(), kind)
+                } else {
+                    Ok(json!({"status":"unavailable"}))
+                }
+            }
             "takeNotice" => Ok(self
                 .notices
                 .as_ref()
@@ -316,11 +540,8 @@ impl Worker {
                     return Err("notSelected".into());
                 }
                 let views = ui(&self.app, workspace::list)?;
-                let settings = core(
-                    &self.engine,
-                    json!({"op":"policy.get","scope":"global"}),
-                    false,
-                )?;
+                let settings = self.server_policy(id)?;
+                let bindings = Self::bindings(&settings);
                 let limit = settings["settings"]["maxPanes"]["value"]
                     .as_u64()
                     .unwrap_or(6)
@@ -329,10 +550,28 @@ impl Worker {
                     return Err("paneLimit".into());
                 }
                 let slot = Slot::parse(q["slot"].as_str())?;
-                let detached = views.iter().any(|p| !p.detached && p.slot == slot);
+                let legacy = q.get("slot").is_some();
+                let mode = if legacy {
+                    "split".to_owned()
+                } else if let Some(mode) = q["mode"].as_str() {
+                    mode.to_owned()
+                } else {
+                    settings["settings"]["openMode"]["value"]
+                        .as_str()
+                        .filter(|v| matches!(*v, "tab" | "window"))
+                        .ok_or("invalidCoreReply")?
+                        .to_owned()
+                };
+                let detached = mode == "window"
+                    || (legacy
+                        && views
+                            .iter()
+                            .any(|p| !p.detached && !p.main_tab && p.slot == slot));
                 let ticket = Uuid::new_v4().simple().to_string();
                 let label = if detached {
                     format!("detached-{ticket}")
+                } else if !legacy {
+                    workspace::MANAGER.to_owned()
                 } else {
                     workspace::WORK.to_owned()
                 };
@@ -342,19 +581,21 @@ impl Worker {
                 let closing = ticket.clone();
                 let proxy = self.network.clone();
                 if let Err(e) = ui(&self.app, move || {
-                    workspace::create(win, host, ticket, s, slot, &path, epoch, &proxy)
+                    workspace::create(win, host, ticket, s, slot, &path, epoch, &proxy, bindings)
                 })? {
                     let label_to_drop = label.clone();
                     let handle = self.app.clone();
                     let _ = ui(&self.app, move || {
                         workspace::drop_where(|p| p.pane_id == closing);
-                        if !workspace::list().iter().any(|p| {
-                            if label_to_drop == workspace::WORK {
-                                !p.detached
-                            } else {
-                                p.pane_id == closing
-                            }
-                        }) {
+                        if label_to_drop != workspace::MANAGER
+                            && !workspace::list().iter().any(|p| {
+                                if label_to_drop == workspace::WORK {
+                                    !p.detached && !p.main_tab
+                                } else {
+                                    p.pane_id == closing
+                                }
+                            })
+                        {
                             if let Some(w) = handle.get_window(&label_to_drop) {
                                 let _ = w.destroy();
                             }
@@ -398,7 +639,7 @@ impl Worker {
                 ui(&self.app, move || workspace::tile(ratio))??;
                 Ok(Value::Null)
             }
-            "movePane" | "detachPane" => {
+            "movePane" | "detachPane" | "attachTab" => {
                 let before = ui(&self.app, workspace::list)?
                     .into_iter()
                     .find(|p| p.pane_id == pane)
@@ -408,16 +649,22 @@ impl Worker {
                         return Ok(Value::Null);
                     }
                     (format!("detached-{}", Uuid::new_v4().simple()), before.slot)
+                } else if op == "attachTab" {
+                    (workspace::MANAGER.to_owned(), before.slot)
                 } else {
                     (workspace::WORK.to_owned(), Slot::parse(q["slot"].as_str())?)
                 };
                 let w = workspace::make_window(&self.app, &label)?;
-                let cleanup = w.clone();
-                let result = ui(&self.app, move || workspace::move_to(&pane, w, slot))?;
-                if result.is_err() && op == "detachPane" {
-                    let _ = cleanup.destroy();
-                }
-                result?;
+                let detachable = op == "detachPane";
+                ui(&self.app, move || {
+                    let result = workspace::move_to(&pane, w.clone(), slot);
+                    // A late focus or layout failure can follow a successful reparent.
+                    // Only discard the new HWND when it does not own a controller.
+                    if detachable && result.is_err() && !workspace::has_panes(w.label()) {
+                        let _ = w.destroy();
+                    }
+                    result
+                })??;
                 Ok(Value::Null)
             }
             "disconnect" | "logout" | "remove" => {
@@ -443,6 +690,7 @@ impl Worker {
                     serde_json::from_value(resp.clone()).map_err(|_| "invalidCoreReply")?;
                 let sid = id.to_owned();
                 ui(&self.app, move || {
+                    native::save::forget_server(&sid);
                     workspace::drop_where(|p| p.server_id == sid)
                 })?;
                 self.scope(id);
@@ -461,6 +709,18 @@ impl Worker {
                 Ok(r)
             }
             "paneGeometry" => ui(&self.app, workspace::geometry_state),
+            "policy.set" | "policy.reset" => {
+                let saved = core(&self.engine, q.clone(), false)?;
+                if op == "policy.reset"
+                    || q["patch"].as_object().is_some_and(|p| {
+                        p.keys()
+                            .any(|k| k.starts_with("key") || k == "shortcutMode")
+                    })
+                {
+                    self.refresh_bindings(q["serverId"].as_str());
+                }
+                Ok(saved)
+            }
             "restoreLayout" => {
                 self.restore_layout(q["revision"].as_u64().ok_or("invalidRevision")?)
             }
@@ -483,13 +743,8 @@ impl Worker {
     fn scope(&self, id: &str) {
         if let Ok(v) = servers(&self.engine) {
             if let Some(s) = v.into_iter().find(|s| s.id == id) {
-                let n = ui(&self.app, workspace::list)
-                    .map(|l| {
-                        l.into_iter()
-                            .filter(|p| p.server_id == id && p.ready)
-                            .count()
-                    })
-                    .unwrap_or(0);
+                let sid = s.id.clone();
+                let n = ui(&self.app, move || workspace::visible_panes_for(&sid)).unwrap_or(0);
                 let _ = core(
                     &self.engine,
                     json!({"op":"device.scope","serverId":s.id,"selected":s.selected,"visiblePanes":n,"authEpoch":s.auth_epoch}),
@@ -523,17 +778,55 @@ impl Worker {
         if let Some(n) = &self.notices {
             n.refresh();
         }
-        let foreground = !locked
-            && self
-                .app
-                .windows()
-                .values()
-                .any(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(true));
+        let rows = servers(&self.engine).unwrap_or_default();
+        let ids: Vec<_> = rows
+            .iter()
+            .filter(|s| s.selected)
+            .map(|s| s.id.clone())
+            .collect();
+        let app = self.app.clone();
+        let host = self.host.clone();
+        let (foreground, counts) = ui(&self.app, move || {
+            // A source page may close itself or disappear during a move. Unless the user chose
+            // residence, restore the local manager when the last recoverable taskbar window goes away.
+            if !locked
+                && !host.exiting.load(Ordering::Acquire)
+                && !host.resident.load(Ordering::Acquire)
+                && !host.manager_wanted.load(Ordering::Acquire)
+                && !app
+                    .windows()
+                    .values()
+                    .any(|w| w.is_visible().unwrap_or(false))
+            {
+                show_manager(&app, &host, false);
+            }
+            let fg = !locked && app.windows().values().any(has_surface);
+            let counts: std::collections::BTreeMap<_, _> = ids
+                .into_iter()
+                .map(|id| {
+                    let count = if fg {
+                        workspace::visible_panes_for(&id)
+                    } else {
+                        0
+                    };
+                    (id, count)
+                })
+                .collect();
+            (fg, counts)
+        })
+        .unwrap_or_default();
         let mut facts = os::device_facts();
         let notifications = os::notification_facts();
+        let _gate = self
+            .host
+            .device_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let locked =
+            !self.host.unlocked.load(Ordering::SeqCst) || self.host.exiting.load(Ordering::SeqCst);
         facts["op"] = json!("device.update");
         facts["locked"] = json!(locked);
-        facts["foreground"] = json!(foreground);
+        facts["foreground"] = json!(!locked && foreground);
         facts["eligible"] = json!(!locked && notifications.elevated == Some(false));
         facts["notificationPermission"] = json!(
             !locked
@@ -541,10 +834,199 @@ impl Worker {
                 && notifications.app_permission == Some(true)
         );
         let _ = core(&self.engine, facts, true);
-        if let Ok(ss) = servers(&self.engine) {
-            for s in ss.into_iter().filter(|s| s.selected) {
-                self.scope(&s.id)
+        for s in rows.into_iter().filter(|s| s.selected) {
+            let n = if locked {
+                0
+            } else {
+                counts.get(&s.id).copied().unwrap_or(0)
+            };
+            let _ = core(
+                &self.engine,
+                json!({"op":"device.scope","serverId":s.id,"selected":true,"visiblePanes":n,"authEpoch":s.auth_epoch}),
+                true,
+            );
+        }
+    }
+    fn global_policy(&self) -> Value {
+        core(
+            &self.engine,
+            json!({"op":"policy.get","scope":"global"}),
+            false,
+        )
+        .unwrap_or_default()
+    }
+    fn sync_tray(&self) {
+        let pause = self.global_policy()["settings"]["pauseAll"]["value"].as_bool();
+        let _ = ui(&self.app, move || os::tray::set_paused(pause));
+    }
+    fn close_window(&self, label: String, hwnd: isize, generation: u64) {
+        let app = self.app.clone();
+        let host = self.host.clone();
+        let settings = self.global_policy();
+        let keep = settings["settings"]["keepRunningOnClose"]["value"]
+            .as_bool()
+            .unwrap_or(false);
+        let ask = settings["settings"]["askOnClose"]["value"]
+            .as_bool()
+            .unwrap_or(true);
+        let target = label.clone();
+        let Ok(Some(choice)) = ui(&self.app, move || {
+            let label = target;
+            let w = app.get_window(&label)?;
+            if !host.active(generation)
+                || !w.is_visible().unwrap_or(false)
+                || !w.hwnd().is_ok_and(|h| h.0 as isize == hwnd)
+            {
+                return None;
             }
+            let other = app
+                .windows()
+                .values()
+                .any(|win| win.label() != label && win.is_visible().unwrap_or(false));
+            let tray = os::tray::ready();
+            let active = native::save::has_active();
+            let choice = match lifecycle::close_request(other, tray, keep, ask) {
+                Request::Apply(action) => Choice::once(action),
+                Request::Ask {
+                    background,
+                    prefer_background,
+                } => os::tray::ask_close(hwnd as _, background, prefer_background, active),
+            };
+            (host.active(generation) && choice.action != Close::Cancel).then_some(choice)
+        }) else {
+            return;
+        };
+        if let Some(keep) = choice.remembered_keep() {
+            // Use the revision the dialog was opened against. Never replay a stale affirmative
+            // choice over preferences edited while the user was deciding, and save before exit.
+            if !self.host.active(generation) {
+                return;
+            }
+            let saved = settings["revision"].as_u64().is_some_and(|revision| core(&self.engine,
+                json!({"op":"policy.set","scope":"global","expectedRevision":revision,"patch":{"keepRunningOnClose":keep,"askOnClose":false}}), false).is_ok());
+            if !saved {
+                let app = self.app.clone();
+                let host = self.host.clone();
+                let target = label.clone();
+                let _ = ui(&self.app, move || {
+                    if host.active(generation)
+                        && app
+                            .get_window(&target)
+                            .and_then(|w| w.hwnd().ok())
+                            .is_some_and(|h| h.0 as isize == hwnd)
+                    {
+                        os::tray::preference_not_saved(hwnd as _);
+                    }
+                });
+                return;
+            }
+        }
+        let app = self.app.clone();
+        let host = self.host.clone();
+        let _ = ui(&self.app, move || {
+            let Some(w) = app.get_window(&label) else {
+                return;
+            };
+            if !host.active(generation)
+                || !w.is_visible().unwrap_or(false)
+                || !w.hwnd().is_ok_and(|h| h.0 as isize == hwnd)
+            {
+                return;
+            }
+            let other = app
+                .windows()
+                .values()
+                .any(|win| win.label() != label && win.is_visible().unwrap_or(false));
+            if (choice.action == Close::Window) != other {
+                return;
+            }
+            match choice.action {
+                Close::Cancel => return,
+                Close::Exit => begin_exit(&app, &host),
+                Close::Window | Close::Background => {
+                    let tray = os::tray::ready();
+                    if choice.action == Close::Background && !tray {
+                        return;
+                    }
+                    if label == "manager" {
+                        if !tray && other {
+                            workspace::drop_window(&label);
+                            let _ = w.minimize(); // no tray: preserve the local manager as a taskbar recovery surface
+                            host.visibility();
+                            return;
+                        }
+                        host.manager_wanted.store(false, Ordering::SeqCst);
+                        if w.hide().is_err() {
+                            host.want_manager();
+                            return;
+                        }
+                    }
+                    host.resident
+                        .store(choice.action == Close::Background, Ordering::SeqCst);
+                    workspace::drop_window(&label);
+                    if label != "manager"
+                        && app
+                            .get_window(&label)
+                            .is_some_and(|win| win.hwnd().is_ok_and(|h| h.0 as isize == hwnd))
+                    {
+                        let _ = w.destroy(); // Also close an empty or not-yet-populated workspace window.
+                    }
+                    host.visibility();
+                }
+            }
+        });
+    }
+    fn tray(&self, action: os::tray::Action, generation: u64) {
+        use os::tray::Action;
+        if self.host.exiting.load(Ordering::Acquire) {
+            return;
+        }
+        let host = self.host.clone();
+        let app = self.app.clone();
+        match action {
+            Action::Lost => {
+                host.want_manager(); // also persist this intent until unlock if Explorer restarted while locked
+                let _ = ui(&self.app, move || {
+                    if host.unlocked.load(Ordering::SeqCst) && !show_manager(&app, &host, false) {
+                        begin_exit(&app, &host); // no recovery icon and no usable window
+                    }
+                });
+            }
+            Action::Manager | Action::Downloads if host.active(generation) => {
+                let _ = ui(&self.app, move || {
+                    if host.active(generation) {
+                        show_manager(&app, &host, action == Action::Downloads);
+                    }
+                });
+            }
+            Action::SetPause(value) if host.active(generation) => {
+                let settings = self.global_policy();
+                if let Some(rev) = settings["revision"].as_u64() {
+                    let _ = core(
+                        &self.engine,
+                        json!({"op":"policy.set","scope":"global","expectedRevision":rev,"patch":{"pauseAll":value}}),
+                        false,
+                    );
+                }
+                self.sync_tray();
+            }
+            Action::Exit => {
+                let _ = ui(&self.app, move || {
+                    let active = native::save::has_active();
+                    let changes = !workspace::list().is_empty();
+                    // Never parent a modal to the hidden manager: it must be reachable from the taskbar.
+                    let owner = app
+                        .windows()
+                        .into_values()
+                        .find(has_surface)
+                        .and_then(|w| w.hwnd().ok())
+                        .map_or(std::ptr::null_mut(), |h| h.0);
+                    if (!active && !changes) || os::tray::confirm_exit(owner, active) {
+                        begin_exit(&app, &host);
+                    }
+                });
+            }
+            _ => (),
         }
     }
     fn popup(&self, opener: String, nonce: u128) {
@@ -562,11 +1044,8 @@ impl Worker {
             {
                 return Err("popupExpired".into());
             }
-            let settings = core(
-                &self.engine,
-                json!({"op":"policy.get","scope":"global"}),
-                false,
-            )?;
+            let settings = self.server_policy(&server.id)?;
+            let bindings = Self::bindings(&settings);
             let limit = settings["settings"]["maxPanes"]["value"]
                 .as_u64()
                 .unwrap_or(6)
@@ -587,7 +1066,9 @@ impl Worker {
             let host = self.host.clone();
             let child = ticket.clone();
             match ui(&self.app, move || {
-                workspace::create_popup(win, host, opener, nonce, child, server, &path, epoch)
+                workspace::create_popup(
+                    win, host, opener, nonce, child, server, &path, epoch, bindings,
+                )
             }) {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(error)) => {
@@ -610,6 +1091,58 @@ impl Worker {
     fn native(&self, id: String, event: NativeEvent) {
         match event {
             NativeEvent::PopupRequested(nonce) => self.popup(id, nonce),
+            NativeEvent::Shortcut(action) => {
+                use native::shortcuts::Action;
+                let host = self.host.clone();
+                let app = self.app.clone();
+                let _ = ui(&self.app, move || {
+                    if !workspace::source_visible(&host, &id) {
+                        return;
+                    }
+                    match action {
+                        Action::Save | Action::Search => {
+                            let _ = workspace::page_shortcut(&id, action);
+                        }
+                        Action::NextTab | Action::PrevTab => {
+                            let _ =
+                                workspace::cycle_tab(Some(&id), matches!(action, Action::NextTab));
+                        }
+                        Action::Downloads => {
+                            show_manager(&app, &host, true);
+                        }
+                        Action::CloseTab => {
+                            let generation = host.generation.load(Ordering::Acquire);
+                            let owner = app
+                                .windows()
+                                .into_values()
+                                .find(|w| w.is_focused().unwrap_or(false));
+                            if owner.and_then(|w| w.hwnd().ok()).is_some_and(|h| {
+                                crate::workspace_actions::confirm(h.0, "close", None)
+                            }) && host.active(generation)
+                            {
+                                workspace::drop_where(|p| p.pane_id == id);
+                                host.visibility();
+                            }
+                        }
+                        Action::Unavailable => {
+                            if show_manager(&app, &host, false) {
+                                if let Some(w) = app.get_webview_window("manager") {
+                                    let _=w.eval("window.dispatchEvent(new Event('connector:shortcut-unavailable'))");
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            NativeEvent::ExternalRequested(nonce) => {
+                if let Ok(all) = servers(&self.engine) {
+                    let mounts = all.into_iter().map(|s| s.url).collect::<Vec<_>>();
+                    let host = self.host.clone();
+                    let _ = ui(&self.app, move || {
+                        workspace::launch_external(&host, &id, nonce, &mounts)
+                    });
+                }
+            }
             NativeEvent::BrowserStarted(pid) => {
                 let result = self.parts.started(&id, pid);
                 let host = self.host.clone();
@@ -635,14 +1168,66 @@ impl Worker {
                 }
             }
             NativeEvent::Failed(why) => {
-                let _ = ui(&self.app, move || workspace::fail(&id, why));
+                let _ = ui(&self.app, move || {
+                    let owner = workspace::list()
+                        .into_iter()
+                        .find(|p| p.pane_id == id && p.error.is_none());
+                    workspace::fail(&id, why);
+                    owner
+                })
+                .map(|owner| {
+                    if let (Some(p), Some(pump)) = (owner, &self.notices) {
+                        pump.local_event(
+                            &p.server_id,
+                            p.auth_epoch,
+                            crate::notices::SoundKind::Error,
+                        );
+                    }
+                });
                 self.lifecycle();
             }
             NativeEvent::DownloadFailed(why) => {
-                let _ = ui(&self.app, move || workspace::download_failed(&id, why));
+                let owner = ui(&self.app, move || {
+                    workspace::download_failed(&id, why);
+                    workspace::list().into_iter().find(|p| p.pane_id == id)
+                })
+                .ok()
+                .flatten();
+                if let (Some(p), Some(pump)) = (owner, &self.notices) {
+                    pump.local_event(&p.server_id, p.auth_epoch, crate::notices::SoundKind::Error);
+                }
             }
             NativeEvent::DownloadCompleted => {
-                let _ = ui(&self.app, move || workspace::download_completed(&id));
+                let owner = ui(&self.app, move || {
+                    workspace::download_completed(&id);
+                    workspace::list().into_iter().find(|p| p.pane_id == id)
+                })
+                .ok()
+                .flatten();
+                if let (Some(p), Some(pump)) = (owner, &self.notices) {
+                    pump.local_event(
+                        &p.server_id,
+                        p.auth_epoch,
+                        crate::notices::SoundKind::Download,
+                    );
+                }
+            }
+            NativeEvent::DownloadStarted => {
+                let host = self.host.clone();
+                let app = self.app.clone();
+                let generation = host.generation.load(Ordering::Acquire);
+                let _ = ui(&self.app, move || {
+                    if host.active(generation) && host.manager_ready.load(Ordering::Acquire) {
+                        if let Some(w) = app
+                            .get_webview_window("manager")
+                            .filter(|w| w.url().is_ok_and(|u| trusted(&u)))
+                        {
+                            let _ = w.eval(
+                                "window.dispatchEvent(new Event('connector:download-started'))",
+                            );
+                        }
+                    }
+                });
             }
             NativeEvent::CloseRequested => {
                 let _ = ui(&self.app, move || {
@@ -656,12 +1241,27 @@ impl Worker {
             }
         }
     }
-    fn pump(&self, rx: mpsc::Receiver<Job>) {
+    fn pump(&self, rx: mpsc::Receiver<Job>) -> i32 {
         self.pending();
+        self.sync_tray();
         self.lifecycle();
         for job in rx {
+            if self.host.exiting.load(Ordering::Acquire)
+                && !matches!(job, Job::Quit(_) | Job::StopServices)
+            {
+                if let Job::Call(_, _, reply) = job {
+                    let _ = reply.send(envelope(Err("hostUnavailable".into())));
+                }
+                continue;
+            }
             match job {
-                Job::Call(q, reply) => {
+                Job::Call(q, generation, reply) => {
+                    if !self.host.active(generation)
+                        || !self.host.manager_wanted.load(Ordering::SeqCst)
+                    {
+                        let _ = reply.send(envelope(Err("managerUnavailable".into())));
+                        continue;
+                    }
                     if matches!(
                         q["op"].as_str(),
                         Some("nativeLogin" | "nativeRestore" | "nativeMfa")
@@ -678,22 +1278,50 @@ impl Worker {
                             },
                         );
                     } else {
-                        let _ = reply.send(envelope(self.dispatch(q)));
+                        let policy_changed =
+                            matches!(q["op"].as_str(), Some("policy.set" | "policy.reset"))
+                                && q["scope"] == "global";
+                        let result = self.dispatch(q);
+                        if policy_changed && result.is_ok() {
+                            self.sync_tray();
+                        }
+                        let _ = reply.send(envelope(result));
                     }
                 }
                 Job::Native(id, e) => self.native(id, e),
-                Job::Device | Job::Visibility => self.lifecycle(),
+                Job::Device => self.lifecycle(),
+                Job::Visibility => {
+                    self.host.visibility_queued.store(false, Ordering::Release);
+                    self.lifecycle();
+                }
+                Job::CloseWindow {
+                    label,
+                    hwnd,
+                    generation,
+                } => {
+                    self.close_window(label.clone(), hwnd, generation);
+                    self.host
+                        .pending_close
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&label);
+                }
+                Job::Tray(action, generation) => self.tray(action, generation),
                 Job::Pending => self.pending(),
-                Job::Quit => {
+                Job::StopServices => self.engine.shutdown(),
+                Job::Quit(code) => {
                     self.engine.shutdown();
-                    break;
+                    return code;
                 }
             }
         }
+        1
     }
 }
 fn prove_manager(view: tauri::webview::PlatformWebview, expected: &Path) -> bool {
-    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment7;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Environment7, ICoreWebView2Settings3,
+    };
     let Ok(env) = view.environment().cast::<ICoreWebView2Environment7>() else {
         return false;
     };
@@ -705,14 +1333,26 @@ fn prove_manager(view: tauri::webview::PlatformWebview, expected: &Path) -> bool
     let (Ok(a), Ok(b)) = (std::fs::canonicalize(got), std::fs::canonicalize(expected)) else {
         return false;
     };
-    a == b
+    if a != b {
+        return false;
+    }
+    let controller = view.controller();
+    // The native content inset is expressed in DPI-aware logical pixels. Keep browser
+    // zoom from changing only the local chrome; Windows display scaling still applies.
+    unsafe {
+        controller
+            .CoreWebView2()
+            .and_then(|v| v.Settings())
+            .and_then(|s| {
+                s.SetIsZoomControlEnabled(false)?;
+                s.cast::<ICoreWebView2Settings3>()?
+                    .SetAreBrowserAcceleratorKeysEnabled(false)
+            })
+            .and_then(|_| controller.SetZoomFactor(1.0))
+            .is_ok()
+    }
 }
-fn start(
-    app: AppHandle,
-    host: Host,
-    rx: mpsc::Receiver<Job>,
-    early: Option<crate::notices::Early>,
-) -> Result<(), String> {
+fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), String> {
     if !native::runtime_allowed() {
         return Err("unsafeWebViewConfiguration".into());
     }
@@ -720,7 +1360,26 @@ fn start(
         .path()
         .app_local_data_dir()
         .map_err(|_| "profileRootUnavailable")?;
-    let parts = Partitions::open(&root)?;
+    let parts = match Partitions::open(&root) {
+        Ok(parts) => parts,
+        Err("hostAlreadyRunning")
+            if std::env::args_os().len() == 1 && os::tray::reopen_existing(&root) =>
+        {
+            app.exit(0);
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // Only the lock owner registers the COM factory and the activation window.
+    let early = crate::notices::early();
+    let tray_root = root.clone();
+    let tray_host = host.clone();
+    let tray_ready = ui(&app, move || {
+        os::tray::install(&tray_root, move |action| {
+            let generation = tray_host.generation.load(Ordering::SeqCst);
+            let _ = tray_host.tx.send(Job::Tray(action, generation));
+        })
+    })?;
     let engine = Arc::new(Engine::open(&root.join("core"))?);
     // WebView2 caches environment options per user-data folder. Capture active routing before
     // creating even the manager environment; network.set only changes the next app start.
@@ -733,10 +1392,19 @@ fn start(
     let a = app.clone();
     let e = engine.clone();
     let monitor = OsMonitor::start(move |event| {
+        if h.exiting.load(Ordering::Acquire) {
+            return;
+        }
         if event.state != DesktopState::Unlocked {
             workspace::lock_visibility(&h);
             let local = a.clone();
+            let monitor_host = h.clone();
             let _ = a.run_on_main_thread(move || {
+                if event.reason == os::DesktopReason::MonitorLost {
+                    begin_exit(&local, &monitor_host);
+                    return;
+                }
+                native::save::forget_all();
                 workspace::drop_where(|_| true);
                 if let Some(w) = local.get_webview_window("manager") {
                     let _ = w.hide();
@@ -745,6 +1413,7 @@ fn start(
                     );
                 }
             });
+            let _gate = h.device_write.lock().unwrap_or_else(|e| e.into_inner());
             let _ = core(
                 &e,
                 json!({"op":"device.update","locked":true,"foreground":false,"eligible":false}),
@@ -760,7 +1429,10 @@ fn start(
         }
         let _ = h.tx.send(Job::Device);
     })
-    .ok();
+    .map_err(|_| "desktopMonitorUnavailable")?;
+    if monitor.state() == DesktopState::Unknown && !tray_ready {
+        return Err("noRecoverySurface".into());
+    }
     // OsMonitor publishes its registered initial observation before returning. Don't overwrite a newer lock event.
     let visible = host.clone();
     let dir = parts.manager();
@@ -781,6 +1453,7 @@ fn start(
             if p.event() == tauri::webview::PageLoadEvent::Finished
                 && trusted(p.url())
                 && visible.manager_ready.load(Ordering::Acquire)
+                && visible.manager_wanted.load(Ordering::Acquire)
                 && visible.unlocked.load(Ordering::SeqCst)
             {
                 let _ = w.show();
@@ -803,7 +1476,16 @@ fn start(
             .map_err(|_| "managerUnavailable")?,
     )
     .map_err(|_| "managerUnavailable")?;
-    win.show().map_err(|_| "managerUnavailable")?;
+    if host.unlocked.load(Ordering::SeqCst) {
+        let manager = win.clone();
+        let h = host.clone();
+        ui(&app, move || {
+            if h.unlocked.load(Ordering::SeqCst) && h.manager_wanted.load(Ordering::Acquire) {
+                manager.show().map_err(|_| "managerUnavailable")?;
+            }
+            Ok::<(), &str>(())
+        })??;
+    }
     let notices = crate::notices::start(app.clone(), engine.clone(), host.clone(), early);
     let exit = app.clone();
     let worker = Worker {
@@ -816,20 +1498,25 @@ fn start(
         auth_gate: Arc::new(Mutex::new(())),
         auth_busy: Arc::new(AtomicBool::new(false)),
     };
-    worker.pump(rx);
+    let code = worker.pump(rx);
     drop(worker);
     drop(monitor);
-    exit.exit(0);
+    exit.exit(code);
     Ok(())
 }
 pub fn run() -> Result<(), String> {
-    let early = crate::notices::early();
     let (tx, rx) = mpsc::channel();
     let host = Host {
         tx,
         generation: Arc::new(AtomicU64::new(1)),
         unlocked: Arc::new(AtomicBool::new(false)),
         manager_ready: Arc::new(AtomicBool::new(false)),
+        manager_wanted: Arc::new(AtomicBool::new(true)),
+        resident: Arc::new(AtomicBool::new(false)),
+        exiting: Arc::new(AtomicBool::new(false)),
+        pending_close: Default::default(),
+        visibility_queued: Default::default(),
+        device_write: Default::default(),
         inflight: Arc::new(AtomicUsize::new(0)),
     };
     tauri::Builder::default()
@@ -841,7 +1528,7 @@ pub fn run() -> Result<(), String> {
                 .name("connector-host".into())
                 .spawn(move || {
                     let h = handle.clone();
-                    if start(handle, host, rx, early).is_err() {
+                    if start(handle, host, rx).is_err() {
                         crate::startup_error();
                         h.exit(1);
                     }
@@ -851,68 +1538,67 @@ pub fn run() -> Result<(), String> {
         .on_window_event(|w, event| {
             let host = w.state::<Host>();
             let label = w.label();
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if label == "manager" {
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
-                    if !workspace::list().is_empty()
-                        && !w
-                            .hwnd()
-                            .is_ok_and(|h| crate::workspace_actions::confirm(h.0, "exit", None))
+                    let generation = host.generation.load(Ordering::SeqCst);
+                    if let Ok(hwnd) = w.hwnd() {
+                        if host.active(generation)
+                            && host
+                                .pending_close
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(label.into())
+                            && host
+                                .tx
+                                .send(Job::CloseWindow {
+                                    label: label.into(),
+                                    hwnd: hwnd.0 as isize,
+                                    generation,
+                                })
+                                .is_err()
+                        {
+                            w.app_handle().exit(1);
+                        }
+                    }
+                }
+                WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::Moved(_) => {
+                    workspace::relayout(w);
+                    if !matches!(event, WindowEvent::Moved(_)) {
+                        host.visibility();
+                    }
+                }
+                WindowEvent::Focused(focused) => {
+                    if label == "manager"
+                        && *focused
+                        && host.unlocked.load(Ordering::SeqCst)
+                        && has_surface(w)
                     {
-                        return;
+                        host.want_manager();
                     }
-                    host.manager_ready.store(false, Ordering::SeqCst);
-                    workspace::lock_visibility(&host);
-                    workspace::drop_where(|_| true);
-                    let _ = w.hide();
-                    if host.tx.send(Job::Quit).is_err() {
-                        w.app_handle().exit(1)
-                    }
-                    return;
+                    host.visibility();
                 }
-                if !w
-                    .hwnd()
-                    .is_ok_and(|h| crate::workspace_actions::confirm(h.0, "close", None))
-                {
-                    api.prevent_close();
-                    return;
-                }
-            }
-            if label != "manager" {
-                match event {
-                    WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        let owned = label.to_owned();
-                        let app = w.app_handle().clone();
-                        let tx = host.tx.clone();
-                        let _ = app.run_on_main_thread(move || {
-                            workspace::drop_window(&owned);
-                            let _ = tx.send(Job::Visibility);
-                        });
-                    }
-                    WindowEvent::Destroyed => {
-                        let _ = host.tx.send(Job::Visibility);
-                    }
-                    WindowEvent::Resized(size)
-                        if size.width == 0
-                            || size.height == 0
-                            || w.is_minimized().unwrap_or(true) =>
-                    {
-                        workspace::drop_window(label);
-                        let _ = host.tx.send(Job::Visibility);
-                    }
-                    WindowEvent::Resized(_)
-                    | WindowEvent::Moved(_)
-                    | WindowEvent::ScaleFactorChanged { .. } => workspace::relayout(w),
-                    _ => (),
-                }
-            }
-            if matches!(event, WindowEvent::Focused(_) | WindowEvent::Resized(_)) {
-                let _ = host.tx.send(Job::Visibility);
+                WindowEvent::Destroyed if label == "manager" => begin_exit(w.app_handle(), &host),
+                WindowEvent::Destroyed => host.visibility(),
+                _ => (),
             }
         })
-        .run(tauri::generate_context!())
-        .map_err(|_| "hostUnavailable".into())
+        .build(tauri::generate_context!())
+        .map_err(|_| "hostUnavailable".to_owned())?
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } = event
+            {
+                // An unexpectedly destroyed last HWND must not bypass cancellation / writer cleanup.
+                // Our final app.exit(code), including a secondary-launch acknowledgement, has Some(code).
+                api.prevent_exit();
+                begin_exit(app, app.state::<Host>().inner());
+            }
+        });
+    Ok(())
 }
 
 #[cfg(test)]

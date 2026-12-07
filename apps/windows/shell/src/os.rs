@@ -11,6 +11,8 @@ mod device;
 mod notifications;
 #[path = "os/prompts.rs"]
 mod prompts;
+#[path = "os/tray.rs"]
+pub(crate) mod tray;
 
 pub use credentials::{
     cache_key, cleanup, forget_login, forget_session, read_login, read_session, write_login,
@@ -19,7 +21,8 @@ pub use credentials::{
 pub use desktop::{DesktopEvent, DesktopReason, DesktopState, OsMonitor};
 pub use device::device_facts;
 pub use notifications::{
-    NotificationRuntime, ToastSubmission, notification_facts, notification_installer_mode,
-    present_notification, withdraw_all_notifications, withdraw_notification,
+    NotificationRuntime, ToastSubmission, notification_audio_allowed, notification_facts,
+    notification_installer_mode, play_notification_cue, present_notification,
+    withdraw_all_notifications, withdraw_notification,
 };
 pub use prompts::{prompt_code, prompt_login};

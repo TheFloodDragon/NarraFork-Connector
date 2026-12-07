@@ -14,6 +14,7 @@ struct Snapshot {
 #[derive(Clone)]
 pub(crate) struct BrowserProxy {
     arguments: String,
+    route: ProxyConfig,
 }
 
 impl BrowserProxy {
@@ -38,12 +39,15 @@ impl BrowserProxy {
         // Reuse the transport validator before constructing any Chromium arguments. No shell,
         // URL credentials, PAC, bypass lists, or unvalidated option text crosses this boundary.
         let proxy = proxy.canonicalized().map_err(|_| "invalidNetworkConfig")?;
-        let arguments = match proxy {
+        let arguments = match &proxy {
             ProxyConfig::Direct {} => "--no-proxy-server".to_owned(),
-            ProxyConfig::Http { host, port } => Self::manual("http", &host, port),
-            ProxyConfig::Socks5 { host, port } => Self::manual("socks5", &host, port),
+            ProxyConfig::Http { host, port } => Self::manual("http", host, *port),
+            ProxyConfig::Socks5 { host, port } => Self::manual("socks5", host, *port),
         };
-        Ok(Self { arguments })
+        Ok(Self {
+            arguments,
+            route: proxy,
+        })
     }
 
     fn manual(scheme: &str, host: &str, port: u16) -> String {
@@ -59,6 +63,9 @@ impl BrowserProxy {
 
     pub(crate) fn arguments(&self) -> &str {
         &self.arguments
+    }
+    pub(crate) fn download_route(&self) -> ProxyConfig {
+        self.route.clone()
     }
 
     #[cfg(test)]
@@ -103,6 +110,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(initial.arguments(), staged.arguments());
+        assert_eq!(initial.download_route(), staged.download_route());
         assert_eq!(initial.clone().arguments(), initial.arguments());
     }
 

@@ -89,7 +89,7 @@ fn provenance(
         let target = string(|p| args.Uri(p))?;
         if source != string(|p| current.Source(p))?
             || !owner.mount.document(&source)
-            || !owner.mount.document(&target)
+            || !(owner.mount.document(&target) || owner.mount.external(&target).is_some())
         {
             return Ok(None);
         }
@@ -116,6 +116,10 @@ pub(super) fn request(
     let Ok(Some((source, target))) = decision else {
         return Ok(());
     };
+    if !owner.mount.document(&target) {
+        super::desktop::offer(owner, source, &target);
+        return Ok(());
+    }
     let available = PENDING.with(|pending| {
         let pending = pending.borrow();
         pending.len() < MAX_PENDING
@@ -351,14 +355,14 @@ impl NativePane {
             Some((width.clamp(320, 1920), height.clamp(200, 1440)))
         }
     }
-    pub fn create_popup(
+    pub(crate) fn create_popup_on(
         &self,
         nonce: u128,
-        window: &tauri::Window,
+        surface: &super::desktop::Surface,
         path: &Path,
         on_event: impl Fn(NativeEvent) -> bool + 'static,
     ) -> platform::Result<Self> {
-        self.create_popup_in(nonce, platform::parent(window)?, path, on_event)
+        self.create_popup_in(nonce, surface.handle(), path, on_event)
     }
     fn create_popup_in(
         &self,

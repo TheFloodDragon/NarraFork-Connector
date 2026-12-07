@@ -147,7 +147,8 @@ impl Services {
             let feed = &st.private.as_ref().ok_or("notVerified")?.feed;
             let notices = feed.system_notifications();
             return Ok(
-                json!({"actionIds":notices.iter().map(|(id,_)|id).collect::<Vec<_>>(),"notifications":notices.iter().map(|(id,sound)|json!({"actionId":id,"sound":sound})).collect::<Vec<_>>(),"withdrawnActionIds":feed.withdrawn_actions()}),
+                json!({"actionIds":notices.iter().map(|n|&n.action_id).collect::<Vec<_>>(),
+                "notifications":notices,"withdrawnActionIds":feed.withdrawn_actions()}),
             );
         }
         let allow = r["allow"].as_bool().ok_or("invalidRequest")?;

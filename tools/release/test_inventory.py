@@ -247,12 +247,19 @@ class Fixtures(unittest.TestCase):
         with self.assertRaises(m.Gate): m.target_catalog(headers, 'windows', [arm, x64])
         rows = self.roles('windows'); catalog = {'components': rows}; aux_name = '$PLUGINSDIR/System.dll'; by_role = {r['role']: r for r in rows}
         by_role['nsis-plugin']['member'] = aux_name
+        by_role['webview2-loader']['member'] = 'WebView2Loader.dll'
         inv = m.Inventory(self.facts); roles = m.static_components(inv, catalog, self.input, 'windows')
         self.facts['review']['catalogSha256'] = sha(b'catalog'); files = {'schema_version': 1, 'kind': 'windows-arm64-standard', 'members': {aux_name: by_role['nsis-plugin']['artifact']['sha256']}}
         auxiliary = self.put(self.input, 'nsis-members.json', files); policy = {'target': 'windows-arm64', 'version': VERSION,
                'nsis_components': {'file': 'nsis-members.json', 'sha256': m.digest(auxiliary)}, 'inventory_sha256': sha(b'catalog')}
-        for key, role, arch in [('runtime', 'webview2-redistributable', 'arm64'), ('bootstrapper', 'webview2-bootstrapper', 'any')]:
+        files['members']['WebView2Loader.dll'] = by_role['webview2-loader']['artifact']['sha256']
+        self.put(self.input, 'nsis-members.json', files); policy['nsis_components']['sha256'] = m.digest(auxiliary)
+        baseline_file = self.put(self.input, 'baseline-members.json', {**files, 'kind': 'windows-arm64-baseline'})
+        policy['baseline_nsis_components'] = {'file': baseline_file.name, 'sha256': m.digest(baseline_file)}
+        for key, role, arch in [('runtime', 'webview2-redistributable', 'arm64'), ('bootstrapper', 'webview2-bootstrapper', 'any'),
+                                ('loader', 'webview2-loader', 'arm64')]:
             r = by_role[role]; policy[key] = {'file': r['artifact']['path'], 'sha256': r['artifact']['sha256'], 'source_url': r['source'], 'arch': arch}
+        policy['runtime']['version'] = by_role['webview2-redistributable']['version']
         def run():
             f = self.put(self.input, 'windows-arm64.json', policy)
             with patch.dict(os.environ, {'NF_POLICY_SHA256': m.digest(f)}), patch.object(m, 'run', return_value='cargo-tauri ' + VERSION):
@@ -262,6 +269,8 @@ class Fixtures(unittest.TestCase):
         with self.assertRaisesRegex(m.Gate, 'same DLL'): run()
         policy['runtime']['arch'] = 'x64'
         with self.assertRaisesRegex(m.Gate, 'architecture'): run()
+        policy['runtime']['arch'] = 'arm64'; policy['runtime']['version'] = '0.0.0.0'
+        with self.assertRaisesRegex(m.Gate, 'version'): run()
 
     @unittest.skipUnless(shutil.which('cargo') and shutil.which('rustc'), 'requires installed Rust; other tests mock resolver output')
     def test_real_cargo_metadata_locked_offline_in_temp_workspace(self):
