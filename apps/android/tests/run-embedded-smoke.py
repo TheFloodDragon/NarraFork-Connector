@@ -19,12 +19,16 @@ import zipfile
 PACKAGE = 'dev.narrafork.connector.embedded.debug'
 RUNNER = PACKAGE + '.test/dev.narrafork.connector.EmbeddedSmokeInstrumentation'
 IMAGE = 'system-images;android-28;google_apis;x86_64'
+POSITIVE_CASES = ('home_resume', 'pending_open_home', 'preload_http', 'preload_socks')
+OUTAGE_CASES = ('preload_http_outage', 'preload_socks_outage')
+REVOKE_CASES = ('background_close', 'background_clear', 'lock_revoke', 'process_loss', 'pending_cancel')
+WIRE_CASES = POSITIVE_CASES + OUTAGE_CASES + REVOKE_CASES + ('pending_manager_cancel',)
 REQUIRED_CASES = (
     'render', 'direct', 'mount_filter', 'storage_isolation', 'cold_restart',
     'http_cache_isolation', 'targeted_clear', 'clear_other_live', 'stale_close', 'active_clear',
     'http_proxy', 'http_fail_closed', 'socks_proxy', 'socks_dns', 'socks_fail_closed', 'direct_recovery',
     'restricted_domains',
-)
+) + WIRE_CASES
 MIN_FREE_BYTES = 10 * 1024 ** 3
 
 
@@ -46,9 +50,89 @@ def digest(path):
     return value.hexdigest()
 
 
+def wire_evidence(fields):
+    """Verify origin-monotonic order and the two synthetic in-memory proofs, not a UI label."""
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate key')
+            result[key] = value
+        return result
+
+    evidence, pids, nonces, challenges = {}, set(), set(), set()
+    for name in WIRE_CASES:
+        def require(valid):
+            if not valid:
+                raise RuntimeError('Missing or inconsistent real wire evidence: ' + name)
+
+        try:
+            item = json.loads(fields['nf_wire_' + name], object_pairs_hook=unique)
+        except (KeyError, TypeError, ValueError) as error:
+            raise RuntimeError('Missing or invalid wire receipt: ' + name) from error
+        require(isinstance(item, dict))
+
+        def number(key):
+            result = item.get(key)
+            require(type(result) is int and result >= 0)
+            return result
+
+        def ordered(*keys):
+            values = [number(key) for key in keys]
+            return 0 < values[0] and all(a < b for a, b in zip(values, values[1:]))
+
+        if name in POSITIVE_CASES:
+            require(ordered('start', 'home', 'firstRelease', 'firstReport', 'return', 'shown', 'secondRelease', 'tap', 'secondReport')
+                    and item.get('trustedTap') is True)
+            require(ordered('start', 'documentAt', 'firstRequest', 'firstRelease'))
+            if name == 'home_resume':
+                require(number('documentRelease') == 0 and ordered('firstRequest', 'home'))
+            else:
+                require(ordered('home', 'documentRelease', 'firstRequest'))
+            nonce = item.get('firstNonce')
+            require(isinstance(nonce, str) and re.fullmatch(r'[0-9a-f]{32}', nonce) and nonce == item.get('secondNonce') and nonce not in nonces)
+            nonces.add(nonce)
+            for which in ('first', 'second'):
+                value = item.get(which + 'Challenge')
+                require(isinstance(value, str) and re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', value)
+                        and item.get(which + 'Proof') == value and value not in challenges)
+                challenges.add(value)
+            pid = number('hiddenPid')
+            require(pid == number('shownPid') and number('documents') == 1 and number('blocked') == 0 and number('blockedAttempts') == 1)
+            preload = name.startswith('preload_')
+            storage = ('cookie', 'local', 'indexed')
+            marker = 'wire-b' if name == 'preload_socks' else 'wire-a'
+            prior = None if name in ('home_resume', 'preload_socks') else marker
+            require(item.get('prior') == dict.fromkeys(storage, prior) and item.get('saved') == dict.fromkeys(storage, marker))
+            require(not preload or number('earlyBrowserWindows') == 0)
+            require(tuple(number(k) for k in ('relayDocuments', 'relayChallenges', 'relayReports')) == ((1, 2, 2) if preload else (0, 0, 0)))
+        elif name in OUTAGE_CASES:
+            pid = number('pid')
+            require(number('home') > 0 and number('denials') > 0 and number('originRequests') == 0 and number('quietMs') >= 15000)
+        elif name in REVOKE_CASES:
+            pid = number('pid')
+            require(ordered('home', 'stop', 'revoked', 'lateRelease', 'gone') and ordered('priorRequest', 'stop'))
+            if name == 'pending_cancel':
+                require(number('firstReport') == number('priorReports') == 0)
+            else:
+                require(ordered('home', 'firstReport', 'priorRequest', 'stop') and number('priorReports') == 1)
+            require(number('documents') == 1 and number('lateReports') == number('lateRequests') == 0 and
+                    number('quietMs') >= 2500 and number('returnQuietMs') >= 2500 and
+                    item.get('exit') == ('killed' if name == 'process_loss' else 'shutdown'))
+        else:
+            pid = None
+            require(ordered('start', 'home') and item.get('registered') is True and number('requests') == number('ready') == 0 and
+                    number('quietMs') >= 12000 and number('returnQuietMs') >= 2500)
+        if pid is not None:
+            require(pid > 0 and pid not in pids)
+            pids.add(pid)
+        evidence[name] = item
+    return evidence
+
+
 def result_fields(output):
     """Require explicit final evidence for every case; a marker alone cannot pass."""
-    if not re.search(r'^INSTRUMENTATION_CODE:\s*-1\s*$', output, re.MULTILINE):
+    if re.findall(r'^INSTRUMENTATION_CODE:[ \t]*(-?\d+)[ \t\r]*$', output, re.MULTILINE) != ['-1']:
         raise RuntimeError('Instrumentation did not finish with RESULT_OK')
     if 'NF_EMBEDDED_SMOKE_OK' not in output or 'NF_EMBEDDED_SMOKE_FAILED' in output:
         raise RuntimeError('Embedded instrumentation did not pass')
@@ -87,7 +171,10 @@ def result_fields(output):
         raise RuntimeError('Unknown instrumentation scope')
     if fields.get('nf_tls_proxy') != 'not_tested_http_and_ws_only':
         raise RuntimeError('Unknown TLS/WSS evidence scope')
-    return {'cases': {name: 'passed' for name in REQUIRED_CASES}, 'counts': counts,
+    markers = re.findall(r'^NF_EMBEDDED_SMOKE_OK steps=(\d+) cases=(\d+)\s*$', output, re.MULTILINE)
+    if markers != [(str(counts['passed_steps']), str(len(REQUIRED_CASES)))] or counts['passed_steps'] < len(REQUIRED_CASES):
+        raise RuntimeError('Final case/step count does not match the required run')
+    return {'cases': {name: 'passed' for name in REQUIRED_CASES}, 'counts': counts, 'wire': wire_evidence(fields),
             'scope': fields['nf_scope'], 'tlsProxy': fields['nf_tls_proxy']}
 
 
@@ -210,6 +297,9 @@ def main():
             store('webview.txt', adb_command('shell', 'dumpsys', 'webviewupdate', timeout=60))
             adb_command('shell', 'settings', 'put', 'global', 'device_provisioned', '1', timeout=60)
             adb_command('shell', 'settings', 'put', 'secure', 'user_setup_complete', '1', timeout=60)
+            adb_command('shell', 'locksettings', 'set-disabled', 'false', timeout=60)
+            adb_command('shell', 'settings', 'put', 'secure', 'lock_screen_lock_after_timeout', '0', timeout=60)
+            adb_command('shell', 'settings', 'put', 'system', 'screen_off_timeout', '1800000', timeout=60)
             adb_command('shell', 'wm', 'dismiss-keyguard', timeout=60)
             adb_command('logcat', '-c')
             installed = adb_command('install', '--no-incremental', str(apk), timeout=180)

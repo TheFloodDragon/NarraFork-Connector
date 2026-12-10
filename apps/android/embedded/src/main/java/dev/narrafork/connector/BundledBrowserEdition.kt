@@ -1,7 +1,12 @@
 package dev.narrafork.connector
 
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
+import android.widget.ScrollView
 
 /** Manager-only adapter. Gecko lives in the separate, non-exported browser process. */
 internal object BrowserEdition {
@@ -29,10 +34,68 @@ internal object BrowserEdition {
     }
     fun available(): Boolean = true
     fun sweep(context: Context) = Unit
-    fun open(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy): Boolean {
-        if (prepared != proxy) return false
-        return EmbeddedBrowserHost.open(activity, server, servers, proxy)
+    private fun visible(activity: Activity) = !activity.isFinishing && !activity.isDestroyed &&
+        activity.hasWindowFocus() && EmbeddedPageOwner.unlocked(activity)
+
+    fun open(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy): Boolean =
+        prepared == proxy && visible(activity) && EmbeddedBrowserHost.open(activity, server, servers, proxy)
+
+    fun stage(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy, token: String): Boolean =
+        prepared == proxy && !activity.isDestroyed && !activity.isFinishing && EmbeddedPageOwner.unlocked(activity) &&
+            EmbeddedBrowserHost.stage(activity, server, servers, proxy, token)
+
+    fun present(activity: Activity, token: String): Boolean =
+        visible(activity) && EmbeddedBrowserHost.present(activity, token)
+
+    fun stopTask(context: Context, token: String) = EmbeddedBrowserHost.stopTask(context, token)
+
+    /** Called by the service on its main Looper, before acknowledging the new token. */
+    fun canStartTask(context: Context, token: String): Boolean {
+        if (!opaqueId.matches(token) || !EmbeddedProfiles.inBrowserProcess(context) || !EmbeddedPageOwner.unlocked(context)) return false
+        val current = EmbeddedBrowserProcess.owner ?: return !EmbeddedBrowserProcess.claimed
+        return !current.closing && current.managed && current.token == token
     }
+
+    /** Called after this exact service token is removed; no reliance on a manager Activity. */
+    fun ownerStopped(context: Context, token: String) {
+        if (!opaqueId.matches(token) || !EmbeddedProfiles.inBrowserProcess(context)) return
+        val current = EmbeddedBrowserProcess.owner
+        if (current?.managed == true && current.token == token) current.closeBrowser()
+        else if (current == null) EmbeddedProfiles.retireIdle(context.applicationContext, token)
+    }
+
+    /** One post-navigation notification, then one terminal notification, both for this nonce only. */
+    fun observeTask(context: Context, token: String, listener: (Boolean) -> Unit): () -> Unit {
+        require(opaqueId.matches(token))
+        val app = context.applicationContext
+        val action = app.packageName + ".embedded.STATE"
+        val permission = app.packageName + ".permission.ENGINE_CONTROL"
+        var listening = true
+        var navigated = false
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (!listening || intent.action != action || intent.`package` != app.packageName ||
+                    intent.getStringExtra("nonce") != token) return
+                when (intent.getStringExtra("phase")) {
+                    "ready" -> if (!navigated && intent.getBooleanExtra("prefsReady", false) &&
+                        intent.getBooleanExtra("guardReady", false)) {
+                        navigated = true
+                        listener(true)
+                    }
+                    "failed", "closing", "shutdown", "shutdown-timeout" -> {
+                        listening = false
+                        app.unregisterReceiver(this)
+                        listener(false)
+                    }
+                }
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, IntentFilter(action), permission, null,
+            Context.RECEIVER_NOT_EXPORTED)
+        else app.registerReceiver(receiver, IntentFilter(action), permission, null)
+        return { if (listening) { listening = false; app.unregisterReceiver(receiver) } }
+    }
+
     fun clear(context: Context, profile: String, done: (Boolean) -> Unit) =
         EmbeddedBrowserHost.clear(context, profile, done)
     fun requestClose(context: Context, profile: String? = null) = EmbeddedBrowserHost.requestClose(context, profile)
@@ -43,25 +106,31 @@ internal object BrowserEdition {
             val text = runCatching {
                 activity.assets.open("licenses/$file").bufferedReader().use { it.readText() }
             }.getOrElse { ui.t("此构建缺少引擎许可说明。", "Engine license information is missing from this build.") }
-            val scroll = android.widget.ScrollView(activity)
-            scroll.addView(ui.text(text, 14).apply { setTextIsSelectable(true) })
-            ui.dialog(android.app.AlertDialog.Builder(activity).setTitle(title).setView(scroll)
+            val scroll = ScrollView(ui.controlContext)
+            scroll.addView(ui.text(text, 14).apply {
+                setPadding(ui.dp(20), ui.dp(8), ui.dp(20), ui.dp(12))
+                setTextIsSelectable(true)
+            })
+            ui.dialog(ui.dialogBuilder().setTitle(title).setView(scroll)
                 .setPositiveButton(android.R.string.ok, null))
         }
-        val body = ui.column()
+        val body = ui.column().apply { setPadding(ui.dp(20), ui.dp(8), ui.dp(20), ui.dp(12)) }
         body.addView(ui.text(ui.t(
             "Mozilla GeckoView 161.0.20261130185826 随本应用安装。引擎安全补丁通过新版特别版 APK 更新。",
             "Mozilla GeckoView 161.0.20261130185826 is installed with this app. Update the embedded-edition APK to receive engine security fixes.",
         )))
-        body.addView(ui.text(ui.t(
+        ui.gap(body, 8)
+        body.addView(ui.note(ui.t(
             "此版本一次打开一台服务器。弹窗、外部身份提供者和网页文件选择/下载暂不支持；Android 权限、证书校验及系统资源限制仍然有效。",
             "One site window at a time. Popups, external identity providers and browser file selection/downloads are not supported yet. Android permissions, certificate verification and resource limits still apply.",
         )))
+        ui.gap(body, 12)
         body.addView(ui.button(ui.t("引擎来源与更新说明", "Engine source and updates")) {
             display("geckoview_notice.txt", ui.t("引擎来源与更新", "Engine source and updates"))
         })
         body.addView(ui.button("Mozilla Public License 2.0") { display("mpl_2_0.txt", "Mozilla Public License 2.0") })
-        ui.dialog(android.app.AlertDialog.Builder(activity).setTitle(BrowserEdition.label).setView(body)
+        val scroll = ScrollView(ui.controlContext).apply { addView(body) }
+        ui.dialog(ui.dialogBuilder().setTitle(BrowserEdition.label).setView(scroll)
             .setPositiveButton(android.R.string.ok, null))
     }
 }

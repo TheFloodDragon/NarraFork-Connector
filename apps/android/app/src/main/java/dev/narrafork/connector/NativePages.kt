@@ -1,7 +1,10 @@
 package dev.narrafork.connector
 
 import android.text.InputType
+import android.view.View
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import java.text.DateFormat
 import java.util.Date
@@ -15,6 +18,7 @@ internal class NativePages(private val a: MainActivity) {
 
     private var token = 0L
     private var currentBody: LinearLayout? = null
+    private var settingsView: NativeSettings? = null
     private var pageBefore: Long? = null
 
     private data class ReadTarget(
@@ -43,6 +47,8 @@ internal class NativePages(private val a: MainActivity) {
 
     fun invalidate() {
         cancelExpiry()
+        settingsView?.close()
+        settingsView = null
         token++
         currentBody?.removeAllViews()
         currentBody = null
@@ -54,232 +60,12 @@ internal class NativePages(private val a: MainActivity) {
         networkRetry = null
     }
 
-    private fun describe(v: Any?) =
-        when (v) {
-            true -> t("开启", "On")
-            false -> t("关闭", "Off")
-            null,
-            JSONObject.NULL -> t("继承", "Inherited")
-            else -> v.toString()
-        }
-
-    private val names =
-        mapOf(
-            "restoreSelected" to "启动时恢复已选择的服务器",
-            "pauseAll" to "暂停全部后台",
-            "unmeteredOnly" to "仅不限量网络",
-            "chargingOnly" to "仅充电时",
-            "respectPowerSaving" to "遵循省电模式",
-            "quietEnabled" to "启用勿扰时段",
-            "quietStart" to "勿扰开始（当天分钟）",
-            "quietEnd" to "勿扰结束（当天分钟）",
-            "theme" to "主题",
-            "language" to "语言",
-            "reduceMotion" to "减少动画",
-            "restoreLayout" to "恢复布局",
-            "maxPanes" to "窗口数上限",
-            "shortcutMode" to "键盘快捷键",
-            "publicBudgetMiB" to "公共资源上限 (MiB)",
-            "privateBudgetMiB" to "私有缓存总上限 (MiB)",
-            "background" to "允许后台同步",
-            "status" to "状态与提醒",
-            "messages" to "叙述者正文",
-            "chat" to "聊天",
-            "git" to "Git 摘要",
-            "tasks" to "计划任务",
-            "review" to "知识审核",
-            "prefetch" to "资源预取",
-            "notifyDone" to "完成提醒",
-            "notifyWaiting" to "等待提醒",
-            "notifyChat" to "聊天提醒",
-            "notifyReview" to "审核提醒",
-            "sound" to "通知声音",
-            "allowApprove" to "允许确认批准",
-            "accelerate" to "公共资源加速",
-            "cacheMessages" to "缓存消息",
-            "messageBudgetMiB" to "消息上限 (MiB)",
-            "retentionDays" to "保留天数",
-            "offlineLeaseMinutes" to "离线授权期限（分钟）",
-            "hotLimit" to "正文会话上限",
-            "activityLimit" to "状态会话上限",
-            "gitLimit" to "Git 工作区上限",
-            "gitIntervalSeconds" to "Git 更新间隔（秒）",
-            "taskIntervalSeconds" to "任务更新间隔（秒）",
-        )
-
-    fun settings(box: LinearLayout, s: Server?) {
+    fun settings(box: LinearLayout, s: Server?, categoryKey: String? = null) {
         val stamp = ++token
+        settingsView?.close()
         currentBody = box
-        val scope = if (s == null) "global" else "server"
-        box.addView(ui.heading(s?.name ?: t("全局设置", "Device defaults")))
-        if (s != null)
-            box.addView(
-                ui.text(
-                    s.url + "\n" + (s.user ?: t("身份未验证", "Unverified identity")),
-                    14,
-                    false,
-                    true,
-                )
-            )
-        box.addView(
-            ui.text(
-                t(
-                    "此设备没有消息后台运行资格。离开应用时暂停同步。",
-                    "Background messaging is not enabled on this device. Sync pauses outside the app.",
-                ),
-                14,
-                false,
-                true,
-            )
-        )
-        if (s != null) ui.transportWarning(s.url)?.let(box::addView)
-        if (s == null) {
-            if (BrowserEdition.bundled) box.addView(ui.button(t("内置引擎与许可", "Bundled engine and licenses")) { BrowserEdition.showInfo(a) })
-            box.addView(ui.button(t("网络与代理", "Network and proxy")) { a.navigate("network") })
-            box.addView(
-                ui.button(t("系统通知权限", "System notification permission")) {
-                    a.notifications.requestPermission(a)
-                }
-            )
-        } else {
-            box.addView(ui.button(t("网站与缓存用量", "Storage and cache")) { storage(s) })
-            box.addView(
-                ui.button(t("忘记此账号的密码", "Forget saved password")) {
-                    a.storage.execute {
-                        val ok = a.secrets.forgetPassword(s.id, s.epoch)
-                        a.runOnUiThread {
-                            if (ok) a.notice("已忘记保存的密码。", "Saved password removed.")
-                            else a.notice("未能清除密码。", "Could not remove the password.")
-                        }
-                    }
-                }
-            )
-        }
-        a.request(cmd("policy.get", "scope" to scope, "serverId" to s?.id)) { data ->
-            if (token != stamp) return@request
-            val o = data as? JSONObject ?: return@request
-            val rev = o.getLong("revision")
-            val rows = o.getJSONObject("settings")
-            val reasons = o.optJSONArray("blockedReasons")
-            if (reasons != null && reasons.length() > 0)
-                box.addView(
-                    ui.text(
-                        t("当前限制：", "Current restrictions: ") +
-                            (0 until reasons.length()).joinToString(", ") { reasons.optString(it) },
-                        14,
-                        false,
-                        true,
-                    )
-                )
-            fun change(k: String, v: Any?) {
-                val q =
-                    cmd(
-                        "policy.set",
-                        "scope" to scope,
-                        "serverId" to s?.id,
-                        "expectedRevision" to rev,
-                        "patch" to JSONObject().put(k, v ?: JSONObject.NULL),
-                    )
-                a.core.request(q) { res ->
-                    if (token == stamp && a.ready) {
-                        if (!res.optBoolean("ok")) a.error(res)
-                        a.policyChanged()
-                        a.render()
-                    }
-                }
-            }
-            for (k in names.keys) {
-                val r = rows.optJSONObject(k) ?: continue
-                if (
-                    s != null &&
-                        (r.optBoolean("globalOnly") ||
-                            !r.optBoolean("editable", true) ||
-                            k in deviceOnly)
-                )
-                    continue
-                val v = r.opt("value")
-                val label =
-                    t(
-                        names.getValue(k),
-                        k.replace(Regex("([a-z])([A-Z])"), "$1 $2").replaceFirstChar {
-                            it.uppercase()
-                        },
-                    )
-                val parent = describe(r.opt("parentValue"))
-                val src =
-                    when (r.optString("source")) {
-                        "server" -> t("此服务器", "Server override")
-                        "global" -> t("本机默认", "Device default")
-                        else -> t("内置默认", "Built-in default")
-                    }
-                ui.rule(box)
-                val row = ui.row()
-                val info = ui.column()
-                ui.stretch(info)
-                info.addView(ui.text(label, 15, true))
-                info.addView(ui.text(describe(v) + " · " + src, 13, false, true))
-                row.addView(info)
-                row.addView(
-                    ui.icon(android.R.drawable.ic_menu_edit, t("修改 ", "Edit ") + label) {
-                        val opts = linkedMapOf<String, () -> Unit>()
-                        opts[t("恢复继承：", "Inherit: ") + parent] = { change(k, null) }
-                        when (v) {
-                            is Boolean -> {
-                                opts[t("开启", "On")] = { change(k, true) }
-                                opts[t("关闭", "Off")] = { change(k, false) }
-                            }
-                            is Number -> opts[t("自定义数值", "Custom value")] = {
-                                    ui.prompt(
-                                        label,
-                                        k,
-                                        v.toString(),
-                                        InputType.TYPE_CLASS_NUMBER,
-                                        10,
-                                    ) { x ->
-                                        x.toLongOrNull()?.let { change(k, it) }
-                                    }
-                                }
-                            is String -> {
-                                val choices =
-                                    when (k) {
-                                        "theme" -> listOf("system", "light", "dark")
-                                        "language" -> listOf("system", "zh-CN", "en")
-                                        "shortcutMode" -> listOf("standard", "disabled")
-                                        else -> emptyList()
-                                    }
-                                choices.forEach { opts[it] = { change(k, it) } }
-                            }
-                        }
-                        a.menu(label, opts)
-                    }
-                )
-                box.addView(row)
-            }
-            box.addView(
-                ui.button(t("重置此范围的覆盖", "Reset these overrides")) {
-                    ui.confirm(
-                        t("恢复继承？", "Restore inherited values?"),
-                        t(
-                            "只重置此范围的设置，不删除登录、网站数据或收件箱。",
-                            "Only these overrides will be removed. Sign-in, site data and inbox items are kept.",
-                        ),
-                        t("重置", "Reset"),
-                    ) {
-                        a.request(
-                            cmd(
-                                "policy.reset",
-                                "scope" to scope,
-                                "serverId" to s?.id,
-                                "expectedRevision" to rev,
-                            )
-                        ) {
-                            a.policyChanged()
-                            a.render()
-                        }
-                    }
-                }
-            )
-        }
+        settingsView = NativeSettings(a, box, s, categoryKey) { token == stamp && currentBody === box }
+            .also { it.show() }
     }
 
     fun networkChanged() {
@@ -321,7 +107,7 @@ internal class NativePages(private val a: MainActivity) {
             if (state == null) {
                 feedback.text = t("无法读取网络设置。请重试。", "Could not load network settings. Please retry.")
                 box.addView(
-                    ui.button(t("重试", "Retry")) {
+                    ui.primary(t("重试", "Retry")) {
                         box.removeAllViews()
                         network(box)
                     }
@@ -347,34 +133,45 @@ internal class NativePages(private val a: MainActivity) {
                         )
                     else t("已保存的配置正在生效。", "The saved configuration is active.")
             }
-            box.addView(active)
-            box.addView(saved)
-            networkStatus = ui.text("", 14, false, true).also(box::addView)
+            val connection = ui.panel()
+            connection.addView(active)
+            connection.addView(saved)
+            networkStatus = ui.text("", 14, false, true).also(connection::addView)
             networkRetry =
                 ui.button(t("重试网页网络设置", "Retry WebView network settings")) {
                         a.configureWebNetwork { if (token == stamp && a.ready) networkChanged() }
                         networkChanged()
                     }
-                    .also(box::addView)
+                    .also(connection::addView)
+            box.addView(connection)
             networkChanged()
-            ui.rule(box)
-            box.addView(ui.text(t("连接方式", "Connection mode"), 15, true))
-            val modes = listOf("direct", "http", "socks5")
-            val selector =
-                android.widget.Spinner(a).apply {
-                    adapter =
-                        android.widget.ArrayAdapter(
-                            a,
-                            android.R.layout.simple_spinner_dropdown_item,
-                            listOf(
-                                t("直连（忽略系统代理）", "Direct (ignores system proxy)"),
-                                "HTTP",
-                                "SOCKS5",
-                            ),
-                        )
-                    setSelection(modes.indexOf(state.proxy.mode))
-                    contentDescription = t("连接方式", "Connection mode")
+            val modes = listOf("direct" to t("直连（忽略系统代理）", "Direct (ignores system proxy)"), "http" to "HTTP", "socks5" to "SOCKS5")
+            val config = a.resources.configuration
+            val across = config.screenWidthDp >= 600 && config.fontScale <= 1.2f
+            val selector = RadioGroup(ui.controlContext).apply {
+                id = View.generateViewId()
+                orientation = if (across) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                isSaveEnabled = false
+            }
+            box.addView(ui.section(t("连接方式", "Connection mode")).apply { labelFor = selector.id })
+            val buttons = modes.associate { (mode, name) ->
+                val button = RadioButton(ui.controlContext).apply {
+                    id = View.generateViewId()
+                    text = name
+                    isAllCaps = false
+                    isSingleLine = false
+                    isFocusable = true
+                    isSaveEnabled = false
+                    setTextColor(ui.ink)
+                    minHeight = ui.dp(48)
+                    minimumHeight = ui.dp(48)
+                    setPaddingRelative(ui.dp(4), ui.dp(5), ui.dp(8), ui.dp(5))
                 }
+                selector.addView(button, if (across) RadioGroup.LayoutParams(0, -2, if (mode == "direct") 2f else 1f)
+                    else RadioGroup.LayoutParams(-1, -2))
+                mode to button.id
+            }
+            selector.check(buttons.getValue(state.proxy.mode))
             box.addView(selector)
             val fields = ui.column()
             fields.addView(ui.text(t("代理主机", "Proxy host"), 15, true))
@@ -398,20 +195,9 @@ internal class NativePages(private val a: MainActivity) {
                 if (state.proxy.mode == "direct") android.view.View.GONE
                 else android.view.View.VISIBLE
             box.addView(fields)
-            selector.onItemSelectedListener =
-                object : android.widget.AdapterView.OnItemSelectedListener {
-                    override fun onItemSelected(
-                        parent: android.widget.AdapterView<*>?,
-                        view: android.view.View?,
-                        position: Int,
-                        id: Long,
-                    ) {
-                        fields.visibility =
-                            if (position == 0) android.view.View.GONE else android.view.View.VISIBLE
-                    }
-
-                    override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
-                }
+            selector.setOnCheckedChangeListener { _, checked ->
+                fields.visibility = if (checked == buttons.getValue("direct")) View.GONE else View.VISIBLE
+            }
             box.addView(
                 ui.text(
                     t(
@@ -434,11 +220,11 @@ internal class NativePages(private val a: MainActivity) {
                     true,
                 )
             )
-            val save = ui.button(t("保存，重启应用生效", "Save for next app start")) {}
+            val save = ui.primary(t("保存，重启应用生效", "Save for next app start")) {}
             save.setOnClickListener {
                 val selected = runCatching {
                     HostProxy.input(
-                        modes[selector.selectedItemPosition],
+                        buttons.entries.first { it.value == selector.checkedRadioButtonId }.key,
                         host.text.toString().trim(),
                         port.text.toString().trim(),
                     )
@@ -475,78 +261,52 @@ internal class NativePages(private val a: MainActivity) {
         }
     }
 
-    private fun storage(s: Server) {
-        a.request(cmd("assets.usage", "serverId" to s.id)) { d ->
-            val v = d as? JSONObject ?: return@request
-            val n = v.optLong("bytes")
-            val count = v.optInt("items")
-            val menu = linkedMapOf<String, () -> Unit>()
-            menu[t("重建公共索引", "Rebuild public index")] = {
-                a.request(cmd("assets.rebuild", "serverId" to s.id)) {
-                    a.notice(
-                        "已登记重建；新版本完整后才切换。",
-                        "Rebuild requested. The current version remains until the replacement is complete.",
-                    )
-                }
-            }
-            menu[t("清除公共资源", "Clear public resources")] = {
-                ui.confirm(
-                    s.name,
-                    t(
-                        "只清本实例公共引用，不清登录或其他服务器数据。",
-                        "Clear only this server’s public references, keeping sign-in and other servers.",
-                    ),
-                    t("清除", "Clear"),
-                ) {
-                    a.request(cmd("assets.clear", "serverId" to s.id)) { storage(s) }
-                }
-            }
-            menu[t("清除私有消息", "Clear private history")] = {
-                ui.confirm(
-                    s.name,
-                    t("这不会退出账号或清除原页存储。", "This keeps the account and original site storage."),
-                    t("清除", "Clear"),
-                ) {
-                    a.request(cmd("reader.clear", "serverId" to s.id)) { storage(s) }
-                }
-            }
-            a.menu(
-                s.name +
-                    "\n" +
-                    t("公共资源", "Public assets") +
-                    ": $count / $n B\n" +
-                    t("原页提供网络响应", "Responses come from the original site"),
-                menu,
-            )
-        }
-    }
-
     fun inbox(box: LinearLayout, s: Server?) {
         val stamp = ++token
         currentBody = box
-        if (s == null) return
+        if (s == null) {
+            box.addView(ui.note(t("此服务器已不可用。请返回连接列表。", "This server is unavailable. Return to Connections."), true))
+            return
+        }
+        val generation = a.generation
+        fun current() = token == stamp && a.ready && generation == a.generation && a.current == s.id && a.screen == "inbox" &&
+            a.servers[s.id]?.let { it.epoch == s.epoch && it.profile == s.profile && it.user == s.user && it.cleanup == null && it.selected == s.selected } == true
         box.addView(ui.heading(s.name))
-        a.request(cmd("inbox.list", "serverId" to s.id)) { d ->
-            if (token != stamp) return@request
-            val v = d as? JSONObject ?: return@request
-            if (v.optBoolean("locked", true)) {
-                box.addView(
-                    ui.text(t("收件箱已锁定。请先验证当前账号。", "Inbox locked. Verify your account to read it."))
-                )
+        val loading = ui.text(t("正在读取提醒…", "Loading alerts…"), 14, false, true).also(box::addView)
+        a.core.request(cmd("inbox.list", "serverId" to s.id)) { reply ->
+            if (!current()) return@request
+            box.removeView(loading)
+            val v = reply.optJSONObject("data").takeIf { reply.optBoolean("ok") }
+            val rows = v?.optJSONArray("items")
+            if (v == null || rows == null) {
+                box.addView(ui.note(t("无法读取收件箱。请重试。", "Could not load the inbox. Try again."), true))
+                box.addView(ui.button(t("重试", "Retry")) { if (current()) a.render() })
                 return@request
             }
-            val rows = v.optJSONArray("items") ?: return@request
-            if (rows.length() == 0)
-                box.addView(ui.text(t("没有已确认的提醒。", "No confirmed notifications.")))
+            if (v.optBoolean("locked", true) || !s.selected) {
+                box.addView(ui.note(t("收件箱已锁定。请先验证当前账号。", "Inbox locked. Verify your account to read it."), true))
+                return@request
+            }
+            var shown = 0
             for (i in 0 until rows.length()) {
-                val item = rows.getJSONObject(i)
+                val item = rows.optJSONObject(i) ?: continue
                 val id = item.optString("actionId")
                 if (!opaqueId.matches(id)) continue
+                val name = when (item.optString("kind")) {
+                    "done" -> t("任务完成提醒", "Task completion alert")
+                    "waiting" -> t("等待处理提醒", "Waiting for input")
+                    "chat" -> t("聊天提醒", "Chat alert")
+                    "review" -> t("审核提醒", "Review alert")
+                    else -> t("提醒", "Alert")
+                }
                 val status =
                     if (item.optBoolean("resolved")) t("已处理", "Resolved")
                     else if (item.optBoolean("read")) t("已查看", "Viewed") else t("未读", "Unread")
-                box.addView(ui.button(item.optString("kind") + " · " + status) { viewAction(id) })
+                box.addView(ui.entry(name, status) { if (current()) viewAction(id) })
+                shown++
             }
+            if (shown == 0) box.addView(ui.note(t("没有已确认的提醒。", "No confirmed notifications.")))
+            if (v.optBoolean("truncated")) box.addView(ui.text(t("仅显示最近的提醒。", "Showing recent alerts only."), 14, false, true))
         }
     }
 
@@ -600,6 +360,7 @@ internal class NativePages(private val a: MainActivity) {
         clearReader(box)
         if (s == null || topic == null || !sameBinding(s, a.servers[s.id])) {
             reads.cancel()
+            box.addView(ui.note(t("无法打开阅读页。请返回并重新验证当前服务器。", "Reader unavailable. Return and verify the server again."), true))
             return
         }
         readPage(s, topic, pageBefore, box, fromTick = false)
@@ -628,9 +389,9 @@ internal class NativePages(private val a: MainActivity) {
             cmd("reader.release", "serverId" to target.server.id, "narratorId" to target.topic)
         ) {}
         target.box.addView(ui.heading(target.server.name))
-        target.box.addView(ui.text(t("已锁定：需要重新验证授权。", "Locked. Verify access again.")))
+        target.box.addView(ui.note(t("已锁定：需要重新验证授权。", "Locked. Verify access again."), true))
         target.box.addView(
-            ui.button(t("重新验证", "Recheck access")) {
+            ui.primary(t("重新验证", "Recheck access")) {
                 reader(target.box, a.servers[target.server.id], target.topic)
             }
         )
@@ -718,7 +479,7 @@ internal class NativePages(private val a: MainActivity) {
             else {
                 clearReader(box)
                 box.addView(ui.heading(s.name + " / " + topic))
-                box.addView(ui.text(marker, 15, true))
+                box.addView(ui.note(marker, status != "firstSync"))
                 box.addView(ui.button(t("打开在线原页", "Open original site")) { a.open(s) })
             }
             return
@@ -765,6 +526,7 @@ internal class NativePages(private val a: MainActivity) {
                     readPage(s, topic, null, box, false)
                 }
             )
+        if (window.rows.isEmpty()) box.addView(ui.note(t("本页没有可显示的消息。", "No messages on this page.")))
         window.rows.forEach { row ->
             ui.rule(box)
             box.addView(ui.text(row.role + " · " + row.time, 14, true))
@@ -779,27 +541,5 @@ internal class NativePages(private val a: MainActivity) {
             }
         }
         scroll?.post { if (target.token == token && currentBody === box) scroll.scrollTo(0, y) }
-    }
-
-    companion object {
-        private val deviceOnly =
-            setOf(
-                "restoreSelected",
-                "pauseAll",
-                "unmeteredOnly",
-                "chargingOnly",
-                "respectPowerSaving",
-                "quietEnabled",
-                "quietStart",
-                "quietEnd",
-                "theme",
-                "language",
-                "reduceMotion",
-                "restoreLayout",
-                "maxPanes",
-                "shortcutMode",
-                "publicBudgetMiB",
-                "privateBudgetMiB",
-            )
     }
 }

@@ -2,129 +2,124 @@ package dev.narrafork.connector
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.app.KeyguardManager
-import android.content.BroadcastReceiver
-import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.Process
 import android.os.SystemClock
+import android.text.TextUtils
 import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import androidx.annotation.OptIn
-import java.net.URI
-import org.json.JSONArray
-import org.json.JSONObject
-import org.mozilla.geckoview.AllowOrDeny
-import org.mozilla.geckoview.ExperimentalGeckoViewApi
-import org.mozilla.geckoview.GeckoPreferenceController
-import org.mozilla.geckoview.GeckoResult
-import org.mozilla.geckoview.GeckoRuntime
-import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.GeckoSession
-import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
-import org.mozilla.geckoview.WebExtension
-import org.mozilla.geckoview.WebExtensionController
-import org.mozilla.geckoview.WebRequestError
-import org.mozilla.geckoview.WebResponse
 
-/** Safe diagnostic vocabulary; never include an exception message or a preference value. */
-internal enum class EmbeddedFailure(val code: String) {
-    STARTUP_TIMEOUT("startup_timeout"),
-    LAUNCH_INVALID("launch_invalid"),
-    RUNTIME_LINKAGE("runtime_linkage"),
-    PROFILE_BUSY("profile_busy"),
-    RUNTIME_START("runtime_start"),
-    PREFS_MISMATCH("prefs_mismatch"),
-    PREFS_READBACK("prefs_readback"),
-    GUARD_IDENTITY("guard_identity"),
-    GUARD_DISABLE("guard_disable"),
-    GUARD_ENABLE("guard_enable"),
-    GUARD_INSTALL("guard_install"),
-    GUARD_SENDER("guard_sender"),
-    GUARD_RECEIPT_INVALID("guard_receipt_invalid"),
-    GUARD_DISCONNECTED("guard_disconnected"),
-    GUARD_CONFIG_SEND("guard_config_send"),
-    SESSION_OPEN("session_open"),
-    CONTENT_CRASH("content_crash"),
-    SHUTDOWN_RECEIPT_WRITE("shutdown_receipt_write"),
-}
-
-/** One Activity, one disk profile, one runtime, and one lifetime of :embeddedbrowser. */
-@OptIn(markerClass = [ExperimentalGeckoViewApi::class])
+/** A window onto one exact generation. An Activity intent never recreates a managed document. */
 class EmbeddedBrowserActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
-    private var launch: EmbeddedLaunch? = null
-    private var runtime: GeckoRuntime? = null
-    private var session: GeckoSession? = null
-    private var port: WebExtension.Port? = null
-    private var prefsReady = false
-    private var guardReady = false
-    private var guardConnectionsAllowed = false
-    private var expectedPreferenceKeys: Set<String> = emptySet()
-    private var failureReason: EmbeddedFailure? = null
-    private var failedPreferenceKeys: List<String> = emptyList()
-    private var closing = false
+    private var owner: EmbeddedPageOwner? = null
+    private var token: String? = null
     private var resumed = false
-    private var canGoBack = false
-    private var screenReceiverRegistered = false
-    private var lastNotice = 0L
+    private var deadline = 0L
     private var ui: NativeUi? = null
     private var view: GeckoView? = null
     private var status: TextView? = null
-    private val startupTimeout = Runnable { fail(EmbeddedFailure.STARTUP_TIMEOUT, "网页安全配置未完成，已停止启动。", "Browser security setup timed out.") }
-    private val shutdownTimeout = Runnable {
-        emitState("shutdown-timeout")
-        // A forced exit is not a storage-flush receipt. The next start must recover the profile.
-        finish()
-        EmbeddedBrowserProcess.exit(this)
-    }
-    private val screenReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_SCREEN_OFF) closeBrowser()
-        }
-    }
+    private var alert: AlertDialog? = null
+    private var toast: Toast? = null
+    private val waitForStage = Runnable { if (resumed) connectWindow() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Never restore an old GeckoView or navigate from an Android saved-state Bundle.
         super.onCreate(null)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        if (!EmbeddedProfiles.inBrowserProcess(this)) {
+        if (!EmbeddedProfiles.inBrowserProcess(this)) { finish(); return }
+        val requested = EmbeddedLaunch.presentation(this, intent)
+        val launch = if (requested == null) runCatching { EmbeddedLaunch.fromIntent(this, intent) }.getOrNull() else null
+        if (!EmbeddedPageOwner.unlocked(this)) {
+            EmbeddedBrowserProcess.owner?.closeBrowser()
+            if (requested != null) WebTaskService.end(this, requested)
+            if (launch != null) runCatching { EmbeddedProfiles.cancelPending(this, launch.server.profile, launch.nonce) }
             finish()
+            EmbeddedProfiles.retireIdle(applicationContext, requested)
             return
         }
-        if (EmbeddedBrowserProcess.claimed) {
-            // This rejected instance must not kill the PID while its owner is still shutting down.
-            closing = true
-            EmbeddedBrowserProcess.activity?.closeBrowser()
+        if (requested != null) {
+            token = requested
+        } else {
+            val current = EmbeddedBrowserProcess.owner
+            // Cold Android task restoration must not replay a previously claimed launch.
+            owner = when {
+                launch == null -> null
+                current != null -> current.takeIf { !it.managed && it.launch == launch && !it.closing }
+                savedInstanceState != null -> null
+                else -> EmbeddedPageOwner.legacy(this, launch)
+            }
+            token = owner?.token
+        }
+        if (token == null) {
             finish()
+            EmbeddedProfiles.retireIdle(applicationContext)
             return
         }
-        EmbeddedBrowserProcess.claimed = true
-        EmbeddedBrowserProcess.activity = this
+        deadline = SystemClock.elapsedRealtime() + 3000
+        if (Build.VERSION.SDK_INT >= 33) onBackInvokedDispatcher.registerOnBackInvokedCallback(
+            android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::back,
+        )
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val requested = EmbeddedLaunch.presentation(this, intent) ?: return
+        if (requested != token) {
+            // A cancelled, still-empty presenter may receive the new PRESENT via singleTop. A
+            // stale envelope can never replace an attached window or bootstrap a new generation.
+            if (owner != null || !WebTaskService.isLive(requested) ||
+                EmbeddedBrowserProcess.owner?.let { it.token != requested || it.closing } == true) return
+            token = requested
+            setIntent(intent)
+            deadline = SystemClock.elapsedRealtime() + 3000
+        }
+        if (resumed) connectWindow()
+    }
+
+    private fun connectWindow() {
+        main.removeCallbacks(waitForStage)
+        val requested = token ?: return
+        if (isFinishing || isDestroyed || !resumed) return
+        val current = EmbeddedBrowserProcess.owner
+        if (!EmbeddedPageOwner.unlocked(this)) {
+            current?.closeBrowser()
+            WebTaskService.end(this, requested)
+            finish()
+            EmbeddedProfiles.retireIdle(applicationContext, requested)
+            return
+        }
+        if (current == null && WebTaskService.isLive(requested) && SystemClock.elapsedRealtime() < deadline) {
+            // STAGE and PRESENT are different IPCs. Only the former may create a managed owner.
+            main.postDelayed(waitForStage, 40)
+            return
+        }
+        if (current == null || current.token != requested || current.closing ||
+            (current.managed && !WebTaskService.isLive(requested))) {
+            // An expired presentation is not authority to cancel some still-pending network task.
+            if (current?.token == requested && current.managed && !WebTaskService.isLive(requested)) current.closeBrowser()
+            finish()
+            if (current == null) EmbeddedProfiles.retireIdle(applicationContext)
+            return
+        }
+        owner = current
         try {
-            launch = EmbeddedLaunch.fromIntent(this, intent)
-            createUi(requireNotNull(launch))
-            if (Build.VERSION.SDK_INT >= 33) onBackInvokedDispatcher.registerOnBackInvokedCallback(
-                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::back,
-            )
-            val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
-            if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            else registerReceiver(screenReceiver, filter)
-            screenReceiverRegistered = true
-            main.postDelayed(startupTimeout, 45000)
-            acquireAndStart(SystemClock.elapsedRealtime() + 3000)
+            if (view == null) createUi(current.launch)
+            if (!current.attach(this)) finish()
         } catch (_: Exception) {
-            fail(EmbeddedFailure.LAUNCH_INVALID, "网页启动参数无效，已停止启动。", "Invalid browser launch configuration.")
+            current.closeBrowser()
+            finish()
         } catch (_: LinkageError) {
-            fail(EmbeddedFailure.RUNTIME_LINKAGE, "内置引擎无法启动。", "The bundled engine could not start.")
+            current.closeBrowser()
+            finish()
         }
     }
 
@@ -136,430 +131,119 @@ class EmbeddedBrowserActivity : Activity() {
         }
         ui = native
         val root = native.column().apply { setBackgroundColor(native.paper) }
-        val bar = native.row()
+        root.setOnApplyWindowInsetsListener { v, ins ->
+            @Suppress("DEPRECATION")
+            v.setPadding(ins.systemWindowInsetLeft, ins.systemWindowInsetTop,
+                ins.systemWindowInsetRight, ins.systemWindowInsetBottom)
+            ins
+        }
+        val bar = native.toolbar()
         bar.addView(native.icon(android.R.drawable.ic_media_previous, native.t("后退", "Back")) { back() })
         bar.addView(native.column().apply {
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-            addView(native.text(launch.server.name, 17, true))
-            addView(native.text(native.t("GeckoView · 内置引擎", "GeckoView · bundled engine"), 12, false, true))
+            native.stretch(this)
+            addView(native.text(launch.server.name, 17, true).apply {
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            addView(native.text(native.t("内置 GeckoView", "Bundled GeckoView"), 13, false, true))
         })
-        bar.addView(native.icon(android.R.drawable.ic_popup_sync, native.t("刷新", "Reload")) {
-            if (prefsReady && guardReady && !closing) session?.reload()
-        })
-        bar.addView(native.button(native.t("关闭", "Close")) { closeBrowser() })
+        bar.addView(native.icon(android.R.drawable.ic_popup_sync, native.t("刷新", "Reload")) { owner?.reload(this) })
+        bar.addView(native.icon(android.R.drawable.ic_menu_close_clear_cancel, native.t("关闭", "Close")) { closeRequested() })
         root.addView(bar)
-        native.rule(root)
-        status = native.text(native.t("正在验证网页网络配置…", "Verifying browser network settings…"), 13, false, true)
-            .apply { setPadding(native.dp(14), native.dp(5), native.dp(14), native.dp(5)) }
+        status = native.text(native.t("正在验证网页网络配置…", "Verifying browser network settings…"), 14, false, true).apply {
+            setPadding(native.dp(16), native.dp(4), native.dp(16), native.dp(6))
+            setBackgroundColor(native.surface)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         root.addView(status)
         native.transportWarning(launch.server.url)?.let(root::addView)
+        native.rule(root)
         view = GeckoView(this).apply {
             isSaveEnabled = false
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-            setBackgroundColor(native.paper)
         }
         root.addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
     }
 
-    private fun acquireAndStart(deadline: Long) {
-        if (closing) return
-        try {
-            val lease = EmbeddedProfiles.tryLease(this)
-            if (lease == null) {
-                if (SystemClock.elapsedRealtime() < deadline) main.postDelayed({ acquireAndStart(deadline) }, 40)
-                else fail(EmbeddedFailure.PROFILE_BUSY, "另一个网页仍在关闭，请稍后重试。", "Another browser is still closing. Try again shortly.")
-                return
-            }
-            // Never call lease.close in this process, even when startup or shutdown fails.
-            EmbeddedBrowserProcess.lease = lease
-            val snapshot = requireNotNull(launch)
-            EmbeddedProfiles.claim(this, snapshot)
-            val expected = EmbeddedGeckoPreferences.expected(snapshot)
-            expectedPreferenceKeys = expected.keys.toSet()
-            EmbeddedGeckoPreferences.write(this, snapshot, expected)
-            val settings = GeckoRuntimeSettings.Builder()
-                .arguments(arrayOf("-profile", EmbeddedProfiles.profile(this, snapshot.server.profile).absolutePath))
-                // Empty explicitly disables both DebugConfig logging and the default /tmp lookup.
-                .configFilePath("")
-                .remoteDebuggingEnabled(false)
-                .debugLogging(false)
-                .consoleOutput(false)
-                .enterpriseRootsEnabled(true)
-                .build()
-            val engine = GeckoRuntime.create(applicationContext, settings)
-            runtime = engine
-            engine.setDelegate {
-                // This callback runs only after nativeRun returns. A close request, clean OS exit,
-                // or our timeout is not allowed to manufacture a completed-shutdown receipt.
-                try {
-                    EmbeddedProfiles.recordShutdown(this, snapshot)
-                } catch (_: Exception) {
-                    failureReason = EmbeddedFailure.SHUTDOWN_RECEIPT_WRITE
-                }
-                emitState("shutdown")
-                main.removeCallbacks(shutdownTimeout)
-                finish()
-                // Keep the lease reachable until this PID is killed, not merely until onShutdown.
-                EmbeddedBrowserProcess.exit(this)
-            }
-            emitState("starting")
-            verifyPreferences(expected)
-            prepareGuard(engine)
-        } catch (_: Exception) {
-            fail(EmbeddedFailure.RUNTIME_START, "内置引擎或独立存储无法启动。", "The bundled engine or its storage could not start.")
-        } catch (_: LinkageError) {
-            fail(EmbeddedFailure.RUNTIME_LINKAGE, "内置引擎无法加载。", "The bundled engine could not load.")
-        }
+    internal fun display(session: GeckoSession) {
+        val display = requireNotNull(view)
+        if (display.session !== session) display.setSession(session)
     }
 
-    private fun verifyPreferences(expected: Map<String, Any>) {
-        // Main Looper satisfies @HandlerThread. No GeckoSession exists at this point.
-        GeckoPreferenceController.getGeckoPrefs(expected.keys.toList()).accept({ preferences ->
-            if (closing) return@accept
-            val actual = preferences?.groupBy { it.pref }
-            val mismatched = expected.filter { (name, value) ->
-                val pref = actual?.get(name)?.singleOrNull()
-                val type = when (value) {
-                    is Boolean -> GeckoPreferenceController.PREF_TYPE_BOOL
-                    is Int -> GeckoPreferenceController.PREF_TYPE_INT
-                    is String -> GeckoPreferenceController.PREF_TYPE_STRING
-                    else -> GeckoPreferenceController.PREF_TYPE_INVALID
-                }
-                pref == null || pref.type != type || pref.value != value
-            }.keys
-            if (preferences == null || preferences.size != expected.size || mismatched.isNotEmpty()) {
-                fail(EmbeddedFailure.PREFS_MISMATCH, "代理配置读回不一致，网页未打开。", "Proxy readback did not match. The page was not opened.", mismatched)
-                return@accept
-            }
-            prefsReady = true
-            emitState("prefs-ready")
-            maybeOpenSession()
-        }, {
-            if (!closing) fail(EmbeddedFailure.PREFS_READBACK, "无法核验代理配置，网页未打开。", "Proxy settings could not be verified.")
-        })
+    internal fun showStatus(cn: String, en: String) { status?.text = ui?.t(cn, en) }
+
+    private fun mayNotify() = resumed && !isFinishing && !isDestroyed && hasWindowFocus() &&
+        EmbeddedPageOwner.unlocked(this)
+
+    internal fun notice(cn: String, en: String) {
+        if (!mayNotify()) return
+        toast?.cancel()
+        toast = Toast.makeText(this, ui?.t(cn, en) ?: cn, Toast.LENGTH_LONG).also { it.show() }
     }
 
-    private fun prepareGuard(engine: GeckoRuntime) {
-        guardConnectionsAllowed = false
-        val controller = engine.webExtensionController
-        controller.ensureBuiltIn(GUARD_LOCATION, GUARD_ID).accept({ installed ->
-            if (closing) return@accept
-            if (installed == null || installed.id != GUARD_ID) {
-                fail(EmbeddedFailure.GUARD_IDENTITY, "请求过滤器身份不符。", "Request guard identity did not match.")
-                return@accept
-            }
-            // Gecko queues Connect until a delegate exists. Drain those old-background connects
-            // with the admission gate closed BEFORE disabling; never configure a retired port.
-            installed.setMessageDelegate(guardMessages, NATIVE_APP)
-            emitState("guard-restarting")
-            // Persisted APP_STARTUP backgrounds can wait for the first browser window. Cycling
-            // the bundled extension starts it without opening an unguarded business session.
-            controller.disable(installed, WebExtensionController.EnableSource.APP).accept(disabledStage@ { disabled ->
-                if (closing) return@disabledStage
-                if (disabled == null || disabled.id != GUARD_ID) {
-                    fail(EmbeddedFailure.GUARD_DISABLE, "请求过滤器无法初始化。", "Request guard could not initialize.")
-                    return@disabledStage
-                }
-                disabled.setMessageDelegate(guardMessages, NATIVE_APP)
-                controller.enable(disabled, WebExtensionController.EnableSource.APP).accept(enabledStage@ { enabled ->
-                    if (closing) return@enabledStage
-                    if (enabled == null || enabled.id != GUARD_ID) {
-                        fail(EmbeddedFailure.GUARD_ENABLE, "请求过滤器无法启用。", "Request guard could not be enabled.")
-                        return@enabledStage
-                    }
-                    // Drain any queued Connect before opening admission. The fresh background's
-                    // bounded retry then establishes a new port belonging to this enabled run.
-                    enabled.setMessageDelegate(guardMessages, NATIVE_APP)
-                    guardConnectionsAllowed = true
-                    emitState("guard-enabled")
-                }, { if (!closing) fail(EmbeddedFailure.GUARD_ENABLE, "请求过滤器无法启用。", "Request guard could not be enabled.") })
-            }, { if (!closing) fail(EmbeddedFailure.GUARD_DISABLE, "请求过滤器无法初始化。", "Request guard could not initialize.") })
-        }, { if (!closing) fail(EmbeddedFailure.GUARD_INSTALL, "随包请求过滤器无法载入。", "The bundled request guard could not load.") })
+    internal fun certificateError() {
+        val native = ui ?: return
+        if (!mayNotify() || alert?.isShowing == true) return
+        alert = native.dialog(native.dialogBuilder()
+            .setTitle(native.t("无法验证服务器证书", "Server certificate could not be verified"))
+            .setMessage(native.t("连接已停止。请检查服务器证书和设备时间后重试。", "The connection was stopped. Check the server certificate and device time before retrying."))
+            .setPositiveButton(android.R.string.ok, null))
     }
 
-    private fun trusted(sender: WebExtension.MessageSender): Boolean = runCatching {
-        val uri = URI(sender.url)
-        sender.webExtension.id == GUARD_ID && sender.session == null && sender.isTopLevel &&
-            sender.environmentType == WebExtension.MessageSender.ENV_TYPE_EXTENSION &&
-            uri.scheme == "moz-extension" && !uri.host.isNullOrEmpty() && uri.rawUserInfo == null &&
-            uri.path == "/_generated_background_page.html" && uri.rawQuery == null && uri.rawFragment == null
-    }.getOrDefault(false)
-
-    private val guardMessages = object : WebExtension.MessageDelegate {
-        override fun onConnect(connected: WebExtension.Port) {
-            if (closing || !guardConnectionsAllowed) {
-                connected.disconnect()
-                return
-            }
-            if (connected.name != NATIVE_APP || !trusted(connected.sender)) {
-                connected.disconnect()
-                fail(EmbeddedFailure.GUARD_SENDER, "请求过滤器来源无法核验。", "Request guard sender could not be verified.")
-                return
-            }
-            if (port != null) {
-                connected.disconnect()
-                return
-            }
-            port = connected
-            connected.setDelegate(object : WebExtension.PortDelegate {
-                override fun onPortMessage(message: Any, incoming: WebExtension.Port) {
-                    if (closing || incoming !== port) return
-                    try {
-                        check(guardConnectionsAllowed && trusted(incoming.sender) && !guardReady)
-                        val receipt = message as? JSONObject ?: throw IllegalArgumentException()
-                        EmbeddedLaunch.exactKeys(receipt, setOf("type", "version", "nonce"))
-                        check(receipt.get("type") == "ready" && receipt.get("version") == 1)
-                        check(receipt.get("nonce") == requireNotNull(launch).nonce)
-                        guardReady = true
-                        emitState("guard-ready")
-                        maybeOpenSession()
-                    } catch (_: Exception) {
-                        guardReady = false
-                        fail(EmbeddedFailure.GUARD_RECEIPT_INVALID, "请求过滤器回执无效，网页已停止。", "Request guard verification failed.")
-                    }
-                }
-
-                override fun onDisconnect(disconnected: WebExtension.Port) {
-                    if (disconnected !== port || closing) return
-                    port = null
-                    guardReady = false
-                    fail(EmbeddedFailure.GUARD_DISCONNECTED, "请求过滤器已断开，网页已停止。", "Request guard disconnected. The page was stopped.")
-                }
-            })
-            val snapshot = requireNotNull(launch)
-            try {
-                connected.postMessage(JSONObject().put("type", "configure").put("version", 1)
-                    .put("nonce", snapshot.nonce).put("mount", snapshot.server.url)
-                    .put("neighbours", JSONArray(snapshot.mounts)))
-            } catch (_: Exception) {
-                fail(EmbeddedFailure.GUARD_CONFIG_SEND, "请求过滤器无法配置。", "Request guard configuration failed.")
-            }
-        }
-        // No sendNativeMessage handler or content-message delegate is exposed to remote pages.
-    }
-
-    private fun maybeOpenSession() {
-        if (closing || !resumed || !prefsReady || !guardConnectionsAllowed || !guardReady || session != null) return
-        try {
-            val snapshot = requireNotNull(launch)
-            val next = GeckoSession(GeckoSessionSettings.Builder()
-                .usePrivateMode(false)
-                .suspendMediaWhenInactive(true).build())
-            next.navigationDelegate = navigation
-            next.progressDelegate = progress
-            next.contentDelegate = content
-            next.promptDelegate = prompts
-            next.permissionDelegate = object : GeckoSession.PermissionDelegate {
-                override fun onContentPermissionRequest(
-                    session: GeckoSession, perm: GeckoSession.PermissionDelegate.ContentPermission,
-                ): GeckoResult<Int> = GeckoResult.fromValue(GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY)
-            }
-            session = next
-            next.open(requireNotNull(runtime))
-            view?.setSession(next)
-            next.setActive(true)
-            main.removeCallbacks(startupTimeout)
-            status?.text = ui?.t("正在连接本服务器…", "Connecting to this server…")
-            emitState("ready")
-            next.loadUri(snapshot.server.url)
-        } catch (_: Exception) {
-            fail(EmbeddedFailure.SESSION_OPEN, "网页会话无法打开。", "The browser session could not open.")
-        }
-    }
-
-    private fun own(uri: String): Boolean = runCatching {
-        val snapshot = requireNotNull(launch)
-        requireNotNull(MountPolicy.parse(snapshot.server.url)).classify(
-            uri, snapshot.mounts.map { requireNotNull(MountPolicy.parse(it)) },
-        ) == LinkKind.OWN
-    }.getOrDefault(false)
-
-    private val navigation = object : GeckoSession.NavigationDelegate {
-        override fun onLoadRequest(
-            session: GeckoSession, request: GeckoSession.NavigationDelegate.LoadRequest,
-        ): GeckoResult<AllowOrDeny> {
-            val allowed = !closing && prefsReady && guardReady &&
-                request.target != GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW && own(request.uri)
-            if (!allowed) notice("该链接不在当前服务器的网页范围内。", "This link is outside the current server's page scope.")
-            return GeckoResult.fromValue(if (allowed) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
-        }
-
-        override fun onSubframeLoadRequest(
-            session: GeckoSession, request: GeckoSession.NavigationDelegate.LoadRequest,
-        ): GeckoResult<AllowOrDeny> = GeckoResult.fromValue(
-            if (!closing && prefsReady && guardReady && own(request.uri)) AllowOrDeny.ALLOW else AllowOrDeny.DENY,
-        )
-
-        override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
-            notice("此版本暂不支持弹出新窗口。", "New browser windows are not supported in this edition.")
-            return null
-        }
-
-        override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
-            this@EmbeddedBrowserActivity.canGoBack = canGoBack
-        }
-
-        override fun onLoadError(session: GeckoSession, uri: String?, error: WebRequestError): GeckoResult<String>? {
-            if (closing) return null
-            emitState("load-error", error.code)
-            if (error.category == WebRequestError.ERROR_CATEGORY_SECURITY) {
-                status?.text = ui?.t("TLS 证书验证失败，连接已停止。", "TLS certificate validation failed. The connection was stopped.")
-                ui?.let { native -> native.dialog(AlertDialog.Builder(this@EmbeddedBrowserActivity)
-                    .setTitle(native.t("无法验证服务器证书", "Server certificate could not be verified"))
-                    .setMessage(native.t("连接已停止。请检查服务器证书和设备时间后重试。", "The connection was stopped. Check the server certificate and device time before retrying."))
-                    .setPositiveButton(android.R.string.ok, null)) }
-            } else status?.text = ui?.t("网页连接失败，请检查服务器与代理后重试。", "Page connection failed. Check the server and proxy, then retry.")
-            // Null aborts the load; no error-page script, addCertException, or TLS override.
-            return null
-        }
-    }
-
-    private val progress = object : GeckoSession.ProgressDelegate {
-        override fun onPageStart(session: GeckoSession, url: String) {
-            if (!closing) emitState("ready")
-        }
-        override fun onPageStop(session: GeckoSession, success: Boolean) {
-            if (closing) return
-            if (success) status?.text = ui?.t("本服务器 · 独立持久存储", "This server · separate persistent storage")
-            emitState(if (success) "loaded" else "load-stopped")
-        }
-    }
-
-    private val content = object : GeckoSession.ContentDelegate {
-        override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
-            runCatching { response.body?.close() }
-            notice("此版本暂不支持网页下载。", "Page downloads are not supported in this edition.")
-        }
-        override fun onCloseRequest(session: GeckoSession) = closeBrowser()
-        override fun onCrash(session: GeckoSession) = fail(EmbeddedFailure.CONTENT_CRASH, "网页引擎异常退出，请重新打开。", "The browser engine stopped. Open the page again.")
-    }
-
-    private val prompts = object : GeckoSession.PromptDelegate {
-        override fun onFilePrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.FilePrompt): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
-            notice("此版本暂不支持网页文件选择。", "File selection is not supported in this edition.")
-            return GeckoResult.fromValue(prompt.dismiss())
-        }
-        override fun onPopupPrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.PopupPrompt): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
-            notice("此版本暂不支持弹出新窗口。", "New browser windows are not supported in this edition.")
-            return GeckoResult.fromValue(prompt.dismiss())
-        }
-        override fun onBeforeUnloadPrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.BeforeUnloadPrompt): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> =
-            GeckoResult.fromValue(prompt.confirm(AllowOrDeny.ALLOW))
-    }
-
-    private fun notice(cn: String, en: String) {
-        val now = SystemClock.elapsedRealtime()
-        if (closing || now - lastNotice < 1500) return
-        lastNotice = now
-        Toast.makeText(this, ui?.t(cn, en) ?: cn, Toast.LENGTH_LONG).show()
-    }
-
-    private fun fail(reason: EmbeddedFailure, cn: String, en: String, prefKeys: Collection<String> = emptyList()) {
-        if (closing) return
-        failureReason = reason
-        // Keys originate from our static expected map; no value or Gecko-supplied key is exported.
-        failedPreferenceKeys = prefKeys.filter { it in expectedPreferenceKeys }.distinct().sorted()
-        notice(cn, en)
-        status?.text = ui?.t(cn, en) ?: cn
-        emitState("failed")
-        closeBrowser()
-    }
-
-    private fun emitState(phase: String, errorCode: Int? = null) {
-        val snapshot = launch ?: return
-        val event = Intent(packageName + ".embedded.STATE").setPackage(packageName)
-            .putExtra("profile", snapshot.server.profile).putExtra("pid", Process.myPid())
-            .putExtra("phase", phase).putExtra("prefsReady", prefsReady).putExtra("guardReady", guardReady)
-            .putExtra("guardEnabled", guardConnectionsAllowed)
-        failureReason?.let { event.putExtra("reason", it.code) }
-        if (failedPreferenceKeys.isNotEmpty()) event.putStringArrayListExtra("prefKeys", ArrayList(failedPreferenceKeys))
-        if (errorCode != null) event.putExtra("errorCode", errorCode)
-        // Only app/signature-permission receivers can observe metadata; no page content or URL.
-        sendBroadcast(event, packageName + ".permission.ENGINE_CONTROL")
-    }
-
-    internal fun closeBrowser(target: EmbeddedCloseRequest) {
-        val snapshot = launch ?: return
-        if (target.matches(snapshot.server.profile, snapshot.nonce)) closeBrowser()
-    }
-
-    internal fun closeBrowser() {
-        if (closing) return
-        closing = true
-        if (EmbeddedBrowserProcess.activity !== this) {
-            finish()
-            return
-        }
-        main.removeCallbacks(startupTimeout)
-        emitState("closing")
+    internal fun releaseDisplay() {
+        alert?.dismiss()
+        alert = null
+        toast?.cancel()
+        toast = null
         view?.visibility = View.INVISIBLE
-        runCatching { session?.stop() }
-        runCatching { session?.setActive(false) }
-        runCatching { view?.releaseSession() }
-        runCatching { session?.close() }
-        session = null
-        guardReady = false
-        guardConnectionsAllowed = false
-        runCatching { port?.disconnect() }
-        port = null
-        main.postDelayed(shutdownTimeout, 10000)
-        val engine = runtime
-        if (engine == null) {
-            main.removeCallbacks(shutdownTimeout)
-            finish()
-            EmbeddedBrowserProcess.exit(this)
-        } else runCatching { engine.shutdown() }.onFailure { shutdownTimeout.run() }
+        if (view?.session != null) view?.releaseSession()
+    }
+
+    internal fun ownerClosed() {
+        runCatching { releaseDisplay() }
+        finish()
     }
 
     override fun onResume() {
         super.onResume()
         resumed = true
-        if ((getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked) {
-            closeBrowser()
-            return
-        }
-        if (!closing) {
-            view?.visibility = View.VISIBLE
-            session?.setActive(true)
-            maybeOpenSession()
-        }
+        connectWindow()
+        if (!isFinishing) view?.visibility = View.VISIBLE
     }
 
     override fun onPause() {
         resumed = false
-        view?.visibility = View.INVISIBLE
-        runCatching { session?.stop() }
-        runCatching { session?.setActive(false) }
+        main.removeCallbacks(waitForStage)
+        // Relinquish only the presentation. GeckoView releases its display, not the document.
+        owner?.detach(this)
         super.onPause()
     }
 
     override fun onStop() {
-        closeBrowser()
+        // An explicit foreground-only fallback has no service entitlement after it is hidden.
+        owner?.windowStopped(this, isChangingConfigurations)
         super.onStop()
     }
 
     override fun onDestroy() {
-        if (screenReceiverRegistered) runCatching { unregisterReceiver(screenReceiver) }
-        closeBrowser()
+        main.removeCallbacks(waitForStage)
+        owner?.forgetWindow(this)
+        owner = null
         super.onDestroy()
     }
 
-    // API 33+ uses the platform dispatcher registered in onCreate; this serves API 26–32.
     @android.annotation.SuppressLint("GestureBackNavigation")
     @Deprecated("API 26–32 back dispatcher")
-    override fun onBackPressed() {
-        if (Build.VERSION.SDK_INT < 33) back()
-    }
+    override fun onBackPressed() { if (Build.VERSION.SDK_INT < 33) back() }
 
-    private fun back() {
-        if (!closing && canGoBack && prefsReady && guardReady) session?.goBack()
-        else closeBrowser()
-    }
+    private fun back() { if (owner?.back(this) != true) closeRequested() }
 
-    companion object {
-        private const val GUARD_ID = "embedded-guard@narrafork.dev"
-        private const val GUARD_LOCATION = "resource://android/assets/embedded-guard/"
-        private const val NATIVE_APP = "embedded_guard"
+    private fun closeRequested() {
+        val requested = token
+        val current = EmbeddedBrowserProcess.owner
+        if (requested != null && current?.token == requested) current.closeBrowser()
+        else if (requested != null && WebTaskService.isLive(requested)) WebTaskService.end(this, requested)
+        finish()
     }
 }

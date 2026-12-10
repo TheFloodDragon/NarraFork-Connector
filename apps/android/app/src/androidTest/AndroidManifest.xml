@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Additional runner only in the test APK, alongside the normal API 28 smoke runner. -->
+    <instrumentation android:name="dev.narrafork.connector.WebTaskServiceInstrumentation"
+        android:targetPackage="dev.narrafork.connector.debug" />
+</manifest>

@@ -118,8 +118,18 @@ impl Engine {
                 let _gate = lock(&self.mutations)?;
                 let id = text(&r, "serverId")?;
                 let mut registry = lock(&self.registry)?;
-                let s = registry.get(id)?;
-                Ok(json!(registry.reserve(id, s.auth_epoch, "web")?))
+                let epoch = if r.get("authEpoch").is_some() {
+                    number(&r, "authEpoch")?
+                } else {
+                    registry.get(id)?.auth_epoch
+                };
+                Ok(json!(registry.reserve(id, epoch, "web")?))
+            }
+            (false, "openExistingWeb") => {
+                let _gate = lock(&self.mutations)?;
+                let id = text(&r, "serverId")?;
+                let epoch = number(&r, "authEpoch")?;
+                Ok(json!(lock(&self.registry)?.existing_web(id, epoch)?))
             }
             (false, "connect" | "disconnect") => {
                 self.select_server(text(&r, "serverId")?, op == "connect")

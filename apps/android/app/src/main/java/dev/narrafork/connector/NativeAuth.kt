@@ -2,9 +2,11 @@ package dev.narrafork.connector
 
 import android.app.AlertDialog
 import android.text.InputType
+import android.view.View
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import java.nio.CharBuffer
 
 /** All passwords, challenges, tokens and data keys stay out of JSON and out of the WebView. */
@@ -43,38 +45,46 @@ internal class NativeAuth(private val a: MainActivity) {
     }
 
     fun page(box: LinearLayout, s: Server?) {
-        if (s == null || !s.selected || s.cleanup != null) return
+        if (s == null || !s.selected || s.cleanup != null) {
+            box.addView(ui.note(a.t(
+                "这台服务器当前无法验证账号。请返回清单查看连接状态。",
+                "Account verification is unavailable for this server. Check its connection status in the list.",
+            ), warning = true))
+            box.addView(ui.button(a.t("返回服务器列表", "Back to connections")) { a.navigate("home") })
+            return
+        }
         box.addView(ui.heading(s.name))
         box.addView(ui.text(s.url, 14, false, true))
         ui.transportWarning(s.url)?.let(box::addView)
-        box.addView(
-            ui.text(
-                a.t(
-                    "此账号代次将使用原生验证。切换到原页登录需要先退出此 NF。",
-                    "This account will use native verification. Sign out of this server before switching to website sign-in.",
-                )
-            )
-        )
         if (s.id to s.epoch in a.verified)
-            box.addView(ui.text(a.t("已验证：", "Verified: ") + (s.user ?: "")))
-        val user = ui.field(a.t("用户名", "Username"), s.user ?: "", max = 128)
+            box.addView(ui.text(a.t("已验证：", "Verified: ") + (s.user ?: ""), 14, true))
+        ui.gap(box, 12)
+        val form = ui.panel()
+        box.addView(form)
+        val user = ui.field("", s.user ?: "", max = 128).apply { id = View.generateViewId() }
         val pass =
             ui.field(
-                a.t("密码", "Password"),
+                "",
                 type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
                 max = 4096,
-            )
+            ).apply { id = View.generateViewId() }
         val remember =
-            CheckBox(a).apply {
+            CheckBox(ui.controlContext).apply {
                 text = a.t("在此设备记住此账号的密码", "Remember this password on this device")
                 setTextColor(ui.ink)
+                minimumHeight = ui.dp(48)
+                isSaveEnabled = false
             }
-        box.addView(user)
-        box.addView(pass)
-        box.addView(remember)
-        box.addView(
-            ui.button(a.t("验证账号", "Verify account")) {
-                if (!a.ready || !sameBinding(s, a.servers[s.id])) return@button
+        form.addView(ui.text(a.t("用户名", "Username"), 14, true).apply { labelFor = user.id })
+        form.addView(user)
+        ui.gap(form, 8)
+        form.addView(ui.text(a.t("密码", "Password"), 14, true).apply { labelFor = pass.id })
+        form.addView(pass)
+        form.addView(remember)
+        ui.gap(form, 8)
+        form.addView(
+            ui.primary(a.t("验证账号", "Verify account")) {
+                if (!a.ready || !sameBinding(s, a.servers[s.id])) return@primary
                 abort()
                 val n = ticket
                 val username = CoreUtf8.encode(user.text.toString())
@@ -83,7 +93,7 @@ internal class NativeAuth(private val a: MainActivity) {
                     username.fill(0)
                     typed.fill(0)
                     a.notice("请检查用户名和密码长度。", "Check the username and password length.")
-                    return@button
+                    return@primary
                 }
                 fun send(secret: ByteArray) {
                     if (!current(s, n)) {
@@ -109,6 +119,11 @@ internal class NativeAuth(private val a: MainActivity) {
                     }
             }
         )
+        ui.gap(box, 12)
+        box.addView(ui.note(a.t(
+            "在应用内验证后，如需改用网页登录，请先退出这台服务器上的账号。",
+            "After verifying in the app, sign out of this server before switching to website sign-in.",
+        )))
         box.addView(
             ui.button(a.t("打开原页登录", "Sign in on original site")) {
                 abort()
@@ -144,7 +159,12 @@ internal class NativeAuth(private val a: MainActivity) {
                         type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
                         max = 128,
                     )
-                val backup = CheckBox(a).apply { text = a.t("使用备用码", "Use backup code") }
+                val backup = CheckBox(ui.controlContext).apply {
+                    text = a.t("使用备用码", "Use backup code")
+                    setTextColor(ui.ink)
+                    minimumHeight = ui.dp(48)
+                    isSaveEnabled = false
+                }
                 val box =
                     ui.column().apply {
                         setPadding(ui.dp(22), 0, ui.dp(22), 0)
@@ -153,9 +173,9 @@ internal class NativeAuth(private val a: MainActivity) {
                     }
                 challenge =
                     ui.dialog(
-                        AlertDialog.Builder(a)
+                        ui.dialogBuilder()
                             .setTitle(a.t("多因素验证", "Multi-factor verification"))
-                            .setView(box)
+                            .setView(ScrollView(ui.controlContext).apply { addView(box) })
                             .setNegativeButton(android.R.string.cancel) { _, _ -> abort() }
                             .setOnCancelListener { abort() }
                             .setPositiveButton(android.R.string.ok) { _, _ ->

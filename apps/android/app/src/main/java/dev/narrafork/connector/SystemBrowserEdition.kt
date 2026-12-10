@@ -16,6 +16,17 @@ internal object BrowserEdition {
     fun available(): Boolean = SitePane.available()
     fun sweep(context: Context) = SitePane.sweepTemporary()
     fun open(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy): Boolean = false
+    fun stage(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy, token: String) = false
+    fun present(activity: Activity, token: String) = false
+    fun canStartTask(context: Context, token: String) = true
+    fun stopTask(context: Context, token: String) = Unit
+    private val observers = mutableMapOf<String, (Boolean) -> Unit>() // manager and service share the UI looper
+    fun observeTask(context: Context, token: String, listener: (Boolean) -> Unit): () -> Unit {
+        check(opaqueId.matches(token) && token !in observers)
+        observers[token] = listener
+        return { observers.remove(token, listener) }
+    }
+    fun ownerStopped(context: Context, token: String) { observers.remove(token)?.invoke(false) }
     fun clear(context: Context, profile: String, done: (Boolean) -> Unit) =
         done(SitePane.deletePrivate(profile))
     fun requestClose(context: Context, profile: String? = null) = Unit

@@ -37,6 +37,7 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
     private val profiles = linkedSetOf<String>()
     private val pids = linkedSetOf<Int>()
     private val completed = linkedSetOf<String>()
+    private val wireResults = linkedMapOf<String, JSONObject>()
     private val events = ArrayBlockingQueue<EngineState>(128)
     private var receiverRegistered = false
     private var browserPid: Int? = null
@@ -124,6 +125,7 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
             putInt("nf_proxy_load_errors", loadErrors)
             putInt("nf_proxy_observation_ms", FAILURE_OBSERVATION_MS.toInt())
             REQUIRED.forEach { putString("nf_case_$it", if (it in completed) "passed" else "not_passed") }
+            wireResults.forEach { (name, evidence) -> putString("nf_wire_$name", evidence.toString()) }
             putString("nf_scope", "synthetic_loopback_documents_no_remote_accounts")
             putString("nf_tls_proxy", "not_tested_http_and_ws_only")
             if (problem == null) putString("stream", "\nNF_EMBEDDED_SMOKE_OK steps=$passed cases=${completed.size}\n")
@@ -243,6 +245,14 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
             requireSmoke(restrictedDomainObservations == 2 && proxies.all { it.restrictedRequests.get() == 0 },
                 "restricted_domain_filter_bypassed")
             completed.add("restricted_domains")
+        }
+        // The service-backed suite listens to nonce-bound events itself. Keep the original 19 cold
+        // processes and their real shutdown receipts independent of the intentional process-death test.
+        targetContext.unregisterReceiver(receiver); receiverRegistered = false
+        EmbeddedWireLifecycle(this, server, { profiles.add(it) }).run { name, run ->
+            val evidence = step("wire.$name", run)
+            check(name in WIRE_CASES && wireResults.put(name, evidence) == null)
+            completed.add(name)
         }
         step("evidence.all_required_cases_ran") {
             requireSmoke(completed.containsAll(REQUIRED), "required_case_missing")
@@ -685,8 +695,11 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
         val ENGINE_REASONS = EmbeddedFailure.entries.map { it.code }.toSet()
         val JAVASCRIPT_ERRORS = setOf("indexeddb_open", "indexeddb_blocked", "indexeddb_transaction", "indexeddb_abort",
             "indexeddb_open_timeout", "websocket_error", "websocket_timeout", "report_rejected", "javascript_failed")
+        val WIRE_CASES = listOf("home_resume", "pending_open_home", "preload_http", "preload_socks",
+            "preload_http_outage", "preload_socks_outage", "background_close", "background_clear", "lock_revoke",
+            "process_loss", "pending_cancel", "pending_manager_cancel")
         val REQUIRED = listOf("render", "direct", "mount_filter", "storage_isolation", "cold_restart", "http_cache_isolation",
             "targeted_clear", "clear_other_live", "stale_close", "active_clear", "http_proxy", "http_fail_closed",
-            "socks_proxy", "socks_dns", "socks_fail_closed", "direct_recovery", "restricted_domains")
+            "socks_proxy", "socks_dns", "socks_fail_closed", "direct_recovery", "restricted_domains") + WIRE_CASES
     }
 }

@@ -15,8 +15,10 @@ import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -36,8 +38,11 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
         val boundaries: Boolean,
         val proxyFailureProbe: Boolean,
         val restrictedDomainProbe: Boolean,
+        val wire: Wire?,
     ) {
         val reports = ArrayBlockingQueue<JSONObject>(8)
+        val requests = AtomicInteger()
+        val firstDocumentAt = AtomicLong()
         val armedAtNanos = AtomicLong()
         private val counts = ConcurrentHashMap<String, AtomicInteger>()
         fun hit(name: String) { counts.computeIfAbsent(name) { AtomicInteger() }.incrementAndGet() }
@@ -47,6 +52,39 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
             .put("stage", sequence).put("mount", mount).put("storage", storage)
             .put("writeMarker", writeMarker ?: JSONObject.NULL).put("boundaries", boundaries)
             .put("proxyFailureProbe", proxyFailureProbe).put("restrictedDomainProbe", restrictedDomainProbe)
+            .put("wire", wire != null).put("trustedReturn", wire?.trustedReturn == true)
+    }
+
+    /** Only the instrumentation releases these HTTP responses, never a timer or the page. */
+    class Wire(holdDocument: Boolean = false, val trustedReturn: Boolean = false) {
+        val document = CountDownLatch(if (holdDocument) 1 else 0)
+        val gates = mapOf("hidden" to Gate(), "shown" to Gate())
+        class Gate {
+            val nonce = AtomicReference<String?>()
+            val requestedAt = AtomicLong()
+            val releasedAt = AtomicLong()
+            val reportedAt = AtomicLong()
+            val proof = AtomicReference<String?>()
+            val challenge = UUID.randomUUID().toString()
+            private val allowed = CountDownLatch(1)
+            fun release() {
+                check(requestedAt.get() != 0L && releasedAt.compareAndSet(0, System.nanoTime()))
+                allowed.countDown()
+            }
+            fun respond(socket: Socket, memory: String?) {
+                require(memory != null && memory.matches(Regex("[0-9a-f]{32}")) && nonce.compareAndSet(null, memory))
+                requestedAt.set(System.nanoTime())
+                check(allowed.await(90, TimeUnit.SECONDS))
+                FixtureHttp.respond(socket, 200, challenge)
+            }
+            fun accept(value: JSONObject) {
+                val received = System.nanoTime()
+                require(releasedAt.get() != 0L && releasedAt.get() < received &&
+                    nonce.get() == value.getString("memory") && value.getString("proof") == challenge &&
+                    value.getString("subresource") == "subresource-ok" && value.getInt("blockedAttempts") == 1 &&
+                    proof.compareAndSet(null, value.getString("proof")) && reportedAt.compareAndSet(0, received))
+            }
+        }
     }
 
     private val next = AtomicInteger()
@@ -59,8 +97,14 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
     /** Fixed counters only: never return a request path, document body or marker. */
     fun diagnosticCounts(): Map<String, Int> {
         val stage = active.get()
-        return listOf("document", "script", "subresource", "cache", "fetch", "socket", "report", "blocked")
-            .associateWith { stage?.count(it) ?: 0 }
+        val counts = listOf("document", "script", "subresource", "cache", "fetch", "socket", "challenge", "report", "blocked")
+            .associateWith { stage?.count(it) ?: 0 }.toMutableMap()
+        stage?.wire?.gates?.forEach { (name, gate) ->
+            counts["${name}_requested"] = if (gate.requestedAt.get() > 0) 1 else 0
+            counts["${name}_released"] = if (gate.releasedAt.get() > 0) 1 else 0
+            counts["${name}_reported"] = if (gate.reportedAt.get() > 0) 1 else 0
+        }
+        return counts
     }
 
     fun begin(
@@ -71,10 +115,11 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
         boundaries: Boolean = false,
         proxyFailureProbe: Boolean = false,
         restrictedDomainProbe: Boolean = false,
+        wire: Wire? = null,
     ): Stage {
         require(mount.startsWith('/') && mount.endsWith('/'))
         val stage = Stage(next.incrementAndGet(), mount, storage, writeMarker, cacheResponse, boundaries,
-            proxyFailureProbe, restrictedDomainProbe)
+            proxyFailureProbe, restrictedDomainProbe, wire)
         active.set(stage)
         return stage
     }
@@ -82,6 +127,7 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
     private fun serve(socket: Socket, stage: Stage?) {
         val input = socket.getInputStream()
         val request = FixtureHttp.read(input) ?: return
+        active.get()?.requests?.incrementAndGet() // Includes unrecognized and expired traffic in the quiet window.
         if (stage == null) { FixtureHttp.respond(socket, 503, "inactive"); return }
         if (stage !== active.get()) { FixtureHttp.respond(socket, 410, "expired connection"); return }
         val requestStage = request.query["stage"]?.toIntOrNull()
@@ -107,6 +153,8 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
         when (endpoint) {
             "" -> {
                 stage.hit("document")
+                stage.firstDocumentAt.compareAndSet(0, System.nanoTime())
+                stage.wire?.let { check(it.document.await(90, TimeUnit.SECONDS)) }
                 val config = stage.config().toString().replace("<", "\\u003c")
                 FixtureHttp.respond(socket, 200, """
                     <!doctype html><html><head><meta charset="utf-8">
@@ -126,6 +174,11 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
                 FixtureHttp.respond(socket, 200, "window.fixtureSubresource='subresource-ok';", "application/javascript")
             }
             "payload" -> { stage.hit("fetch"); FixtureHttp.respond(socket, 200, "fetch-ok") }
+            "challenge" -> {
+                val gate = requireNotNull(stage.wire?.gates?.get(request.query["phase"]))
+                stage.hit("challenge")
+                gate.respond(socket, request.query["memory"])
+            }
             "cache.txt" -> {
                 stage.hit("cache")
                 FixtureHttp.respond(socket, 200, stage.cacheResponse, cache = "public, max-age=86400, immutable")
@@ -151,6 +204,7 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
                     return
                 }
                 stage.hit("report")
+                stage.wire?.gates?.get(value.optString("phase"))?.accept(value)
                 if (value.optString("phase") == "proxy-failure-armed") stage.armedAtNanos.set(System.nanoTime())
                 if (!stage.reports.offer(value)) fault.compareAndSet(null, "report_queue_full")
                 FixtureHttp.respond(socket, 200, "accepted")

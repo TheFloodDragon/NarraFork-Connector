@@ -104,6 +104,50 @@
     });
   };
   try {
+    if (config.wire) {
+      // A closure-only value: a reloaded document cannot reconstruct it from a URL, storage or PID.
+      var memory = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (byte) {
+        return ('0' + byte.toString(16)).slice(-2);
+      }).join('');
+      var blockedAttempts = 0;
+      var tapArmed = false, tapped = false;
+      var trustedTap = config.trustedReturn && new Promise(function (resolve) {
+        var button = document.createElement('button');
+        button.textContent = 'Confirm the restored fixture page';
+        button.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;z-index:10';
+        button.addEventListener('click', function (event) {
+          if (tapArmed && event.isTrusted) { tapped = true; resolve(); }
+        });
+        document.body.appendChild(button);
+      });
+      var prior = null, saved = null;
+      if (config.writeMarker !== null) {
+        var wireDb = await openDatabase();
+        try {
+          prior = await snapshot(wireDb);
+          document.cookie = 'nf_embedded_marker=' + config.writeMarker + '; Path=/; Max-Age=86400; SameSite=Lax';
+          localStorage.setItem('nf-embedded-marker', config.writeMarker);
+          await databaseValue(wireDb, config.writeMarker);
+          saved = await snapshot(wireDb);
+        } finally { wireDb.close(); }
+      }
+      for (var phase of ['hidden', 'shown']) {
+        var challenge = await fetch(endpoint('challenge') + '&phase=' + phase + '&memory=' + memory,
+          { cache: 'no-store' });
+        if (!challenge.ok) throw new Error('challenge_rejected');
+        var proof = await challenge.text();
+        if (phase === 'shown' && trustedTap) { tapArmed = true; await trustedTap; }
+        if (!blockedAttempts) {
+          blockedAttempts++;
+          var outside = config.mount === '/nf-b/' ? '/nf-a/' : '/nf-b/';
+          await fetch(outside + 'blocked-fetch' + suffix, { cache: 'no-store' }).catch(function () {});
+        }
+        await report({ phase: phase, proof: proof, memory: memory, blockedAttempts: blockedAttempts,
+          subresource: window.fixtureSubresource, visibility: document.visibilityState, prior: prior, saved: saved,
+          trustedTap: tapped });
+      }
+      return;
+    }
     document.title = 'NF embedded fixture rendered';
     var visible = document.getElementById('fixture-result');
     visible.textContent = 'JavaScript and DOM executed';

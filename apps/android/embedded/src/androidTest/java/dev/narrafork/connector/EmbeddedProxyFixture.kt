@@ -18,6 +18,7 @@ internal class EmbeddedProxyFixture(val mode: String, private val originPort: In
         val fetches = AtomicInteger()
         val websockets = AtomicInteger()
         val reports = AtomicInteger()
+        val challenges = AtomicInteger()
         val absolute = AtomicInteger()
     }
 
@@ -26,6 +27,8 @@ internal class EmbeddedProxyFixture(val mode: String, private val originPort: In
     val socksDomains = AtomicInteger()
     val socksAddresses = AtomicInteger()
     val restrictedRequests = AtomicInteger()
+    val unavailable = AtomicBoolean()
+    val unavailableAttempts = AtomicInteger()
     val connectAttempts = AtomicInteger()
     val connectAccepted = AtomicInteger()
     val connectHttpRequests = AtomicInteger()
@@ -106,6 +109,11 @@ internal class EmbeddedProxyFixture(val mode: String, private val originPort: In
         }
         val destination = FixtureHttp.readExactly(input, 2)
         val port = ((destination[0].toInt() and 0xff) shl 8) or (destination[1].toInt() and 0xff)
+        if (unavailable.get() && allowed(host, port)) {
+            unavailableAttempts.incrementAndGet()
+            output.write(byteArrayOf(5, 4, 0, 1, 0, 0, 0, 0, 0, 0)); output.flush()
+            return
+        }
         if (host == "addons.mozilla.org") restrictedRequests.incrementAndGet()
         if (!allowed(host, port)) {
             refusedDestinations.incrementAndGet()
@@ -125,6 +133,11 @@ internal class EmbeddedProxyFixture(val mode: String, private val originPort: In
 
     private fun http(client: Socket) {
         val request = readRequest(client.getInputStream()) ?: return
+        if (unavailable.get() && allowed(request.uri.host, request.uri.port)) {
+            unavailableAttempts.incrementAndGet()
+            FixtureHttp.respond(client, 502, "relay unavailable")
+            return
+        }
         if (request.method == "CONNECT") {
             connectAttempts.incrementAndGet()
             val authority = request.uri
@@ -185,6 +198,7 @@ internal class EmbeddedProxyFixture(val mode: String, private val originPort: In
                 path.endsWith("payload") -> counts!!.fetches.incrementAndGet()
                 path.endsWith("socket") -> counts!!.websockets.incrementAndGet()
                 path.endsWith("report") -> counts!!.reports.incrementAndGet()
+                path.endsWith("challenge") -> counts!!.challenges.incrementAndGet()
             }
         }
         val websocket = request.headers["upgrade"]?.equals("websocket", true) == true

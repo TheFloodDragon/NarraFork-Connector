@@ -24,6 +24,7 @@ jobs:
       - run: cargo test --locked --workspace --doc
       - run: node --test apps/ui/tests/*.test.cjs
       - run: python3 -B -m unittest discover -s apps/android/probe -p 'test_*.py'
+      - run: python3 -B -m unittest discover -s tools/tests -p 'test_*.py'
       - run: python3 -B apps/harmony/scripts/check-host-source.py
       - run: python3 -B tools/release/routes.py check
       - run: python3 -B -m unittest discover -s tools/release -p 'test_*.py'

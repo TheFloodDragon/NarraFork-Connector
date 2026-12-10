@@ -10,7 +10,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
-      - 'tools/tests/test_embedded_package.py'
+      - 'tools/tests/test_embedded_*.py'
   workflow_dispatch:
     inputs:
       source_run:
@@ -192,7 +192,7 @@ jobs:
           sudo chmod a+rw /dev/kvm
           "$ANDROID_HOME/emulator/emulator" -accel-check
           df -h .
-      - name: Validate pages, persistent profiles and actual proxy traffic
+      - name: Validate background loads, preloads, persistent profiles and actual proxy traffic
         run: |
           python3 -B apps/android/tests/run-embedded-smoke.py \
             --sdk "$ANDROID_HOME" \

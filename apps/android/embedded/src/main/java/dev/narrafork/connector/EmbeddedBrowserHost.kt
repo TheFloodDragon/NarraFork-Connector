@@ -26,6 +26,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.Executors
 import org.json.JSONArray
@@ -35,6 +36,54 @@ import org.json.JSONObject
 internal object EmbeddedBrowserHost {
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
+    // Only a digest, never an Activity or a launch snapshot. Duplicate manager callbacks are benign.
+    private var lastStage: String? = null
+
+    /** Called after the manager has received this service generation's start acknowledgement. */
+    @Synchronized
+    fun stage(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy, token: String): Boolean {
+        if (!opaqueId.matches(token) || !WebTaskService.holdsGrant(token) || EmbeddedProfiles.inBrowserProcess(activity)) return false
+        return try {
+            val ui = (activity as? MainActivity)?.ui
+            val launch = EmbeddedLaunch.create(server, servers, proxy, ui?.theme, ui?.language, token)
+            val digest = launch.digest()
+            if (!EmbeddedProfiles.reserveTask(activity, launch, digest, lastStage == digest)) return true
+            try {
+                val request = Intent(activity, EmbeddedBrowserControlReceiver::class.java)
+                    .setAction(activity.packageName + ".embedded.STAGE")
+                    .putExtra(EmbeddedLaunch.TOKEN, token).putExtra(EmbeddedLaunch.EXTRA, launch.encode())
+                activity.sendBroadcast(request, activity.packageName + ".permission.ENGINE_CONTROL")
+            } catch (error: Exception) {
+                EmbeddedProfiles.cancelPending(activity, server.profile, token)
+                throw error
+            }
+            lastStage = digest
+            true
+        } catch (_: Exception) { false }
+    }
+
+    /** User-initiated display only. No URL, snapshot, reservation or navigation is replayed here. */
+    fun present(activity: Activity, token: String): Boolean {
+        if (!opaqueId.matches(token) || activity.isFinishing || activity.isDestroyed || !activity.hasWindowFocus() ||
+            !WebTaskService.holdsGrant(token) || EmbeddedProfiles.inBrowserProcess(activity)) return false
+        return try {
+            if (!EmbeddedProfiles.presentable(activity, token)) return false
+            activity.startActivity(Intent(activity, EmbeddedBrowserActivity::class.java)
+                .setAction(activity.packageName + ".embedded.PRESENT").putExtra(EmbeddedLaunch.TOKEN, token)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            true
+        } catch (_: Exception) { false }
+    }
+
+    fun stopTask(context: Context, token: String) {
+        if (!opaqueId.matches(token) || EmbeddedProfiles.inBrowserProcess(context)) return
+        val app = context.applicationContext
+        runCatching {
+            EmbeddedProfiles.closeTarget(app, null)?.takeIf { it.nonce == token }?.let { sendClose(app, it) }
+        }
+        // Also covers the gap between starting the service and publishing a STAGE reservation.
+        WebTaskService.end(app, token)
+    }
 
     fun open(context: Activity, server: Server, servers: List<Server>, proxy: HostProxy): Boolean {
         var launch: Intent? = null
@@ -64,7 +113,6 @@ internal object EmbeddedBrowserHost {
         return Intent(context, EmbeddedBrowserActivity::class.java)
             .setAction(context.packageName + ".embedded.OPEN")
             .putExtra(EmbeddedLaunch.EXTRA, launch.encode())
-            .addFlags(Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or Intent.FLAG_ACTIVITY_NO_HISTORY)
             .apply { if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
     }
 
@@ -176,22 +224,33 @@ internal data class EmbeddedCloseRequest(val profile: String, val nonce: String)
 /** Only a non-exported, signature-permission receiver in :embeddedbrowser may use this. */
 class EmbeddedBrowserControlReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (
-            intent.action != context.packageName + ".embedded.CLOSE" ||
-                intent.component != ComponentName(context, EmbeddedBrowserControlReceiver::class.java) ||
-                intent.data != null || intent.clipData != null || intent.selector != null ||
-                !intent.categories.isNullOrEmpty() || !EmbeddedProfiles.inBrowserProcess(context)
-        ) return
-        val target = runCatching {
-            require(intent.extras?.keySet() == setOf("profile", "nonce"))
-            EmbeddedCloseRequest(requireNotNull(intent.getStringExtra("profile")),
-                requireNotNull(intent.getStringExtra("nonce")))
-        }.getOrNull() ?: return
-        dispatch(context.applicationContext, target, SystemClock.elapsedRealtime() + 2000)
+        if (!EmbeddedProfiles.inBrowserProcess(context)) return
+        val app = context.applicationContext
+        when (intent.action) {
+            context.packageName + ".embedded.STAGE" -> {
+                val launch = runCatching { EmbeddedLaunch.fromStage(context, intent) }.getOrNull() ?: return
+                if (!WebTaskService.isLive(launch.nonce)) {
+                    EmbeddedProfiles.retireIdle(app, launch.nonce)
+                    return
+                }
+                if (!EmbeddedPageOwner.stage(app, launch) && EmbeddedBrowserProcess.owner?.token != launch.nonce) {
+                    WebTaskService.end(app, launch.nonce)
+                }
+            }
+            context.packageName + ".embedded.CLOSE" -> {
+                val target = runCatching {
+                    EmbeddedLaunch.envelope(context, intent, EmbeddedBrowserControlReceiver::class.java,
+                        "CLOSE", setOf("profile", "nonce"))
+                    EmbeddedCloseRequest(requireNotNull(intent.getStringExtra("profile")),
+                        requireNotNull(intent.getStringExtra("nonce")))
+                }.getOrNull() ?: return
+                dispatch(app, target, SystemClock.elapsedRealtime() + 2000)
+            }
+        }
     }
 
     private fun dispatch(context: Context, target: EmbeddedCloseRequest, deadline: Long) {
-        val active = EmbeddedBrowserProcess.activity
+        val active = EmbeddedBrowserProcess.owner
         if (active != null) {
             active.closeBrowser(target)
             return
@@ -207,7 +266,7 @@ class EmbeddedBrowserControlReceiver : BroadcastReceiver() {
 internal object EmbeddedBrowserProcess {
     var claimed = false
     var lease: EmbeddedProfileLease? = null
-    var activity: EmbeddedBrowserActivity? = null
+    var owner: EmbeddedPageOwner? = null
 
     fun exit(context: Context) {
         if (!EmbeddedProfiles.inBrowserProcess(context)) return
@@ -230,12 +289,19 @@ internal data class EmbeddedLaunch(
         .put("mounts", JSONArray(mounts)).put("proxy", proxy.json())
         .put("nonce", nonce).put("theme", theme).put("language", language).toString()
 
+    // Bind the entire approved snapshot without persisting URLs or proxy settings in the reservation.
+    fun digest(): String = android.util.Base64.encodeToString(
+        MessageDigest.getInstance("SHA-256").digest(encode().toByteArray(Charsets.UTF_8)), android.util.Base64.NO_WRAP,
+    )
+
     companion object {
         const val EXTRA = "dev.narrafork.connector.embedded.LAUNCH"
+        const val TOKEN = "token"
         private val languages = Regex("(?:system|[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*)")
 
         fun create(
             server: Server, servers: List<Server>, proxy: HostProxy, theme: String?, language: String?,
+            nonce: String = UUID.randomUUID().toString().replace("-", ""),
         ): EmbeddedLaunch {
             require(servers.size in 1..256 && servers.map { it.id }.distinct().size == servers.size)
             require(server.selected && server.cleanup == null)
@@ -248,7 +314,7 @@ internal data class EmbeddedLaunch(
             }
             val launch = EmbeddedLaunch(
                 server.copy(user = null), servers.map { it.url }, HostProxy.parse(proxy.json()),
-                UUID.randomUUID().toString().replace("-", ""), theme ?: "system", language ?: "system",
+                nonce, theme ?: "system", language ?: "system",
             )
             // One decoder defines the trust boundary for both local creation and incoming intents.
             return decode(launch.encode())
@@ -289,14 +355,29 @@ internal data class EmbeddedLaunch(
             )
         }
 
+        internal fun envelope(context: Context, intent: Intent, component: Class<*>, action: String, keys: Set<String>) {
+            require(intent.component == ComponentName(context, component) && intent.action == context.packageName + ".embedded." + action)
+            require(intent.`package` == null || intent.`package` == context.packageName)
+            require(intent.data == null && intent.type == null && intent.clipData == null && intent.selector == null)
+            require(intent.categories.isNullOrEmpty() && intent.extras?.keySet() == keys)
+        }
+
         fun fromIntent(context: Context, intent: Intent): EmbeddedLaunch {
-            require(intent.component == ComponentName(context, EmbeddedBrowserActivity::class.java))
-            require(intent.action == context.packageName + ".embedded.OPEN")
-            require(intent.data == null && intent.clipData == null && intent.selector == null)
-            require(intent.categories.isNullOrEmpty())
-            require(intent.extras?.keySet() == setOf(EXTRA))
+            envelope(context, intent, EmbeddedBrowserActivity::class.java, "OPEN", setOf(EXTRA))
             return decode(requireNotNull(intent.getStringExtra(EXTRA)))
         }
+
+        fun fromStage(context: Context, intent: Intent): EmbeddedLaunch {
+            envelope(context, intent, EmbeddedBrowserControlReceiver::class.java, "STAGE", setOf(TOKEN, EXTRA))
+            val token = requireNotNull(intent.getStringExtra(TOKEN))
+            require(opaqueId.matches(token))
+            return decode(requireNotNull(intent.getStringExtra(EXTRA))).also { require(it.nonce == token) }
+        }
+
+        fun presentation(context: Context, intent: Intent): String? = runCatching {
+            envelope(context, intent, EmbeddedBrowserActivity::class.java, "PRESENT", setOf(TOKEN))
+            requireNotNull(intent.getStringExtra(TOKEN)).also { require(opaqueId.matches(it)) }
+        }.getOrNull()
 
         internal fun exactKeys(json: JSONObject, expected: Set<String>) =
             require(json.keys().asSequence().toSet() == expected)
@@ -424,15 +505,85 @@ internal object EmbeddedProfiles {
             check(browserGone(context) && !pending(context))
             atomicWrite(state(context), JSONObject().put("nonce", launch.nonce)
                 .put("profile", launch.server.profile).put("issuedAt", SystemClock.elapsedRealtime())
-                .put("claimed", false).toString())
+                .put("launchDigest", launch.digest()).put("claimed", false).toString())
         }
     }
 
-    /** Called only while a runtime lease is held; that lease will never be closed in this PID. */
+    /** A matching live service already occupies the browser PID; the OS lease, not an absent PID,
+     * excludes real runtime owners here. False means this exact request was already sent. */
+    fun reserveTask(context: Context, launch: EmbeddedLaunch, digest: String, alreadySent: Boolean): Boolean {
+        val lease = tryLease(context) ?: run {
+            val record = readPublishedState(context)
+            check(alreadySent && record != null && matches(record, launch) && record.opt("taskDigest") == digest &&
+                !record.optBoolean("cancelled") && (record.optBoolean("claimed") || pending(record))) { "Browser is busy" }
+            return false // The previous send for this exact snapshot needs no second navigation.
+        }
+        return lease.use {
+            val record = readState(context)
+            val servicePid = (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager)
+                .runningAppProcesses?.singleOrNull { it.uid == Process.myUid() &&
+                    it.processName == context.packageName + ":embeddedbrowser" }?.pid
+            if (pending(record)) {
+                checkNotNull(record)
+                if (matches(record, launch)) {
+                    check(record.opt("taskDigest") == digest)
+                    check(!record.has("servicePid") || servicePid == null || record.getInt("servicePid") == servicePid)
+                    return@use !alreadySent
+                }
+                // Only positive evidence of a new PID can supersede an unexpired managed reservation.
+                // No process visibility, or an ordinary OPEN waiting to claim, fails closed.
+                check(record.has("taskDigest") && record.has("servicePid") && servicePid != null &&
+                    record.getInt("servicePid") != servicePid) { "Browser is busy" }
+            }
+            check(record?.opt("nonce") != launch.nonce) // Never revive a cancelled, claimed or expired token.
+            val next = JSONObject().put("nonce", launch.nonce).put("profile", launch.server.profile)
+                .put("issuedAt", SystemClock.elapsedRealtime()).put("claimed", false).put("taskDigest", digest)
+            if (servicePid != null) next.put("servicePid", servicePid)
+            atomicWrite(state(context), next.toString())
+            true
+        }
+    }
+
+    private fun matches(record: JSONObject, launch: EmbeddedLaunch): Boolean =
+        record.opt("nonce") == launch.nonce && record.opt("profile") == launch.server.profile
+
+    /** Called with an acknowledged, live service Binder in the manager. A claimed record with a
+     * free OS lease is a dead runtime; only an unexpired STAGE or a lock-owning owner may be shown. */
+    fun presentable(context: Context, token: String): Boolean {
+        fun live(record: JSONObject?, held: Boolean): Boolean = record != null && record.has("taskDigest") &&
+            record.opt("nonce") == token && !record.optBoolean("cancelled") &&
+            (pending(record) || (held && record.optBoolean("claimed")))
+        val free = tryLease(context) ?: return live(readPublishedState(context), true)
+        return free.use { live(readState(context), false) }
+    }
+
+    /** An OPEN restored by Android is not itself authorization to create an owner. */
+    fun isReserved(context: Context, launch: EmbeddedLaunch): Boolean = runCatching {
+        val lease = tryLease(context) ?: return false
+        lease.use {
+            val record = readState(context)
+            record != null && !record.has("taskDigest") && pending(record) && matches(record, launch) &&
+                record.opt("launchDigest") == launch.digest()
+        }
+    }.getOrDefault(false)
+
+    /** Both claim paths run under the caller's global lease, retained through PID death on success. */
     fun claim(context: Context, launch: EmbeddedLaunch) {
         val record = requireNotNull(readState(context))
-        check(pending(context) && record.getString("nonce") == launch.nonce)
-        check(record.getString("profile") == launch.server.profile)
+        check(!record.has("taskDigest") && pending(record) && matches(record, launch) &&
+            record.opt("launchDigest") == launch.digest())
+        publishClaim(context, record)
+    }
+
+    fun claimTask(context: Context, launch: EmbeddedLaunch) {
+        check(inBrowserProcess(context) && WebTaskService.isLive(launch.nonce))
+        val record = requireNotNull(readState(context))
+        check(pending(record) && matches(record, launch) && record.opt("taskDigest") == launch.digest())
+        check(!record.has("servicePid") || record.getInt("servicePid") == Process.myPid())
+        publishClaim(context, record)
+    }
+
+    private fun publishClaim(context: Context, record: JSONObject) {
         AtomicFile(shutdownReceipt(context)).delete()
         record.put("claimed", true).put("pid", Process.myPid())
         atomicWrite(state(context), record.toString())
@@ -488,28 +639,51 @@ internal object EmbeddedProfiles {
         }
     }
 
-    /** Handles a receiver-created process without an Activity. A stale message can neither
-     * cancel a newer reservation nor terminate the process that is about to claim it. */
+    /** Deliver a CLOSE to the exact unclaimed generation, even when STAGE has not arrived. */
     fun retireUnowned(context: Context, target: EmbeddedCloseRequest): Boolean {
-        if (EmbeddedBrowserProcess.activity != null || EmbeddedBrowserProcess.claimed) return true
+        if (EmbeddedBrowserProcess.owner != null || EmbeddedBrowserProcess.claimed) return true
         val lease = tryLease(context) ?: return false
-        var retained = false
-        try {
+        val stopService = lease.use {
             val record = readState(context)
-            if (pending(record) && !target.matches(record)) return true
-            if (target.matches(record) && record?.getBoolean("claimed") == false) {
-                atomicWrite(state(context), record.put("cancelled", true).toString())
-            }
-            // With no live reservation, this is an empty process started by an old broadcast.
-            // Retain the global lock through exit, preventing a reserve-to-exit race.
-            EmbeddedBrowserProcess.claimed = true
-            EmbeddedBrowserProcess.lease = lease
-            retained = true
-            Handler(Looper.getMainLooper()).post { EmbeddedBrowserProcess.exit(context) }
-            return true
-        } finally {
-            if (!retained) lease.close()
+            if (record == null || !target.matches(record) || record.getBoolean("claimed")) return@use false
+            if (!record.optBoolean("cancelled")) atomicWrite(state(context), record.put("cancelled", true).toString())
+            record.has("taskDigest") && WebTaskService.isLive(target.nonce)
         }
+        if (stopService) WebTaskService.end(context, target.nonce)
+        retireIdle(context)
+        return true
+    }
+
+    /** An unclaimed process may still host a new service or be waiting for an OPEN. Give any queued
+     * lifecycle callbacks their turn, then decide under the global lease and keep it through exit. */
+    fun retireIdle(context: Context, stoppedToken: String? = null) {
+        if (!inBrowserProcess(context) || (stoppedToken != null && !opaqueId.matches(stoppedToken))) return
+        val app = context.applicationContext
+        val main = Handler(Looper.getMainLooper())
+        fun attempt(lockDelay: Long) {
+            if (EmbeddedBrowserProcess.owner != null || EmbeddedBrowserProcess.claimed) return
+            val retry = runCatching {
+                val lease = tryLease(app) ?: return@runCatching lockDelay
+                var retained = false
+                try {
+                    val record = readState(app)
+                    if (stoppedToken != null && record?.opt("nonce") == stoppedToken && record.has("taskDigest") &&
+                        !record.getBoolean("claimed") && !record.optBoolean("cancelled") && !WebTaskService.isLive(stoppedToken)) {
+                        atomicWrite(state(app), record.put("cancelled", true).toString())
+                    }
+                    if (WebTaskService.hasLiveTask()) return@runCatching null
+                    if (pending(record)) return@runCatching (requireNotNull(record).getLong("issuedAt") +
+                        RESERVATION_MILLIS + 1 - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
+                    EmbeddedBrowserProcess.lease = lease
+                    EmbeddedBrowserProcess.claimed = true
+                    retained = true
+                    EmbeddedBrowserProcess.exit(app)
+                    null
+                } finally { if (!retained) lease.close() }
+            }.getOrNull()
+            if (retry != null) main.postDelayed({ attempt((lockDelay * 2).coerceAtMost(500L)) }, retry)
+        }
+        main.post { attempt(40L) }
     }
 
     fun idle(context: Context): Boolean {
