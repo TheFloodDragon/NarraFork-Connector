@@ -18,6 +18,7 @@ import android.os.UserManager
 import androidx.annotation.OptIn
 import java.lang.ref.WeakReference
 import java.net.URI
+import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mozilla.geckoview.AllowOrDeny
@@ -34,6 +35,10 @@ import org.mozilla.geckoview.WebRequestError
 import org.mozilla.geckoview.WebResponse
 
 /** Safe diagnostic vocabulary; never include an exception message or a preference value. */
+internal enum class EmbeddedTabState { CONNECTING, LOADING, LOADED, FAILED }
+
+internal data class EmbeddedTabInfo(val id: String, val state: EmbeddedTabState, val progress: Int)
+
 internal enum class EmbeddedFailure(val code: String) {
     STARTUP_TIMEOUT("startup_timeout"),
     LAUNCH_INVALID("launch_invalid"),
@@ -70,7 +75,18 @@ internal class EmbeddedPageOwner private constructor(
     private var lastWindow: WeakReference<EmbeddedBrowserActivity>? = null
     private var status = "正在验证网页网络配置…" to "Verifying browser network settings…"
     private var runtime: GeckoRuntime? = null
-    private var session: GeckoSession? = null
+    private data class OwnedTab(
+        val id: String,
+        val session: GeckoSession,
+        var state: EmbeddedTabState = EmbeddedTabState.CONNECTING,
+        var progress: Int = 0,
+        var canGoBack: Boolean = false,
+        var message: Pair<String, String>? = null,
+    )
+    private val ownedTabs = linkedMapOf<String, OwnedTab>()
+    val tabs: List<EmbeddedTabInfo> get() = ownedTabs.values.map { EmbeddedTabInfo(it.id, it.state, it.progress) }
+    var currentTabId: String? = null
+        private set
     private var port: WebExtension.Port? = null
     private var prefsReady = false
     private var guardReady = false
@@ -80,7 +96,6 @@ internal class EmbeddedPageOwner private constructor(
     private var failedPreferenceKeys: List<String> = emptyList()
     var closing = false
         private set
-    private var canGoBack = false
     private var screenRegistered = false
     private var networkRegistered = false
     private var admittedRoute: Network? = null
@@ -333,33 +348,103 @@ internal class EmbeddedPageOwner private constructor(
     }
 
     private fun maybeOpenSession() {
-        if (session != null || !routeConfirmed || !prefsReady || !guardConnectionsAllowed || !guardReady) return
+        if (ownedTabs.isNotEmpty() || !routeConfirmed || !prefsReady || !guardConnectionsAllowed || !guardReady) return
         if ((!managed && window == null) || !enforceAdmission()) return
-        try {
-            val next = GeckoSession(GeckoSessionSettings.Builder()
-                .usePrivateMode(false)
-                .suspendMediaWhenInactive(true).build())
-            next.navigationDelegate = navigation
-            next.progressDelegate = progress
-            next.contentDelegate = content
-            next.promptDelegate = prompts
+        setStatus("正在连接本服务器…", "Connecting to this server…")
+        if (openTab() != null) {
+            main.removeCallbacks(startupTimeout)
+            emitState("ready")
+        }
+    }
+
+    /** The builder defaults to contextId=null: tabs share cookies and localStorage in this profile. */
+    private fun sessionSettings() = GeckoSessionSettings.Builder()
+        .usePrivateMode(false)
+        .contextId(null)
+        .suspendMediaWhenInactive(true)
+        .build()
+
+    /** Opens only the launch server's approved root in this owner's existing runtime. */
+    private fun openTab(): String? {
+        if (closing || !routeConfirmed || !prefsReady || !guardConnectionsAllowed || !guardReady || !enforceAdmission()) return null
+        return try {
+            val id = UUID.randomUUID().toString().replace("-", "")
+            val next = GeckoSession(sessionSettings())
+            val tab = OwnedTab(id, next)
+            ownedTabs[id] = tab
+            next.navigationDelegate = navigationFor(id)
+            next.progressDelegate = progressFor(id)
+            next.contentDelegate = contentFor(id)
+            next.promptDelegate = promptsFor(id)
             next.permissionDelegate = object : GeckoSession.PermissionDelegate {
                 override fun onContentPermissionRequest(
                     session: GeckoSession, perm: GeckoSession.PermissionDelegate.ContentPermission,
                 ): GeckoResult<Int> = GeckoResult.fromValue(GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY)
             }
-            session = next
             next.open(requireNotNull(runtime))
+            currentTabId = id
             window?.display(next)
-            next.setActive(true)
-            if (!enforceAdmission()) return
-            setStatus("正在连接本服务器…", "Connecting to this server…")
+            ownedTabs.values.forEach { it.session.setActive(true) }
+            refreshTabs()
+            if (!enforceAdmission()) return null
             next.loadUri(launch.server.url)
-            main.removeCallbacks(startupTimeout)
-            emitState("ready")
+            id
         } catch (_: Exception) {
             fail(EmbeddedFailure.SESSION_OPEN, "网页会话无法打开。", "The browser session could not open.")
+            null
         }
+    }
+
+    /** User-created tabs inherit this owner; they cannot choose another server or mount. */
+    fun createTab(): String? {
+        if (window == null || closing || !prefsReady || !guardReady || !enforceAdmission()) return null
+        return openTab()
+    }
+
+    fun selectTab(tabId: String): Boolean {
+        if (window == null || closing || !prefsReady || !guardReady || !enforceAdmission()) return false
+        val tab = ownedTabs[tabId]?.takeIf { it.id == tabId } ?: return false
+        if (currentTabId != tabId) currentTabId = tabId
+        window?.display(tab.session)
+        ownedTabs.values.forEach { it.session.setActive(true) }
+        refreshTabs()
+        return !closing
+    }
+
+    fun showOverview(activity: EmbeddedBrowserActivity): Boolean {
+        if (window !== activity || closing || !prefsReady || !guardReady || !enforceAdmission()) return false
+        activity.showTabOverview(launch.server.name, tabs, currentTabId)
+        ownedTabs.values.forEach { it.session.setActive(true) }
+        return true
+    }
+
+    fun closeTab(tabId: String): Boolean {
+        if (window == null || closing || !prefsReady || !guardReady || !enforceAdmission()) return false
+        return removeTab(tabId)
+    }
+
+    private fun removeTab(tabId: String): Boolean {
+        val tab = ownedTabs[tabId]?.takeIf { it.id == tabId } ?: return false
+        if (ownedTabs.size == 1) {
+            closeBrowser()
+            return true
+        }
+        val ids = ownedTabs.keys.toList()
+        val index = ids.indexOf(tabId)
+        val wasSelected = currentTabId == tabId
+        ownedTabs.remove(tabId)
+        if (wasSelected) {
+            val nextId = ids.getOrNull(index - 1)?.takeIf { it != tabId }
+                ?: ids.getOrNull(index + 1)?.takeIf { it != tabId }
+            currentTabId = nextId
+            nextId?.let { ownedTabs[it]?.session?.let { next -> window?.display(next) } }
+        }
+        runCatching { tab.session.setActive(false) }
+        runCatching { tab.session.stop() }
+        runCatching { tab.session.close() }
+        if (wasSelected) ownedTabs.values.forEach { it.session.setActive(true) }
+        refreshTabs()
+        return true
     }
 
     private fun own(uri: String): Boolean = runCatching {
@@ -369,67 +454,105 @@ internal class EmbeddedPageOwner private constructor(
         ) == LinkKind.OWN
     }.getOrDefault(false)
 
-    private val navigation = object : GeckoSession.NavigationDelegate {
+    /** Callback GUID plus session identity rejects late progress/navigation from closed tabs. */
+    private fun liveTab(tabId: String, session: GeckoSession): OwnedTab? =
+        ownedTabs[tabId]?.takeIf { !closing && it.id == tabId && it.session === session }
+
+    private fun navigationFor(tabId: String) = object : GeckoSession.NavigationDelegate {
         override fun onLoadRequest(
             session: GeckoSession, request: GeckoSession.NavigationDelegate.LoadRequest,
         ): GeckoResult<AllowOrDeny> {
-            val allowed = prefsReady && guardReady && enforceAdmission() &&
+            val live = liveTab(tabId, session)
+            val allowed = live != null && prefsReady && guardReady && enforceAdmission() &&
                 request.target != GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW && own(request.uri)
-            if (!allowed) notice("该链接不在当前服务器的网页范围内。", "This link is outside the current server's page scope.")
+            if (!allowed && live != null) notice("该链接不在当前服务器的网页范围内。", "This link is outside the current server's page scope.")
             return GeckoResult.fromValue(if (allowed) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
         }
 
         override fun onSubframeLoadRequest(
             session: GeckoSession, request: GeckoSession.NavigationDelegate.LoadRequest,
-        ): GeckoResult<AllowOrDeny> = GeckoResult.fromValue(
-            if (prefsReady && guardReady && enforceAdmission() && own(request.uri)) AllowOrDeny.ALLOW else AllowOrDeny.DENY,
-        )
+        ): GeckoResult<AllowOrDeny> {
+            val live = liveTab(tabId, session)
+            val allowed = live != null && prefsReady && guardReady && enforceAdmission() && own(request.uri)
+            return GeckoResult.fromValue(if (allowed) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
+        }
 
         override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
-            notice("此版本暂不支持弹出新窗口。", "New browser windows are not supported in this edition.")
+            if (liveTab(tabId, session) != null) notice("此版本暂不支持弹出新窗口。", "New browser windows are not supported in this edition.")
             return null
         }
 
         override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
-            this@EmbeddedPageOwner.canGoBack = canGoBack
+            liveTab(tabId, session)?.canGoBack = canGoBack
         }
 
         override fun onLoadError(session: GeckoSession, uri: String?, error: WebRequestError): GeckoResult<String>? {
-            if (closing) return null
+            val tab = liveTab(tabId, session) ?: return null
+            val message = if (error.category == WebRequestError.ERROR_CATEGORY_SECURITY) {
+                "TLS 证书验证失败，连接已停止。" to "TLS certificate validation failed. The connection was stopped."
+            } else {
+                "网页连接失败，请检查服务器与代理后重试。" to "Page connection failed. Check the server and proxy, then retry."
+            }
+            tab.state = EmbeddedTabState.FAILED
+            tab.message = message
+            refreshTabs()
             emitState("load-error", error.code)
-            if (error.category == WebRequestError.ERROR_CATEGORY_SECURITY) {
-                setStatus("TLS 证书验证失败，连接已停止。", "TLS certificate validation failed. The connection was stopped.")
-                window?.certificateError()
-            } else setStatus("网页连接失败，请检查服务器与代理后重试。", "Page connection failed. Check the server and proxy, then retry.")
+            if (error.category == WebRequestError.ERROR_CATEGORY_SECURITY && currentTabId == tabId) window?.certificateError()
             // Null aborts the load; no error-page script, addCertException, or TLS override.
             return null
         }
     }
 
-    private val progress = object : GeckoSession.ProgressDelegate {
+    private fun progressFor(tabId: String) = object : GeckoSession.ProgressDelegate {
+        override fun onPageStart(session: GeckoSession, url: String) {
+            val tab = liveTab(tabId, session) ?: return
+            tab.state = EmbeddedTabState.LOADING
+            tab.progress = 0
+            tab.message = null
+            refreshTabs()
+        }
+
+        override fun onProgressChange(session: GeckoSession, progress: Int) {
+            val tab = liveTab(tabId, session) ?: return
+            if (tab.state != EmbeddedTabState.LOADING) return
+            val actual = progress.coerceIn(0, 100)
+            if (tab.progress == actual) return
+            tab.progress = actual
+            window?.updateTabProgress(EmbeddedTabInfo(tab.id, tab.state, tab.progress))
+            if (currentTabId == tabId) showCurrentTabStatus(tab)
+        }
+
         override fun onPageStop(session: GeckoSession, success: Boolean) {
-            if (closing) return
-            if (success) setStatus("本服务器 · 独立持久存储", "This server · separate persistent storage")
+            val tab = liveTab(tabId, session) ?: return
+            tab.state = if (success) EmbeddedTabState.LOADED else EmbeddedTabState.FAILED
+            if (success) tab.progress = 100
+            tab.message = if (success) "本服务器 · 独立持久存储" to "This server · separate persistent storage" else null
+            refreshTabs()
             emitState(if (success) "loaded" else "load-stopped")
         }
     }
 
-    private val content = object : GeckoSession.ContentDelegate {
+    private fun contentFor(tabId: String) = object : GeckoSession.ContentDelegate {
         override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
+            if (liveTab(tabId, session) == null) return
             runCatching { response.body?.close() }
             notice("此版本暂不支持网页下载。", "Page downloads are not supported in this edition.")
         }
-        override fun onCloseRequest(session: GeckoSession) = closeBrowser()
-        override fun onCrash(session: GeckoSession) = fail(EmbeddedFailure.CONTENT_CRASH, "网页引擎异常退出，请重新打开。", "The browser engine stopped. Open the page again.")
+        override fun onCloseRequest(session: GeckoSession) {
+            if (liveTab(tabId, session) != null) removeTab(tabId)
+        }
+        override fun onCrash(session: GeckoSession) {
+            if (liveTab(tabId, session) != null) fail(EmbeddedFailure.CONTENT_CRASH, "网页引擎异常退出，请重新打开。", "The browser engine stopped. Open the page again.")
+        }
     }
 
-    private val prompts = object : GeckoSession.PromptDelegate {
+    private fun promptsFor(tabId: String) = object : GeckoSession.PromptDelegate {
         override fun onFilePrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.FilePrompt): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
-            notice("此版本暂不支持网页文件选择。", "File selection is not supported in this edition.")
+            if (liveTab(tabId, session) != null) notice("此版本暂不支持网页文件选择。", "File selection is not supported in this edition.")
             return GeckoResult.fromValue(prompt.dismiss())
         }
         override fun onPopupPrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.PopupPrompt): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
-            notice("此版本暂不支持弹出新窗口。", "New browser windows are not supported in this edition.")
+            if (liveTab(tabId, session) != null) notice("此版本暂不支持弹出新窗口。", "New browser windows are not supported in this edition.")
             return GeckoResult.fromValue(prompt.dismiss())
         }
         override fun onBeforeUnloadPrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.BeforeUnloadPrompt): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> =
@@ -439,6 +562,22 @@ internal class EmbeddedPageOwner private constructor(
     private fun setStatus(cn: String, en: String) {
         status = cn to en
         window?.showStatus(cn, en)
+    }
+
+    private fun refreshTabs() {
+        val snapshot = tabs
+        window?.renderTabs(launch.server.name, snapshot, currentTabId)
+        ownedTabs[currentTabId]?.let(::showCurrentTabStatus) ?: window?.showStatus(status.first, status.second)
+    }
+
+    private fun showCurrentTabStatus(tab: OwnedTab) {
+        val message = tab.message ?: when (tab.state) {
+            EmbeddedTabState.CONNECTING -> "正在连接本服务器…" to "Connecting to this server…"
+            EmbeddedTabState.LOADING -> "正在加载本服务器网页… ${tab.progress}%" to "Loading this server's page… ${tab.progress}%"
+            EmbeddedTabState.LOADED -> "本服务器 · 独立持久存储" to "This server · separate persistent storage"
+            EmbeddedTabState.FAILED -> "网页连接失败，请检查服务器与代理后重试。" to "Page connection failed. Check the server and proxy, then retry."
+        }
+        window?.showStatus(message.first, message.second)
     }
 
     private fun notice(cn: String, en: String) {
@@ -484,11 +623,15 @@ internal class EmbeddedPageOwner private constructor(
         emitState("closing")
         if (screenRegistered) runCatching { app.unregisterReceiver(screenReceiver) }
         if (networkRegistered) runCatching { network?.unregisterNetworkCallback(routes) }
-        runCatching { session?.stop() }
-        runCatching { session?.setActive(false) }
+        val sessions = ownedTabs.values.map { it.session }
+        sessions.forEach { session ->
+            runCatching { session.stop() }
+            runCatching { session.setActive(false) }
+        }
         finishWindow()
-        runCatching { session?.close() }
-        session = null
+        sessions.forEach { session -> runCatching { session.close() } }
+        ownedTabs.clear()
+        currentTabId = null
         guardReady = false
         guardConnectionsAllowed = false
         runCatching { port?.disconnect() }
@@ -521,11 +664,12 @@ internal class EmbeddedPageOwner private constructor(
         if (previous != null && previous !== activity) previous.ownerClosed()
         lastWindow = WeakReference(activity)
         window = activity
-        activity.showStatus(status.first, status.second)
-        val current = session
+        activity.renderTabs(launch.server.name, tabs, currentTabId)
+        val current = currentTabId?.let { ownedTabs[it]?.session }
         if (current != null) {
             activity.display(current)
-            current.setActive(true)
+            ownedTabs.values.forEach { it.session.setActive(true) }
+            ownedTabs[currentTabId]?.let(::showCurrentTabStatus)
         } else maybeOpenSession()
         return !closing
     }
@@ -535,9 +679,8 @@ internal class EmbeddedPageOwner private constructor(
         window = null
         try {
             activity.releaseDisplay()
-            // GeckoView deactivates a session when its display is released. Requests and document
-            // timers belong to the authorized page task, not its previous Surface.
-            if (managed && enforceAdmission()) session?.setActive(true)
+            // GeckoView releases only the presentation. Every document remains owned by this task.
+            if (managed && enforceAdmission()) ownedTabs.values.forEach { it.session.setActive(true) }
         } catch (_: Exception) { closeBrowser() }
     }
 
@@ -552,12 +695,14 @@ internal class EmbeddedPageOwner private constructor(
     }
 
     fun reload(activity: EmbeddedBrowserActivity) {
-        if (window === activity && prefsReady && guardReady && enforceAdmission()) session?.reload()
+        val current = currentTabId?.let { ownedTabs[it] } ?: return
+        if (window === activity && prefsReady && guardReady && enforceAdmission()) current.session.reload()
     }
 
     fun back(activity: EmbeddedBrowserActivity): Boolean {
-        if (window !== activity || !canGoBack || !prefsReady || !guardReady || !enforceAdmission()) return false
-        session?.goBack()
+        val current = currentTabId?.let { ownedTabs[it] } ?: return false
+        if (window !== activity || !current.canGoBack || !prefsReady || !guardReady || !enforceAdmission()) return false
+        current.session.goBack()
         return true
     }
 

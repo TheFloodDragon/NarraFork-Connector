@@ -29,6 +29,8 @@ import org.json.JSONObject
 
 /** Test-APK-only HTTP server; lives in the instrumentation/manager process across browser exits. */
 internal class EmbeddedFixture(private val script: String) : Closeable {
+    data class IndexLink(val label: String, val path: String, val stage: Int, val bindingId: String)
+
     class Stage(
         val sequence: Int,
         val mount: String,
@@ -39,20 +41,38 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
         val proxyFailureProbe: Boolean,
         val restrictedDomainProbe: Boolean,
         val wire: Wire?,
+        val indexLinks: List<IndexLink> = emptyList(),
+        val indexPage: Boolean = false,
+        val documentPath: String = mount,
+        val pulse: Boolean = false,
     ) {
+        val bindingId: String = UUID.randomUUID().toString()
         val reports = ArrayBlockingQueue<JSONObject>(8)
         val requests = AtomicInteger()
+        val boundRequests = AtomicInteger()
+        val pulseMemoryMatches = AtomicInteger()
+        val pulseMemoryMismatches = AtomicInteger()
         val firstDocumentAt = AtomicLong()
         val armedAtNanos = AtomicLong()
         private val counts = ConcurrentHashMap<String, AtomicInteger>()
         fun hit(name: String) { counts.computeIfAbsent(name) { AtomicInteger() }.incrementAndGet() }
         fun count(name: String): Int = counts[name]?.get() ?: 0
         fun total(): Int = counts.values.sumOf { it.get() }
+        fun countSnapshot(): Map<String, Int> = counts.mapValues { it.value.get() }.toSortedMap()
+        fun wireEvidence(): JSONObject {
+            val snapshot = countSnapshot()
+            val observed = JSONObject()
+            snapshot.forEach { (name, count) -> observed.put(name, count) }
+            return JSONObject().put("bindingId", bindingId).put("requests", requests.get())
+                .put("boundRequests", boundRequests.get()).put("pulseMemoryMatches", pulseMemoryMatches.get())
+                .put("pulseMemoryMismatches", pulseMemoryMismatches.get())
+                .put("hits", snapshot.values.sum()).put("counts", observed)
+        }
         fun config(): JSONObject = JSONObject()
-            .put("stage", sequence).put("mount", mount).put("storage", storage)
+            .put("stage", sequence).put("bindingId", bindingId).put("mount", mount).put("storage", storage)
             .put("writeMarker", writeMarker ?: JSONObject.NULL).put("boundaries", boundaries)
             .put("proxyFailureProbe", proxyFailureProbe).put("restrictedDomainProbe", restrictedDomainProbe)
-            .put("wire", wire != null).put("trustedReturn", wire?.trustedReturn == true)
+            .put("wire", wire != null).put("trustedReturn", wire?.trustedReturn == true).put("pulse", pulse)
     }
 
     /** Only the instrumentation releases these HTTP responses, never a timer or the page. */
@@ -89,6 +109,8 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
 
     private val next = AtomicInteger()
     private val active = AtomicReference<Stage?>()
+    private val knownStages = ConcurrentHashMap<Int, Stage>()
+    private val activeStages = ConcurrentHashMap<Int, Stage>()
     val fault = AtomicReference<String?>()
     private val listener = FixtureListener("http-fixture", fault, { active.get() }, handler = ::serve)
     val port: Int get() = listener.port
@@ -107,6 +129,31 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
         return counts
     }
 
+    private fun newStage(
+        mount: String,
+        storage: Boolean = false,
+        writeMarker: String? = null,
+        cacheResponse: String = "cache-unused",
+        boundaries: Boolean = false,
+        proxyFailureProbe: Boolean = false,
+        restrictedDomainProbe: Boolean = false,
+        wire: Wire? = null,
+        indexLinks: List<IndexLink> = emptyList(),
+        indexPage: Boolean = false,
+        documentPath: String = mount,
+        pulse: Boolean = false,
+    ) = Stage(next.incrementAndGet(), mount, storage, writeMarker, cacheResponse, boundaries,
+        proxyFailureProbe, restrictedDomainProbe, wire, indexLinks, indexPage, documentPath, pulse)
+
+    private fun activate(stages: List<Stage>) {
+        activeStages.clear()
+        stages.forEach { stage ->
+            knownStages[stage.sequence] = stage
+            activeStages[stage.sequence] = stage
+        }
+        active.set(stages.firstOrNull())
+    }
+
     fun begin(
         mount: String,
         storage: Boolean = false,
@@ -118,26 +165,44 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
         wire: Wire? = null,
     ): Stage {
         require(mount.startsWith('/') && mount.endsWith('/'))
-        val stage = Stage(next.incrementAndGet(), mount, storage, writeMarker, cacheResponse, boundaries,
-            proxyFailureProbe, restrictedDomainProbe, wire)
-        active.set(stage)
-        return stage
+        return newStage(mount, storage, writeMarker, cacheResponse, boundaries,
+            proxyFailureProbe, restrictedDomainProbe, wire).also { activate(listOf(it)) }
     }
 
-    private fun serve(socket: Socket, stage: Stage?) {
+    fun beginTabWorkspace(mount: String, firstPath: String, secondPath: String): List<Stage> {
+        require(mount.startsWith('/') && mount.endsWith('/') &&
+            firstPath.startsWith(mount) && secondPath.startsWith(mount) && firstPath != secondPath)
+        val first = newStage(mount, wire = Wire(holdDocument = true, trustedReturn = true), documentPath = firstPath, pulse = true)
+        val second = newStage(mount, wire = Wire(holdDocument = true, trustedReturn = true), documentPath = secondPath, pulse = true)
+        val root = newStage(mount, indexLinks = listOf(
+            IndexLink("Tab A", firstPath, first.sequence, first.bindingId),
+            IndexLink("Tab B", secondPath, second.sequence, second.bindingId)), indexPage = true)
+        return listOf(root, first, second).also(::activate)
+    }
+
+    private fun serve(socket: Socket, captured: Stage?) {
         val input = socket.getInputStream()
         val request = FixtureHttp.read(input) ?: return
-        active.get()?.requests?.incrementAndGet() // Includes unrecognized and expired traffic in the quiet window.
-        if (stage == null) { FixtureHttp.respond(socket, 503, "inactive"); return }
-        if (stage !== active.get()) { FixtureHttp.respond(socket, 410, "expired connection"); return }
         val requestStage = request.query["stage"]?.toIntOrNull()
         val path = request.uri.rawPath
-        if (requestStage != null && requestStage != stage.sequence) {
-            FixtureHttp.respond(socket, 410, "expired")
+        val byPath = activeStages.values.asSequence()
+            .filter { path == it.documentPath || path.startsWith(it.mount) }
+            .maxWithOrNull(compareBy<Stage> { if (path == it.documentPath) 1 else 0 }
+                .thenBy { it.mount.length }.thenBy { if (it.indexPage) 1 else 0 })
+        val stage = requestStage?.let(knownStages::get) ?: byPath ?: captured ?: active.get()
+        stage?.requests?.incrementAndGet() // Includes unknown, expired and speculative traffic.
+        if (stage == null) { FixtureHttp.respond(socket, 503, "inactive"); return }
+        if (activeStages[stage.sequence] !== stage) { FixtureHttp.respond(socket, 410, "expired connection"); return }
+        val requestBinding = request.query["binding"]
+        if (requestStage != null && (requestStage != stage.sequence ||
+            (requestBinding != null && requestBinding != stage.bindingId))) {
+            FixtureHttp.respond(socket, 410, "expired binding")
             return
         }
+        if (requestStage == stage.sequence && requestBinding == stage.bindingId) stage.boundRequests.incrementAndGet()
         val own = path.startsWith(stage.mount)
-        val endpoint = if (own) path.removePrefix(stage.mount) else ""
+        val document = path == stage.documentPath
+        val endpoint = if (document) "" else if (own) path.removePrefix(stage.mount) else ""
         // A blocked endpoint still answers if reached: its hit is a test failure, never simulated denial.
         if (path.contains("/blocked-")) {
             if (requestStage == stage.sequence) stage.hit("blocked")
@@ -154,6 +219,14 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
             "" -> {
                 stage.hit("document")
                 stage.firstDocumentAt.compareAndSet(0, System.nanoTime())
+                if (stage.indexPage) {
+                    val links = stage.indexLinks.joinToString(" ") { link ->
+                        "<a href=\"${link.path}?stage=${link.stage}&binding=${link.bindingId}\">${link.label}</a>"
+                    }
+                    FixtureHttp.respond(socket, 200, "<!doctype html><meta charset=utf-8><title>Fixture tabs</title>" +
+                        "<body style=\"font:24px sans-serif\"><main>$links</main></body>", "text/html; charset=utf-8")
+                    return
+                }
                 stage.wire?.let { check(it.document.await(90, TimeUnit.SECONDS)) }
                 val config = stage.config().toString().replace("<", "\\u003c")
                 FixtureHttp.respond(socket, 200, """
@@ -163,8 +236,8 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
                     <body style="background:#fff;color:#111;font:20px sans-serif">
                     <main id="fixture-result" style="display:block;min-width:200px;min-height:60px">Waiting</main>
                     <script type="application/json" id="fixture-config">$config</script>
-                    <script src="${stage.mount}resource.js?stage=${stage.sequence}"></script>
-                    <script src="${stage.mount}step.js?stage=${stage.sequence}"></script>
+                    <script src="${stage.mount}resource.js?stage=${stage.sequence}&binding=${stage.bindingId}"></script>
+                    <script src="${stage.mount}step.js?stage=${stage.sequence}&binding=${stage.bindingId}"></script>
                     </body></html>
                 """.trimIndent(), "text/html; charset=utf-8")
             }
@@ -174,6 +247,13 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
                 FixtureHttp.respond(socket, 200, "window.fixtureSubresource='subresource-ok';", "application/javascript")
             }
             "payload" -> { stage.hit("fetch"); FixtureHttp.respond(socket, 200, "fetch-ok") }
+            "pulse" -> {
+                stage.hit("pulse")
+                val expected = stage.wire?.gates?.get("hidden")?.nonce?.get()
+                if (stage.pulse && expected != null && request.query["memory"] == expected) stage.pulseMemoryMatches.incrementAndGet()
+                else stage.pulseMemoryMismatches.incrementAndGet()
+                FixtureHttp.respond(socket, 200, "pulse-ok")
+            }
             "challenge" -> {
                 val gate = requireNotNull(stage.wire?.gates?.get(request.query["phase"]))
                 stage.hit("challenge")
@@ -194,12 +274,14 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
                 val target = if (request.query["kind"] == "deeper") "/nf-a/neighbour/" else "/nf-b/"
                 val via = if (request.query["via"] == "frame") "frame" else "fetch"
                 FixtureHttp.respond(socket, 302, "redirect", headers = mapOf(
-                    "Location" to "${target}blocked-redirect-$via?stage=${stage.sequence}"))
+                    "Location" to "${target}blocked-redirect-$via?stage=${stage.sequence}&binding=${stage.bindingId}"))
             }
             "report" -> {
                 if (request.method != "POST") { FixtureHttp.respond(socket, 405, "POST required"); return }
                 val value = JSONObject(String(request.body, Charsets.UTF_8))
-                if (value.optInt("stage", -1) != stage.sequence || active.get() !== stage) {
+                val reportBinding = if (value.has("bindingId")) value.optString("bindingId") else null
+                if (value.optInt("stage", -1) != stage.sequence ||
+                    (reportBinding != null && reportBinding != stage.bindingId) || activeStages[stage.sequence] !== stage) {
                     FixtureHttp.respond(socket, 410, "expired report")
                     return
                 }

@@ -61,6 +61,7 @@ private class WorkerGrants {
 internal class SitePane
 private constructor(
     val server: Server,
+    val taskToken: String?,
     val profileName: String,
     val publicPage: Boolean,
     val web: WebView,
@@ -117,6 +118,13 @@ private constructor(
     @Volatile private var idpOrigin: String? = null
     private var waitingForTarget = true
     var committed = false
+        private set
+
+    @Volatile var loading = true
+        private set
+    @Volatile var loadError = false
+        private set
+    @Volatile var loadProgress = 0
         private set
 
     var atIdentityProvider = false
@@ -278,6 +286,7 @@ private constructor(
                     if (closed) return
                     doc.set(next.incrementAndGet())
                     committed = false
+                    loading = true; loadError = false; loadProgress = 0
                     if (!allowed(url, true)) {
                         v.stopLoading()
                         host.close(this@SitePane)
@@ -300,12 +309,24 @@ private constructor(
                     host.changed(this@SitePane)
                 }
 
+                override fun onPageFinished(v: WebView, url: String) {
+                    if (closed || url == "about:blank") return
+                    loading = false; loadProgress = 100
+                    host.changed(this@SitePane)
+                }
+
                 override fun onReceivedError(v: WebView, request: WebResourceRequest, error: WebResourceError) {
-                    if (!closed && request.isForMainFrame) host.loadFailed(this@SitePane)
+                    if (!closed && request.isForMainFrame) {
+                        loading = false; loadError = true; loadProgress = 0
+                        host.changed(this@SitePane); host.loadFailed(this@SitePane)
+                    }
                 }
 
                 override fun onReceivedHttpError(v: WebView, request: WebResourceRequest, response: WebResourceResponse) {
-                    if (!closed && request.isForMainFrame && response.statusCode >= 400) host.loadFailed(this@SitePane)
+                    if (!closed && request.isForMainFrame && response.statusCode >= 400) {
+                        loading = false; loadError = true; loadProgress = 0
+                        host.changed(this@SitePane); host.loadFailed(this@SitePane)
+                    }
                 }
 
                 override fun onReceivedSslError(
@@ -349,6 +370,12 @@ private constructor(
             }
         web.webChromeClient =
             object : WebChromeClient() {
+                override fun onProgressChanged(v: WebView, progress: Int) {
+                    if (closed) return
+                    loadProgress = progress.coerceIn(0, 100)
+                    if (!loadError) loading = progress < 100
+                    host.changed(this@SitePane)
+                }
                 override fun onJsAlert(v: WebView, url: String?, message: String?, result: JsResult) = scriptDialog(message, result)
                 override fun onJsConfirm(v: WebView, url: String?, message: String?, result: JsResult) = scriptDialog(message, result)
                 override fun onJsPrompt(v: WebView, url: String?, message: String?, default: String?, result: JsPromptResult) =
@@ -463,6 +490,7 @@ private constructor(
             host: Events,
             networkOwner: Long,
             publicPage: Boolean = false,
+            taskToken: String? = null,
             grant: () -> Boolean,
         ): SitePane {
             require(
@@ -511,7 +539,7 @@ private constructor(
                 )
                 p.cookieManager.setAcceptThirdPartyCookies(view, false)
                 val pane =
-                    SitePane(server, name, publicPage, view, mount, neighbours, host, networkOwner, gate, grant)
+                    SitePane(server, taskToken, name, publicPage, view, mount, neighbours, host, networkOwner, gate, grant)
                 view.allowInput(false)
                 pane.install()
                 live.getOrPut(name) { linkedSetOf() }.add(pane)

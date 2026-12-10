@@ -23,6 +23,7 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import java.io.File
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CopyOnWriteArrayList
@@ -50,6 +51,25 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
     private val browserWindows = AtomicInteger()
     private val permission = ctx.packageName + ".permission.ENGINE_CONTROL"
     private data class Event(val phase: String, val profile: String, val token: String, val pid: Int, val verified: Boolean)
+    private data class TabPair(
+        val active: Event,
+        val fixtures: List<EmbeddedFixture.Stage>,
+        val root: EmbeddedFixture.Stage,
+        val first: EmbeddedFixture.Stage,
+        val second: EmbeddedFixture.Stage,
+        val firstMemory: String,
+        val secondMemory: String,
+        val firstLoadingProgress: Boolean,
+        val firstLoadedProgress: Boolean,
+        val secondLoadingProgress: Boolean,
+        val secondLoadedProgress: Boolean,
+        val start: Long,
+        val firstLoaded: Long,
+        val secondLoaded: Long,
+        val firstReturned: Long,
+        val secondReturned: Long,
+        val returnedAgain: Long,
+    )
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             events += Event(intent.getStringExtra("phase").orEmpty(), intent.getStringExtra("profile").orEmpty(),
@@ -137,6 +157,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             .put("blocked", stage.count("blocked")).put("blockedAttempts", first.getInt("blockedAttempts"))
             .put("earlyBrowserWindows", hiddenWindowCount).put("relayDocuments", docs)
             .put("relayChallenges", proxied?.challenges?.get() ?: 0).put("relayReports", proxied?.reports?.get() ?: 0)
+            .put("fixtureEvidence", fixtureEvidence(hiddenPid, listOf(stage)))
     }
 
     private fun revoked(name: String, site: Server): JSONObject {
@@ -195,7 +216,317 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             .put("pid", active.pid).put("documents", stage.count("document")).put("priorReports", beforeReports)
             .put("lateReports", stage.count("report") - beforeReports).put("lateRequests", stage.requests.get() - beforeRequests)
             .put("quietMs", quiet).put("returnQuietMs", returnQuiet).put("exit", if (name == "process_loss") "killed" else "shutdown")
+            .put("fixtureEvidence", fixtureEvidence(active.pid, listOf(stage)))
     }
+
+    private fun multiTabClose(site: Server): JSONObject {
+        val pair = openTabPair(site)
+        val beforeCloseA = pair.first.requests.get()
+        val beforeCloseB = pair.second.requests.get()
+        closeOverviewTab("Tab 2")
+        ensureOverviewOpen()
+        waitFor("close_b_left_wrong_tab_set") {
+            overviewRows().size == 1 && containsText(overviewRows().single(), "Tab 1")
+        }
+        selectOverviewTab("Tab 1")
+        check(ownerLive(pair.active) && processes().count { it.pid == pair.active.pid } == 1) { "close_b_closed_shared_owner" }
+        val nonFinalReceipt = listOf("embedded-engine-shutdown.json", "embedded-engine-shutdown.json.bak", "embedded-engine-shutdown.json.new")
+            .any { File(ctx.noBackupFilesDir, it).exists() }
+        val nonFinalShutdown = events.any { it.phase == "shutdown" && it.pid == pair.active.pid && it.token == pair.active.token }
+        check(!nonFinalReceipt && !nonFinalShutdown) { "non_final_tab_close_wrote_shutdown_evidence" }
+
+        val bSettled = awaitQuietRequests(pair.second, quietMs = 1200, timeoutMs = 8000)
+        val aAfterClose = pair.first.requests.get()
+        val closeAt = System.nanoTime()
+        val quiet = observe(2500) {
+            check(pair.second.requests.get() == bSettled && pair.first.requests.get() > aAfterClose && ownerLive(pair.active)) {
+                "closing_b_stopped_a_or_left_b_traffic"
+            }
+        }
+        val finalClose = System.nanoTime().also { closeOverviewTab("Tab 1") }
+        stopped(pair.active)
+        val gone = System.nanoTime()
+        val finalRequestsA = awaitQuietRequests(pair.first, quietMs = 1200, timeoutMs = 8000)
+        val finalRequestsB = awaitQuietRequests(pair.second, quietMs = 1200, timeoutMs = 8000)
+        val shutdownQuiet = observe(1500) {
+            check(pair.first.requests.get() == finalRequestsA && pair.second.requests.get() == finalRequestsB) {
+                "tab_request_after_final_close"
+            }
+        }
+        val finalReceipt = EmbeddedBrowserHost.readShutdownReceipt(ctx)?.let {
+            it.status == "shutdown" && it.pid == pair.active.pid && it.profile == pair.active.profile && it.nonce == pair.active.token
+        } == true
+        val finalShutdown = events.any { it.phase == "shutdown" && it.pid == pair.active.pid && it.profile == pair.active.profile && it.token == pair.active.token }
+        check(finalReceipt) { "final_tab_close_missing_shutdown_receipt" }
+        bringManager()
+        return JSONObject().put("start", pair.start).put("firstLoaded", pair.firstLoaded).put("secondLoaded", pair.secondLoaded)
+            .put("firstReturned", pair.firstReturned).put("secondReturned", pair.secondReturned).put("returnedAgain", pair.returnedAgain)
+            .put("closeB", closeAt).put("finalClose", finalClose).put("gone", gone).put("quietMs", quiet)
+            .put("shutdownQuietMs", shutdownQuiet)
+            .put("ownerPid", pair.active.pid).put("exit", "shutdown").put("nonFinalReceipt", nonFinalReceipt)
+            .put("nonFinalShutdown", nonFinalShutdown).put("finalReceipt", finalReceipt).put("finalShutdown", finalShutdown)
+            .put("firstMemory", pair.firstMemory).put("secondMemory", pair.secondMemory)
+            .put("firstLoadingProgress", pair.firstLoadingProgress).put("firstLoadedProgress", pair.firstLoadedProgress)
+            .put("secondLoadingProgress", pair.secondLoadingProgress).put("secondLoadedProgress", pair.secondLoadedProgress)
+            .put("firstDocuments", pair.first.count("document")).put("secondDocuments", pair.second.count("document"))
+            .put("firstPulses", pair.first.count("pulse")).put("secondPulses", pair.second.count("pulse"))
+            .put("firstRequestsBeforeClose", beforeCloseA).put("firstRequestsAfterClose", finalRequestsA)
+            .put("secondRequestsBeforeClose", beforeCloseB).put("secondRequestsAfterQuiet", bSettled)
+            .put("fixtureEvidence", fixtureEvidence(pair.active.pid, pair.fixtures))
+    }
+
+    private fun multiTabRevoke(site: Server): JSONObject {
+        val pair = openTabPair(site)
+        val beforeDeniedA = pair.first.requests.get()
+        val beforeDeniedB = pair.second.requests.get()
+        val serviceInfo = ctx.packageManager.getServiceInfo(ComponentName(ctx, WebTaskService::class.java), 0)
+        check(!serviceInfo.exported && serviceInfo.processName.endsWith(":embeddedbrowser")) { "service_export_boundary_missing" }
+        val serviceDenial = shellOutput("am start-foreground-service -n ${ctx.packageName}/dev.narrafork.connector.WebTaskService")
+        val controlDenial = shellOutput("am broadcast -a ${ctx.packageName}.embedded.CLOSE -n " +
+            "${ctx.packageName}/dev.narrafork.connector.EmbeddedBrowserControlReceiver --es profile ${pair.active.profile} " +
+            "--es nonce ${pair.active.token}")
+        val denialText = (serviceDenial + " " + controlDenial).lowercase()
+        val denied = listOf("permission denial", "permission denied", "not exported", "securityexception")
+            .any(denialText::contains) || (!serviceInfo.exported && serviceDenial.lowercase().contains("error:"))
+        check(denied) { "external_service_start_was_not_denied" }
+        waitFor("service_permission_denial_disrupted_tabs", 10_000) {
+            ownerLive(pair.active) && pair.first.requests.get() > beforeDeniedA && pair.second.requests.get() > beforeDeniedB
+        }
+        val afterDeniedA = pair.first.requests.get()
+        val afterDeniedB = pair.second.requests.get()
+        val deniedAt = System.nanoTime()
+        val home = home()
+        val beforeStopA = pair.first.requests.get()
+        val beforeStopB = pair.second.requests.get()
+        val stop = System.nanoTime()
+        stopFromNotification()
+        waitFor("multi_tab_revoke_not_acknowledged") {
+            events.any { it.phase == "closing" && it.pid == pair.active.pid && it.profile == pair.active.profile && it.token == pair.active.token }
+        }
+        val revoked = System.nanoTime()
+        stopped(pair.active)
+        val gone = System.nanoTime()
+        val afterStopA = pair.first.requests.get()
+        val afterStopB = pair.second.requests.get()
+        val quiet = observe(2500) {
+            check(pair.first.requests.get() == afterStopA && pair.second.requests.get() == afterStopB &&
+                EmbeddedBrowserHost.isIdle(ctx) && notification() == null) { "multi_tab_traffic_after_revoke" }
+        }
+        bringManager()
+        val returnQuiet = observe(2500) {
+            check(pair.first.requests.get() == afterStopA && pair.second.requests.get() == afterStopB && !browserVisible()) {
+                "multi_tab_revived_after_return"
+            }
+        }
+        val receipt = EmbeddedBrowserHost.readShutdownReceipt(ctx)?.let {
+            it.status == "shutdown" && it.pid == pair.active.pid && it.profile == pair.active.profile && it.nonce == pair.active.token
+        } == true
+        val shutdown = events.any { it.phase == "shutdown" && it.pid == pair.active.pid && it.profile == pair.active.profile && it.token == pair.active.token }
+        check(receipt) { "multi_tab_revoke_missing_shutdown_receipt" }
+        return JSONObject().put("start", pair.start).put("firstLoaded", pair.firstLoaded).put("secondLoaded", pair.secondLoaded)
+            .put("firstReturned", pair.firstReturned).put("secondReturned", pair.secondReturned).put("returnedAgain", pair.returnedAgain)
+            .put("home", home).put("permissionAttempt", deniedAt).put("servicePermissionDenied", denied)
+            .put("stop", stop).put("revoked", revoked).put("gone", gone).put("quietMs", quiet).put("returnQuietMs", returnQuiet)
+            .put("ownerPid", pair.active.pid).put("exit", "shutdown").put("shutdownReceipt", receipt).put("shutdownEvent", shutdown)
+            .put("firstMemory", pair.firstMemory).put("secondMemory", pair.secondMemory)
+            .put("firstLoadingProgress", pair.firstLoadingProgress).put("firstLoadedProgress", pair.firstLoadedProgress)
+            .put("secondLoadingProgress", pair.secondLoadingProgress).put("secondLoadedProgress", pair.secondLoadedProgress)
+            .put("firstDocuments", pair.first.count("document")).put("secondDocuments", pair.second.count("document"))
+            .put("firstPulses", pair.first.count("pulse")).put("secondPulses", pair.second.count("pulse"))
+            .put("firstRequestsBeforeStop", beforeStopA).put("secondRequestsBeforeStop", beforeStopB)
+            .put("firstRequestsAfterStop", afterStopA).put("secondRequestsAfterStop", afterStopB)
+            .put("denialTrafficFirstBefore", beforeDeniedA).put("denialTrafficSecondBefore", beforeDeniedB)
+            .put("denialTrafficFirstAfter", afterDeniedA).put("denialTrafficSecondAfter", afterDeniedB)
+            .put("fixtureEvidence", fixtureEvidence(pair.active.pid, pair.fixtures))
+    }
+
+    private fun openTabPair(site: Server): TabPair {
+        val fixtures = origin.beginTabWorkspace("/nf-a/", "/nf-a/tab-a/", "/nf-a/tab-b/")
+        val root = fixtures[0]; val first = fixtures[1]; val second = fixtures[2]
+        events.clear()
+        val start = System.nanoTime()
+        main { manager.open(site) }
+        val active = ready(site)
+        waitFor("tab_workspace_root_missing") { browserVisible() && root.count("document") >= 1 }
+        clickText("Tab A")
+        val firstWire = requireNotNull(first.wire)
+        val firstGate = firstWire.gates.getValue("hidden")
+        waitFor("first_gecko_tab_document_missing") { first.count("document") == 1 }
+        val firstLoadingProgress = waitForTabProgress("Tab 1", loading = true)
+        selectOverviewTab("Tab 1")
+        val firstLoaded = first.firstDocumentAt.get()
+        firstWire.document.countDown()
+        waitFor("first_gecko_tab_challenge_missing") { firstGate.requestedAt.get() > 0 }
+        firstGate.release()
+        val firstReport = readReport(first, "hidden", ::browserVisible)
+        val firstMemory = firstReport.getString("memory")
+        val firstShownGate = firstWire.gates.getValue("shown")
+        waitFor("first_tab_return_challenge_missing") { firstShownGate.requestedAt.get() > 0 }
+        val firstLoadedProgress = waitForTabProgress("Tab 1", loading = false)
+        selectOverviewTab("Tab 1")
+
+        val rootDocumentsBeforeNewTab = root.count("document")
+        clickResource("embedded_new_tab")
+        waitFor("new_tab_did_not_open_same_server_root") {
+            browserVisible() && root.count("document") == rootDocumentsBeforeNewTab + 1
+        }
+        clickText("Tab B")
+        val secondWire = requireNotNull(second.wire)
+        val secondGate = secondWire.gates.getValue("hidden")
+        waitFor("second_gecko_tab_document_missing") { second.count("document") == 1 }
+        val secondLoadingProgress = waitForTabProgress("Tab 2", loading = true)
+        selectOverviewTab("Tab 2")
+        val secondLoaded = second.firstDocumentAt.get()
+        secondWire.document.countDown()
+        waitFor("second_gecko_tab_challenge_missing") { secondGate.requestedAt.get() > 0 }
+        secondGate.release()
+        val secondReport = readReport(second, "hidden", ::browserVisible)
+        val secondMemory = secondReport.getString("memory")
+        val secondShownGate = secondWire.gates.getValue("shown")
+        waitFor("second_tab_return_challenge_missing") { secondShownGate.requestedAt.get() > 0 }
+        val secondLoadedProgress = waitForTabProgress("Tab 2", loading = false)
+        selectOverviewTab("Tab 2")
+
+        selectOverviewTab("Tab 1")
+        val firstReturned = System.nanoTime()
+        tapDocument()
+        val firstReturnReport = readReport(first, "shown", ::browserVisible)
+        selectOverviewTab("Tab 2")
+        val secondReturned = System.nanoTime()
+        tapDocument()
+        val secondReturnReport = readReport(second, "shown", ::browserVisible)
+        selectOverviewTab("Tab 1")
+        val returnedAgain = System.nanoTime()
+        waitFor("both_live_tabs_did_not_keep_requesting") { first.count("pulse") > 0 && second.count("pulse") > 0 }
+
+        check(firstMemory != secondMemory && firstReturnReport.getString("memory") == firstMemory &&
+            secondReturnReport.getString("memory") == secondMemory && !firstReport.getBoolean("trustedTap") &&
+            !secondReport.getBoolean("trustedTap") && firstReturnReport.getBoolean("trustedTap") &&
+            secondReturnReport.getBoolean("trustedTap") && firstReturnReport.getString("visibility") == "visible" &&
+            secondReturnReport.getString("visibility") == "visible" && root.count("document") == 2 &&
+            first.count("document") == 1 && second.count("document") == 1 &&
+            first.count("script") == 1 && second.count("script") == 1 &&
+            first.count("subresource") == 1 && second.count("subresource") == 1 &&
+            first.count("challenge") == 2 && second.count("challenge") == 2 &&
+            first.count("report") == 2 && second.count("report") == 2 &&
+            first.count("blocked") == 0 && second.count("blocked") == 0 && ownerLive(active)) {
+            "tab_switch_reloaded_or_crossed_profile_mount"
+        }
+        return TabPair(active, fixtures, root, first, second, firstMemory, secondMemory, firstLoadingProgress,
+            firstLoadedProgress, secondLoadingProgress, secondLoadedProgress, start, firstLoaded, secondLoaded,
+            firstReturned, secondReturned, returnedAgain)
+    }
+
+    private fun fixtureEvidence(pid: Int, stages: List<EmbeddedFixture.Stage>, role: String = "browser"): JSONObject {
+        val entries = org.json.JSONArray()
+        var requestTotal = 0
+        var hitTotal = 0
+        stages.forEach { stage ->
+            val proof = stage.wireEvidence()
+            requestTotal += proof.getInt("requests")
+            hitTotal += proof.getInt("hits")
+            entries.put(proof)
+        }
+        return JSONObject().put("pid", pid).put("pidRole", role)
+            .put("requestTotal", requestTotal).put("hitTotal", hitTotal).put("stages", entries)
+    }
+
+    private fun resourceName(name: String): String {
+        val id = ctx.resources.getIdentifier(name, "id", "dev.narrafork.connector")
+        check(id != 0) { "missing_accessibility_resource_$name" }
+        return ctx.resources.getResourceName(id)
+    }
+
+    private fun visibleNodes(name: String): List<AccessibilityNodeInfo> {
+        val root = automation.rootInActiveWindow ?: return emptyList()
+        return root.findAccessibilityNodeInfosByViewId(resourceName(name)).orEmpty().filter { it.isVisibleToUser }
+    }
+
+    private fun clickResource(name: String, index: Int = 0) {
+        val nodes = visibleNodes(name)
+        check(index in nodes.indices) { "missing_accessibility_control_${name}_$index" }
+        clickNode(nodes[index])
+    }
+
+    private fun clickText(text: String) {
+        val root = requireNotNull(automation.rootInActiveWindow)
+        val node = root.findAccessibilityNodeInfosByText(text).orEmpty().firstOrNull {
+            it.isVisibleToUser && (it.text?.toString() == text || it.contentDescription?.toString() == text)
+        } ?: error("missing_accessible_text_$text")
+        clickNode(node)
+    }
+
+    private fun clickNode(node: AccessibilityNodeInfo) {
+        var target: AccessibilityNodeInfo? = node
+        while (target != null && !target.isClickable) target = target.parent
+        check(target?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) { "accessibility_click_failed" }
+    }
+
+    private fun containsText(node: AccessibilityNodeInfo, text: String): Boolean {
+        if (node.text?.toString()?.contains(text) == true || node.contentDescription?.toString()?.contains(text) == true) return true
+        return (0 until node.childCount).any { index -> node.getChild(index)?.let { containsText(it, text) } == true }
+    }
+
+    private fun overviewRows(): List<AccessibilityNodeInfo> = visibleNodes("embedded_overview_item")
+    private fun overviewOpen() = visibleNodes("embedded_overview_panel").isNotEmpty()
+
+    private fun ensureOverviewOpen() {
+        if (!overviewOpen()) clickResource("embedded_overview")
+        waitFor("tabs_overview_not_visible") { overviewOpen() && visibleNodes("embedded_overview_list").isNotEmpty() }
+    }
+
+    private fun rowForTab(label: String): AccessibilityNodeInfo {
+        val matches = overviewRows().filter { containsText(it, label) }
+        check(matches.size == 1) { "overview_tab_row_not_unique_$label" }
+        return matches.single()
+    }
+
+    private fun waitForTabProgress(label: String, loading: Boolean): Boolean {
+        ensureOverviewOpen()
+        waitFor("overview_progress_missing_$label") {
+            val status = rowForTab(label).contentDescription?.toString().orEmpty()
+            if (loading) (status.contains("Loading") || status.contains("加载中")) && Regex("\\d+%").containsMatchIn(status)
+            else status.contains("Loaded") || status.contains("已加载")
+        }
+        return true
+    }
+
+    private fun selectOverviewTab(label: String) {
+        ensureOverviewOpen()
+        clickNode(rowForTab(label))
+        waitFor("overview_tab_not_selected") { !overviewOpen() && browserVisible() }
+    }
+
+    private fun closeOverviewTab(label: String) {
+        ensureOverviewOpen()
+        val closeId = resourceName("embedded_overview_close")
+        val row = rowForTab(label)
+        fun closeIn(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            if (node.viewIdResourceName == closeId) return node
+            return (0 until node.childCount).firstNotNullOfOrNull { index -> node.getChild(index)?.let(::closeIn) }
+        }
+        val close = requireNotNull(closeIn(row)) { "overview_close_control_missing_$label" }
+        clickNode(close)
+    }
+
+    private fun awaitQuietRequests(stage: EmbeddedFixture.Stage, quietMs: Long, timeoutMs: Long): Int {
+        var count = stage.requests.get()
+        var unchangedSince = SystemClock.elapsedRealtime()
+        waitFor("fixture_request_stream_not_quiet", timeoutMs) {
+            val now = stage.requests.get()
+            if (now != count) { count = now; unchangedSince = SystemClock.elapsedRealtime() }
+            SystemClock.elapsedRealtime() - unchangedSince >= quietMs
+        }
+        return count
+    }
+
+    private fun ownerLive(active: Event) = processes().any { it.pid == active.pid } && File("/proc/${active.pid}").exists() &&
+        !EmbeddedBrowserHost.isIdle(ctx) && notification() != null
+
+    private fun shellOutput(command: String): String =
+        ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command)).use {
+            String(it.readBytes(), Charsets.UTF_8)
+        }
 
     private fun immediateCancellation(site: Server): JSONObject {
         val stage = origin.begin(java.net.URI(site.url).path, wire = EmbeddedFixture.Wire())
@@ -223,6 +554,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         val returnQuiet = observe(2500) { check(quiet() && !browserVisible()) { "late_callback_resurrected_preload" } }
         return JSONObject().put("start", start).put("home", home).put("requests", stage.requests.get())
             .put("registered", registered).put("ready", events.count { it.phase == "ready" }).put("quietMs", quietMs).put("returnQuietMs", returnQuiet)
+            .put("fixtureEvidence", fixtureEvidence(Process.myPid(), listOf(stage), "instrumentation"))
     }
 
     private fun outage(site: Server, relay: EmbeddedProxyFixture): JSONObject {
@@ -239,6 +571,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             notification()?.let { stopFromNotification() }; stopped(active); bringManager()
             return JSONObject().put("home", home).put("pid", active.pid).put("denials", relay.unavailableAttempts.get() - before)
                 .put("originRequests", stage.requests.get()).put("quietMs", quietMs)
+                .put("fixtureEvidence", fixtureEvidence(active.pid, listOf(stage)))
         } finally { relay.unavailable.set(false) }
     }
 
@@ -384,6 +717,8 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
                 }
             }
             configure(HostProxy.input("direct")); select(a)
+            execute("multi_tab_close") { multiTabClose(a) }
+            execute("multi_tab_revoke") { multiTabRevoke(a) }
             for (name in listOf("background_close", "lock_revoke", "process_loss", "pending_cancel", "background_clear")) {
                 execute(name) { revoked(name, a) }
             }
