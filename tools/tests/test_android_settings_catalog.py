@@ -8,6 +8,14 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 RUST = ROOT / "crates/policy/src/settings.rs"
 ANDROID = ROOT / "apps/android/app/src/main/java/dev/narrafork/connector/SettingsCatalog.kt"
+# These Rust policies describe desktop windows, hotkeys, and shell audio controls.
+WINDOWS_ONLY = {
+    "keepRunningOnClose", "askOnClose", "openMode", "keySave", "keySearch", "keyNextTab",
+    "keyPrevTab", "keyCloseTab", "keyDownloads", "soundMasterMuted", "soundMasterVolume",
+    "soundVolumeDone", "soundVolumeWaiting", "soundVolumeChat", "soundVolumeReview",
+    "soundVolumeError", "soundVolumeDownload", "soundToneDone", "soundToneWaiting",
+    "soundToneChat", "soundToneReview", "soundToneError", "soundToneDownload",
+}
 
 
 class AndroidSettingsCatalogTest(unittest.TestCase):
@@ -25,7 +33,12 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
 
         android = ANDROID.read_text(encoding="utf-8")
         rows = re.findall(r'^\s*(device|shared)\s*\(\s*"(\w+)"', android, re.MULTILINE)
-        self.assertCountEqual(rows, [("device" if kind == "global" else "shared", key) for kind, key in entries])
+        scoped = {key: ("device" if kind == "global" else "shared") for kind, key in entries}
+        android_keys = {key for _, key in rows}
+        rust_keys = set(scoped)
+        self.assertEqual(rust_keys - android_keys, WINDOWS_ONLY, "Classify every non-Android policy explicitly")
+        self.assertEqual(android_keys - rust_keys, set(), "Android references an undefined Rust policy")
+        self.assertCountEqual(rows, [(scoped[key], key) for key in android_keys])
 
 
 if __name__ == "__main__":
