@@ -6,7 +6,12 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Message
+import android.view.ActionMode
+import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
 import android.webkit.*
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
@@ -14,6 +19,43 @@ import androidx.webkit.WebViewFeature
 import java.io.ByteArrayInputStream
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
+
+/** Hidden site documents stay detached and cannot acquire an IME, Android selection, or accessibility actions. */
+@SuppressLint("ViewConstructor")
+private class SiteWebView(activity: Activity) : WebView(activity) {
+    private var inputAllowed = false
+    private var selection: ActionMode? = null
+    fun allowInput(value: Boolean) {
+        if (!value) {
+            inputAllowed = false
+            selection?.finish(); selection = null
+            if (hasFocus()) {
+                context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(windowToken, 0)
+                clearFocus()
+            }
+            isFocusableInTouchMode = false; isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        } else {
+            inputAllowed = true; isFocusable = true; isFocusableInTouchMode = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        }
+    }
+    private fun inputLive() = inputAllowed && isAttachedToWindow && isShown && hasWindowFocus()
+    override fun startActionMode(callback: ActionMode.Callback): ActionMode? =
+        if (inputLive()) super.startActionMode(callback).also { selection = it } else null
+    override fun startActionMode(callback: ActionMode.Callback, type: Int): ActionMode? =
+        if (inputLive()) super.startActionMode(callback, type).also { selection = it } else null
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? =
+        if (inputLive()) super.onCreateInputConnection(outAttrs) else null
+    override fun performAccessibilityAction(action: Int, arguments: android.os.Bundle?): Boolean =
+        inputLive() && super.performAccessibilityAction(action, arguments)
+}
+
+/** A worker belongs to a profile, not to the last pane that installed its client. */
+private class WorkerGrants {
+    @Volatile var grants: List<() -> Boolean> = emptyList()
+    fun allowed() = grants.any { it() }
+}
 
 /** Each document is unprivileged, including child windows. No JavaScript/native bridge. */
 internal class SitePane
@@ -26,9 +68,14 @@ private constructor(
     private val neighbours: List<MountPolicy>,
     private val host: Events,
     private val networkOwner: Long,
+    private val workerGate: WorkerGrants,
+    val grant: () -> Boolean,
 ) {
     interface Events {
         fun notice(zh: String, en: String)
+
+        /** Visible, unlocked, revalidated and still attached; never true for a preload. */
+        fun interactive(pane: SitePane): Boolean
 
         fun popup(parent: SitePane, result: Message): Boolean
 
@@ -39,6 +86,8 @@ private constructor(
         fun close(pane: SitePane)
 
         fun changed(pane: SitePane)
+
+        fun loadFailed(pane: SitePane)
 
         fun choose(
             pane: SitePane,
@@ -54,7 +103,17 @@ private constructor(
     var closed = false
         private set
 
-    @Volatile private var suspended = false
+    @Volatile private var suspended = false // external system picker only; never for Home
+    @Volatile private var presented = false
+    private var jsDialog: android.app.AlertDialog? = null
+    private fun canShowUi() = presented && !closed && !suspended && host.interactive(this)
+    val canKeepInBackground get() = !publicPage && !atIdentityProvider && idpOrigin == null
+
+    fun setPresented(value: Boolean) {
+        presented = value && !closed
+        (web as SiteWebView).allowInput(presented)
+        if (!presented) { jsDialog?.dismiss(); jsDialog = null }
+    }
     @Volatile private var idpOrigin: String? = null
     private var waitingForTarget = true
     var committed = false
@@ -70,7 +129,7 @@ private constructor(
                     publicPage ||
                     atIdentityProvider ||
                     !committed ||
-                    suspended ||
+                    suspended || !presented ||
                     !WebViewNetwork.ready(networkOwner)
             )
                 null
@@ -83,12 +142,13 @@ private constructor(
     }
 
     private fun allowed(url: String, top: Boolean): Boolean {
-        if (closed || suspended || !WebViewNetwork.ready(networkOwner)) return false
+        if (closed || suspended || workerGate.grants.isEmpty() || !grant() || !WebViewNetwork.ready(networkOwner)) return false
+        if (publicPage && !presented) return false
         if (url == "about:blank") return waitingForTarget && top
         return when (mount.classify(url, neighbours)) {
             LinkKind.OWN -> !publicPage || !top
             LinkKind.PUBLIC -> publicPage
-            LinkKind.EXTERNAL -> !publicPage && isIdp(url)
+            LinkKind.EXTERNAL -> presented && !publicPage && isIdp(url)
             LinkKind.BLOCK -> false
         }
     }
@@ -100,7 +160,7 @@ private constructor(
                 suspended ||
                 !WebViewNetwork.ready(networkOwner) ||
                 publicPage ||
-                mount.classify(url, neighbours) != LinkKind.EXTERNAL
+                !canShowUi() || mount.classify(url, neighbours) != LinkKind.EXTERNAL
         )
             return
         idpOrigin = "https://${uri.host.lowercase()}:${MountPolicy.port(uri)}"
@@ -117,10 +177,11 @@ private constructor(
             !atIdentityProvider &&
             committed &&
             !closed &&
-            !suspended &&
+            canShowUi() &&
             mount.classify(url, neighbours) == LinkKind.OWN
 
     fun verifiedBack(): Boolean {
+        if (!canShowUi()) return false
         val h = web.copyBackForwardList()
         val index = h.currentIndex - 1
         if (index < 0 || !allowed(h.getItemAtIndex(index).url, true)) return false
@@ -128,8 +189,31 @@ private constructor(
         return true
     }
 
-    private fun noticeBlocked() =
-        host.notice("已阻止离开此服务器或未经确认的跳转。", "Navigation outside this server was blocked.")
+    private fun noticeBlocked() {
+        if (canShowUi()) host.notice("已阻止离开此服务器或未经确认的跳转。", "Navigation outside this server was blocked.")
+    }
+
+    /** Own the window so hiding/revoking a page also dismisses any already-open script prompt. */
+    private fun scriptDialog(message: String?, result: JsResult, default: String? = null): Boolean {
+        if (!canShowUi() || !web.hasWindowFocus() || jsDialog != null) { result.cancel(); return true }
+        val a = web.context as MainActivity
+        val prompt = if (result is JsPromptResult) a.ui.field("", default.orEmpty().take(1024), max = 1024) else null
+        val builder = a.ui.dialogBuilder().setTitle(server.name).setMessage(message.orEmpty().take(2048))
+        if (prompt != null) builder.setView(prompt)
+        var settled = false
+        builder.setPositiveButton(android.R.string.ok) { _, _ ->
+            if (!settled) {
+                settled = true
+                if (!canShowUi()) result.cancel()
+                else if (result is JsPromptResult) result.confirm(prompt?.text?.toString().orEmpty()) else result.confirm()
+            }
+        }.setNegativeButton(android.R.string.cancel, null).setOnDismissListener {
+            jsDialog = null
+            if (!settled) { settled = true; result.cancel() }
+        }
+        jsDialog = a.ui.dialog(builder)
+        return true
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun install() {
@@ -146,6 +230,7 @@ private constructor(
             setSupportMultipleWindows(true)
             javaScriptCanOpenWindowsAutomatically = false
             mediaPlaybackRequiresUserGesture = true
+            disabledActionModeMenuItems = WebSettings.MENU_ITEM_SHARE or WebSettings.MENU_ITEM_WEB_SEARCH or WebSettings.MENU_ITEM_PROCESS_TEXT
         }
         web.isSaveEnabled =
             false // never persist a ticket, private URL, form or screenshot in Activity state
@@ -159,7 +244,7 @@ private constructor(
                     val url = request.url.toString()
                     if (allowed(url, request.isForMainFrame)) return false
                     if (
-                        !closed &&
+                        canShowUi() &&
                             request.isForMainFrame &&
                             request.hasGesture() &&
                             !request.isRedirect &&
@@ -215,13 +300,22 @@ private constructor(
                     host.changed(this@SitePane)
                 }
 
+                override fun onReceivedError(v: WebView, request: WebResourceRequest, error: WebResourceError) {
+                    if (!closed && request.isForMainFrame) host.loadFailed(this@SitePane)
+                }
+
+                override fun onReceivedHttpError(v: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                    if (!closed && request.isForMainFrame && response.statusCode >= 400) host.loadFailed(this@SitePane)
+                }
+
                 override fun onReceivedSslError(
                     v: WebView,
                     handler: SslErrorHandler,
                     error: SslError,
                 ) {
                     handler.cancel()
-                    if (!closed)
+                    if (!closed && v.url == error.url) host.loadFailed(this@SitePane)
+                    if (canShowUi())
                         host.notice(
                             "证书验证失败。未发送新的登录请求。",
                             "Certificate validation failed. Check the server trust chain.",
@@ -243,8 +337,9 @@ private constructor(
                     detail: RenderProcessGoneDetail,
                 ): Boolean {
                     if (!closed) {
+                        val visible = canShowUi()
                         host.close(this@SitePane)
-                        host.notice(
+                        if (visible) host.notice(
                             "网页进程已停止。可从服务器列表重新打开。",
                             "The web renderer stopped. Reopen the server from Connections.",
                         )
@@ -254,14 +349,19 @@ private constructor(
             }
         web.webChromeClient =
             object : WebChromeClient() {
+                override fun onJsAlert(v: WebView, url: String?, message: String?, result: JsResult) = scriptDialog(message, result)
+                override fun onJsConfirm(v: WebView, url: String?, message: String?, result: JsResult) = scriptDialog(message, result)
+                override fun onJsPrompt(v: WebView, url: String?, message: String?, default: String?, result: JsPromptResult) =
+                    scriptDialog(message, result, default)
+                override fun onJsBeforeUnload(v: WebView, url: String?, message: String?, result: JsResult) = scriptDialog(message, result)
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback) = callback.onCustomViewHidden()
                 override fun onCreateWindow(
                     view: WebView,
                     dialog: Boolean,
                     gesture: Boolean,
                     msg: Message,
                 ): Boolean =
-                    !closed &&
-                        !suspended &&
+                    canShowUi() &&
                         !publicPage &&
                         !atIdentityProvider &&
                         committed &&
@@ -274,7 +374,7 @@ private constructor(
 
                 override fun onPermissionRequest(request: PermissionRequest) {
                     request.deny()
-                    if (!closed)
+                    if (canShowUi())
                         host.notice(
                             "未授予网页摄像头或麦克风权限。",
                             "Camera and microphone permission was not granted.",
@@ -290,39 +390,35 @@ private constructor(
                     v: WebView,
                     reply: ValueCallback<Array<Uri>>,
                     params: FileChooserParams,
-                ) = host.choose(this@SitePane, params, reply)
+                ): Boolean {
+                    if (canShowUi()) return host.choose(this@SitePane, params, reply)
+                    reply.onReceiveValue(null); return true
+                }
 
                 // Diagnostics must not collect remote page strings, request URLs or credentials.
                 override fun onConsoleMessage(message: ConsoleMessage): Boolean = true
             }
-        web.setDownloadListener { url, _, _, _, _ -> if (!closed) host.download(url) }
+        web.setDownloadListener { url, _, _, _, _ -> if (canShowUi()) host.download(url) }
     }
 
     fun pickerPause(pause: Boolean) {
-        if (closed) return
+        if (closed || suspended == pause) return
         suspended = pause
+        restrictWorkers()
         if (pause) web.stopLoading()
         web.settings.blockNetworkLoads = pause
-        WebViewCompat.getProfile(web)
-            .serviceWorkerController
-            .serviceWorkerWebSettings
-            .blockNetworkLoads = pause
         if (pause) web.onPause() else web.onResume()
     }
 
     fun destroy() {
         if (closed) return
         closed = true
+        runCatching { setPresented(false) }
         committed = false
         doc.set(next.incrementAndGet())
-        val count = (live[profileName] ?: 1) - 1
-        if (count <= 0) {
-            live.remove(profileName)
-            runCatching {
-                val p = WebViewCompat.getProfile(web)
-                p.serviceWorkerController.serviceWorkerWebSettings.blockNetworkLoads = true
-            }
-        } else live[profileName] = count
+        live[profileName]?.remove(this)
+        restrictWorkers()
+        if (live[profileName].isNullOrEmpty()) live.remove(profileName)
         (web.parent as? ViewGroup)?.removeView(web)
         runCatching {
             web.stopLoading()
@@ -334,9 +430,15 @@ private constructor(
         if (publicPage) deleteTemporary(profileName)
     }
 
+    private fun restrictWorkers() {
+        val permitted = live[profileName]?.let { it.isNotEmpty() && it.none { p -> p.suspended || p.closed } } == true
+        workerGate.grants = if (permitted) live[profileName].orEmpty().map { it.grant } else emptyList()
+        runCatching { WebViewCompat.getProfile(web).serviceWorkerController.serviceWorkerWebSettings.blockNetworkLoads = !permitted }
+    }
+
     companion object {
         private val next = AtomicLong(0)
-        private val live = HashMap<String, Int>() // UI thread only
+        private val live = HashMap<String, MutableSet<SitePane>>() // UI thread; interceptor only reads its atomic gate
         private val temporary = Regex("nf_share_[0-9a-f]{32}")
 
         private fun denied() =
@@ -361,6 +463,7 @@ private constructor(
             host: Events,
             networkOwner: Long,
             publicPage: Boolean = false,
+            grant: () -> Boolean,
         ): SitePane {
             require(
                 available() &&
@@ -371,11 +474,12 @@ private constructor(
             )
             val mount = requireNotNull(MountPolicy.parse(server.url))
             val neighbours =
-                others.filter { it.id != server.id }.mapNotNull { MountPolicy.parse(it.url) }
+                others.filter { it.id != server.id }.map { requireNotNull(MountPolicy.parse(it.url)) }
             val name =
                 if (publicPage) "nf_share_" + UUID.randomUUID().toString().replace("-", "")
                 else server.profile
-            val view = WebView(activity)
+            val view = SiteWebView(activity)
+            val gate = live[name]?.firstOrNull()?.workerGate ?: WorkerGrants()
             try {
                 WebViewCompat.setProfile(
                     view,
@@ -387,7 +491,7 @@ private constructor(
                 sw.serviceWorkerWebSettings.apply {
                     allowFileAccess = false
                     allowContentAccess = false
-                    blockNetworkLoads = false
+                    blockNetworkLoads = gate.grants.isEmpty()
                 }
                 sw.setServiceWorkerClient(
                     object : ServiceWorkerClient() {
@@ -396,7 +500,7 @@ private constructor(
                         ): WebResourceResponse? {
                             val kind = mount.classify(request.url.toString(), neighbours)
                             return if (
-                                WebViewNetwork.ready(networkOwner) &&
+                                gate.allowed() && WebViewNetwork.ready(networkOwner) &&
                                     (kind == LinkKind.OWN ||
                                         (publicPage && kind == LinkKind.PUBLIC))
                             )
@@ -407,9 +511,11 @@ private constructor(
                 )
                 p.cookieManager.setAcceptThirdPartyCookies(view, false)
                 val pane =
-                    SitePane(server, name, publicPage, view, mount, neighbours, host, networkOwner)
+                    SitePane(server, name, publicPage, view, mount, neighbours, host, networkOwner, gate, grant)
+                view.allowInput(false)
                 pane.install()
-                live[name] = (live[name] ?: 0) + 1
+                live.getOrPut(name) { linkedSetOf() }.add(pane)
+                pane.restrictWorkers()
                 return pane
             } catch (e: Exception) {
                 view.destroy()

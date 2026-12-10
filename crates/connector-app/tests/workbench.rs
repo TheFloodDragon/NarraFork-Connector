@@ -146,6 +146,64 @@ fn web_login_cannot_be_overlaid_with_a_second_independent_native_identity() {
 }
 
 #[test]
+fn preloading_only_reuses_an_existing_web_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open(dir.path()).unwrap();
+    let s = add(&e, "preload");
+    let id = s["id"].as_str().unwrap();
+    let epoch = s["authEpoch"].as_u64().unwrap();
+    let auto = json!({"op":"openExistingWeb", "serverId":id, "authEpoch":epoch});
+    assert_eq!(invoke(&e, auto.clone(), false)["error"], "notSelected");
+    ok(&e, json!({"op":"connect", "serverId":id}));
+    assert_eq!(
+        invoke(&e, auto.clone(), false)["error"],
+        "webModeNotSelected"
+    );
+    let db = rusqlite::Connection::open(dir.path().join("servers.sqlite3")).unwrap();
+    let mode = || -> Option<String> {
+        db.query_row("SELECT login_mode FROM servers WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(mode(), None);
+    let wrong = json!({"op":"open", "serverId":id, "authEpoch":epoch+1});
+    assert_eq!(invoke(&e, wrong, false)["error"], "staleIdentity");
+    assert_eq!(mode(), None);
+    ok(&e, json!({"op":"open", "serverId":id, "authEpoch":epoch}));
+    assert_eq!(ok(&e, auto.clone())["profile"], s["profile"]);
+    let missing_epoch = json!({"op":"openExistingWeb", "serverId":id});
+    assert_eq!(invoke(&e, missing_epoch, false)["error"], "invalidRequest");
+    ok(&e, json!({"op":"disconnect", "serverId":id}));
+    assert_eq!(invoke(&e, auto.clone(), false)["error"], "notSelected");
+    let p = ok(&e, json!({"op":"logout", "serverId":id}));
+    assert_eq!(invoke(&e, auto.clone(), false)["error"], "cleanupPending");
+    assert_eq!(
+        invoke(
+            &e,
+            json!({"op":"cleaned", "serverId":id, "profile":p["profile"], "authEpoch":p["authEpoch"]}),
+            true
+        )["ok"],
+        true
+    );
+    ok(&e, json!({"op":"connect", "serverId":id}));
+    assert_eq!(invoke(&e, auto, false)["error"], "staleIdentity");
+    assert_eq!(mode(), None);
+    let fresh = p["authEpoch"].as_u64().unwrap();
+    // A native-mode reservation must also survive an automatic attempt unchanged.
+    assert_ne!(e.restore(id, fresh, b"synthetic", true), -7);
+    assert_eq!(
+        invoke(
+            &e,
+            json!({"op":"openExistingWeb", "serverId":id, "authEpoch":fresh}),
+            false
+        )["error"],
+        "webModeNotSelected"
+    );
+    assert_eq!(mode().as_deref(), Some("native"));
+}
+
+#[test]
 fn globally_paused_system_does_not_select_servers_or_mount_an_unverified_layout() {
     let d = tempfile::tempdir().unwrap();
     let e = Engine::open(d.path()).unwrap();

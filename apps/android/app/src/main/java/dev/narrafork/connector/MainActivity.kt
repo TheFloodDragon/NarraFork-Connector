@@ -1,7 +1,6 @@
 package dev.narrafork.connector
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.content.*
@@ -33,22 +32,41 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     internal lateinit var pages: NativePages
     internal lateinit var auth: NativeAuth
-    private val panes = mutableListOf<SitePane>()
+    private val panes = mutableListOf<SitePane>() // presented ordinary panes only; never hidden preloads
+    private val pageTasks = WebPageTasks(this)
+    private val preloadPreference by lazy { WebPreloadPreference(this) }
+    private var restorePass = 0L
+    private var restoring = false
+    private var launcherReturn = false
+    private var pickerShield = false
+    private var pageDialog: android.app.Dialog? = null
+    private var configuredProxy: HostProxy? = null
+    private var configuring = false
+    private val configuredCallbacks = mutableListOf<() -> Unit>()
+    private var rememberedWeb = mutableSetOf<Pair<String, Long>>()
+    private companion object { val startup = WebStartupGate() }
+    internal val canRequestWeb get() = ready && !blockedUntilReload
+    internal val canPresentWeb get() = canRequestWeb && !restoring && !configuring && hasWindowFocus()
+    internal val checkingWebNetwork get() = configuring
+    internal fun webTransportUsable() = !isDestroyed && !isFinishing && !locked() && online &&
+        network.activeNetwork == networkIdentity && hasNetwork()
     private val labels = mutableMapOf<SitePane, TextView>()
     private val main = Handler(Looper.getMainLooper())
     private val maintenance = mutableSetOf<String>()
     private val attempted = mutableSetOf<Pair<String, Long>>()
-    private var foreground = false
-    private var online = false
-    private var screenedOff = false
+    @Volatile private var foreground = false
+    @Volatile private var online = false
+    @Volatile private var screenedOff = false
     private var blockedUntilReload = true
-    private var networkIdentity: Network? = null
+    @Volatile private var networkIdentity: Network? = null
     private var pendingPicker: Triple<Int, Int, Intent?>? = null
     private var root: LinearLayout? = null
     private var global = JSONObject()
     private var maxPanes = 2
     private var restoreLayout = false
     private var checkingLayout = false
+    private var autoLayoutBlocked = false
+    private var paneLayoutDirty = false
     private var splitPercent = 50
     internal var screen = "home"
         private set
@@ -58,6 +76,10 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     internal var narrator: String? = null
         private set
+
+    private var settingsCategoryKey: String? = null
+    private data class SettingsRoute(val screen: String, val serverId: String?, val category: String?)
+    private var settingsDuringRecreation: SettingsRoute? = null
 
     internal var generation = 0L
         private set
@@ -74,7 +96,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         private set
 
     internal val webNetworkReady
-        get() = WebViewNetwork.ready(proxyOwner)
+        get() = configuredProxy != null && configuredProxy == networkState?.activeProxy && proxyError == null && BrowserEdition.ready(proxyOwner)
 
     private val network by lazy { getSystemService(ConnectivityManager::class.java) }
     private val wide
@@ -94,11 +116,16 @@ internal class MainActivity : Activity(), SitePane.Events {
     private val deviceEvents =
         object : BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
-                if (i.action == Proxy.PROXY_CHANGE_ACTION) files.cancel()
                 if (i.action == Intent.ACTION_SCREEN_OFF) screenedOff = true
-                if (i.action == Intent.ACTION_USER_PRESENT || i.action == Intent.ACTION_SCREEN_ON)
-                    screenedOff = false
-                if (!ready) privacyBarrier() else if (blockedUntilReload) enter()
+                if (i.action == Intent.ACTION_USER_PRESENT || i.action == Intent.ACTION_SCREEN_ON) screenedOff = false
+                if (locked()) privacyBarrier()
+                else if (i.action == Proxy.PROXY_CHANGE_ACTION) {
+                    // Ignore only the initial sticky OS proxy announcement (not a route change).
+                    if (!isInitialStickyBroadcast) {
+                        protectionReset(); if (screen == "web") screen = "home"
+                        if (ready) enter() else render()
+                    }
+                } else if (ready && blockedUntilReload && !restoring) enter()
                 facts()
             }
         }
@@ -123,14 +150,10 @@ internal class MainActivity : Activity(), SitePane.Events {
                             sentFacts.forget("device")
                             core.nativeRequest(cmd("device.update", "online" to false))
                         }
-                        if (ready) {
-                            protectionReset()
-                            if (screen == "web") screen = "home"
-                            render()
-                            facts()
-                            scopes()
-                            if (online) reload()
-                        } else facts()
+                        protectionReset() // A lost/replaced network revokes work even behind Home.
+                        if (screen == "web") screen = "home"
+                        facts(); scopes()
+                        if (ready) enter() else render()
                     } else facts()
                 }
             }
@@ -138,19 +161,26 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(null) // never restore WebView bundles or field values from the OS
+        startup.onCreate(isLauncher(intent) && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0,
+            savedState = saved != null, retained = lastNonConfigurationInstance != null)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        (lastNonConfigurationInstance as? SettingsRoute)?.let {
+            screen = it.screen
+            current = it.serverId
+            settingsCategoryKey = it.category
+        }
         ui = NativeUi(this)
         core = CoreClient(this)
-        proxyOwner = WebViewNetwork.claim()
+        proxyOwner = BrowserEdition.claim()
         secrets = PlatformSecrets(this)
         notifications = HostNotifications(this)
         files =
             HostFiles(
                 this,
                 { s ->
-                    ready &&
+                    canRequestWeb &&
                         panes.any {
-                            it.fileScope == s && sameBinding(it.server, servers[s.serverId])
+                            interactive(it) && it.fileScope == s && webBinding(it.server, servers[s.serverId])
                         }
                 },
                 ::tell,
@@ -185,14 +215,26 @@ internal class MainActivity : Activity(), SitePane.Events {
                 ::back,
             )
         notifications.ensureChannel()
-        SitePane.sweepTemporary()
+        BrowserEdition.sweep(this)
         configureWebNetwork()
         render()
     }
 
     internal fun configureWebNetwork(done: () -> Unit = {}) {
-        proxyError = null
-        if (ready && screen == "home") render()
+        configuredCallbacks += done
+        if (configuring) return
+        configuring = true
+        if (configuredProxy == null) proxyError = null
+        fun finish(error: String?) {
+            configuring = false
+            proxyError = error
+            if (error != null) { configuredProxy = null; revokeWeb() }
+            val waiting = configuredCallbacks.toList(); configuredCallbacks.clear()
+            waiting.forEach { it() }
+            pageTasks.advance()
+            if (canRequestWeb && screen == "home") { render(); maybeRestoreLayout() }
+            if (canRequestWeb && screen == "network") pages.networkChanged()
+        }
         core.request(cmd("network.get")) { reply ->
             if (isDestroyed || isFinishing) return@request
             val state = runCatching {
@@ -200,23 +242,17 @@ internal class MainActivity : Activity(), SitePane.Events {
                 HostNetworkState.parse(reply.getJSONObject("data"))
             }
                 .getOrNull()
-            if (state == null) {
-                proxyError = "networkSettingsUnavailable"
-                if (ready && screen == "home") render()
-                if (screen == "network") pages.networkChanged()
-                done()
-                return@request
-            }
+            if (state == null) { networkState = null; finish("networkSettingsUnavailable"); return@request }
+            if (configuredProxy != null && configuredProxy != state.activeProxy) revokeWeb()
             networkState = state
-            WebViewNetwork.ensure(proxyOwner, state.activeProxy) { error ->
-                if (isDestroyed || isFinishing) return@ensure
-                proxyError = error
-                if (ready && screen == "home") {
-                    render()
-                    if (error == null) maybeRestoreLayout()
-                }
-                if (screen == "network") pages.networkChanged()
-                done()
+            if (configuredProxy == state.activeProxy && BrowserEdition.ready(proxyOwner)) {
+                finish(null); return@request // do not interrupt a live, unchanged process-wide override
+            }
+            configuredProxy = null
+            BrowserEdition.configure(this, proxyOwner, state.activeProxy) { error ->
+                if (isDestroyed || isFinishing) return@configure
+                configuredProxy = state.activeProxy.takeIf { error == null }
+                finish(error)
             }
         }
     }
@@ -243,7 +279,7 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     private fun locked() =
         screenedOff ||
-            getSystemService(KeyguardManager::class.java).isDeviceLocked ||
+            getSystemService(KeyguardManager::class.java).let { it.isDeviceLocked || it.isKeyguardLocked } ||
             !getSystemService(PowerManager::class.java).isInteractive
 
     private fun hasNetwork() =
@@ -282,7 +318,7 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     internal fun scopes() {
         sentScopes.retain(servers.keys)
-        val visible = ready
+        val visible = canRequestWeb
         servers.values.forEach { s ->
             sendChanged(
                 sentScopes,
@@ -293,7 +329,7 @@ internal class MainActivity : Activity(), SitePane.Events {
                     "selected" to (s.selected && s.cleanup == null),
                     "visiblePanes" to
                         (if (visible)
-                            panes.count { it.server.id == s.id && !it.publicPage } +
+                            panes.count { screen == "web" && it.server.id == s.id && !it.publicPage } +
                                 (if (current == s.id && screen in setOf("reader", "inbox", "auth"))
                                     1
                                 else 0)
@@ -319,14 +355,38 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     private fun enter() {
         if (!ready) return
-        blockedUntilReload = false
+        val pass = ++restorePass
+        blockedUntilReload = true
+        restoring = true
         main.removeCallbacks(ticks)
-        facts()
-        scopes()
-        panes.forEach { it.pickerPause(false) }
-        pendingPicker?.let { files.onActivityResult(it.first, it.second, it.third) }
-        pendingPicker = null
-        reload { if (ready) notifications.takePendingAction()?.let(pages::viewAction) }
+        facts(); scopes(); render()
+        // Keep the old document detached until both native snapshots have returned in this visit.
+        reload(renderAfter = false) {
+            if (!ready || restorePass != pass) return@reload
+            // The native connection list can accept a visible gesture before the provider finishes.
+            // Never reveal a retained page (or consume a requested presentation) at this point.
+            if (screen == "home" && panes.isEmpty()) { blockedUntilReload = false; render() }
+            configureWebNetwork {
+                if (!ready || restorePass != pass) return@configureWebNetwork
+                if (!webTransportUsable() || !webNetworkReady) revokeWeb()
+                pageTasks.reconcile()
+                if (pickerShield) {
+                    allOrdinaryPanes().forEach { it.pickerPause(false) }
+                    pickerShield = false
+                }
+                restoring = false
+                blockedUntilReload = false
+                render() // reattaches the validated views before returning any file grant
+                pendingPicker?.let { files.onActivityResult(it.first, it.second, it.third) }
+                pendingPicker = null
+                scopes(); restoreCurrent()
+                val notification = notifications.takePendingAction()
+                pageTasks.managerReturned(launcherReturn && notification == null)
+                launcherReturn = false
+                if (notification != null) { startup.cancel(); pageTasks.cancelPendingWindows(); pages.viewAction(notification) }
+                pageTasks.advance(); maybeStartupPreload(); maybeRestoreLayout()
+            }
+        }
         core.request(cmd("policy.get", "scope" to "global")) { r ->
             if (ready && r.optBoolean("ok")) {
                 global = r.getJSONObject("data").getJSONObject("settings")
@@ -337,26 +397,63 @@ internal class MainActivity : Activity(), SitePane.Events {
         main.postDelayed(ticks, 15_000)
     }
 
-    override fun onStop() {
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && canRequestWeb) { pageTasks.advance(); if (!restoring) maybeStartupPreload() }
+    }
+
+    override fun onPause() {
+        startup.cancel()
+        // Drop native foreground rights before onStop (including multi-window and picker transitions).
+        settingsDuringRecreation = if (ready && !blockedUntilReload && screen in setOf("settings", "settingsCategory", "network"))
+            SettingsRoute(screen, current, settingsCategoryKey) else null
         foreground = false
+        blockedUntilReload = true
+        restorePass++; restoring = false
         main.removeCallbacks(ticks)
         facts()
-        if (files.isPicking && !locked()) {
-            panes.forEach { it.pickerPause(true) }
-            verified.clear()
-            attempted.clear()
-            auth.abort()
-            scopes()
-        } else privacyBarrier()
+        if (locked() || !webTransportUsable()) privacyBarrier() else {
+            pickerShield = files.isPicking
+            pageDialog?.dismiss(); pageDialog = null
+            allOrdinaryPanes().forEach { it.setPresented(false) }
+            pageTasks.hide(pickerShield)
+            panes.toList().filter { !it.canKeepInBackground || !pageTasks.contains(it) && !pickerShield }.forEach(::discard)
+            if (pickerShield) allOrdinaryPanes().forEach { it.pickerPause(true) } else files.cancel()
+            auth.abort(); verified.clear(); attempted.clear(); pages.invalidate(); generation++
+            if (screen != "reader" && !(screen == "web" && panes.isNotEmpty())) {
+                screen = "home"; current = null; narrator = null; settingsCategoryKey = null
+            }
+            render(); scopes()
+        }
+        super.onPause()
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) settingsDuringRecreation = null
+        if (locked() || !webTransportUsable()) privacyBarrier()
         super.onStop()
     }
 
+    private fun allOrdinaryPanes() = (panes + pageTasks.allPanes()).distinct()
+
+    private fun revokeWeb() {
+        startup.cancel()
+        checkingLayout = false
+        launcherReturn = false
+        pageDialog?.dismiss(); pageDialog = null
+        pageTasks.revokeAll()
+        dropPanes(false)
+        files.cancel(); pendingPicker = null; pickerShield = false
+        if (screen == "web") { screen = "home"; current = null }
+    }
+
     private fun protectionReset() {
+        startup.cancel()
+        restorePass++; restoring = false; blockedUntilReload = true
         auth.abort()
         verified.clear()
         attempted.clear()
-        files.cancel()
-        dropPanes(false)
+        revokeWeb()
         pages.invalidate()
         generation++
     }
@@ -368,6 +465,7 @@ internal class MainActivity : Activity(), SitePane.Events {
             screen = "home"
             current = null
             narrator = null
+            settingsCategoryKey = null
         }
         render()
         scopes()
@@ -378,8 +476,9 @@ internal class MainActivity : Activity(), SitePane.Events {
         main.removeCallbacksAndMessages(null)
         auth.abort()
         pages.invalidate()
-        dropPanes(false)
-        WebViewNetwork.release(proxyOwner)
+        revokeWeb()
+        BrowserEdition.release(proxyOwner)
+        if (isFinishing && BrowserEdition.bundled) BrowserEdition.requestClose(this)
         files.close()
         facts()
         scopes()
@@ -393,19 +492,32 @@ internal class MainActivity : Activity(), SitePane.Events {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (files.isPicking && !locked()) {
-            if (ready) files.onActivityResult(requestCode, resultCode, data)
+            if (canRequestWeb) files.onActivityResult(requestCode, resultCode, data)
             else pendingPicker = Triple(requestCode, resultCode, data)
         } else files.onActivityResult(requestCode, RESULT_CANCELED, null)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (ready) notifications.takePendingAction()?.let(pages::viewAction)
+        startup.cancel()
+        launcherReturn = isLauncher(intent)
+        // A notification hop can use the same launcher Intent: the private handoff always wins.
+        if (canRequestWeb) {
+            val notification = notifications.takePendingAction()
+            pageTasks.managerReturned(launcherReturn && notification == null)
+            launcherReturn = false
+            if (notification != null) { pageTasks.cancelPendingWindows(); pages.viewAction(notification) }
+            pageTasks.advance()
+        }
     }
+
+    private fun isLauncher(i: Intent?) = i?.action == Intent.ACTION_MAIN && i.hasCategory(Intent.CATEGORY_LAUNCHER) && i.data == null
 
     override fun onSaveInstanceState(outState: Bundle) {
         /* No remote routes, file grants, form state, or private previews. */
     }
+
+    override fun onRetainNonConfigurationInstance(): Any? = settingsDuringRecreation
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
@@ -428,7 +540,8 @@ internal class MainActivity : Activity(), SitePane.Events {
         val pane = panes.firstOrNull { it.web.hasFocus() } ?: panes.lastOrNull()
         if (screen == "web" && pane != null) {
             if (!pane.verifiedBack()) confirmClose(pane)
-        } else if (screen == "network") navigate("settings")
+        } else if (screen == "settingsCategory") navigate("settings", current)
+        else if (screen == "network") navigate("settings")
         else if (screen != "home") navigate("home") else finish()
     }
 
@@ -457,10 +570,19 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     internal fun reload(renderAfter: Boolean = true, done: () -> Unit = {}) {
+        fun unavailable(code: String) {
+            lastError = code
+            revokeWeb()
+            if (restoring && ready) {
+                restorePass++; restoring = false; blockedUntilReload = false
+                screen = "home"; current = null; narrator = null
+            }
+            if (ready) render()
+            scopes()
+        }
         core.request(cmd("list")) { r ->
             if (!r.optBoolean("ok")) {
-                lastError = r.optString("error")
-                if (ready) render()
+                unavailable(r.optString("error"))
                 return@request
             }
             val values = runCatching {
@@ -475,22 +597,31 @@ internal class MainActivity : Activity(), SitePane.Events {
                     }
             }
                 .getOrElse {
-                    lastError = "invalidServerRecords"
-                    render()
+                    unavailable("invalidServerRecords")
                     return@request
                 }
             lastError = null
+            val settingsChanged = current?.let { id ->
+                (screen == "settings" || screen == "settingsCategory") &&
+                    servers[id] != values.firstOrNull { it.id == id }
+            } == true
+            if (settingsChanged) pages.invalidate()
             val reading = if (screen == "reader") current?.let(servers::get) else null
             if (reading != null) {
                 val replacement = values.find { it.id == reading.id }
                 if (!sameBinding(reading, replacement) || reading.user != replacement?.user)
                     pages.invalidate()
             }
+            val oldMounts = servers.mapValues { it.value.url }
+            servers.values.filter { old -> !webBinding(old, values.firstOrNull { it.id == old.id }) }
+                .forEach { preloadPreference.forget(it.id); rememberedWeb.remove(it.id to it.epoch) }
             servers.clear()
             values.forEach { servers[it.id] = it }
+            val mountsChanged = oldMounts != servers.mapValues { it.value.url }
+            pageTasks.reconcile()
             panes
                 .toList()
-                .filterNot { sameBinding(it.server, servers[it.server.id]) }
+                .filter { mountsChanged || !webBinding(it.server, servers[it.server.id]) }
                 .forEach(::discard)
             verified.removeAll { (id, e) ->
                 servers[id]?.let { it.epoch != e || !it.selected || it.cleanup != null } != false
@@ -499,9 +630,9 @@ internal class MainActivity : Activity(), SitePane.Events {
             scopes()
             values.filter { it.cleanup != null }.forEach(::cleanup)
             if (ready) {
-                if (renderAfter && screen != "web" && (screen != "reader" || pages.needsDisplay()))
+                if (settingsChanged || (renderAfter && screen != "web" && (screen != "reader" || pages.needsDisplay())))
                     render()
-                restoreCurrent()
+                if (canRequestWeb) restoreCurrent()
                 done()
                 maybeRestoreLayout()
             }
@@ -527,13 +658,16 @@ internal class MainActivity : Activity(), SitePane.Events {
         fun value(k: String) = global.optJSONObject(k)?.optString("value", "system") ?: "system"
         val newLang = value("language")
         val newTheme = value("theme")
+        val newReduceMotion = global.optJSONObject("reduceMotion")?.optBoolean("value") == true
         val changed =
             newLang != ui.language ||
                 newTheme != ui.theme ||
+                newReduceMotion != ui.reduceMotion ||
                 restoreLayout !=
                     (global.optJSONObject("restoreLayout")?.optBoolean("value") == true)
         ui.language = newLang
         ui.theme = newTheme
+        ui.reduceMotion = newReduceMotion
         maxPanes = (global.optJSONObject("maxPanes")?.optInt("value", 2) ?: 2).coerceIn(1, 2)
         restoreLayout = global.optJSONObject("restoreLayout")?.optBoolean("value") == true
         if (!restoreLayout) prefs.edit().remove("layout").apply()
@@ -591,9 +725,10 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     private fun maybeRestoreLayout(byUser: Boolean = false) {
+        if (BrowserEdition.bundled) return // A bundled runtime is opened by an explicit server action.
         if (
             checkingLayout ||
-                !ready ||
+                !canRequestWeb || !byUser && autoLayoutBlocked ||
                 screen != "home" ||
                 panes.isNotEmpty() ||
                 !online ||
@@ -604,11 +739,12 @@ internal class MainActivity : Activity(), SitePane.Events {
         if (saved.isEmpty() || (!byUser && saved.any { it.id to it.epoch !in verified })) return
         checkingLayout = true
         fun next(i: Int) {
-            if (i == saved.size || !ready) {
+            if (!checkingLayout || i == saved.size || !canRequestWeb) {
                 checkingLayout = false
                 return
             }
-            open(saved[i], true) { next(i + 1) }
+            if (byUser) open(saved[i], true) { next(i + 1) }
+            else pageTasks.start(saved[i], present = true, beside = true, existingOnly = true) { next(i + 1) }
         }
         next(0)
     }
@@ -619,7 +755,10 @@ internal class MainActivity : Activity(), SitePane.Events {
         topic: String? = null,
         confirmed: Boolean = false,
     ) {
-        if (!ready) return
+        if (!canRequestWeb || (dest == "settingsCategory" && topic.isNullOrBlank())) return
+        if (restoring && dest in setOf("auth", "reader", "inbox", "web")) {
+            notice("正在核对连接，请稍后重试。", "Checking the connection. Retry shortly."); return
+        }
         if (panes.isNotEmpty() && dest != "web" && !confirmed) {
             ui.confirm(
                 t("离开网页？", "Leave the page?"),
@@ -642,14 +781,24 @@ internal class MainActivity : Activity(), SitePane.Events {
                 attempted.removeIf { it.first == previous }
             }
         pages.invalidate()
-        if (dest != "web" && panes.isNotEmpty()) dropPanes(true)
+        if (dest != "web") {
+            pageTasks.cancelPendingWindows()
+            if (panes.isNotEmpty()) dropPanes(true)
+        }
         generation++
         screen = dest
         current = id
-        narrator = topic
+        narrator = if (dest == "reader") topic else null
+        settingsCategoryKey = if (dest == "settingsCategory") topic else null
         scopes()
         render()
         restoreCurrent()
+    }
+
+    internal fun openSettingsCategory(key: String) {
+        if (screen != "settings" && screen != "settingsCategory") return
+        if (key == "network" && current == null) navigate("network")
+        else navigate("settingsCategory", current, key)
     }
 
     private fun releaseReader() {
@@ -660,6 +809,7 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     internal fun render() {
         if (isDestroyed) return
+        paneLayoutDirty = false
         val shell = ui.column()
         shell.setBackgroundColor(ui.paper)
         ui.paintWindow()
@@ -677,19 +827,30 @@ internal class MainActivity : Activity(), SitePane.Events {
         setContentView(shell)
         labels.clear()
         if (!ready || blockedUntilReload) {
-            shell.addView(ui.text(t("已暂停；解锁后返回。", "Paused. Unlock to return.")))
+            ui.page(shell).addView(ui.note(if (ready) t("正在核对连接…", "Checking connection…")
+                else t("网页已隐藏。", "Site hidden.")))
             return
         }
-        val bar = ui.row().apply { setPadding(ui.dp(8), 0, ui.dp(6), 0) }
+        val bar = ui.toolbar()
         shell.addView(bar)
-        if (screen != "home")
+        if (screen == "home") {
+            val mark = ImageView(this).apply {
+                setImageResource(applicationInfo.icon)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            bar.addView(mark, LinearLayout.LayoutParams(ui.dp(32), ui.dp(32)).apply {
+                marginStart = ui.dp(4)
+                marginEnd = ui.dp(10)
+            })
+        } else {
             bar.addView(ui.icon(android.R.drawable.ic_menu_revert, t("返回", "Back"), ::back))
+        }
         val title =
             ui.text(
                 when (screen) {
-                    "home" -> "NarraFork"
+                    "home" -> BrowserEdition.label
                     "web" -> t("工作区", "Workspace")
-                    "settings" -> t("设置", "Settings")
+                    "settings", "settingsCategory" -> t("设置", "Settings")
                     "network" -> t("网络与代理", "Network and proxy")
                     "inbox" -> t("收件箱", "Inbox")
                     "auth" -> t("连接验证", "Verify connection")
@@ -729,7 +890,20 @@ internal class MainActivity : Activity(), SitePane.Events {
         val body = ui.page(shell)
         when (screen) {
             "home" -> home(body)
-            "settings" -> pages.settings(body, current?.let(servers::get))
+            "settings", "settingsCategory" -> {
+                val id = current
+                val server = id?.let(servers::get)
+                if (id != null && server == null) {
+                    pages.invalidate()
+                    body.addView(ui.note(t(
+                        "这台服务器已不在清单中，无法显示它的设置。",
+                        "This server is no longer listed. Its settings are unavailable.",
+                    ), warning = true))
+                    body.addView(ui.button(t("返回服务器列表", "Back to connections")) { navigate("home") })
+                } else {
+                    pages.settings(body, server, if (screen == "settingsCategory") settingsCategoryKey else null)
+                }
+            }
             "network" -> pages.network(body)
             "inbox" -> pages.inbox(body, current?.let(servers::get))
             "reader" -> pages.reader(body, current?.let(servers::get), narrator)
@@ -738,99 +912,117 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     private fun home(body: LinearLayout) {
-        body.addView(ui.heading(t("服务器", "Connections")))
-        val saved = savedLayout()
-        if (saved.isNotEmpty())
-            body.addView(
-                ui.button(
-                    t("恢复工作区：", "Restore workspace: ") + saved.joinToString(" + ") { it.name }
-                ) {
-                    maybeRestoreLayout(true)
-                }
-            )
+        val header = ui.row()
+        header.addView(ui.heading(t("服务器", "Connections")).also(ui::stretch))
+        if (lastError == null && servers.isNotEmpty())
+            header.addView(ui.text(t("共 ${servers.size} 台", "${servers.size} saved"), 14, false, true))
+        body.addView(header)
+        ui.gap(body, 8)
         if (lastError != null) {
-            body.addView(
-                ui.text(
-                    t(
-                        "本机连接库不可用，未读取或更改服务器记录。",
-                        "Local storage is unavailable. No server records were changed.",
-                    )
-                )
-            )
-            body.addView(ui.button(t("重试", "Retry")) { reload() })
+            body.addView(ui.note(t(
+                "本机连接库不可用，未读取或更改服务器记录。",
+                "Local storage is unavailable. No server records were changed.",
+            ), warning = true))
+            body.addView(ui.button(t("重试", "Retry")) { reload() }, -2, -2)
             return
         }
-        if (!SitePane.available())
-            body.addView(
-                ui.text(
-                    t(
-                        "当前 WebView 不支持独立持久分区，不能打开原页。",
-                        "This WebView cannot isolate persistent site storage. Original pages are disabled.",
-                    )
-                )
-            )
-        if (!webNetworkReady) {
-            body.addView(ui.text(networkErrorText()))
-            if (proxyError != null)
-                body.addView(
-                    ui.button(t("重试网络设置", "Retry network settings")) { configureWebNetwork() }
-                )
-        }
         if (servers.isEmpty()) {
-            body.addView(ui.text(t("尚未添加服务器。", "No servers yet.")))
-            body.addView(ui.button(t("添加服务器", "Add server"), ::add))
+            body.addView(ui.text(t("尚未添加服务器。", "No servers yet."), 17))
+            ui.gap(body, 8)
+            body.addView(ui.primary(t("添加服务器", "Add server"), ::add), -2, -2)
+            ui.gap(body, 16)
         }
-        servers.values.forEach { s ->
-            val row = ui.row()
-            val info = ui.column()
-            ui.stretch(info)
-            info.addView(ui.text(s.name, 18, true))
-            info.addView(ui.text(s.url, 14, false, true))
-            ui.transportWarning(s.url)?.let(info::addView)
-            info.addView(
-                ui.text(
-                    when {
-                        s.cleanup != null -> t("清理待完成", "Cleanup pending")
-                        !s.selected -> t("未选择", "Not selected")
-                        !online -> t("已选择，离线", "Selected, offline")
-                        s.id to s.epoch in verified -> t("已验证：", "Verified: ") + (s.user ?: "")
-                        else -> t("已选择，身份未验证", "Selected, identity unverified")
-                    },
-                    14,
-                )
-            )
-            row.addView(info)
-            row.addView(
-                ui.icon(android.R.drawable.ic_menu_more, t("管理 ", "Manage ") + s.name) {
-                    actions(s)
-                }
-            )
-            body.addView(row)
-            body.addView(
-                ui.button(
-                    if (s.cleanup != null) t("继续清理", "Retry cleanup")
-                    else if (s.selected) t("打开原页", "Open site") else t("连接", "Connect")
-                ) {
-                    if (s.cleanup != null) cleanup(s)
-                    else if (s.selected) open(s)
-                    else request(cmd("connect", "serverId" to s.id)) { reload() }
-                }
-            )
-            ui.rule(body)
+        if (!BrowserEdition.available()) {
+            body.addView(ui.note(t(
+                "当前 WebView 不支持独立持久分区，不能打开原页。",
+                "This WebView cannot isolate persistent site storage. Original pages are disabled.",
+            ), warning = true))
+            ui.gap(body, 8)
         }
+        if (!webNetworkReady) {
+            body.addView(ui.note(networkErrorText(), warning = proxyError != null))
+            if (proxyError != null)
+                body.addView(ui.button(t("重试网络设置", "Retry network settings")) { configureWebNetwork() }, -2, -2)
+            ui.gap(body, 8)
+        }
+        if (!online && servers.values.none { it.selected && it.cleanup == null }) {
+            body.addView(ui.note(t("设备离线，暂时无法打开原页。", "This device is offline. Sites cannot be opened.")))
+            ui.gap(body, 8)
+        }
+        servers.values.forEach { serverRow(body, it) }
+        if (!BrowserEdition.bundled) {
+            val saved = savedLayout()
+            if (saved.isNotEmpty()) body.addView(ui.button(
+                t("恢复工作区：", "Restore workspace: ") + saved.joinToString(" + ") { it.name }
+            ) { maybeRestoreLayout(true) }, -2, -2)
+        } else {
+            body.addView(ui.text(t(
+                "内置浏览器引擎，不依赖系统 WebView。每台服务器独立保存登录数据，一次打开一个网页窗口。",
+                "Bundled browser engine. Independent site storage for each server; one site window at a time.",
+            ), 14, false, true))
+        }
+    }
+
+    private fun serverRow(body: LinearLayout, s: Server) {
+        ui.rule(body)
+        ui.gap(body, 12)
+        val identity = ui.column().apply {
+            addView(ui.section(s.name).apply { setPadding(0, 0, 0, ui.dp(2)) })
+            addView(ui.text(s.url, 14, muted = true))
+        }
+        val row = ui.row().apply { gravity = Gravity.TOP }
+        ui.stretch(identity)
+        row.addView(identity)
+        row.addView(ui.icon(android.R.drawable.ic_menu_more, t("管理 ", "Manage ") + s.name) { actions(s) })
+        body.addView(row)
+        val (label, mark) = when {
+            s.cleanup != null -> t("清理待完成", "Cleanup pending") to NativeUi.ConnectionMark.ATTENTION
+            !s.selected -> t("未选择", "Not selected") to NativeUi.ConnectionMark.INACTIVE
+            !online -> t("已选择，离线", "Selected, offline") to NativeUi.ConnectionMark.ATTENTION
+            s.id to s.epoch in verified -> (t("已验证：", "Verified: ") + s.user.orEmpty()) to NativeUi.ConnectionMark.VERIFIED
+            else -> t("已选择，身份未验证", "Selected, identity unverified") to NativeUi.ConnectionMark.SELECTED
+        }
+        ui.transportWarning(s.url)?.let(body::addView)
+        ui.gap(body, 6)
+        val state = ui.connectionState(label, mark)
+        val action = when {
+            s.cleanup != null -> t("继续清理", "Retry cleanup")
+            pageTasks.hasPreload(s.id) -> t("打开预加载网页", "Open preloaded site")
+            s.selected -> t("打开原页", "Open site")
+            else -> t("连接", "Connect")
+        }
+        val openButton = ui.primary(action) {
+            if (s.cleanup != null) cleanup(s)
+            else if (s.selected) open(s)
+            else request(cmd("connect", "serverId" to s.id)) { reload() }
+        }
+        val config = resources.configuration
+        if (config.screenWidthDp >= 340 && config.fontScale <= 1.3f) {
+            body.addView(ui.row().apply {
+                addView(state.also(ui::stretch))
+                addView(openButton, LinearLayout.LayoutParams(-2, -2).apply { marginStart = ui.dp(12) })
+            })
+        } else {
+            body.addView(state)
+            ui.gap(body, 6)
+            body.addView(openButton, -2, -2)
+        }
+        pageTasks.status(s.id)?.let { body.addView(ui.text(it, 14, muted = true)) }
+        ui.gap(body, 12)
     }
 
     private fun add() {
         val b = ui.column()
-        b.setPadding(ui.dp(22), 0, ui.dp(22), 0)
+        b.setPadding(ui.dp(22), ui.dp(8), ui.dp(22), ui.dp(8))
         val url =
             ui.field(
                 "https://nf.example/team/",
                 "",
                 InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
                 2048,
-            )
-        val name = ui.field(t("名称（可选）", "Name (optional)"))
+            ).apply { id = View.generateViewId() }
+        val name = ui.field("").apply { id = View.generateViewId() }
+        b.addView(ui.text(t("服务器地址", "Server address"), 14, true).apply { labelFor = url.id })
         b.addView(url)
         b.addView(
             ui.text(
@@ -843,11 +1035,13 @@ internal class MainActivity : Activity(), SitePane.Events {
                 true,
             )
         )
+        ui.gap(b, 8)
+        b.addView(ui.text(t("名称（可选）", "Name (optional)"), 14, true).apply { labelFor = name.id })
         b.addView(name)
         ui.dialog(
-            AlertDialog.Builder(this)
+            ui.dialogBuilder()
                 .setTitle(t("添加服务器", "Add server"))
-                .setView(b)
+                .setView(ScrollView(ui.controlContext).apply { addView(b) })
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(t("添加", "Add")) { _, _ ->
                     val u = url.text.toString().trim()
@@ -874,13 +1068,26 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     private fun actions(s: Server) {
+        if (!canRequestWeb) return
         if (s.cleanup != null) {
             cleanup(s)
             return
         }
         val options = linkedMapOf<String, () -> Unit>()
         if (s.selected) {
-            options[t("打开原页", "Open site")] = { open(s) }
+            if (pageTasks.hasPreload(s.id)) {
+                options[t("打开预加载网页", "Open preloaded site")] = { open(s) }
+                options[t("取消预加载", "Cancel preload")] = { cancelPreload(s) }
+            } else {
+                options[t("打开原页", "Open site")] = { open(s) }
+                options[t("预加载网页", "Preload site")] = {
+                    if (s.id to s.epoch in rememberedWeb) preload(s)
+                    else ui.confirm(t("预加载网页？", "Preload this site?"), t(
+                        "将使用这台服务器的网页分区。首次使用会选定网页登录；改用原生验证须先退出账号。",
+                        "The site will use its own storage. The first load chooses website sign-in. To switch to native sign-in, sign out first."),
+                        t("预加载网页", "Preload site")) { preload(s) }
+                }
+            }
             options[t("原生身份验证", "Verify native identity")] = { navigate("auth", s.id) }
             options[t("只读历史", "Read-only history")] = {
                 ui.prompt(t("打开会话历史", "Open history"), t("叙述者 ID", "Narrator ID"), max = 128) {
@@ -888,6 +1095,9 @@ internal class MainActivity : Activity(), SitePane.Events {
                 }
             }
             options[t("断开连接", "Disconnect")] = {
+                generation++ // Invalidate an earlier asynchronous open before revoking this server.
+                revokeServerWeb(s)
+                BrowserEdition.requestClose(this, s.profile)
                 request(cmd("disconnect", "serverId" to s.id)) {
                     if (current == s.id) auth.abort()
                     files.cancelServer(s.id)
@@ -906,14 +1116,30 @@ internal class MainActivity : Activity(), SitePane.Events {
         }
         options[t("退出此账号", "Sign out")] = { retire(s, false) }
         options[t("移除服务器", "Remove server")] = { retire(s, true) }
-        menu(s.name, options)
+        if (!s.selected) { menu(s.name, options); return }
+        val startup = android.widget.CheckBox(ui.controlContext).apply {
+            text = t("启动时预加载这台服务器", "Preload this site at startup")
+            setTextColor(ui.ink); minimumHeight = ui.dp(48); isSaveEnabled = false
+            isChecked = preloadPreference.matches(s)
+            setOnCheckedChangeListener { _, checked ->
+                if (canRequestWeb && webBinding(s, servers[s.id])) {
+                    if (checked) preloadPreference.remember(s) else preloadPreference.forget(s.id)
+                    startup.cancel() // applies next launch; toggling is not a request to navigate
+                    if (checked) notice("下次启动时只预加载已有的网页登录。", "Next launch will preload only an existing website sign-in.")
+                }
+            }
+        }
+        val holder = ui.column().apply { setPadding(ui.dp(16), 0, ui.dp(12), 0); addView(startup) }
+        ui.dialog(ui.dialogBuilder().setTitle(s.name).setView(holder).setItems(options.keys.toTypedArray()) { _, i ->
+            if (canRequestWeb && webBinding(s, servers[s.id])) options.values.elementAt(i)()
+        })
     }
 
     internal fun menu(title: String, options: Map<String, () -> Unit>) {
         ui.dialog(
-            AlertDialog.Builder(this).setTitle(title).setItems(options.keys.toTypedArray()) { _, i
+            ui.dialogBuilder().setTitle(title).setItems(options.keys.toTypedArray()) { _, i
                 ->
-                options.values.elementAt(i)()
+                if (canRequestWeb) options.values.elementAt(i)()
             }
         )
     }
@@ -932,6 +1158,9 @@ internal class MainActivity : Activity(), SitePane.Events {
                 ),
             label,
         ) {
+            generation++ // A stale open must not reserve the old profile after this action.
+            revokeServerWeb(s)
+            BrowserEdition.requestClose(this, s.profile)
             core.request(cmd(if (remove) "remove" else "logout", "serverId" to s.id)) { r ->
                 if (!r.optBoolean("ok")) error(r) else reload()
             }
@@ -940,101 +1169,121 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     private fun cleanup(s: Server) {
         if (s.cleanup == null || !maintenance.add(s.id)) return
+        generation++
+        revokeServerWeb(s)
+        BrowserEdition.requestClose(this, s.profile)
         verified.removeIf { it.first == s.id }
         if (current == s.id) auth.abort()
         files.cancelServer(s.id)
         panes.filter { it.server.id == s.id }.forEach(::discard)
         val retiredEpoch = (s.epoch - 1).coerceAtLeast(0)
         core.nativeRequest(cmd("device.revoke", "serverId" to s.id, "authEpoch" to s.epoch))
-        val partitionGone = SitePane.deletePrivate(s.profile)
-        storage.execute {
-            val notificationsGone = notifications.cancelServer(s.id, retiredEpoch)
-            val vaultGone = runCatching { secrets.clear(s.id, retiredEpoch) }.getOrDefault(false)
-            main.post {
-                if (isDestroyed) return@post
-                if (!partitionGone || !vaultGone || !notificationsGone) {
-                    maintenance.remove(s.id)
-                    if (ready)
-                        notice(
-                            "清理尚未完成。关闭应用后重开可重试；旧分区不会挂载。",
-                            "Cleanup is pending. Restart to retry; the retired profile cannot open.",
+        // The bundled edition waits for the browser process to release its exclusive runtime lock.
+        // Only a completed, scoped deletion may acknowledge the core's persisted cleanup intent.
+        BrowserEdition.clear(this, s.profile) { partitionGone ->
+            if (isDestroyed) return@clear
+            storage.execute {
+                val notificationsGone = notifications.cancelServer(s.id, retiredEpoch)
+                val vaultGone = runCatching { secrets.clear(s.id, retiredEpoch) }.getOrDefault(false)
+                main.post {
+                    if (isDestroyed) return@post
+                    if (!partitionGone || !vaultGone || !notificationsGone) {
+                        maintenance.remove(s.id)
+                        if (ready) notice(
+                            "清理尚未完成。关闭网页后重试；旧分区不会挂载。",
+                            "Cleanup is pending. Close the site and retry; its retired profile cannot open.",
                         )
-                    return@post
-                }
-                core.nativeRequest(
-                    cmd(
-                        "cleaned",
-                        "serverId" to s.id,
-                        "authEpoch" to s.epoch,
-                        "profile" to s.profile,
-                    )
-                ) { r ->
-                    maintenance.remove(s.id)
-                    if (r.optBoolean("ok")) reload() else error(r)
+                        return@post
+                    }
+                    core.nativeRequest(cmd("cleaned", "serverId" to s.id,
+                        "authEpoch" to s.epoch, "profile" to s.profile)) { reply ->
+                        maintenance.remove(s.id)
+                        if (reply.optBoolean("ok")) reload() else error(reply)
+                    }
                 }
             }
         }
     }
 
     internal fun open(s: Server, beside: Boolean = false, done: () -> Unit = {}) {
-        val stamp = generation
-        if (!webNetworkReady) {
-            tell(networkErrorText())
-            done()
-            return
-        }
-        if (!ready || !online || !sameBinding(s, servers[s.id]) || !SitePane.available()) {
-            notice(
-                "当前不能打开原页。请检查连接和 WebView。",
-                "Cannot open this site. Check the connection and WebView.",
-            )
-            done()
-            return
-        }
-        core.request(cmd("open", "serverId" to s.id)) { r ->
-            if (stamp != generation || !ready) {
-                done()
-                return@request
-            }
-            if (!r.optBoolean("ok")) {
-                error(r)
-                done()
-                return@request
-            }
-            try {
-                val now = Server.parse(r.getJSONObject("data"))
-                check(sameBinding(now, servers[s.id]))
-                if (screen == "reader") releaseReader()
-                pages.invalidate()
-                if (!beside || !wide) dropPanes(false)
-                if (panes.size >= maxPanes) {
-                    done()
-                    return@request
-                }
-                val p = SitePane.new(this, now, servers.values.toList(), this, proxyOwner)
-                panes += p
-                generation++
-                screen = "web"
-                current = s.id
-                narrator = null
-                render()
-                p.load(now.url)
-                scopes()
-                rememberLayout()
-            } catch (_: Exception) {
-                notice(
-                    "独立分区或安全导航不可用，未使用默认分区。",
-                    "The isolated profile could not open. The default profile was not used.",
-                )
-            }
-            done()
-        }
+        startup.cancel()
+        if (s.id to s.epoch !in rememberedWeb && !pageTasks.hasPreload(s.id)) notice(
+            "首次打开会选定网页登录；改用原生验证前须先退出账号。",
+            "The first open chooses website sign-in. Sign out before switching to native sign-in.")
+        pageTasks.start(s, present = true, beside = beside, done = done)
     }
+
+    internal fun preload(s: Server) {
+        startup.cancel()
+        pageTasks.start(s, present = false)
+    }
+
+    internal fun cancelPreload(s: Server) {
+        startup.cancel()
+        pageTasks.cancelPreload(s.id)
+    }
+
+    private fun maybeStartupPreload() {
+        if (!startup.take(canPresentWeb && lastError == null)) return
+        val target = preloadPreference.candidate(servers.values) ?: return
+        if (!pageTasks.any && screen == "home" && webTransportUsable())
+            pageTasks.start(target, present = false, existingOnly = true)
+    }
+
+    private fun revokeServerWeb(s: Server) {
+        startup.cancel()
+        preloadPreference.forget(s.id)
+        rememberedWeb.remove(s.id to s.epoch)
+        pageTasks.revoke(s.id)
+        panes.filter { it.server.id == s.id }.forEach(::discard)
+        files.cancelServer(s.id)
+    }
+
+    internal fun createTaskPane(s: Server, activeToken: String?): SitePane =
+        SitePane.new(this, s, servers.values.toList(), this, proxyOwner, grant = {
+            webTransportUsable() && (if (activeToken == null) ready else WebTaskService.isLive(activeToken))
+        })
+
+    internal fun cancelLayoutContinuation() { checkingLayout = false; autoLayoutBlocked = true }
+
+    internal fun presentTaskPane(p: SitePane, beside: Boolean): Boolean {
+        if (!canRequestWeb || !webNetworkReady || !webBinding(p.server, servers[p.server.id]) || p.closed) return false
+        if (p !in panes) {
+            if (beside && wide && panes.size >= maxPanes) return false
+            if (!beside || !wide) dropPanes(false)
+            if (screen == "reader") releaseReader()
+            if (screen == "auth") auth.abort()
+            pages.invalidate()
+            panes += p
+        }
+        generation++
+        screen = "web"; current = p.server.id; narrator = null; settingsCategoryKey = null
+        render(); scopes(); rememberLayout()
+        return true
+    }
+
+    internal fun webReserved(s: Server) { rememberedWeb += s.id to s.epoch }
+
+    internal fun destroyTaskPane(p: SitePane) {
+        files.invalidateView(p.web)
+        if (panes.remove(p)) paneLayoutDirty = true
+        labels.remove(p); p.destroy()
+    }
+
+    internal fun webStateChanged() {
+        if (screen == "web" && panes.isEmpty()) { screen = "home"; current = null }
+        if (canRequestWeb && (screen == "home" || screen == "web" && paneLayoutDirty)) render()
+        if (!isDestroyed) scopes()
+    }
+
+    override fun interactive(pane: SitePane) = canRequestWeb && !restoring && screen == "web" && !pickerShield &&
+        webNetworkReady && pane in panes && pane.web.isAttachedToWindow && pane.web.isShown &&
+        webBinding(pane.server, servers[pane.server.id]) && pane.grant()
 
     private fun chooseServer() {
         val selected = servers.values.filter { it.selected && it.cleanup == null }
         ui.dialog(
-            AlertDialog.Builder(this).setTitle(t("并排打开", "Open beside")).setItems(
+            ui.dialogBuilder().setTitle(t("并排打开", "Open beside")).setItems(
                 selected.map { it.name + "\n" + it.url }.toTypedArray()
             ) { _, i ->
                 open(selected[i], true)
@@ -1046,7 +1295,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         val work = ui.row()
         if (panes.size == 2) {
             val divider =
-                SeekBar(this).apply {
+                SeekBar(ui.controlContext).apply {
                     max = 50
                     progress = splitPercent - 25
                     contentDescription = t("调整左右窗格宽度", "Resize left and right panes")
@@ -1086,12 +1335,18 @@ internal class MainActivity : Activity(), SitePane.Events {
             val box = ui.column()
             val weight = if (index == 0) splitPercent else 100 - splitPercent
             work.addView(box, LinearLayout.LayoutParams(0, -1, weight.toFloat()))
-            val bar = ui.row()
+            val bar = ui.toolbar()
             box.addView(bar)
-            val label = ui.text(p.server.name, 15, true)
+            val identity = ui.column()
+            ui.stretch(identity)
+            identity.addView(ui.text(p.server.name, 16, true).apply {
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            val label = ui.text("", 13, false, true)
             labels[p] = label
-            ui.stretch(label)
-            bar.addView(label)
+            identity.addView(label)
+            bar.addView(identity)
             bar.addView(
                 ui.icon(android.R.drawable.ic_menu_more, t("网页操作", "Page actions")) { paneMenu(p) }
             )
@@ -1103,6 +1358,7 @@ internal class MainActivity : Activity(), SitePane.Events {
             ui.rule(box)
             (p.web.parent as? ViewGroup)?.removeView(p.web)
             box.addView(p.web, LinearLayout.LayoutParams(-1, 0, 1f))
+            p.setPresented(true)
             changed(p)
         }
     }
@@ -1127,10 +1383,8 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     private fun discard(p: SitePane) {
-        files.invalidateView(p.web)
-        panes.remove(p)
-        labels.remove(p)
-        p.destroy()
+        destroyTaskPane(p)
+        pageTasks.forget(p)
     }
 
     private fun dropPanes(remember: Boolean) {
@@ -1152,7 +1406,8 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     override fun close(pane: SitePane) {
-        if (!panes.contains(pane)) return
+        if (!panes.contains(pane) && !pageTasks.contains(pane)) return
+        if (pane !in panes) { pageTasks.failedHidden(pane); return } // never displace a native reader due to a hidden renderer
         discard(pane)
         rememberLayout()
         if (panes.isEmpty()) {
@@ -1166,22 +1421,22 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     override fun changed(pane: SitePane) {
         if (!pane.committed) files.invalidateView(pane.web)
-        labels[pane]?.text =
-            pane.server.name +
-                "\n" +
-                when {
-                    pane.publicPage -> t("公开页，临时分区", "Public page, temporary profile")
-                    pane.atIdentityProvider -> t("外部身份提供者", "External identity provider")
-                    else -> t("原页身份未验证", "Site identity unverified")
-                }
+        labels[pane]?.text = when {
+            pane.publicPage -> t("公开页，临时分区", "Public page, temporary profile")
+            pane.atIdentityProvider -> t("外部身份提供者", "External identity provider")
+            else -> t("原页身份未验证", "Site identity unverified")
+        }
     }
 
+    override fun loadFailed(pane: SitePane) { if (pane !in panes) pageTasks.failedHidden(pane) }
+
     override fun popup(parent: SitePane, result: Message): Boolean {
-        if (!ready || !webNetworkReady || !wide || panes.size >= maxPanes || parent !in panes)
+        if (!interactive(parent) || !wide || panes.size >= maxPanes)
             return false
         val tx = result.obj as? WebView.WebViewTransport ?: return false
         return runCatching {
-                val p = SitePane.new(this, parent.server, servers.values.toList(), this, proxyOwner)
+                val p = SitePane.new(this, parent.server, servers.values.toList(), this, proxyOwner, grant = parent.grant)
+                pageTasks.adopt(parent, p)
                 panes += p
                 render()
                 tx.webView = p.web
@@ -1193,8 +1448,10 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     override fun share(parent: SitePane, url: String) {
-        if (!ready || parent !in panes) return
-        ui.confirm(
+        if (!interactive(parent)) return
+        val doc = parent.doc.get()
+        pageDialog?.dismiss()
+        pageDialog = ui.confirm(
             t("打开公开分享？", "Open public share?"),
             t(
                 "分享页将使用独立临时分区，不带当前身份。",
@@ -1202,7 +1459,7 @@ internal class MainActivity : Activity(), SitePane.Events {
             ),
             t("打开", "Open"),
         ) {
-            if (parent !in panes || !ready || !webNetworkReady) return@confirm
+            if (!interactive(parent) || parent.doc.get() != doc) return@confirm
             runCatching {
                 val p =
                     SitePane.new(
@@ -1212,9 +1469,11 @@ internal class MainActivity : Activity(), SitePane.Events {
                         this,
                         proxyOwner,
                         true,
+                        grant = { ready && webTransportUsable() },
                     )
                 if (!wide || panes.size >= maxPanes) discard(parent)
                 panes += p
+                screen = "web"; current = p.server.id
                 render()
                 p.load(url)
                 scopes()
@@ -1224,8 +1483,11 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     override fun external(parent: SitePane, url: String) {
+        if (!interactive(parent)) return
         val uri = MountPolicy.secureUri(url) ?: return
-        ui.confirm(
+        val doc = parent.doc.get()
+        pageDialog?.dismiss()
+        pageDialog = ui.confirm(
             t("转到外部身份提供者？", "Continue to external sign-in?"),
             "https://${uri.rawAuthority}\n" +
                 t(
@@ -1234,7 +1496,7 @@ internal class MainActivity : Activity(), SitePane.Events {
                 ),
             t("继续", "Continue"),
         ) {
-            if (ready && parent in panes) parent.allowIdpOnce(url)
+            if (interactive(parent) && parent.doc.get() == doc) parent.allowIdpOnce(url)
         }
     }
 
@@ -1242,7 +1504,10 @@ internal class MainActivity : Activity(), SitePane.Events {
         pane: SitePane,
         params: WebChromeClient.FileChooserParams,
         reply: ValueCallback<Array<Uri>>,
-    ): Boolean = files.chooseUpload(pane.web, pane.fileScope, params, reply, ownerProven = false)
+    ): Boolean {
+        if (!interactive(pane)) { reply.onReceiveValue(null); return true }
+        return files.chooseUpload(pane.web, pane.fileScope, params, reply, ownerProven = false)
+    }
 
     override fun download(url: String?) = files.unsupportedWebDownload(url)
 

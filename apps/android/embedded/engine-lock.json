@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "coordinate": "org.mozilla.geckoview:geckoview:161.0.20261130185826",
+  "version": "161.0.20261130185826",
+  "channel": "release",
+  "repository": "https://maven.mozilla.org/maven2",
+  "aar": {
+    "url": "https://maven.mozilla.org/maven2/org/mozilla/geckoview/geckoview/161.0.20261130185826/geckoview-161.0.20261130185826.aar",
+    "bytes": 249726578,
+    "sha256": "06b8b6b032964c99a7a73ef35efb15f9aca1239ee5c771f59cf3873e9da84e47"
+  },
+  "sources": {
+    "url": "https://maven.mozilla.org/maven2/org/mozilla/geckoview/geckoview/161.0.20261130185826/geckoview-161.0.20261130185826-sources.jar",
+    "bytes": 898664,
+    "sha256": "e8709bf0105e0c64daeeec325f132fa5e877a1cdc85412bcbf68dd84532ca90b"
+  },
+  "sourceRevision": "7a5e357cc05ed44e67d9b67ab2b68a53af1df835",
+  "sourceUrl": "https://hg.mozilla.org/releases/mozilla-release/rev/7a5e357cc05ed44e67d9b67ab2b68a53af1df835",
+  "fullSourceArchive": "https://hg.mozilla.org/releases/mozilla-release/archive/7a5e357cc05ed44e67d9b67ab2b68a53af1df835.tar.gz",
+  "license": {
+    "spdx": "MPL-2.0",
+    "url": "https://www.mozilla.org/MPL/2.0/",
+    "textUrl": "https://www.mozilla.org/media/MPL/2.0/index.txt",
+    "upstreamTextSha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04",
+    "bundledText": "assets/licenses/mpl_2_0.txt",
+    "bundledNotice": "assets/licenses/geckoview_notice.txt",
+    "engineThirdPartyNotices": "assets/omni.ja!/chrome/toolkit/content/global/license.html"
+  },
+  "kotlinGradlePlugin": "2.4.21",
+  "minSdk": 26,
+  "minCompileSdk": 37,
+  "minCompileMinorSdk": 2,
+  "abis": {
+    "armeabi-v7a": { "elfClass": 1, "elfMachine": 40, "upstreamLoadAlignment": 4096 },
+    "arm64-v8a": { "elfClass": 2, "elfMachine": 183, "upstreamLoadAlignment": 16384 },
+    "x86_64": { "elfClass": 2, "elfMachine": 62, "upstreamLoadAlignment": 16384 }
+  },
+  "nativeLibraries": [
+    "libEGL_angle.so",
+    "libGLESv2_angle.so",
+    "libclearkey.so",
+    "libcrashhelper.so",
+    "libcrashtools.so",
+    "libfreebl3.so",
+    "libgkcodecs.so",
+    "liblgpllibs.so",
+    "libmozavcodec.so",
+    "libmozavutil.so",
+    "libmozglue.so",
+    "libnss3.so",
+    "libplugin-container.so",
+    "libsoftokn3.so",
+    "libxul.so"
+  ],
+  "omni": { "path": "assets/omni.ja", "bytes": 15489997 },
+  "pomDependencies": {
+    "org.jetbrains.kotlin:kotlin-stdlib": "2.4.21",
+    "androidx.annotation:annotation": "1.11.0",
+    "androidx.annotation:annotation-experimental": "1.6.0",
+    "androidx.collection:collection": "1.7.0",
+    "androidx.core:core": "1.19.1",
+    "androidx.lifecycle:lifecycle-common": "2.11.0",
+    "androidx.lifecycle:lifecycle-process": "2.11.0",
+    "com.google.android.gms:play-services-fido": "21.3.1",
+    "org.yaml:snakeyaml": "2.2",
+    "androidx.media3:media3-common": "1.11.1",
+    "androidx.media3:media3-datasource": "1.11.1",
+    "androidx.media3:media3-decoder": "1.11.1",
+    "androidx.media3:media3-exoplayer": "1.11.1",
+    "androidx.media3:media3-exoplayer-hls": "1.11.1"
+  },
+  "updatePolicy": {
+    "automaticRuntimeDownload": false,
+    "dynamicVersionsAllowed": false,
+    "securityAdvisories": "https://www.mozilla.org/security/advisories/",
+    "releaseMetadata": "https://maven.mozilla.org/maven2/org/mozilla/geckoview/geckoview/maven-metadata.xml",
+    "procedure": [
+      "Monitor Mozilla release metadata and security advisories; ship security updates as a new signed embedded-edition APK.",
+      "Review the exact release, source revision, license and full transitive dependency graph; refresh AAR and sources sizes and SHA-256 values together.",
+      "Inventory every ABI library and minSdk/compileSdk requirement from that AAR. Do not replace newer AndroidX APIs with older versions or override minSdk checks.",
+      "Rebuild each ABI with the complete engine, verify the AAR and APK, and pass API 28 storage partition/proxy acceptance plus applicable 16 KiB device checks before release.",
+      "The pinned ARM32 engine has 4096-byte ELF alignment and is a legacy-device package: report pageSizeCompatibilityBytes=4096 and engine16KiB=false. ARM64/x86_64 require 16384-byte alignment for every native library; NarraFork's own core always requires 16384 bytes."
+    ]
+  }
+}

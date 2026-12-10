@@ -2,137 +2,256 @@ package dev.narrafork.connector
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.StateListDrawable
 import android.os.Build
 import android.text.InputFilter
 import android.text.InputType
 import android.util.TypedValue
+import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.*
 import java.util.Locale
 
 internal class NativeUi(val a: Activity) {
     var language = "system"
     var theme = "system"
+    var reduceMotion = false
 
     fun t(cn: String, en: String) =
-        if (
-            language == "zh" ||
-                language.startsWith("zh-") ||
-                (language == "system" && Locale.getDefault().language == "zh")
+        if (language == "zh" || language.startsWith("zh-") ||
+            (language == "system" && Locale.getDefault().language == "zh")) cn else en
+
+    private val dark: Boolean
+        get() = theme == "dark" || (theme == "system" &&
+            a.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES)
+
+    private class Palette(
+        val paper: Int, val surface: Int, val ink: Int, val quiet: Int, val accent: Int,
+        val onAccent: Int, val tint: Int, val line: Int, val danger: Int, val dangerTint: Int,
+    )
+
+    private companion object {
+        val day = Palette(
+            0xfff3f6f6.toInt(), Color.WHITE, 0xff182c32.toInt(), 0xff465c64.toInt(), 0xff176966.toInt(),
+            Color.WHITE, 0xffdcefeb.toInt(), 0xffc8d4d4.toInt(), 0xff913d28.toInt(), 0xfff9e9e2.toInt(),
         )
-            cn
-        else en
+        val night = Palette(
+            0xff171c1d.toInt(), 0xff202729.toInt(), 0xffecf3f2.toInt(), 0xffb6c6c8.toInt(), 0xff91dacf.toInt(),
+            0xff102c29.toInt(), 0xff27413c.toInt(), 0xff405054.toInt(), 0xffffb59e.toInt(), 0xff452d27.toInt(),
+        )
+        val medium: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    }
 
-    private val dark
-        get() =
-            theme == "dark" ||
-                (theme == "system" &&
-                    a.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
-                        Configuration.UI_MODE_NIGHT_YES)
-
-    val paper
-        get() = color("#F8FAF9", "#182226")
-
-    val ink
-        get() = color("#172E39", "#ECF3F2")
-
-    val quiet
-        get() = color("#4B6269", "#B3C4C4")
-
-    val accent
-        get() = color("#176966", "#96DBCF")
-
-    val line
-        get() = color("#C8D7D6", "#435856")
-
-    val tint
-        get() = color("#DDEBE6", "#29433D")
-
-    private fun color(light: String, night: String) = Color.parseColor(if (dark) night else light)
+    private val colors get() = if (dark) night else day
+    val paper get() = colors.paper
+    val surface get() = colors.surface
+    val ink get() = colors.ink
+    val quiet get() = colors.quiet
+    val accent get() = colors.accent
+    val line get() = colors.line
+    val tint get() = colors.tint
+    private val lightControls by lazy { ContextThemeWrapper(a, android.R.style.Theme_Material_Light_NoActionBar) }
+    private val darkControls by lazy { ContextThemeWrapper(a, android.R.style.Theme_Material_NoActionBar) }
+    val controlContext: Context get() = if (dark) darkControls else lightControls
 
     fun dp(n: Int) = (a.resources.displayMetrics.density * n + 0.5f).toInt()
 
-    fun column() = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
-
-    fun row() =
-        LinearLayout(a).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+    private fun shape(fill: Int, radius: Int, stroke: Int? = null, width: Int = 1) =
+        GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dp(radius).toFloat()
+            if (stroke != null) setStroke(dp(width), stroke)
         }
 
+    private fun actionable(fill: Int, radius: Int, ring: Int = accent): Drawable {
+        val states = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), shape(fill, radius, ring, 2))
+            if (reduceMotion) addState(intArrayOf(android.R.attr.state_pressed), shape(fill, radius, ring, 2))
+            addState(intArrayOf(), shape(fill, radius))
+        }
+        if (reduceMotion) return states
+        val wash = (ring and 0x00ffffff) or 0x29000000
+        return RippleDrawable(ColorStateList.valueOf(wash), states, shape(Color.WHITE, radius))
+    }
+
+    fun column() = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
+
+    fun row() = LinearLayout(a).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+
+    fun toolbar() = row().apply {
+        setBackgroundColor(surface)
+        minimumHeight = dp(56)
+        setPaddingRelative(dp(8), dp(2), dp(8), dp(2))
+    }
+
+    fun panel() = column().apply {
+        background = shape(surface, 8, line)
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+    }
+
+    fun gap(p: LinearLayout, height: Int) {
+        p.addView(Space(a), LinearLayout.LayoutParams(1, dp(height)))
+    }
+
     fun text(s: String, size: Int = 15, bold: Boolean = false, muted: Boolean = false) =
-        TextView(a).apply {
+        TextView(controlContext).apply {
             text = s
             setTextSize(TypedValue.COMPLEX_UNIT_SP, size.toFloat())
             setTextColor(if (muted) quiet else ink)
-            if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setPadding(0, dp(3), 0, dp(3))
-            gravity = Gravity.START
+            if (bold) typeface = medium
+            setPadding(0, dp(2), 0, dp(2))
+            setLineSpacing(dp(1).toFloat(), 1f)
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
         }
+
+    private fun markHeading(v: TextView) = v.apply {
+        if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
+    }
+
+    fun heading(s: String) = markHeading(text(s, 26, true)).apply {
+        setPadding(0, dp(2), 0, dp(8))
+    }
+
+    fun section(s: String) = markHeading(text(s, 17, true)).apply {
+        setPadding(0, dp(12), 0, dp(6))
+    }
+
+    fun note(s: String, warning: Boolean = false) = text(s, 14).apply {
+        setTextColor(if (warning) colors.danger else ink)
+        background = shape(if (warning) colors.dangerTint else tint, 4)
+        setPadding(dp(12), dp(8), dp(12), dp(8))
+    }
+
+    enum class ConnectionMark { INACTIVE, SELECTED, VERIFIED, ATTENTION }
+
+    /** The glyph is supplementary. The text always identifies the actual connection state. */
+    fun connectionState(label: String, mark: ConnectionMark) = row().apply {
+        val signal = View(a).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            background = when (mark) {
+                ConnectionMark.INACTIVE -> shape(Color.TRANSPARENT, 8, quiet)
+                ConnectionMark.SELECTED -> shape(tint, 8, accent, 2)
+                ConnectionMark.VERIFIED -> shape(accent, 8)
+                ConnectionMark.ATTENTION -> shape(colors.danger, 1)
+            }
+            if (mark == ConnectionMark.ATTENTION) rotation = 45f
+        }
+        addView(signal, LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) })
+        addView(text(label, 14, bold = true).also(::stretch))
+    }
 
     fun transportWarning(url: String) =
         if (MountPolicy.networkUri(url)?.scheme.equals("http", true))
-            text(
-                t(
-                    "HTTP 明文连接：账号和内容可能被读取或修改。",
-                    "Unencrypted HTTP: account data and content may be read or changed.",
-                ),
-                14,
-                false,
-                true,
-            )
+            note(t("HTTP 明文连接：账号和内容可能被读取或修改。",
+                "Unencrypted HTTP: account data and content may be read or changed."), warning = true)
         else null
 
-    fun heading(s: String) =
-        text(s, 23, true).apply { if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true }
-
-    fun button(s: String, tap: () -> Unit) =
-        Button(a, null, android.R.attr.borderlessButtonStyle).apply {
+    private fun actionButton(s: String, fill: Int, foreground: Int, tap: () -> Unit) =
+        Button(controlContext, null, android.R.attr.borderlessButtonStyle).apply {
             text = s
             isAllCaps = false
-            setTextColor(accent)
+            letterSpacing = 0f
+            typeface = medium
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            stateListAnimator = null
+            backgroundTintList = null
+            val disabled = if (fill == accent) colors.onAccent else quiet
+            setTextColor(ColorStateList(arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
+                intArrayOf((disabled and 0x00ffffff) or 0x99000000.toInt(), foreground)))
+            background = actionable(fill, 6, foreground)
             minHeight = dp(48)
-            minimumWidth = 0
-            minWidth = 0
+            minimumHeight = dp(48)
+            minWidth = dp(48)
+            minimumWidth = dp(48)
+            maxLines = Int.MAX_VALUE
             gravity = Gravity.CENTER
-            setPadding(dp(12), 0, dp(12), 0)
+            setPadding(dp(12), dp(5), dp(12), dp(5))
             setOnClickListener { tap() }
         }
 
+    fun button(s: String, tap: () -> Unit) = actionButton(s, Color.TRANSPARENT, accent, tap)
+    fun primary(s: String, tap: () -> Unit) = actionButton(s, accent, colors.onAccent, tap)
+    fun destructive(s: String, tap: () -> Unit) = actionButton(s, Color.TRANSPARENT, colors.danger, tap)
+
     fun icon(id: Int, label: String, tap: () -> Unit) =
-        ImageButton(a, null, android.R.attr.borderlessButtonStyle).apply {
+        ImageButton(controlContext, null, android.R.attr.borderlessButtonStyle).apply {
             setImageResource(id)
             imageTintList = ColorStateList.valueOf(accent)
             contentDescription = label
             tooltipText = label
+            background = actionable(Color.TRANSPARENT, 8)
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
             setPadding(dp(12), dp(12), dp(12), dp(12))
             setOnClickListener { tap() }
         }
+
+    /** One focus stop for a title, its current value/summary, and the disclosure affordance. */
+    fun entry(title: String, summary: String, tap: () -> Unit): View = row().apply {
+        minimumHeight = dp(56)
+        setPaddingRelative(dp(10), dp(8), dp(8), dp(8))
+        background = actionable(surface, 4)
+        val info = column().apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            addView(text(title, 16, true))
+            if (summary.isNotBlank()) addView(text(summary, 14, muted = true))
+        }
+        stretch(info)
+        addView(info)
+        val disclosure = text(if (a.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL) "‹" else "›", 22, muted = true)
+        disclosure.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        disclosure.setPaddingRelative(dp(8), 0, dp(2), 0)
+        addView(disclosure)
+        contentDescription = if (summary.isBlank()) title else "$title, $summary"
+        isFocusable = true
+        accessibilityDelegate = object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = Button::class.java.name
+            }
+        }
+        setOnClickListener { tap() }
+    }
 
     fun stretch(v: View) {
         v.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
     }
 
     fun rule(p: LinearLayout) {
-        p.addView(View(a).apply { setBackgroundColor(line) }, -1, dp(1))
+        p.addView(View(a).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            setBackgroundColor(line)
+        }, -1, dp(1))
     }
 
     fun page(p: LinearLayout): LinearLayout {
-        val inner = column().apply { setPadding(dp(18), dp(12), dp(18), dp(18)) }
-        val scroll =
-            ScrollView(a).apply {
-                isFillViewport = true
-                isSaveEnabled = false
-                addView(inner)
+        val inner = column().apply { setPadding(dp(18), dp(16), dp(18), dp(24)) }
+        // Keep the reader's direct scroll parent; only the outer gutters grow on wide devices.
+        val scroll = object : ScrollView(a) {
+            override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                super.onSizeChanged(w, h, oldw, oldh)
+                val gutter = ((w - dp(720)) / 2).coerceAtLeast(0)
+                if (paddingLeft != gutter) setPadding(gutter, 0, gutter, 0)
             }
+        }.apply {
+            isFillViewport = true
+            isSaveEnabled = false
+            addView(inner)
+        }
         p.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         return inner
     }
@@ -142,25 +261,33 @@ internal class NativeUi(val a: Activity) {
         value: String = "",
         type: Int = InputType.TYPE_CLASS_TEXT,
         max: Int = 256,
-    ) =
-        EditText(a).apply {
-            inputType = type
-            isSingleLine = true
-            this.hint = hint
-            setText(value)
-            isSaveEnabled = false
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-            filters = arrayOf(InputFilter.LengthFilter(max))
+    ) = EditText(controlContext).apply {
+        inputType = type
+        isSingleLine = true
+        this.hint = hint
+        setText(value)
+        setTextColor(ink)
+        setHintTextColor(quiet)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        minimumHeight = dp(48)
+        backgroundTintList = null
+        background = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), shape(surface, 6, accent, 2))
+            addState(intArrayOf(), shape(surface, 6, quiet))
         }
+        setPaddingRelative(dp(12), dp(8), dp(12), dp(8))
+        isSaveEnabled = false
+        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        filters = arrayOf(InputFilter.LengthFilter(max))
+    }
 
-    fun confirm(title: String, body: String, yes: String, act: () -> Unit) =
-        dialog(
-            AlertDialog.Builder(a)
-                .setTitle(title)
-                .setMessage(body)
-                .setPositiveButton(yes) { _, _ -> act() }
-                .setNegativeButton(android.R.string.cancel, null)
-        )
+    fun dialogBuilder() = AlertDialog.Builder(controlContext)
+
+    fun confirm(title: String, body: String, yes: String, act: () -> Unit) = dialog(
+        dialogBuilder().setTitle(title).setMessage(body)
+            .setPositiveButton(yes) { _, _ -> act() }
+            .setNegativeButton(t("取消", "Cancel"), null)
+    )
 
     fun prompt(
         title: String,
@@ -171,32 +298,29 @@ internal class NativeUi(val a: Activity) {
         act: (String) -> Unit,
     ) {
         val f = field(hint, value, type, max)
-        val box =
-            column().apply {
-                setPadding(dp(22), dp(6), dp(22), 0)
-                addView(f)
-            }
-        dialog(
-            AlertDialog.Builder(a)
-                .setTitle(title)
-                .setView(box)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok) { _, _ -> act(f.text.toString().trim()) }
-        )
+        val box = column().apply {
+            setPadding(dp(22), dp(6), dp(22), 0)
+            addView(f)
+        }
+        dialog(dialogBuilder().setTitle(title).setView(box)
+            .setNegativeButton(t("取消", "Cancel"), null)
+            .setPositiveButton(t("确定", "OK")) { _, _ -> act(f.text.toString().trim()) })
     }
 
-    fun dialog(b: AlertDialog.Builder): AlertDialog =
-        b.create().also {
-            it.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            it.show()
+    fun dialog(b: AlertDialog.Builder): AlertDialog = b.create().also { d ->
+        d.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        d.show()
+        for (which in listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL)) {
+            d.getButton(which)?.apply { setTextColor(accent); isAllCaps = false }
         }
+    }
 
     @Suppress("DEPRECATION")
     fun paintWindow() {
-        a.window.statusBarColor = paper
+        a.window.statusBarColor = surface
         a.window.navigationBarColor = paper
-        a.window.decorView.systemUiVisibility =
-            if (dark) 0
-            else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        val light = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        val decor = a.window.decorView
+        decor.systemUiVisibility = (decor.systemUiVisibility and light.inv()) or (if (dark) 0 else light)
     }
 }

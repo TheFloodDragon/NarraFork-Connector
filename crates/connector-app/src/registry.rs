@@ -3,7 +3,12 @@ use connector_profile_scope::Endpoint;
 use connector_service::ProxyConfig;
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::Serialize;
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Mutex, time::Duration};
+
+// Schema migration and the following journal-mode transition form one initialization unit.
+// Serialize local opens so one caller cannot change journal mode under another's migration.
+// Ordinary operations retain their own connections and SQLite transactions.
+static INITIALIZING: Mutex<()> = Mutex::new(());
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -86,12 +91,27 @@ fn get(conn: &Connection, id: &str) -> Result<Server> {
         .ok_or_else(|| "unknownServer".into())
 }
 
+fn check_open_binding(s: &Server, epoch: u64) -> Result<()> {
+    if s.cleanup.is_some() {
+        Err("cleanupPending".into())
+    } else if !s.selected {
+        Err("notSelected".into())
+    } else if s.auth_epoch != epoch {
+        Err("staleIdentity".into())
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) struct Registry {
     conn: Connection,
 }
 
 impl Registry {
     pub fn open(dir: &Path) -> Result<Self> {
+        let _initialization = INITIALIZING
+            .lock()
+            .map_err(|_| "registryUnavailable".to_owned())?;
         let mut conn = Connection::open(dir.join("servers.sqlite3")).map_err(db)?;
         conn.busy_timeout(Duration::from_secs(5)).map_err(db)?;
         let tx = conn
@@ -192,6 +212,24 @@ impl Registry {
         get(&self.conn, id)
     }
 
+    /// Automatic preloading must never select a login mode. Read the binding and mode
+    /// from the same SQLite snapshot, even if another connection is clearing this server.
+    pub fn existing_web(&mut self, id: &str, epoch: u64) -> Result<Server> {
+        let tx = self.conn.transaction().map_err(db)?;
+        let s = get(&tx, id)?;
+        check_open_binding(&s, epoch)?;
+        let mode: Option<String> = tx
+            .query_row("SELECT login_mode FROM servers WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .map_err(db)?;
+        if mode.as_deref() != Some("web") {
+            return Err("webModeNotSelected".into());
+        }
+        tx.commit().map_err(db)?;
+        Ok(s)
+    }
+
     pub fn reserve(&mut self, id: &str, epoch: u64, mode: &str) -> Result<Server> {
         if !matches!(mode, "web" | "native") {
             return Err("invalidLoginMode".into());
@@ -201,15 +239,7 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
         let s = get(&tx, id)?;
-        if s.cleanup.is_some() {
-            return Err("cleanupPending".into());
-        }
-        if !s.selected {
-            return Err("notSelected".into());
-        }
-        if s.auth_epoch != epoch {
-            return Err("staleIdentity".into());
-        }
+        check_open_binding(&s, epoch)?;
         let changed=tx.execute("UPDATE servers SET login_mode=?2 WHERE id=?1 AND (login_mode IS NULL OR login_mode=?2)",params![id,mode]).map_err(db)?;
         if changed != 1 {
             return Err("identityModeConflict".into());

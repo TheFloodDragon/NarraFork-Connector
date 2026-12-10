@@ -275,6 +275,7 @@ class Api28SmokeInstrumentation : Instrumentation() {
             waitForIdleSync()
             requireSmoke(homeState(launched).ready, "home_not_alive_after_idle")
         }
+        checkSettingsNavigation(launched)
         step("activity.android9_back") {
             sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
             await(5_000, "legacy_back_not_handled") { onMain { launched.isDestroyed } }
@@ -282,6 +283,59 @@ class Api28SmokeInstrumentation : Instrumentation() {
         }
     }
 
+    private fun checkSettingsNavigation(launched: Activity) {
+        // Exercise the same accessible rows as a user. Never call Activity navigation directly.
+        fun control(vararg labels: String, click: Boolean = false): Boolean = onMain {
+            fun match(view: View): View? {
+                if (!view.isShown) return null
+                if (view.isClickable && view.isEnabled) {
+                    val name = view.contentDescription?.toString().orEmpty()
+                    if (labels.any { name == it || name.startsWith("$it, ") || (view as? TextView)?.text?.toString() == it }) return view
+                }
+                if (view is ViewGroup) for (i in 0 until view.childCount) match(view.getChildAt(i))?.let { return it }
+                return null
+            }
+            val view = match(launched.window.decorView) ?: return@onMain false
+            if (!click) true else {
+                view.requestRectangleOnScreen(android.graphics.Rect(0, 0, view.width, view.height), true)
+                view.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null)
+            }
+        }
+        fun directory() = control("外观与布局", "Appearance and layout") &&
+            control("通知与勿扰", "Notifications and quiet hours") && control("网络与代理", "Network and proxy")
+        fun back() = sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        step("settings.open_index") {
+            requireSmoke(control("全局设置", "Global settings", click = true), "settings_button_missing")
+            await(10_000, "settings_index_not_rendered", ::directory)
+            requireSmoke(!control("界面主题", "Theme"), "index_shows_unfiltered_fields")
+        }
+        step("settings.open_appearance") {
+            requireSmoke(control("外观与布局", "Appearance and layout", click = true), "appearance_missing")
+            await(10_000, "appearance_not_rendered") { control("界面主题", "Theme") && control("界面语言", "Interface language") }
+            requireSmoke(!control("勿扰开始时间", "Quiet hours start"), "wrong_category_fields")
+        }
+        step("settings.back_to_index") {
+            back()
+            await(10_000, "category_back_lost_index", ::directory)
+        }
+        step("settings.open_quiet_hours") {
+            requireSmoke(control("通知与勿扰", "Notifications and quiet hours", click = true), "quiet_category_missing")
+            await(10_000, "quiet_fields_missing") { control("勿扰开始时间", "Quiet hours start") && control("勿扰结束时间", "Quiet hours end") }
+            requireSmoke(!control("界面主题", "Theme"), "quiet_category_shows_appearance")
+            back()
+            await(10_000, "quiet_back_lost_index", ::directory)
+        }
+        step("settings.open_network") {
+            requireSmoke(control("网络与代理", "Network and proxy", click = true), "network_entry_missing")
+            await(10_000, "network_form_missing") { control("保存，重启应用生效", "Save for next app start") }
+            back()
+            await(10_000, "network_back_lost_index", ::directory)
+        }
+        step("settings.back_to_connections") {
+            back()
+            await(10_000, "settings_back_lost_home") { homeState(launched).ready }
+        }
+    }
     private fun openCore(directory: File) {
         requireSmoke(handle == 0L, "core_already_open")
         handle = CoreBindings.open(directory.absolutePath.toByteArray(Charsets.UTF_8))

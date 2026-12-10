@@ -1,0 +1,33 @@
+NarraFork embedded browser edition - Mozilla GeckoView
+
+This APK includes the complete, unmodified Mozilla GeckoView release engine:
+org.mozilla.geckoview:geckoview:161.0.20261130185826
+Copyright Mozilla and its contributors.
+GeckoView is distributed under the Mozilla Public License, version 2.0 (MPL-2.0).
+The complete MPL-2.0 text accompanies this notice as mpl_2_0.txt.
+
+Corresponding source revision:
+7a5e357cc05ed44e67d9b67ab2b68a53af1df835
+https://hg.mozilla.org/releases/mozilla-release/rev/7a5e357cc05ed44e67d9b67ab2b68a53af1df835
+Full corresponding source archive:
+https://hg.mozilla.org/releases/mozilla-release/archive/7a5e357cc05ed44e67d9b67ab2b68a53af1df835.tar.gz
+GeckoView Java API source archive:
+https://maven.mozilla.org/maven2/org/mozilla/geckoview/geckoview/161.0.20261130185826/geckoview-161.0.20261130185826-sources.jar
+
+The exact official repository, checksums, native library inventory, source and
+update policy are recorded in the accompanying engine-lock.json. The source
+archive for the Java API is not a substitute for the full engine source above.
+
+Third-party engine notices are retained within the shipped assets/omni.ja at
+chrome/toolkit/content/global/license.html (the engine's about:license content).
+The engine may contain components under additional licenses, including LGPL;
+retain their notices and the corresponding source at the pinned revision when
+redistributing the complete engine. NarraFork does not modify the upstream
+engine or require an external browser, an engine download at first launch, or
+a system WebView provider change. Updating the embedded engine requires a new
+reviewed, signed NarraFork embedded-edition APK.
+
+Monitor Mozilla security advisories and release metadata. Review a fixed new
+release, update the AAR/source checksums and ABI inventory together, preserve
+the official dependency requirements, and rerun Android 9 profile/partition,
+proxy and applicable 16 KiB compatibility checks before shipping an update.

@@ -1,0 +1,75 @@
+{
+  "schema": 1,
+  "kind": "bundled-browser-engine-development-edition",
+  "dateUtc": "2026-12-05",
+  "branch": "feature/android-bundled-engine",
+  "sourceCommit": "0c68c310065afccf6b1e8470167bbf7da7abfd0a",
+  "validatedRunId": 47516125169,
+  "version": "0.3.0-engine",
+  "package": "dev.narrafork.connector.embedded.debug",
+  "ordinaryPackage": "dev.narrafork.connector.debug",
+  "separateInstallationAndStorage": true,
+  "engine": {
+    "coordinate": "org.mozilla.geckoview:geckoview:161.0.20261130185826",
+    "sourceRevision": "7a5e357cc05ed44e67d9b67ab2b68a53af1df835",
+    "aarBytes": 249726578,
+    "aarSha256": "06b8b6b032964c99a7a73ef35efb15f9aca1239ee5c771f59cf3873e9da84e47",
+    "lock": "apps/android/embedded/engine-lock.json",
+    "minSdk": 26,
+    "compileSdk": "37.2",
+    "nativeLibrariesPerAbi": 15,
+    "completeResources": "assets/omni.ja plus official engine libraries",
+    "systemWebViewRequired": false,
+    "externalBrowserOrRuntimeDownloadRequired": false,
+    "arm32PageSizeBytes": 4096,
+    "arm64AndX64PageSizeBytes": 16384,
+    "updates": "New reviewed embedded-edition APK; no system-provider replacement"
+  },
+  "implementation": {
+    "manager": "Existing Rust core, native connection manager, reader, account-mode constraints and activeProxy snapshot",
+    "browser": "One non-exported dedicated process and runtime at a time; unique per-server profile and cache leaf directories",
+    "cleanup": "Scoped profile and launch nonce; invalidate pending opens, await browser PID exit and OS file lock, delete only owned profile/cache/config and verify absence",
+    "shutdown": "Disable Gecko release fast exit; only its actual onShutdown callback writes a durable profile/nonce/PID-bound completion receipt; process disappearance alone is insufficient",
+    "network": "Full private startup user.js baseline, An empty configFilePath disables external/debug YAML, GeckoPreferenceController readback, built-in background request guard acknowledgment before first business page",
+    "requestGuard": "No content scripts; only the bundled extension background can exchange validated configuration with the host",
+    "nativeCore": "Real optimized Rust/JNI in every architecture APK",
+    "knownRestrictions": ["One foreground site window", "External identity providers and popups not implemented", "Browser file selection and downloads not implemented"]
+  },
+  "verification": {
+    "ordinaryJvm": {"compiledSources": 19, "passed": 41, "failed": 0},
+    "completeEmbeddedHostCompileOnly": {"compiledSources": 17, "result": "passed", "scope": "JDK17/Kotlin2.0.21 with exact Gecko Java API jar; not AGP/ART"},
+    "packageAuditorRegression": {"passed": 16, "failed": 0},
+    "backgroundGuardSyntheticAssertions": 444,
+    "closeProtocolAssertions": 16,
+    "instrumentationCompileOnly": "Passed against real runtime sources",
+    "fixtureSocketChecks": "HTTP, SOCKS5, domain mapping, WebSocket, listener close/restart passed against loopback peers",
+    "instrumentationResultParser": {"validAccepted": 1, "invalidRejected": 14},
+    "independentStaticReview": "Two confirmed P1 findings fixed: stale-open/revocation race and Gecko restricted-domain ordinary-request bypass",
+    "requiredApi28Cases": ["render", "direct", "mount_filter", "storage_isolation", "cold_restart", "http_cache_isolation", "targeted_clear", "clear_other_live", "stale_close", "active_clear", "restricted_domains", "http_proxy", "http_fail_closed", "socks_proxy", "socks_dns", "socks_fail_closed", "direct_recovery"],
+    "requiredDistinctBrowserPids": 19,
+    "buildRuns": [
+      {"runId": 47504126897, "sourceCommit": "0198445cffb5a9f77472d100b3d7a145c36f1eba", "allThreeAbisBuiltAndAudited": true, "api28": "Failed before first-page readiness: retired extension connection admitted during restart", "fixedBy": "6b658e7"},
+      {"runId": 47506600983, "sourceCommit": "6b658e7d0b6cd2f033245433c0df8b5546f5a8a3", "allThreeAbisBuiltAndAudited": true, "api28": "Real first page, JS, fetch, WebSocket and storage write observed; missing graceful shutdown callback due to upstream release fast-exit default", "fixedBy": "f20b066"},
+      {"runId": 47510571948, "sourceCommit": "f20b066aa2bc4bb401935f62c3380931b725da9b", "allThreeAbisBuiltAndAudited": true, "passedCases": ["render", "direct", "mount_filter", "storage_isolation", "cold_restart", "http_cache_isolation", "targeted_clear", "clear_other_live", "stale_close", "active_clear"], "browserProcesses": 13, "shutdownBroadcasts": 13, "api28": "Failed at first HTTP proxy websocket because synthetic proxy parsed CONNECT authority as a URI", "fixtureFixedBy": "c49adab"},
+      {"runId": 47514266002, "sourceCommit": "c49adaba9227ddbf1f6dadf3bb4bb64ce442dbd1", "allThreeAbisBuiltAndAudited": true, "api28": "passed", "passedCases": 17, "coldProcesses": 19, "shutdownBroadcasts": 19, "passedSteps": 55},
+      {"runId": 47516125169, "sourceCommit": "0c68c310065afccf6b1e8470167bbf7da7abfd0a", "allThreeAbisBuiltAndAudited": true, "api28": "passed", "passedCases": 17, "coldProcesses": 19, "shutdownBroadcasts": 19, "passedSteps": 55, "includesRegistryInitializationFix": true}
+    ],
+    "api28Runtime": {"runId": 47516125169, "sourceCommit": "0c68c310065afccf6b1e8470167bbf7da7abfd0a", "result": "passed", "api": 28, "abi": "x86_64", "requiredCasesPassed": 17, "coldProcesses": 19, "shutdownBroadcasts": 19, "shutdownReceipts": 0, "httpAbsoluteRequests": 7, "socksConnections": 32, "socksDomainConnections": 32, "coldProxyFailureObservations": 2, "liveProxyFailureObservations": 2, "observationMsEach": 15000, "restrictedDomainObservations": 2, "restrictedDomainProxyRequests": 0, "passedSteps": 55, "appCrashObserved": false, "physicalDevice": false, "armRuntimeTested": false, "tlsProxyTested": false, "wssProxyTested": false, "testedApkSha256": "41e9611561487b842c59ffebb8707284d22f4a71861155e2fca9460ff4941e84", "completedAtUtc": "2026-12-05T12:04:44Z"},
+    "combinedCi": {"runId": 47516124778, "sourceCommit": "0c68c310065afccf6b1e8470167bbf7da7abfd0a", "conclusion": "success", "jobs": ["Linux core and release checks", "Ordinary Android arm64 APK", "Windows x64 build and native tests", "Windows ARM64 build"]},
+    "registryInitializationFollowup": {"commit": "0c68c31", "identityTestsPassed": 6, "repeatedConcurrentOpenRounds": 30, "independentOpens": 180, "reason": "Intermittent concurrent migration/journal-mode initialization failure in parallel core CI"},
+    "artifacts": [
+      {"abi": "arm64-v8a", "artifactId": 15931124669, "artifactZipSha256": "909e36574e5c938ce1d4895bfb24598aca35c5f949ffa3b33a782addb06f0473", "file": "NarraFork-Embedded-0.3.0-engine-arm64-debug.apk", "localPath": "artifacts/android/embedded-47516125169-arm64/NarraFork-Embedded-0.3.0-engine-arm64-debug.apk", "bytes": 211242221, "sha256": "71d383adf70e2544ab72bfcc250a9f94529de2601265ac8b4935ed5569608d3e", "certificateSha256": "a75f0c7921669d2e831f8b9db512bf375ad5c86c8d40a140b5ae28663646a270", "pageSizeCompatibilityBytes": 16384, "executedOnApi28": false},
+      {"abi": "armeabi-v7a", "artifactId": 15931019210, "artifactZipSha256": "423eb9cf4c6474e1094e8cc1d5a2823feb3aa1ab59b98ce75c226a18035f0a41", "file": "NarraFork-Embedded-0.3.0-engine-armv7-debug.apk", "localPath": "artifacts/android/embedded-47516125169-armv7/NarraFork-Embedded-0.3.0-engine-armv7-debug.apk", "bytes": 168596767, "sha256": "5af4f8a2969e693097e793c82cabec5b16ef1a6460454d913da0f4b7ba01e208", "certificateSha256": "488ac845def0b1c445a5feda0c570a144d2db28f2903d54e65a2b477a503060f", "pageSizeCompatibilityBytes": 4096, "executedOnApi28": false},
+      {"abi": "x86_64", "artifactId": 15931338422, "artifactZipSha256": "e842668f8802e4e2d9a224ba90d0102928ae46ececcf116407aca2c97f64fbc2", "file": "NarraFork-Embedded-0.3.0-engine-x86_64-debug.apk", "localPath": "artifacts/android/embedded-47516125169-x86_64/NarraFork-Embedded-0.3.0-engine-x86_64-debug.apk", "bytes": 231510850, "sha256": "41e9611561487b842c59ffebb8707284d22f4a71861155e2fca9460ff4941e84", "certificateSha256": "c3518db00d3ec47de3941a0bbd99690494234b852564f1d22dade86b9e8ca57a", "pageSizeCompatibilityBytes": 16384, "executedOnApi28": true}
+    ],
+    "independentArtifactChecks": {"allThreeVerified": true, "archiveSha256MatchesGitHub": true, "apkSha256MatchesBuild": true, "zipCrc": "passed", "nativeElfAndZipAlignment": "passed at each architecture's recorded page size", "realCoreDynamicSymbolsAndPayload": "passed", "completeOfficialEngineLibrariesPerApk": 15, "coreLibrariesPerApk": 2, "engineResourceAndLicensePayload": "passed", "mainDexContainsNoTestRunner": true, "verifier": "Google apksig 9.5.3", "apkV2Signatures": true, "signingCertificatesMatchBuild": true, "signatureWarnings": 0}
+  },
+  "limitations": [
+    "API28 acceptance used synthetic loopback documents with the actual installed engine. Remote-account authentication and production NarraFork instances were not tested.",
+    "Actual proxy acceptance covers ordinary HTTP and WebSocket page traffic; TLS/WSS proxy behavior and real accounts are not covered by this fixture.",
+    "Gecko system/protected requests are not all interceptable by webRequest. This is not a VPN or a claim that all engine/process/device traffic is intercepted.",
+    "Android OS sandbox, certificate checks, permissions, hardware support and resource limits still apply.",
+    "ARM ABI packages are built and inspected separately; x86_64 emulator execution is not an ARM physical-device acceptance.",
+    "Development signing is not store signing or a stable upgrade identity across hosted build runs."
+  ]
+}
