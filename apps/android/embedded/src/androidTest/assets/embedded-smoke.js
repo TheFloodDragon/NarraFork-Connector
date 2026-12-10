@@ -2,7 +2,7 @@
 (async function () {
   'use strict';
   var config = JSON.parse(document.getElementById('fixture-config').textContent);
-  var suffix = '?stage=' + config.stage;
+  var suffix = '?stage=' + config.stage + '&binding=' + encodeURIComponent(config.bindingId);
   var endpoint = function (name) { return config.mount + name + suffix; };
   var delay = function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); };
   var timeout = function (promise, ms, code) {
@@ -15,6 +15,7 @@
   };
   var report = async function (payload) {
     payload.stage = config.stage;
+    payload.bindingId = config.bindingId;
     var controller = new AbortController();
     var timer = setTimeout(function () { controller.abort(); }, 5000);
     try {
@@ -145,6 +146,15 @@
         await report({ phase: phase, proof: proof, memory: memory, blockedAttempts: blockedAttempts,
           subresource: window.fixtureSubresource, visibility: document.visibilityState, prior: prior, saved: saved,
           trustedTap: tapped });
+      }
+      if (config.pulse) {
+        var pulse = 0;
+        var sendPulse = function () {
+          fetch(endpoint('pulse') + '&n=' + pulse++ + '&memory=' + encodeURIComponent(memory),
+            { cache: 'no-store' }).catch(function () {});
+        };
+        sendPulse();
+        setInterval(sendPulse, 500);
       }
       return;
     }

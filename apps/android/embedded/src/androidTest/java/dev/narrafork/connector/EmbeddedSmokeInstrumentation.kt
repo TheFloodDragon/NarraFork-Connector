@@ -697,7 +697,7 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
             "indexeddb_open_timeout", "websocket_error", "websocket_timeout", "report_rejected", "javascript_failed")
         val WIRE_CASES = listOf("home_resume", "pending_open_home", "preload_http", "preload_socks",
             "preload_http_outage", "preload_socks_outage", "background_close", "background_clear", "lock_revoke",
-            "process_loss", "pending_cancel", "pending_manager_cancel")
+            "process_loss", "pending_cancel", "multi_tab_close", "multi_tab_revoke", "pending_manager_cancel")
         val REQUIRED = listOf("render", "direct", "mount_filter", "storage_isolation", "cold_restart", "http_cache_isolation",
             "targeted_clear", "clear_other_live", "stale_close", "active_clear", "http_proxy", "http_fail_closed",
             "socks_proxy", "socks_dns", "socks_fail_closed", "direct_recovery", "restricted_domains") + WIRE_CASES

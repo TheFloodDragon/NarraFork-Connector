@@ -15,9 +15,12 @@ import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import kotlin.Unit;
 import kotlin.jvm.functions.Function0;
@@ -34,10 +37,14 @@ import static org.junit.Assert.*;
 public final class ContinuityFakes {
     static final String ID = "0123456789abcdef0123456789abcdef", PROFILE = "abcdef0123456789abcdef0123456789";
     static final String URL = "https://site.invalid/work/", NAME = "Continuity fixture";
+    static final String ID2 = "1123456789abcdef0123456789abcdef", PROFILE2 = "bbcdef0123456789abcdef0123456789";
+    static final String URL2 = "https://other.invalid/work/", NAME2 = "Second fixture";
     static boolean multi, selected, deferList;
     static Function1<JSONObject, Unit> pendingOpen, pendingList;
+    static JSONObject pendingOpenRecord;
     static Function0<Unit> ready, stopped;
     static String requestedToken, grantedToken;
+    static final Set<String> requestedTokens = new HashSet<>(), grantedTokens = new HashSet<>();
     static int begins, opens, logouts;
     static final List<WebView> loads = new ArrayList<>();
     static final List<Boolean> loadWhileBackground = new ArrayList<>();
@@ -45,18 +52,22 @@ public final class ContinuityFakes {
     static final List<String> operations = new ArrayList<>();
 
     static void reset() {
-        multi = selected = true; deferList = false; pendingOpen = pendingList = null;
+        multi = selected = true; deferList = false; pendingOpen = pendingList = null; pendingOpenRecord = null;
         ready = stopped = null; requestedToken = grantedToken = null; begins = opens = logouts = 0;
+        requestedTokens.clear(); grantedTokens.clear();
         loads.clear(); loadWhileBackground.clear(); profiles.clear(); operations.clear();
     }
-    static JSONObject record() throws Exception {
-        return new JSONObject().put("id", ID).put("profile", PROFILE).put("name", NAME).put("url", URL)
+    static JSONObject record() throws Exception { return record(ID, PROFILE, NAME, URL); }
+    static JSONObject record2() throws Exception { return record(ID2, PROFILE2, NAME2, URL2); }
+    static JSONObject record(String id, String profile, String name, String url) throws Exception {
+        return new JSONObject().put("id", id).put("profile", profile).put("name", name).put("url", url)
                 .put("authEpoch", 7).put("selected", selected).put("userId", JSONObject.NULL).put("cleanup", JSONObject.NULL);
     }
     static JSONObject ok(Object value) throws Exception { return new JSONObject().put("ok", true).put("data", value); }
     static void releaseOpen() throws Exception {
         assertNotNull("no pending core grant", pendingOpen);
-        Function1<JSONObject,Unit> grant = pendingOpen; pendingOpen = null; grant.invoke(ok(record()));
+        Function1<JSONObject,Unit> grant = pendingOpen; pendingOpen = null;
+        JSONObject reply = pendingOpenRecord; pendingOpenRecord = null; grant.invoke(ok(reply));
     }
     static void releaseList() throws Exception {
         assertNotNull("resume should be waiting for list revalidation", pendingList);
@@ -73,8 +84,10 @@ public final class ContinuityFakes {
             String op = req.getString("op"); operations.add(op);
             switch(op) {
                 case "open": case "openExistingWeb":
-                    assertEquals(ID, req.getString("serverId")); assertEquals(7, req.getLong("authEpoch"));
-                    assertNull("overlapping core grants", pendingOpen); opens++; pendingOpen = done; return;
+                    String id = req.getString("serverId");
+                    assertTrue(ID.equals(id) || ID2.equals(id)); assertEquals(7, req.getLong("authEpoch"));
+                    assertNull("overlapping core grants", pendingOpen); opens++; pendingOpen = done;
+                    pendingOpenRecord = ID.equals(id) ? record() : record2(); return;
                 case "list":
                     if (deferList) { assertNull(pendingList); pendingList = done; }
                     else done.invoke(ok(new JSONArray().put(record()))); return;
@@ -92,16 +105,17 @@ public final class ContinuityFakes {
     public static class ServiceLease {
         @Implementation protected void begin(Activity a, String token, Function0<Unit> onReady, Function0<Unit> onStopped, Function0<Unit> onDenied) {
             assertTrue("FGS registration was not made from foreground", ((MainActivity)a).getReady$main());
-            begins++; requestedToken = token;
-            ready = () -> { if (token.equals(requestedToken)) grantedToken = token; return onReady.invoke(); };
+            begins++; requestedToken = token; requestedTokens.add(token);
+            ready = () -> { if (requestedTokens.remove(token)) { grantedTokens.add(token); grantedToken = token; } return onReady.invoke(); };
             stopped = () -> { clear(token); return onStopped.invoke(); };
         }
         private static void clear(String token) {
+            requestedTokens.remove(token); grantedTokens.remove(token);
             if (token.equals(requestedToken)) requestedToken = null;
-            if (token.equals(grantedToken)) grantedToken = null;
+            if (token.equals(grantedToken)) grantedToken = grantedTokens.stream().findFirst().orElse(null);
         }
-        @Implementation protected boolean holdsGrant(String token) { return token.equals(grantedToken); }
-        @Implementation protected boolean isLive(String token) { return token.equals(grantedToken); }
+        @Implementation protected boolean holdsGrant(String token) { return grantedTokens.contains(token); }
+        @Implementation protected boolean isLive(String token) { return grantedTokens.contains(token); }
         // Retain the callbacks so tests can deliberately deliver one after revocation.
         @Implementation protected void end(Context context, String token) { clear(token); }
     }
@@ -123,7 +137,8 @@ public final class ContinuityFakes {
     @Implements(value=WebViewCompat.class, isInAndroidSdk=false)
     public static class Profiles {
         @Implementation protected static void setProfile(WebView view, String name) {
-            assertTrue(multi); assertEquals(PROFILE, name); assertFalse(profiles.containsKey(view));
+            assertTrue(multi); assertTrue(PROFILE.equals(name) || PROFILE2.equals(name) || name.matches("nf_share_[0-9a-f]{32}"));
+            assertFalse(profiles.containsKey(view));
             ServiceWorkerController workers = new Workers();
             Profile profile = (Profile) Proxy.newProxyInstance(Profile.class.getClassLoader(), new Class<?>[]{Profile.class}, (p,m,args)-> {
                 switch (m.getName()) {
@@ -155,7 +170,7 @@ public final class ContinuityFakes {
     public static class NavigationSpy extends ShadowWebView {
         @RealObject WebView web;
         @Implementation @Override protected void loadUrl(String url, Map<String,String> headers) {
-            assertEquals(URL, url); assertTrue(profiles.containsKey(web));
+            assertTrue(URL.equals(url) || URL2.equals(url)); assertTrue(profiles.containsKey(web));
             loads.add(web); loadWhileBackground.add(!((MainActivity)web.getContext()).getReady$main());
             super.loadUrl(url, headers);
         }

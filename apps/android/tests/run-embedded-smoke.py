@@ -22,7 +22,8 @@ IMAGE = 'system-images;android-28;google_apis;x86_64'
 POSITIVE_CASES = ('home_resume', 'pending_open_home', 'preload_http', 'preload_socks')
 OUTAGE_CASES = ('preload_http_outage', 'preload_socks_outage')
 REVOKE_CASES = ('background_close', 'background_clear', 'lock_revoke', 'process_loss', 'pending_cancel')
-WIRE_CASES = POSITIVE_CASES + OUTAGE_CASES + REVOKE_CASES + ('pending_manager_cancel',)
+TAB_CASES = ('multi_tab_close', 'multi_tab_revoke')
+WIRE_CASES = POSITIVE_CASES + OUTAGE_CASES + REVOKE_CASES + TAB_CASES + ('pending_manager_cancel',)
 REQUIRED_CASES = (
     'render', 'direct', 'mount_filter', 'storage_isolation', 'cold_restart',
     'http_cache_isolation', 'targeted_clear', 'clear_other_live', 'stale_close', 'active_clear',
@@ -51,7 +52,7 @@ def digest(path):
 
 
 def wire_evidence(fields):
-    """Verify origin-monotonic order and the two synthetic in-memory proofs, not a UI label."""
+    """Require origin-bound fixture counters, process identity and lifecycle evidence."""
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -60,7 +61,7 @@ def wire_evidence(fields):
             result[key] = value
         return result
 
-    evidence, pids, nonces, challenges = {}, set(), set(), set()
+    evidence, pids, nonces, challenges, bindings = {}, set(), set(), set(), set()
     for name in WIRE_CASES:
         def require(valid):
             if not valid:
@@ -119,13 +120,98 @@ def wire_evidence(fields):
             require(number('documents') == 1 and number('lateReports') == number('lateRequests') == 0 and
                     number('quietMs') >= 2500 and number('returnQuietMs') >= 2500 and
                     item.get('exit') == ('killed' if name == 'process_loss' else 'shutdown'))
-        else:
+        elif name in TAB_CASES:
+            pid = number('ownerPid')
+            require(item.get('exit') == 'shutdown' and number('firstDocuments') == number('secondDocuments') == 1 and
+                    item.get('firstLoadingProgress') is True and item.get('firstLoadedProgress') is True and
+                    item.get('secondLoadingProgress') is True and item.get('secondLoadedProgress') is True)
+            first_memory, second_memory = item.get('firstMemory'), item.get('secondMemory')
+            require(isinstance(first_memory, str) and re.fullmatch(r'[0-9a-f]{32}', first_memory) and
+                    isinstance(second_memory, str) and re.fullmatch(r'[0-9a-f]{32}', second_memory) and first_memory != second_memory)
+            if name == 'multi_tab_close':
+                require(ordered('start', 'firstLoaded', 'secondLoaded', 'firstReturned', 'secondReturned',
+                                'returnedAgain', 'closeB', 'finalClose', 'gone') and
+                        item.get('nonFinalReceipt') is False and item.get('nonFinalShutdown') is False and
+                        item.get('finalReceipt') is True and
+                        number('quietMs') >= 2500 and number('shutdownQuietMs') >= 1500 and number('secondRequestsAfterQuiet') > 0 and
+                        number('secondRequestsBeforeClose') <= number('secondRequestsAfterQuiet') and
+                        number('firstRequestsAfterClose') > number('firstRequestsBeforeClose') and
+                        number('firstPulses') > 0 and number('secondPulses') > 0)
+            else:
+                require(ordered('start', 'firstLoaded', 'secondLoaded', 'firstReturned', 'secondReturned',
+                                'returnedAgain', 'home', 'permissionAttempt', 'stop', 'revoked', 'gone') and
+                        item.get('servicePermissionDenied') is True and item.get('shutdownReceipt') is True and
+                        number('firstPulses') > 0 and number('secondPulses') > 0 and
+                        number('denialTrafficFirstAfter') > number('denialTrafficFirstBefore') and
+                        number('denialTrafficSecondAfter') > number('denialTrafficSecondBefore'))
+                require(number('quietMs') >= 2500 and number('returnQuietMs') >= 2500 and
+                        number('firstRequestsAfterStop') >= number('firstRequestsBeforeStop') and
+                        number('secondRequestsAfterStop') >= number('secondRequestsBeforeStop'))
+        elif name == 'pending_manager_cancel':
             pid = None
             require(ordered('start', 'home') and item.get('registered') is True and number('requests') == number('ready') == 0 and
                     number('quietMs') >= 12000 and number('returnQuietMs') >= 2500)
-        if pid is not None:
-            require(pid > 0 and pid not in pids)
+        else:
+            raise RuntimeError('Unknown required wire case: ' + name)
+
+        proof = item.get('fixtureEvidence')
+        require(isinstance(proof, dict))
+        proof_pid = proof.get('pid')
+        require(type(proof_pid) is int and proof_pid > 0)
+        if name == 'pending_manager_cancel':
+            require(proof.get('pidRole') == 'instrumentation')
+        else:
+            require(proof.get('pidRole') == 'browser' and proof_pid == pid and pid not in pids)
             pids.add(pid)
+        stages = proof.get('stages')
+        require(isinstance(stages, list) and len(stages) == (3 if name in TAB_CASES else 1))
+        request_sum = hit_sum = 0
+        stage_records = []
+        for stage in stages:
+            require(isinstance(stage, dict))
+            binding = stage.get('bindingId')
+            require(isinstance(binding, str) and re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', binding)
+                    and binding not in bindings)
+            bindings.add(binding)
+            requests, bound_requests = stage.get('requests'), stage.get('boundRequests')
+            pulse_matches, pulse_mismatches = stage.get('pulseMemoryMatches'), stage.get('pulseMemoryMismatches')
+            hits, counters = stage.get('hits'), stage.get('counts')
+            require(type(requests) is int and requests >= 0 and type(bound_requests) is int and
+                    0 <= bound_requests <= requests and type(pulse_matches) is int and pulse_matches >= 0 and
+                    type(pulse_mismatches) is int and pulse_mismatches >= 0 and
+                    type(hits) is int and hits >= 0 and isinstance(counters, dict) and
+                    all(isinstance(key, str) and type(value) is int and value >= 0 for key, value in counters.items()) and
+                    hits == sum(counters.values()) and all(value <= requests for value in counters.values()))
+            request_sum += requests
+            hit_sum += hits
+            stage_records.append(stage)
+        require(type(proof.get('requestTotal')) is int and proof['requestTotal'] == request_sum and
+                type(proof.get('hitTotal')) is int and proof['hitTotal'] == hit_sum)
+        if name not in OUTAGE_CASES and name != 'pending_manager_cancel':
+            require(request_sum > 0)
+        if name in TAB_CASES:
+            first_counts, second_counts = stage_records[1]['counts'], stage_records[2]['counts']
+            require(stage_records[1]['boundRequests'] > 0 and stage_records[2]['boundRequests'] > 0 and
+                    first_counts.get('document') == second_counts.get('document') == 1 and
+                    first_counts.get('challenge') == second_counts.get('challenge') == 2 and
+                    first_counts.get('report') == second_counts.get('report') == 2 and
+                    first_counts.get('blocked', 0) == second_counts.get('blocked', 0) == 0)
+            if name == 'multi_tab_close':
+                require(first_counts.get('pulse', 0) > 0 and second_counts.get('pulse', 0) > 0 and
+                        stage_records[1]['pulseMemoryMatches'] == first_counts['pulse'] and
+                        stage_records[2]['pulseMemoryMatches'] == second_counts['pulse'] and
+                        stage_records[1]['pulseMemoryMismatches'] == stage_records[2]['pulseMemoryMismatches'] == 0 and
+                        stage_records[2]['requests'] == number('secondRequestsAfterQuiet'))
+            else:
+                require(first_counts.get('pulse', 0) == number('firstPulses') and
+                        second_counts.get('pulse', 0) == number('secondPulses') and
+                        stage_records[1]['pulseMemoryMatches'] == number('firstPulses') and
+                        stage_records[2]['pulseMemoryMatches'] == number('secondPulses') and
+                        stage_records[1]['pulseMemoryMismatches'] == stage_records[2]['pulseMemoryMismatches'] == 0 and
+                        stage_records[1]['requests'] == number('firstRequestsAfterStop') and
+                        stage_records[2]['requests'] == number('secondRequestsAfterStop'))
+        elif name not in OUTAGE_CASES and name not in ('pending_cancel', 'pending_manager_cancel'):
+            require(stage_records[0]['boundRequests'] > 0)
         evidence[name] = item
     return evidence
 

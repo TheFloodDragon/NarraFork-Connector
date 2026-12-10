@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item type="id" name="embedded_new_tab" />
+    <item type="id" name="embedded_tab_strip" />
+    <item type="id" name="embedded_tab_select" />
+    <item type="id" name="embedded_tab_close" />
+    <item type="id" name="embedded_overview" />
+    <item type="id" name="embedded_overview_panel" />
+    <item type="id" name="embedded_overview_list" />
+    <item type="id" name="embedded_overview_item" />
+    <item type="id" name="embedded_overview_close" />
+</resources>

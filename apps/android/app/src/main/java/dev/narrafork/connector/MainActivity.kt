@@ -51,6 +51,12 @@ internal class MainActivity : Activity(), SitePane.Events {
     internal fun webTransportUsable() = !isDestroyed && !isFinishing && !locked() && online &&
         network.activeNetwork == networkIdentity && hasNetwork()
     private val labels = mutableMapOf<SitePane, TextView>()
+    private val tabButtons = mutableMapOf<String, Button>()
+    private val tabProgressBars = mutableMapOf<String, ProgressBar>()
+    private var tabCountButton: Button? = null
+    private var activeTabId: String? = null
+    internal val selectedTabId get() = activeTabId
+    private val visiblePaneLimit get() = if (wide) minOf(maxPanes, PageRegistry.MAX_VISIBLE_TABLET) else PageRegistry.MAX_VISIBLE_MOBILE
     private val main = Handler(Looper.getMainLooper())
     private val maintenance = mutableSetOf<String>()
     private val attempted = mutableSetOf<Pair<String, Long>>()
@@ -521,9 +527,12 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (!wide && panes.size > 1) {
-            close(panes.last())
-            tell(t("窄屏已关闭第二窗，站点数据保留。", "The second pane closed; site data is retained."))
+        while (panes.size > visiblePaneLimit) {
+            panes.removeAt(panes.lastIndex).setPresented(false)
+        }
+        panes.lastOrNull()?.let { active ->
+            activeTabId = pageTasks.tabId(active) ?: activeTabId
+            current = active.server.id
         }
         render()
     }
@@ -537,7 +546,8 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     private fun back() {
-        val pane = panes.firstOrNull { it.web.hasFocus() } ?: panes.lastOrNull()
+        val pane = panes.firstOrNull { pageTasks.tabId(it) == activeTabId }
+            ?: panes.firstOrNull { it.web.hasFocus() } ?: panes.lastOrNull()
         if (screen == "web" && pane != null) {
             if (!pane.verifiedBack()) confirmClose(pane)
         } else if (screen == "settingsCategory") navigate("settings", current)
@@ -671,8 +681,12 @@ internal class MainActivity : Activity(), SitePane.Events {
         maxPanes = (global.optJSONObject("maxPanes")?.optInt("value", 2) ?: 2).coerceIn(1, 2)
         restoreLayout = global.optJSONObject("restoreLayout")?.optBoolean("value") == true
         if (!restoreLayout) prefs.edit().remove("layout").apply()
-        if (changed || panes.size > maxPanes) {
-            while (panes.size > maxPanes) discard(panes.last())
+        if (changed || panes.size > visiblePaneLimit) {
+            while (panes.size > visiblePaneLimit) {
+                panes.removeAt(panes.lastIndex).setPresented(false)
+            }
+            if (activeTabId == null || pageTasks.tab(activeTabId!!) == null)
+                activeTabId = panes.lastOrNull()?.let(pageTasks::tabId)
             render()
         }
     }
@@ -783,7 +797,12 @@ internal class MainActivity : Activity(), SitePane.Events {
         pages.invalidate()
         if (dest != "web") {
             pageTasks.cancelPendingWindows()
-            if (panes.isNotEmpty()) dropPanes(true)
+            if (panes.isNotEmpty()) {
+                rememberLayout()
+                panes.toList().filterNot(pageTasks::contains).forEach(::discard)
+                panes.forEach { it.setPresented(false) }
+                panes.clear()
+            }
         }
         generation++
         screen = dest
@@ -826,6 +845,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         root = shell
         setContentView(shell)
         labels.clear()
+        tabButtons.clear(); tabProgressBars.clear(); tabCountButton = null
         if (!ready || blockedUntilReload) {
             ui.page(shell).addView(ui.note(if (ready) t("正在核对连接…", "Checking connection…")
                 else t("网页已隐藏。", "Site hidden.")))
@@ -845,20 +865,21 @@ internal class MainActivity : Activity(), SitePane.Events {
         } else {
             bar.addView(ui.icon(android.R.drawable.ic_menu_revert, t("返回", "Back"), ::back))
         }
-        val title =
-            ui.text(
-                when (screen) {
-                    "home" -> BrowserEdition.label
-                    "web" -> t("工作区", "Workspace")
-                    "settings", "settingsCategory" -> t("设置", "Settings")
-                    "network" -> t("网络与代理", "Network and proxy")
-                    "inbox" -> t("收件箱", "Inbox")
-                    "auth" -> t("连接验证", "Verify connection")
-                    else -> t("只读历史", "Read-only history")
-                },
-                20,
-                true,
-            )
+        val activePane = panes.firstOrNull { pageTasks.tabId(it) == activeTabId } ?: panes.lastOrNull()
+        val titleText = when (screen) {
+            "home" -> BrowserEdition.label
+            "web" -> activePane?.server?.name ?: pageTasks.tabs().firstOrNull { it.id == activeTabId }?.serverName
+                ?: t("工作区", "Workspace")
+            "settings", "settingsCategory" -> t("设置", "Settings")
+            "network" -> t("网络与代理", "Network and proxy")
+            "inbox" -> t("收件箱", "Inbox")
+            "auth" -> t("连接验证", "Verify connection")
+            else -> t("只读历史", "Read-only history")
+        }
+        val title = ui.text(titleText, if (screen == "web") 16 else 20, true).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
         ui.stretch(title)
         bar.addView(title)
         if (screen == "home") {
@@ -870,21 +891,28 @@ internal class MainActivity : Activity(), SitePane.Events {
             )
         }
         if (screen == "web") {
-            bar.addView(
-                ui.icon(android.R.drawable.ic_menu_agenda, t("服务器列表", "Connections")) {
-                    navigate("home")
-                }
-            )
-            if (wide && panes.size < maxPanes)
-                bar.addView(
-                    ui.icon(android.R.drawable.ic_input_add, t("并排打开", "Open beside")) {
-                        chooseServer()
-                    }
-                )
+            bar.addView(ui.icon(android.R.drawable.ic_menu_agenda, t("服务器与来源", "Servers and sources")) {
+                navigate("home")
+            })
+            tabCountButton = (ui.button("0") { showTabOverview() } as Button).apply {
+                layoutParams = LinearLayout.LayoutParams(ui.dp(48), ui.dp(48))
+                minimumWidth = ui.dp(48); minimumHeight = ui.dp(48)
+                setPadding(0, 0, 0, 0); setTextSize(14f)
+                contentDescription = t("打开标签总览", "Open tab overview")
+            }
+            bar.addView(tabCountButton)
+            bar.addView(ui.icon(android.R.drawable.ic_menu_more, t("网页操作", "Page actions")) {
+                activePane?.let(::paneMenu) ?: showTabOverview()
+            })
+            if (wide && panes.size < visiblePaneLimit)
+                bar.addView(ui.icon(android.R.drawable.ic_input_add, t("并排打开新标签", "Open a new tab beside")) {
+                    chooseServer(newTab = true, beside = true)
+                })
         }
         ui.rule(shell)
         if (screen == "web") {
             webLayout(shell)
+            refreshTabChrome()
             return
         }
         val body = ui.page(shell)
@@ -1205,12 +1233,12 @@ internal class MainActivity : Activity(), SitePane.Events {
         }
     }
 
-    internal fun open(s: Server, beside: Boolean = false, done: () -> Unit = {}) {
+    internal fun open(s: Server, beside: Boolean = false, newTab: Boolean = false, done: () -> Unit = {}) {
         startup.cancel()
         if (s.id to s.epoch !in rememberedWeb && !pageTasks.hasPreload(s.id)) notice(
             "首次打开会选定网页登录；改用原生验证前须先退出账号。",
             "The first open chooses website sign-in. Sign out before switching to native sign-in.")
-        pageTasks.start(s, present = true, beside = beside, done = done)
+        pageTasks.start(s, present = true, beside = beside, newTab = newTab, done = done)
     }
 
     internal fun preload(s: Server) {
@@ -1239,8 +1267,8 @@ internal class MainActivity : Activity(), SitePane.Events {
         files.cancelServer(s.id)
     }
 
-    internal fun createTaskPane(s: Server, activeToken: String?): SitePane =
-        SitePane.new(this, s, servers.values.toList(), this, proxyOwner, grant = {
+    internal fun createTaskPane(s: Server, activeToken: String?, taskToken: String): SitePane =
+        SitePane.new(this, s, servers.values.toList(), this, proxyOwner, taskToken = taskToken, grant = {
             webTransportUsable() && (if (activeToken == null) ready else WebTaskService.isLive(activeToken))
         })
 
@@ -1249,13 +1277,18 @@ internal class MainActivity : Activity(), SitePane.Events {
     internal fun presentTaskPane(p: SitePane, beside: Boolean): Boolean {
         if (!canRequestWeb || !webNetworkReady || !webBinding(p.server, servers[p.server.id]) || p.closed) return false
         if (p !in panes) {
-            if (beside && wide && panes.size >= maxPanes) return false
-            if (!beside || !wide) dropPanes(false)
+            if (beside && wide) {
+                if (panes.size >= visiblePaneLimit) return false
+            } else {
+                panes.forEach { it.setPresented(false) }
+                panes.clear()
+            }
             if (screen == "reader") releaseReader()
             if (screen == "auth") auth.abort()
             pages.invalidate()
             panes += p
         }
+        activeTabId = pageTasks.tabId(p) ?: activeTabId
         generation++
         screen = "web"; current = p.server.id; narrator = null; settingsCategoryKey = null
         render(); scopes(); rememberLayout()
@@ -1271,8 +1304,23 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     internal fun webStateChanged() {
-        if (screen == "web" && panes.isEmpty()) { screen = "home"; current = null }
+        if (activeTabId != null && pageTasks.tab(activeTabId!!) == null) {
+            val visible = panes.lastOrNull()
+            val fallback = visible?.let(pageTasks::tabId) ?: pageTasks.tabs().lastOrNull()?.id
+            activeTabId = fallback
+            if (visible != null) current = visible.server.id
+        }
+        if (screen == "web" && panes.isEmpty()) {
+            val next = pageTasks.tabs().lastOrNull()
+            if (canRequestWeb && next != null) {
+                activeTabId = next.id
+                pageTasks.activate(next.id)
+            } else if (next == null) {
+                screen = "home"; current = null; activeTabId = null
+            }
+        }
         if (canRequestWeb && (screen == "home" || screen == "web" && paneLayoutDirty)) render()
+        refreshTabChrome()
         if (!isDestroyed) scopes()
     }
 
@@ -1280,18 +1328,165 @@ internal class MainActivity : Activity(), SitePane.Events {
         webNetworkReady && pane in panes && pane.web.isAttachedToWindow && pane.web.isShown &&
         webBinding(pane.server, servers[pane.server.id]) && pane.grant()
 
-    private fun chooseServer() {
+    private fun chooseServer(newTab: Boolean = false, beside: Boolean = false) {
         val selected = servers.values.filter { it.selected && it.cleanup == null }
         ui.dialog(
-            ui.dialogBuilder().setTitle(t("并排打开", "Open beside")).setItems(
+            ui.dialogBuilder().setTitle(t("并排打开新标签", "Open a new tab beside")).setItems(
                 selected.map { it.name + "\n" + it.url }.toTypedArray()
             ) { _, i ->
-                open(selected[i], true)
+                open(selected[i], beside = beside, newTab = newTab)
             }
         )
     }
 
+    private fun tabStatus(tab: PageTab): String {
+        val value = when (tab.state) {
+            PageTabState.OPENED -> t("已打开", "Opened")
+            PageTabState.PRELOAD -> t("预载", "Preloaded")
+            PageTabState.LOADING -> t("加载中", "Loading")
+            PageTabState.ERROR -> t("加载失败", "Error")
+        }
+        return if (tab.id == activeTabId) t("当前 · $value", "Current · $value") else value
+    }
+
+    private fun tabBackground(selected: Boolean) = android.graphics.drawable.GradientDrawable().apply {
+        setColor(if (selected) ui.tint else ui.surface)
+        cornerRadius = ui.dp(6).toFloat()
+        setStroke(ui.dp(if (selected) 2 else 1), if (selected) ui.accent else ui.line)
+    }
+
+    internal fun refreshTabChrome(tabId: String? = null) {
+        val tabs = pageTasks.tabs()
+        tabCountButton?.apply {
+            text = tabs.size.toString()
+            contentDescription = t("${tabs.size} 个标签页，打开标签总览", "${tabs.size} tabs, open overview")
+        }
+        val targets = if (tabId == null) (tabButtons.keys + tabProgressBars.keys).toSet() else setOf(tabId)
+        targets.forEach { id ->
+            val tab = tabs.firstOrNull { it.id == id }
+            if (tab == null) {
+                tabButtons[id]?.visibility = View.GONE
+                tabProgressBars[id]?.visibility = View.GONE
+                tabButtons.remove(id); tabProgressBars.remove(id)
+            }
+            tabButtons[id]?.let { button ->
+                if (tab == null) {
+                    button.visibility = View.GONE
+                } else {
+                    button.text = "${tab.serverName}\n${tabStatus(tab)}"
+                    button.contentDescription = "${tab.serverName}, ${tabStatus(tab)}"
+                    button.isSelected = tab.id == activeTabId
+                    button.background = tabBackground(button.isSelected)
+                }
+            }
+            tabProgressBars[id]?.let { progress ->
+                if (tab == null) progress.visibility = View.GONE
+                else {
+                    progress.progress = tab.progress
+                    progress.visibility = if (tab.id == activeTabId && tab.state == PageTabState.LOADING) View.VISIBLE else View.GONE
+                }
+            }
+        }
+    }
+
+    private fun showTabOverview() {
+        val content = ui.column().apply { setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(8)) }
+        val scroll = ScrollView(ui.controlContext).apply {
+            isFillViewport = false
+            addView(content)
+        }
+        val snapshot = pageTasks.tabs()
+        if (snapshot.isEmpty()) content.addView(ui.note(t("尚无打开的网页标签。", "No site tabs are open.")))
+        var dialog: android.app.AlertDialog? = null
+        snapshot.forEach { tab ->
+            val item = ui.column().apply { minimumHeight = ui.dp(96) }
+            val identity = ui.column()
+            identity.addView(ui.text(tab.serverName, 16, true).apply { maxLines = 2 })
+            identity.addView(ui.text(tabStatus(tab), 14, muted = true))
+            item.addView(identity)
+            val actions = ui.row().apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
+            val server = servers[tab.serverId]
+            actions.addView(ui.button(t("打开", "Open")) {
+                dialog?.dismiss()
+                pageTasks.activate(tab.id)
+            })
+            actions.addView(ui.button("+") {
+                dialog?.dismiss()
+                if (server != null) open(server, newTab = true)
+            }.apply {
+                contentDescription = server?.let { t("在 ${it.name} 新建标签", "New tab on ${it.name}") }
+                    ?: t("新建标签", "New tab")
+            })
+            actions.addView(ui.icon(android.R.drawable.ic_menu_close_clear_cancel,
+                t("关闭标签 ", "Close tab ") + tab.serverName) {
+                dialog?.dismiss()
+                ui.confirm(t("关闭网页标签？", "Close site tab?"), t(
+                    "未提交的输入可能丢失。关闭不会退出此账号。",
+                    "Unsubmitted input may be lost. Closing does not sign you out."), t("关闭", "Close")) {
+                    pageTasks.closeTab(tab.id)
+                }
+            })
+            item.addView(actions)
+            item.contentDescription = "${tab.serverName}, ${tabStatus(tab)}"
+            content.addView(item)
+            ui.rule(content)
+        }
+        dialog = ui.dialog(ui.dialogBuilder()
+            .setTitle(t("标签总览", "Tab overview"))
+            .setView(scroll)
+            .setNegativeButton(android.R.string.cancel, null))
+    }
+
+    private fun addTabStrip(shell: LinearLayout) {
+        val scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+        }
+        val row = ui.row().apply { setPadding(ui.dp(8), ui.dp(4), ui.dp(8), ui.dp(4)) }
+        pageTasks.tabs().forEach { tab ->
+            val button = Button(ui.controlContext).apply {
+                isAllCaps = false
+                setTextSize(14f)
+                gravity = Gravity.CENTER
+                maxLines = 2
+                minWidth = ui.dp(112); minimumWidth = ui.dp(112)
+                minHeight = ui.dp(48); minimumHeight = ui.dp(48)
+                setPadding(ui.dp(12), ui.dp(5), ui.dp(12), ui.dp(5))
+                setTextColor(ui.ink)
+                contentDescription = "${tab.serverName}, ${tabStatus(tab)}"
+                setOnClickListener { pageTasks.activate(tab.id) }
+            }
+            tabButtons[tab.id] = button
+            row.addView(button, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = ui.dp(6) })
+            button.post {
+                if (tab.id == activeTabId && button.right > scroll.width)
+                    scroll.smoothScrollTo((button.right - scroll.width + ui.dp(8)).coerceAtLeast(0), 0)
+            }
+        }
+        scroll.addView(row, ViewGroup.LayoutParams(-2, -2))
+        shell.addView(scroll, LinearLayout.LayoutParams(-1, -2))
+        val active = pageTasks.tabs().firstOrNull { it.id == activeTabId }
+        addProgressIndicator(shell, active)
+        refreshTabChrome()
+    }
+
+    private fun addProgressIndicator(shell: LinearLayout, active: PageTab? = pageTasks.tabs().firstOrNull { it.id == activeTabId }) {
+        if (active == null) return
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            this.progress = active.progress
+            progressTintList = android.content.res.ColorStateList.valueOf(ui.accent)
+            isIndeterminate = false
+            visibility = if (active.state == PageTabState.LOADING) View.VISIBLE else View.INVISIBLE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            contentDescription = t("网页加载进度", "Site loading progress")
+        }
+        tabProgressBars[active.id] = progress
+        shell.addView(progress, LinearLayout.LayoutParams(-1, ui.dp(3)))
+    }
+
     private fun webLayout(shell: LinearLayout) {
+        if (wide) addTabStrip(shell) else addProgressIndicator(shell)
         val work = ui.row()
         if (panes.size == 2) {
             val divider =
@@ -1407,12 +1602,15 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     override fun close(pane: SitePane) {
         if (!panes.contains(pane) && !pageTasks.contains(pane)) return
-        if (pane !in panes) { pageTasks.failedHidden(pane); return } // never displace a native reader due to a hidden renderer
+        if (pane !in panes) { pageTasks.failedHidden(pane); return }
+        val closingId = pageTasks.tabId(pane)
         discard(pane)
+        if (closingId == activeTabId) activeTabId = pageTasks.tabs().lastOrNull()?.id
         rememberLayout()
-        if (panes.isEmpty()) {
+        if (panes.isEmpty() && pageTasks.tabs().isEmpty()) {
             screen = "home"
             current = null
+            activeTabId = null
         }
         generation++
         scopes()
@@ -1426,16 +1624,18 @@ internal class MainActivity : Activity(), SitePane.Events {
             pane.atIdentityProvider -> t("外部身份提供者", "External identity provider")
             else -> t("原页身份未验证", "Site identity unverified")
         }
+        pane.taskToken?.let { pageTasks.paneChanged(pane, it) }
     }
 
     override fun loadFailed(pane: SitePane) { if (pane !in panes) pageTasks.failedHidden(pane) }
 
     override fun popup(parent: SitePane, result: Message): Boolean {
-        if (!interactive(parent) || !wide || panes.size >= maxPanes)
+        if (!interactive(parent) || !wide || panes.size >= visiblePaneLimit)
             return false
         val tx = result.obj as? WebView.WebViewTransport ?: return false
         return runCatching {
-                val p = SitePane.new(this, parent.server, servers.values.toList(), this, proxyOwner, grant = parent.grant)
+                val p = SitePane.new(this, parent.server, servers.values.toList(), this, proxyOwner,
+                    taskToken = parent.taskToken, grant = parent.grant)
                 pageTasks.adopt(parent, p)
                 panes += p
                 render()
