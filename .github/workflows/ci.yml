@@ -70,11 +70,36 @@ jobs:
             cargo test --manifest-path apps/windows/shell/Cargo.toml --locked --release --target $env:RUST_TARGET -- --test-threads=1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Stage and verify the Windows test shell
+        if: startsWith(matrix.platform, 'windows-')
+        id: shell_artifacts
+        shell: pwsh
+        env:
+          BUILD_PLATFORM: ${{ matrix.platform }}
+        run: |
+          python -B tools/release/ci_windows_build.py --stage-shell --target $env:BUILD_PLATFORM --variant standard --out dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/release/distribution_matrix.py --github-artifact-output --target $env:BUILD_PLATFORM --variant standard --out dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload the unsigned Windows test shell
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: startsWith(matrix.platform, 'windows-')
         with:
-          name: ci-unsigned-shell-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: apps/windows/shell/target/${{ matrix.target }}/release/connector-windows.exe
+          # Raw uploads use the filename; name targets same-run cleanup on reruns.
+          name: ${{ steps.shell_artifacts.outputs.primary_name }}
+          path: ${{ steps.shell_artifacts.outputs.primary_path }}
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload the Windows shell manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: startsWith(matrix.platform, 'windows-')
+        with:
+          name: ${{ steps.shell_artifacts.outputs.manifest_name }}
+          path: ${{ steps.shell_artifacts.outputs.manifest_path }}
+          archive: false
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
 
@@ -184,7 +209,8 @@ jobs:
           $receipt = Get-Content -LiteralPath "$base.json" -Raw | ConvertFrom-Json
           if ($receipt.signing -cne 'unsigned' -or $receipt.bundleName -cne $app.bundleName) { throw 'Unexpected HAP build identity.' }
           New-Item -ItemType Directory -Path dist | Out-Null
-          $name = "NarraFork-$($app.versionName)-harmony-standard-arm64-unsigned.hap"
+          $name = python -B tools/release/distribution_matrix.py --artifact-name --target $env:BUILD_TARGET --variant $env:BUILD_VARIANT --role app --flavour unsigned
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the canonical HAP filename.' }
           $hap = Join-Path 'dist' $name
           Copy-Item -LiteralPath "$base.hap" -Destination $hap
           $hash = (Get-FileHash -LiteralPath $hap -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -193,13 +219,39 @@ jobs:
             schemaVersion = 1; sourceCommit = $env:GITHUB_SHA; runId = $env:GITHUB_RUN_ID
             runAttempt = $env:GITHUB_RUN_ATTEMPT; platform = 'harmony'; variant = 'standard'
             architecture = 'arm64'; applicationId = $app.bundleName; version = $app.versionName
-            versionCode = $app.versionCode; signing = 'unsigned-ci'; artifact = $name
+            versionCode = $app.versionCode; role = 'app'; flavour = 'unsigned'; signing = 'unsigned-ci'; artifact = $name
             bytes = (Get-Item -LiteralPath $hap).Length; sha256 = $hash
-          } | ConvertTo-Json | Set-Content -LiteralPath 'dist/build.json' -Encoding utf8
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path 'dist' ([IO.Path]::GetFileNameWithoutExtension($name) + '-build.json')) -Encoding utf8NoBOM
+      - name: Verify the exact files before raw upload
+        id: artifacts
+        shell: bash
+        run: python -B tools/release/distribution_matrix.py --github-artifact-output --target "$BUILD_TARGET" --variant "$BUILD_VARIANT" --out dist
+      - name: Upload the application or installer file
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: connector-${{ matrix.target }}-${{ matrix.variant }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: dist/
+          # Raw uploads use the filename; name targets same-run cleanup on reruns.
+          name: ${{ steps.artifacts.outputs.primary_name }}
+          path: ${{ steps.artifacts.outputs.primary_path }}
+          archive: false
+          overwrite: true
           if-no-files-found: error
-          compression-level: 0
+          retention-days: 14
+      - name: Upload the instrumentation companion
+        if: steps.artifacts.outputs.companion_path != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.artifacts.outputs.companion_name }}
+          path: ${{ steps.artifacts.outputs.companion_path }}
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload the build manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.artifacts.outputs.manifest_name }}
+          path: ${{ steps.artifacts.outputs.manifest_path }}
+          archive: false
+          overwrite: true
+          if-no-files-found: error
           retention-days: 14

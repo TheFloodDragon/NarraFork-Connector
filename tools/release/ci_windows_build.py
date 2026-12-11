@@ -15,6 +15,7 @@ import tomllib
 from types import SimpleNamespace
 
 import package_audit as audit
+from distribution_matrix import artifact_manifest_name, artifact_name
 from release_policy import (
     ROOT, SOURCE, VERSION, approved_url, checked, digest, dump, existing_root,
     external_tool, load, member, must, pinned,
@@ -213,7 +214,9 @@ def publish(output, installer, manifest):
         shutil.copyfile(installer, artifact)
         manifest["bytes"] = artifact.stat().st_size
         must(digest(artifact) == manifest["sha256"], "published installer differs from audited installer")
-        dump(delivery / "build.json", manifest)
+        manifest_name = artifact_manifest_name(manifest["version"], manifest["platform"], manifest["variant"],
+                                               manifest["architecture"], manifest["role"], manifest["flavour"])
+        dump(delivery / manifest_name, manifest)
         must(not os.path.lexists(output), "refusing to replace an existing Windows output")
         delivery.rename(output)
 
@@ -288,11 +291,45 @@ def build(variant, target, output):
             "platform": "windows", "variant": variant, "architecture": arch,
             "applicationId": config["identifier"], "applicationName": identity["name"],
             "version": identity["version"], "applicationSha256": app_sha,
-            "signing": "unsigned-ci", "artifact": f"NarraFork-{app_version}-windows-{variant}-{arch}-unsigned.exe",
+            "role": "installer", "flavour": "unsigned", "signing": "unsigned-ci",
+            "artifact": artifact_name(app_version, "windows", variant, arch, "installer", "unsigned"),
             "sha256": artifact_sha, "policySha256": policy_sha,
             "runtime": policy["runtime"]["version"] if variant == "baseline" else "WebView2 bootstrapper",
             "approvedInputs": {role: records[role] for role in (payload, "loader")},
         })
+
+
+def stage_shell(target, variant, output):
+    """Stage the hosted test binary, never invoke or admit an installer build."""
+    must(target in TARGETS and variant == "standard", "only standard Windows test shells can be staged")
+    arch, triple = TARGETS[target]
+    env = os.environ
+    must(sys.platform == "win32" and env.get("GITHUB_ACTIONS") == "true" and
+         env.get("RUNNER_OS") == "Windows" and env.get("RUNNER_ARCH") == arch.upper() and
+         env.get("RUNNER_ENVIRONMENT") == "github-hosted" and
+         env.get("GITHUB_EVENT_NAME") in ("push", "pull_request"),
+         "Windows shell staging requires the matching hosted CI test runner")
+    source, run_id, attempt = (env.get(key, "") for key in ("GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
+    must(SOURCE.fullmatch(source) and all(re.fullmatch(r"[1-9][0-9]*", value) for value in (run_id, attempt)),
+         "invalid Windows shell workflow identity")
+    workspace = Path(env.get("GITHUB_WORKSPACE", ""))
+    must(workspace.is_absolute() and workspace.resolve(strict=True) == ROOT,
+         "Windows shell staging must use the Actions checkout")
+    checkout(source)
+    shell = ROOT / "apps/windows/shell"
+    config = application_config(shell)
+    app = shell / "target" / triple / "release" / audit.APP
+    identity, app_sha = application_identity(app, config, arch)
+    publish(Path(output).absolute(), app, {
+        "schemaVersion": 1, "sourceCommit": source, "runId": run_id, "runAttempt": attempt,
+        "platform": "windows", "variant": "standard", "architecture": arch,
+        "applicationId": config["identifier"], "applicationName": identity["name"],
+        "version": identity["version"], "applicationSha256": app_sha,
+        "role": "shell", "flavour": "unsigned", "signing": "unsigned-ci",
+        "artifact": artifact_name(identity["version"], "windows", "standard", arch, "shell", "unsigned"),
+        "sha256": app_sha, "runtime": "Requires installed WebView2 Evergreen 132 or later",
+        "installer": False, "deviceTested": False,
+    })
 
 
 def main():
@@ -300,9 +337,13 @@ def main():
     parser.add_argument("--variant", choices=tuple(COMPONENT_POLICIES), required=True)
     parser.add_argument("--target", choices=tuple(TARGETS), required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--stage-shell", action="store_true", help="stage the already compiled hosted test shell")
     args = parser.parse_args()
     try:
-        build(args.variant, args.target, args.out)
+        if args.stage_shell:
+            stage_shell(args.target, args.variant, args.out)
+        else:
+            build(args.variant, args.target, args.out)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, RuntimeError) as error:
         print(f"BLOCKED: {error}", file=sys.stderr)
         return 1

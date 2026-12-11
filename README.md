@@ -16,11 +16,13 @@ NarraFork Connector 让你在一台设备上使用多台 NarraFork（NF）服务
 | Android 8.0+（API 26） | 使用系统 WebView。打开原页需要独立持久分区和代理覆盖能力；缺少能力时不会改用共享分区。 | APK 内置 GeckoView。一次打开一台 NF，同服可建多个标签，换服前须关闭当前网页任务。不支持网页弹窗、文件选择或下载。 |
 | 商业 HarmonyOS 7 ARM64 | ArkUI 原生管理、身份验证和只读阅读。尚未验证 ArkWeb 能按服务器独立保存、恢复和清除网站数据，所以原页入口保持关闭。 | 无此版本。 |
 
-**获取开发包：** 打开仓库的 **Actions → Connector CI**，在对应提交的运行详情中查看 **Artifacts**。Android 两版均按 `armv7`（`armeabi-v7a`）、`arm64`（`arm64-v8a`）和 `x86_64` 分包。例如，64 位 ARM 手机可选 `connector-android-arm64-standard-…`，解压后安装以 `-debug.apk` 结尾的主应用，`-androidTest.apk` 是测试包。
+**获取开发包：** 打开仓库的 **Actions → Connector CI**，在对应提交的运行详情中查看 **Artifacts**。后续运行分别提供原始 APK、EXE、HAP 和 JSON 校验清单，不再套外层 ZIP，无需解压。文件名统一为 `NarraFork-Connector-{version}-{platform}-{variant}-{arch}-{role}-{flavour}.{ext}`；各平台保留自己的实际版本号，`-build.json` 记录源码提交、运行身份和文件哈希。
+
+Android 两版按 `armv7`（`armeabi-v7a`）、`arm64`（`arm64-v8a`）和 `x86_64` 分包。例如，64 位 ARM 手机下载 `NarraFork-Connector-0.3.0-android-standard-arm64-app-debug.apk` 并直接安装；`-test-debug.apk` 是仪器测试包，不是主应用。历史运行的旧 ZIP 工件不改动。
 
 Android 两版共用[应用标识](apps/android/gradle.properties) `dev.narrafork.connector`（调试版追加 `.debug`），同一构建类型不能并装。更换引擎不会自动迁移网站登录；当前 baseline 也不会接管旧 `dev.narrafork.connector.embedded.debug` 的数据。不同 CI 运行的开发签名可能不同。若需卸载重装，先保存未提交的内容，卸载会清除本机数据。
 
-Windows 的 `ci-unsigned-shell-…` 是裸 EXE，不是安装器。Windows 安装器和鸿蒙 HAP 仅在受保护的默认分支推送、且隔离构建机和审核材料就绪时构建。两者均未签名，HAP 不能直接安装到设备。`standalone` 和 `standalone-baseline` 尚未实现。各组合见[分发矩阵](distribution-matrix.json)。
+Windows 的 `-shell-unsigned.exe` 是测试任务产出的裸 EXE，不是安装器，也不内置或安装引擎，需要已有的 WebView2 Evergreen（132 或更高版本）；`-installer-unsigned.exe` 才是安装器。Windows 安装器和鸿蒙 `-app-unsigned.hap` 仅在受保护的默认分支推送、且隔离构建机和审核材料就绪时构建。两者均未签名，HAP 不能直接安装到设备。`standalone` 和 `standalone-baseline` 尚未实现。各组合见[分发矩阵](distribution-matrix.json)。
 
 ## 连接第一台服务器
 

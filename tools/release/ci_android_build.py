@@ -8,9 +8,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
-from distribution_matrix import ROOT, build_row, validate_matrix
+from distribution_matrix import ROOT, artifact_manifest_name, artifact_name, build_row, validate_matrix
 from release_policy import SOURCE, digest, dump, must
 
 ANDROID = ROOT / "apps/android"
@@ -66,48 +67,52 @@ def stage(target, variant, output):
     module = "embedded" if variant == "baseline" else "app"
     apk_root = ANDROID / module / "build/outputs/apk"
     apk_name = f"NarraFork-Baseline-{version}-{arch}-debug.apk" if variant == "baseline" else "app-debug.apk"
+    identity = (version, "android", variant, arch, "app", "debug")
     output.mkdir(exist_ok=False)
-    apk = output / f"NarraFork-{version}-android-{variant}-{arch}-debug.apk"
-    test = apk.with_name(apk.stem + "-androidTest.apk")
+    apk = output / artifact_name(*identity)
+    test = output / artifact_name(version, "android", variant, arch, "test", "debug")
     shutil.copyfile(apk_root / "debug" / apk_name, apk)
     shutil.copyfile(apk_root / "androidTest/debug" / f"{module}-debug-androidTest.apk", test)
 
-    certs = []
-    for file, label in ((apk, "app"), (test, "test")):
-        run(tools / "zipalign", "-c", "-P", "16", "4", file)
-        signature = run(tools / "apksigner", "verify", "--verbose", "--print-certs", file)
-        certs.append(signer_digest(signature))
-        api28 = run(tools / "apksigner", "verify", "--min-sdk-version", "28", "--max-sdk-version", "28", "--verbose", file)
-        (output / f"signature-{label}.txt").write_text(signature, encoding="utf-8")
-        (output / f"signature-{label}-api28.txt").write_text(api28, encoding="utf-8")
-    must(certs[0] == certs[1], "app and instrumentation APKs have different signing certificates")
-    badging_path = output / "package.txt"
-    badging_path.write_text(run(tools / "aapt", "dump", "badging", apk), encoding="utf-8")
-    audit = load_package_audit()
-    actual_package, actual_version, actual_code = audit.verify_badging(
-        badging_path, abi, "debug", require_baseline_label=variant == "baseline")
-    must((actual_package, actual_version, actual_code) == (package, version, code), "unexpected Android app identity")
-    if variant == "baseline":
-        lock = json.loads((EMBEDDED / "engine-lock.json").read_text(encoding="utf-8"))
-        group, artifact, engine_version = lock["coordinate"].split(":")
-        home = Path(os.environ.get("GRADLE_USER_HOME") or Path.home() / ".gradle")
-        cache = home / "caches/modules-2/files-2.1" / group / artifact / engine_version
-        archives = list(cache.glob("*/*.aar"))
-        must(len(archives) == 1, "expected one exact reviewed GeckoView AAR in the Gradle cache")
-        audit.verify_engine(archives[0], lock)
-        report = audit.verify_apk(apk, archives[0], abi, "debug", badging_path, lock)
-        dump(output / "package-audit.json", report)
-        libraries = sorted(report["nativeLibraries"])
-    else:
-        libraries = standard_payload(audit, apk, abi)
-    dump(output / "build.json", {
+    certs, evidence = [], {}
+    with tempfile.TemporaryDirectory(prefix="nf-ci-android-audit-") as temporary:
+        for file, label in ((apk, "app"), (test, "test")):
+            run(tools / "zipalign", "-c", "-P", "16", "4", file)
+            signature = run(tools / "apksigner", "verify", "--verbose", "--print-certs", file)
+            certs.append(signer_digest(signature))
+            api28 = run(tools / "apksigner", "verify", "--min-sdk-version", "28", "--max-sdk-version", "28", "--verbose", file)
+            evidence[label] = {"signature": signature, "api28Signature": api28}
+        must(certs[0] == certs[1], "app and instrumentation APKs have different signing certificates")
+        badging_path = Path(temporary) / "package.txt"
+        evidence["badging"] = run(tools / "aapt", "dump", "badging", apk)
+        badging_path.write_text(evidence["badging"], encoding="utf-8")
+        audit = load_package_audit()
+        actual_package, actual_version, actual_code = audit.verify_badging(
+            badging_path, abi, "debug", require_baseline_label=variant == "baseline")
+        must((actual_package, actual_version, actual_code) == (package, version, code), "unexpected Android app identity")
+        if variant == "baseline":
+            lock = json.loads((EMBEDDED / "engine-lock.json").read_text(encoding="utf-8"))
+            group, artifact, engine_version = lock["coordinate"].split(":")
+            home = Path(os.environ.get("GRADLE_USER_HOME") or Path.home() / ".gradle")
+            cache = home / "caches/modules-2/files-2.1" / group / artifact / engine_version
+            archives = list(cache.glob("*/*.aar"))
+            must(len(archives) == 1, "expected one exact reviewed GeckoView AAR in the Gradle cache")
+            audit.verify_engine(archives[0], lock)
+            report = audit.verify_apk(apk, archives[0], abi, "debug", badging_path, lock)
+            evidence["packageAudit"] = report
+            libraries = sorted(report["nativeLibraries"])
+        else:
+            libraries = standard_payload(audit, apk, abi)
+    dump(output / artifact_manifest_name(*identity), {
         "schemaVersion": 1, "sourceCommit": source, "runId": run_id, "runAttempt": attempt,
         "platform": "android", "variant": variant, "architecture": arch, "abi": abi,
+        "role": "app", "flavour": "debug",
         "applicationId": package, "version": version, "versionCode": code,
         "minSdk": 26, "nativeLibraries": libraries, "signing": "debug-development",
         "certificateSha256": certs[0], "api28SignatureVerified": True, "deviceTested": False,
         "artifact": apk.name, "bytes": apk.stat().st_size, "sha256": digest(apk),
-        "testArtifact": test.name, "testArtifactSha256": digest(test),
+        "testArtifact": test.name, "testArtifactBytes": test.stat().st_size,
+        "testArtifactSha256": digest(test), "evidence": evidence,
     })
 
 

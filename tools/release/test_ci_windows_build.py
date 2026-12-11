@@ -143,9 +143,12 @@ class WindowsCIBuildTests(unittest.TestCase):
             with self.subTest(variant=variant):
                 output = self.repo / variant
                 ci.build(variant, self.target, output)
-                manifest = json.loads((output / "build.json").read_text())
-                name = f"NarraFork-{self.app_version}-windows-{variant}-{self.arch}-unsigned.exe"
-                self.assertEqual({x.name for x in output.iterdir()}, {"build.json", name})
+                name = ci.artifact_name(self.app_version, "windows", variant, self.arch, "installer", "unsigned")
+                manifest_name = ci.artifact_manifest_name(self.app_version, "windows", variant, self.arch, "installer", "unsigned")
+                manifest = json.loads((output / manifest_name).read_text())
+                self.assertEqual({x.name for x in output.iterdir()}, {manifest_name, name})
+                self.assertEqual(manifest["role"], "installer")
+                self.assertEqual(manifest["flavour"], "unsigned")
                 self.assertEqual(manifest["artifact"], name)
                 self.assertEqual(manifest["architecture"], self.arch)
                 self.assertEqual(manifest["applicationId"], ci.APPLICATION_ID)
@@ -157,6 +160,32 @@ class WindowsCIBuildTests(unittest.TestCase):
                 self.assertEqual(set(manifest["approvedInputs"]), {payload, "loader"})
                 self.assertFalse(self.inputs.exists())
         self.assertEqual(self.verify_microsoft.call_count, 6)
+
+    def test_hosted_shell_has_a_separate_name_and_no_packaging_inputs(self):
+        release = self.shell / "target" / self.triple / "release"
+        release.mkdir(parents=True)
+        (release / ci.audit.APP).write_bytes(self.app)
+        with patch.object(ci.sys, "platform", "win32"), patch.dict(os.environ, {"RUNNER_ENVIRONMENT": "github-hosted"}):
+            ci.stage_shell(self.target, "standard", self.dist)
+        name = ci.artifact_name(self.app_version, "windows", "standard", self.arch, "shell", "unsigned")
+        manifest_name = ci.artifact_manifest_name(self.app_version, "windows", "standard", self.arch, "shell", "unsigned")
+        record = json.loads((self.dist / manifest_name).read_text())
+        self.assertEqual({p.name for p in self.dist.iterdir()}, {name, manifest_name})
+        self.assertEqual(record["artifact"], name)
+        self.assertEqual(record["role"], "shell")
+        self.assertIs(record["installer"], False)
+        self.assertEqual(record["sha256"], ci.digest(self.dist / name))
+        self.assertIn("Requires installed", record["runtime"])
+        self.assertFalse(self.inputs.exists())
+        self.verify_microsoft.assert_not_called()
+
+    def test_shell_cannot_bypass_installer_admission_or_use_wrong_runner(self):
+        with self.assertRaisesRegex(ValueError, "only standard"):
+            ci.stage_shell(self.target, "baseline", self.dist)
+        with patch.object(ci.sys, "platform", "win32"), self.assertRaisesRegex(ValueError, "hosted CI"):
+            ci.stage_shell(self.target, "standard", self.dist)
+        self.assertFalse(self.dist.exists())
+        self.verify_microsoft.assert_not_called()
 
     def test_wrong_checkout_or_runner_blocks_before_inputs_are_used(self):
         wrong_arch = "X64" if self.arch == "arm64" else "ARM64"

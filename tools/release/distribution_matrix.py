@@ -1,7 +1,10 @@
 """Validate the checked-in distribution matrix and expose its CI build rows."""
 import argparse
+import hashlib
 import json
 import os
+import re
+import stat
 import sys
 from pathlib import Path
 
@@ -99,6 +102,155 @@ def build_row(data, target, variant):
     raise ValueError(f"no implemented build for {target}/{variant}")
 
 
+def _artifact_version(version):
+    pattern = r'[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?'
+    if not isinstance(version, str) or len(version) > 80 or not re.fullmatch(pattern, version):
+        raise ValueError("invalid artifact version")
+    return version
+
+
+def application_version(platform, data=None):
+    """Read the real platform version; naming never changes application identity."""
+    if platform == "android":
+        version = (validate_matrix() if data is None else data)["androidVersion"]["versionName"]
+    elif platform == "windows":
+        config = json.loads((ROOT / "apps/windows/shell/tauri.conf.json").read_text(encoding="utf-8"),
+                            object_pairs_hook=_unique_object)
+        version = config["version"]
+    elif platform == "harmony":
+        config = json.loads((ROOT / "apps/harmony/AppScope/app.json5").read_text(encoding="utf-8"),
+                            object_pairs_hook=_unique_object)
+        version = config["app"]["versionName"]
+    else:
+        raise ValueError("unsupported artifact platform")
+    return _artifact_version(version)
+
+
+def artifact_name(version, platform, variant, arch, role, flavour):
+    """One CI filename contract, distinct from installed package or binary names."""
+    version = _artifact_version(version)
+    if not all(isinstance(value, str) for value in (platform, variant, arch, role, flavour)):
+        raise ValueError("invalid artifact identity")
+    architectures = {"android": {"armv7", "arm64", "x86_64"},
+                     "windows": {"x64", "arm64"}, "harmony": {"arm64"}}
+    roles = {"android": {"app": "apk", "test": "apk"},
+             "windows": {"installer": "exe", "shell": "exe"}, "harmony": {"app": "hap"}}
+    if platform not in architectures or arch not in architectures[platform]:
+        raise ValueError("unsupported artifact platform or architecture")
+    if variant not in {"standard", "baseline"} or platform == "harmony" and variant != "standard":
+        raise ValueError("unsupported artifact variant")
+    if role not in roles[platform] or role == "shell" and variant != "standard":
+        raise ValueError("unsupported artifact role")
+    if flavour != ("debug" if platform == "android" else "unsigned"):
+        raise ValueError("unsupported CI artifact build type")
+    name = f"NarraFork-Connector-{version}-{platform}-{variant}-{arch}-{role}-{flavour}.{roles[platform][role]}"
+    if len(name) > 200:
+        raise ValueError("artifact filename too long")
+    return name
+
+
+def artifact_manifest_name(version, platform, variant, arch, role, flavour):
+    primary = artifact_name(version, platform, variant, arch, role, flavour)
+    return primary.rsplit(".", 1)[0] + "-build.json"
+
+
+def _regular_artifact(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise ValueError("artifact is not a regular file")
+    return info.st_size
+
+
+def _artifact_digest(path):
+    value = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            value.update(block)
+    return value.hexdigest()
+
+
+def inspect_artifacts(directory, target, variant, data=None):
+    """Bind exactly the staged files to their provenance before raw uploads."""
+    data = validate_matrix() if data is None else data
+    directory = Path(directory)
+    if (directory.is_symlink() or not directory.is_dir()
+            or getattr(directory.lstat(), "st_file_attributes", 0) & 0x400):
+        raise ValueError("invalid artifact directory")
+    entries = list(directory.iterdir())
+    for entry in entries:
+        _regular_artifact(entry)
+    manifests = [entry for entry in entries if entry.name.endswith("-build.json")]
+    if len(manifests) != 1 or manifests[0].stat().st_size > 16 * 1024 * 1024:
+        raise ValueError("expected exactly one bounded build manifest")
+    manifest = manifests[0]
+    record = json.loads(manifest.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+    if not isinstance(record, dict) or type(record.get("schemaVersion")) is not int or record["schemaVersion"] != 1:
+        raise ValueError("unsupported artifact manifest schema")
+    row = build_row(data, target, variant)
+    platform, arch = row["platform"], row.get("artifactArch", row["arch"])
+    if (record.get("platform"), record.get("variant"), record.get("architecture")) != (platform, variant, arch):
+        raise ValueError("artifact manifest differs from the selected build row")
+    if record.get("version") != application_version(platform, data):
+        raise ValueError("artifact version differs from platform configuration")
+    package = data["packageNames"][platform] + (".debug" if platform == "android" else "")
+    if record.get("applicationId") != package:
+        raise ValueError("artifact application identity differs")
+    role, flavour = record["role"], record["flavour"]
+    identity = (record["version"], platform, variant, arch, role, flavour)
+    primary = artifact_name(*identity)
+    if record.get("artifact") != primary or manifest.name != artifact_manifest_name(*identity):
+        raise ValueError("noncanonical artifact or manifest filename")
+    if record.get("signing") != ("debug-development" if platform == "android" else "unsigned-ci"):
+        raise ValueError("unexpected CI signing classification")
+    source = record.get("sourceCommit")
+    if not isinstance(source, str) or not re.fullmatch(r"[0-9a-f]{40}", source):
+        raise ValueError("invalid artifact source commit")
+    for field, env in [("sourceCommit", "GITHUB_SHA"), ("runId", "GITHUB_RUN_ID"), ("runAttempt", "GITHUB_RUN_ATTEMPT")]:
+        value = record.get(field)
+        if field != "sourceCommit" and (not isinstance(value, str) or not value.isdecimal() or int(value) <= 0):
+            raise ValueError("invalid artifact run identity")
+        if env in os.environ and value != os.environ[env]:
+            raise ValueError("artifact belongs to another workflow execution")
+    expected = {primary, manifest.name}
+    outputs = {"primary_name": primary, "primary_path": (directory / primary).as_posix(),
+               "companion_name": "", "companion_path": "",
+               "manifest_name": manifest.name, "manifest_path": manifest.as_posix(),
+               "primary_sha256": record["sha256"], "manifest_sha256": _artifact_digest(manifest)}
+    payloads = [(primary, record["bytes"], record["sha256"])]
+    companion = record.get("testArtifact")
+    if companion is not None:
+        if platform != "android" or role != "app" or companion != artifact_name(
+                record["version"], platform, variant, arch, "test", flavour):
+            raise ValueError("invalid test companion")
+        expected.add(companion)
+        payloads.append((companion, record["testArtifactBytes"], record["testArtifactSha256"]))
+        outputs["companion_name"] = companion
+        outputs["companion_path"] = (directory / companion).as_posix()
+    if {entry.name for entry in entries} != expected:
+        raise ValueError("unexpected or missing staged artifact files")
+    for name, size, digest in payloads:
+        if type(size) is not int or size <= 0 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("invalid artifact byte or hash record")
+        path = directory / name
+        if _regular_artifact(path) != size or _artifact_digest(path) != digest:
+            raise ValueError("staged artifact differs from the audited bytes")
+    if any("\n" in value or "\r" in value for value in outputs.values()):
+        raise ValueError("invalid artifact output path")
+    return outputs, record
+
+
+def github_artifact_outputs(directory, target, variant):
+    outputs, record = inspect_artifacts(directory, target, variant)
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write("".join(f"{key}={value}\n" for key, value in outputs.items()))
+    if "GITHUB_STEP_SUMMARY" in os.environ:
+        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8", newline="\n") as stream:
+            stream.write(f"\n## {record['platform']} {record['variant']} {record['role']} artifacts\n\n"
+                         f"Source: `{record['sourceCommit']}`; run {record['runId']}.{record['runAttempt']}.\n\n"
+                         f"Primary: `{record['artifact']}`; SHA256 `{record['sha256']}`.\n\n"
+                         "Files are uploaded separately without an outer ZIP. CI builds are not release acceptance.\n")
+
+
 def workflow_summary(data, env):
     default_branch = env.get("NF_DEFAULT_BRANCH")
     trusted = (default_branch and env.get("GITHUB_EVENT_NAME") == "push"
@@ -128,13 +280,30 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--github-output", action="store_true", help="write settings for one selected build row")
     mode.add_argument("--github-summary", action="store_true", help="report scheduled and omitted targets")
+    mode.add_argument("--artifact-name", action="store_true", help="print the canonical filename for a build role")
+    mode.add_argument("--github-artifact-output", action="store_true", help="verify staged files and expose their paths")
     parser.add_argument("--target")
     parser.add_argument("--variant")
+    parser.add_argument("--role", choices=("app", "test", "installer", "shell"))
+    parser.add_argument("--flavour", choices=("debug", "unsigned"))
+    parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     if args.github_output and not (args.target and args.variant):
         parser.error("--github-output requires both --target and --variant")
+    if args.artifact_name and not (args.target and args.variant and args.role and args.flavour):
+        parser.error("--artifact-name requires target, variant, role and flavour")
+    if args.github_artifact_output and not (args.out and args.target and args.variant):
+        parser.error("--github-artifact-output requires out, target and variant")
     try:
+        if args.github_artifact_output:
+            github_artifact_outputs(args.out, args.target, args.variant)
+            return 0
         data = validate_matrix()
+        if args.artifact_name:
+            row = build_row(data, args.target, args.variant)
+            print(artifact_name(application_version(row["platform"], data), row["platform"], row["variant"],
+                                row.get("artifactArch", row["arch"]), args.role, args.flavour))
+            return 0
         if args.github_output:
             row = build_row(data, args.target, args.variant)
             with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8", newline="\n") as stream:
