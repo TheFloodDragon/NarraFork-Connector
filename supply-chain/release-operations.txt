@@ -1,25 +1,20 @@
-NarraFork Connector v4.2: signing and acceptance runbook
+NarraFork Connector v4.2: CI build controls and historical release runbook
 
-No workflow creates tags, publishes releases, or reads/export private key files. A green build, static route inventory or unsigned shell is not device acceptance. Do not share production data, private signing material or raw device traces.
+Only sections 1 and 4 apply to current hosted CI. The signed-candidate and accept-candidate workflows were removed. Current Android APKs use temporary development signing; Windows and Harmony artifacts are unsigned. No workflow signs a formal release, attests it, device-accepts it or publishes it.
 
 1. Mandatory GitHub administrator controls (before registering the first runner)
 
-Protect the default branch against direct changes, forced pushes and administrator bypass. Require independent review of workflows, build scripts, locks, tools/release, evidence policy and source. No pull_request_target checkout, untrusted workflow_run artifact, cross-PR cache or broadly available self-hosted runner. CI runs on hosted runners only.
+Protect the default branch and independently review `.github/workflows/ci.yml`, build scripts, locks and matrix changes. Pull requests use hosted runners only. The matrix may use `nf-isolated-build` only for protected-branch push jobs; restrict that group to this repository and `.github/workflows/ci.yml@refs/heads/DEFAULT`. It must contain public, hash-pinned redistribution inputs and licensed SDKs only, with no signing identity, writable PR cache or production credentials. If the group cannot enforce the workflow/ref restriction, do not register it; Windows installers and Harmony build rows must remain blocked rather than falling back to a general runner.
 
-Restrict each runner group to this repository AND its selected workflow at the exact protected ref. A YAML if-condition, secret or environment name alone cannot stop a fork PR from changing its own workflow and selecting a runner:
-  nf-isolated-signing: OWNER/REPO/.github/workflows/signed-candidate.yml@refs/heads/DEFAULT
-  nf-isolated-qa:      OWNER/REPO/.github/workflows/accept-candidate.yml@refs/heads/DEFAULT
-No other workflow or ref may use either group. Disable general access; use one ephemeral, isolated runner per job with no shared writable PR cache, and separate QA from signing. If the organization/plan cannot enforce these protections or artifact attestations, do not register runners or use a weaker fallback.
+The previous signing and acceptance environments are inactive. No current workflow needs `id-token:write`, `attestations:write`, `contents:write`, signing approvals or device-lab access. Do not re-enable them by granting the build workflow access to old signing/QA groups.
 
-Create signing-TARGET and acceptance-TARGET environments for windows-x64, windows-arm64, android-arm64, harmony-arm64. Require a reviewer other than the initiator, restrict to the protected default branch, prevent self-review/administrator bypass. GitHub permissions are read-only by default; only candidate signing needs id-token:write and attestations:write. No workflow has contents:write. Never grant PRs environment approval or add a tag/branch with unreviewed code.
-
-2. Approved input contract
+2. Historical signed-release input contract (not used for signing in CI)
 
 Use a clean checkout; pinned Rust from rust-toolchain.toml, matching installed target, Python 3.11+, Git, Bash and a supported Actions runner with Node24. Set NF_RELEASE_INPUT_ROOT on the signing image to a READ-ONLY absolute directory outside the checkout. Store PUBLIC redistributable terms/binaries and public identities only. Per platform store inventory.json (see inventory-inputs.txt) and <TARGET>.json. Review and pin the exact policy file SHA-256 in NF_POLICY_SHA256 in BOTH signing and acceptance environments; keep old policies for old candidates. Never calculate expected pins from an unchecked candidate.
 
 Every public target policy contains: schema=1; target; checked-in version; signer_sha256 (approved DER leaf digest); inventory_sha256; tools object mapping each tool name to {sha256}; baselines object mapping each distribution kind to {file,sha256,explanation?}. Use absolute NF_TOOL_<UPPERCASE NAME> paths on the runner. Relative inputs are resolved under that platform's approved directory. A true first release may use {first_release:true,review:"independent review reference"}; don't silently omit a baseline. A target miss or simultaneous increase >10% and >1 MiB needs attribution. No explanation overrides a hard limit.
 
-3. Platform-specific signing inputs
+3. Historical platform-specific signing inputs (do not provision on CI runners)
 
 Additional required Windows tools key: makensis (NF_TOOL_MAKENSIS). The release script requires the real NSIS/7z test on Windows and the real zipalign test on Android to pass without skipping before packaging; the developer suite can skip them on other images.
 
@@ -37,20 +32,20 @@ Android label nf-android-linux: JDK17, Gradle9.6.0, AGP9.5.3, API/build tools 36
 
 Harmony label nf-commercial-harmony7: licensed commercial Windows SDK; use the exact approved SDK/Hvigor/ohpm/Node combination enforced in the platform script, OHOS Rust std and the real frozen production OHPM lockfile. Tools: java and hap_sign_tool (public, pinned commercial verification jar). Pin the approved PUBLIC release provisioning profile via profile_sha256. Configure the matching external signer before launch, without private keys in the checkout. Hvigor signed mode, SDK verify-app and verify-profile, actual release profile/bundle and DER leaf must all agree on the same HAP. Missing SDK, genuine lock or channel authorization blocks. Debug HAP, APK and public OpenHarmony CI are not substitutes. Both mobile target sizes: 16 MiB, hard cap 25 MiB. Device-only app-private clean install caps: Windows 80 MiB / mobile 75 MiB; measure shared engine separately.
 
-4. Run the two workflows in sequence, without rebuilding after lab testing
+4. Current CI boundary
 
-Dispatch signed-candidate.yml on the protected default branch with the checked-in version and requested targets. Hosted admission checks the push CI jobs for that commit and scope. The isolated runner resolves and licenses every measured input, builds and signs, checks the native publisher, audits exact members, rechecks source locks and creates independent provenance and SBOM attestations. Approved materials/signing environment/NSIS or mobile SDK absent: blocked, not a successful preview.
+The sole workflow is `.github/workflows/ci.yml`. Tests and the build matrix are independent and run on both push and PR. All six Android rows use hosted runners. The hosted Windows x64/ARM64 test rows compile the native shell and are not installer builds. The build summary lists targets scheduled or omitted; it does not report acceptance. Standalone variants have no artifacts.
 
-Keep immutable artifact signed-TARGET-VERSION-RUN-ATTEMPT, SHA256SUMS, candidate.json, *-size-report.json (actual bytes/top items), THIRD-PARTY-NOTICES.txt, SPDX/CycloneDX dependency inventories and per-product delivery SPDX. Keep ZIP signature sidecars. The build inventory includes reviewed build-only materials; delivery SPDX distinguishes what this actual standard installer, kit, APK or HAP contains. Independently verify the index before trusting any reported digest:
-  gh attestation verify SHA256SUMS --repo OWNER/REPO --signer-workflow OWNER/REPO/.github/workflows/signed-candidate.yml --source-ref refs/heads/DEFAULT --source-digest COMMIT --signer-digest COMMIT
-For isolated use, archive the published attestation bundle and trusted offline verification roots independently. Do not trust arbitrary updates distributed by a connected business instance.
+For installer/HAP builds, first enforce section 1 and verify the isolated runner labels and tools are online. Only then set repository Actions variables: NF_RELEASE_INPUT_ROOT (absolute read-only input directory), NF_POLICY_WINDOWS_X64 and/or NF_POLICY_WINDOWS_ARM64 (SHA-256 of the respective Windows input policy), and NF_INVENTORY_HARMONY_ARM64 (SHA-256 of harmony/inventory.json). Only a protected default-branch push with the matching input variables schedules each controlled row. A repository that cannot restrict the runner group must leave these rows unscheduled.
 
-Test these exact signed files. See evidence/release/USAGE.txt and evidence/routes/README.md. On QA set NF_EVIDENCE_ROOT to approved read-only storage containing COMMIT/TARGET/matrix.json and its report set. Each acceptance environment must set NF_POLICY_SHA256; Windows also requires NF_WINDOWS_VERSIONS listing all supported releases, e.g. 11-24H2,10-22H2. Replace examples with the actual support declaration. Use private physical test devices, synthetic accounts, independent role checks, installation/upgrades/rollback and actual resource measurements. Never store device screenshots, tokens or NF query strings in the public receipt.
+Windows CI uses native MSVC/Rust, cargo-tauri 2.13.0, reviewed NSIS, and hash-pinned NF_TOOL_SIGNTOOL and NF_TOOL_SEVENZIP. Supply windows/inventory.json, each Windows target policy and its approved Microsoft bootstrapper, loader and runtime. The policy's nsis_components and baseline_nsis_components must cover the exact unsigned installer members, not previously signed bytes. No application signing key, certificate-store selector or timestamp service is required.
 
-Dispatch accept-candidate.yml with the exact build run ID, attempt, source commit, version and scope. It downloads immutable artifacts, verifies the provenance/index/bytes, scope and lab evidence. Only successful `all` accepts all four targets; a single-target preview does not certify another architecture. A receipt contains candidate and lab matrix digests; raw records stay in the lab. Never regenerate an installer after evidence was collected. Retain prior signed media, issuer and migration/rollback documentation. A release owner decides whether/where to distribute approved artifacts. No workflow publishes them.
+Harmony CI additionally requires the commercial SDK toolchain and a real independently reviewed, checked-in root OHPM lock (and module locks where emitted), per inventory-inputs.txt. No such lock is currently checked in; do not synthesize it or substitute an OpenHarmony SDK.
+
+CI artifacts are not signed candidates: there is no attestation, independent physical-device acceptance, installation/upgrade gate, or publication workflow. Preserve the previous signed artifacts and lab evidence separately, but do not associate them with newly built bytes. To restore formal release distribution, design and review new signing and acceptance workflows before granting any runner or credential access.
 
 5. Local developer checks (no signer or lab needed)
   python -B tools/release/routes.py check
   python -B -m unittest discover -s tools/release -p "test_*.py"
   python -B tools/release/package_audit.py --help
-The independent member scanner intentionally reports signature_status=not_checked. Use 7z+makensis and zipalign on the appropriate trusted images to exercise the real tool integration tests; a skip is not proof. Review compiler/action upgrades, package size baselines, signing/SDK publisher changes, SDK redistribution terms and device/engine regressions separately.
+The independent member scanner intentionally reports signature_status=not_checked. Local release-tool tests do not turn unsigned CI artifacts into release candidates. Review compiler/action upgrades, package size baselines, SDK publishers, redistribution terms and device/engine regressions separately.

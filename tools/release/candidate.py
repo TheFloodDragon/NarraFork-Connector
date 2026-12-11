@@ -1,4 +1,4 @@
-"""Build and audit a signed candidate on an approved, ephemeral release image."""
+"""Archived signer implementation; the only current workflow cannot invoke this build."""
 import argparse
 import hashlib
 import os
@@ -12,7 +12,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from release_policy import (ROOT, SOURCE, TARGETS, VERSION, GateError, approved_url, baseline_args,
+from release_policy import (LEGACY_SIGNER_WORKFLOW, ROOT, SOURCE, TARGETS, VERSION, GateError, approved_url, baseline_args,
                             checked, digest, dump, external_tool, load, must, pinned, policy_for, unique)
 
 HERE = Path(__file__).resolve().parent
@@ -107,6 +107,10 @@ def make_kit(out, baseline):
 
 class Build:
     def __init__(self, target, version, out, temp):
+        workflow = f"{os.environ.get('GITHUB_REPOSITORY')}/{LEGACY_SIGNER_WORKFLOW}@{os.environ.get('GITHUB_REF')}"
+        must(os.environ.get('GITHUB_WORKFLOW_REF') == workflow and
+             os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch' and os.environ.get('GITHUB_REF_PROTECTED') == 'true',
+             'historical protected signer workflow required; CI builds cannot sign candidates')
         self.target, self.version = target, version
         self.platform, self.arch = target.split('-')
         self.triple = TRIPLES[target]
@@ -120,7 +124,6 @@ class Build:
         self.attempt = os.environ.get('GITHUB_RUN_ATTEMPT', '')
         must(SOURCE.fullmatch(self.source) and run('git', 'rev-parse', 'HEAD', capture=True) == self.source, 'checkout differs from dispatch commit')
         must(self.run_id.isdecimal() and self.attempt.isdecimal(), 'workflow run/attempt missing')
-        must(os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch' and os.environ.get('GITHUB_REF_PROTECTED') == 'true', 'protected manual dispatch required')
         import tomllib
         channel = tomllib.loads((ROOT / 'rust-toolchain.toml').read_text(encoding='utf-8'))['toolchain']['channel']
         must(re.fullmatch(r'\d+\.\d+\.\d+', channel) and run('rustc', '--version', capture=True).startswith(f'rustc {channel} '), 'wrong pinned Rust toolchain')

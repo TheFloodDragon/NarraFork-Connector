@@ -192,7 +192,10 @@ async fn tray_pause_with_zero_windows_stops_reads_without_erasing_instance_conse
     let mut schedule = Default::default();
     let pause = |enabled| {
         let mut policy = e.policy();
-        let rev = policy.dispatch(&json!({"op":"policy.get","scope":"global"})).unwrap()["revision"].clone();
+        let rev = policy
+            .dispatch(&json!({"op":"policy.get","scope":"global"}))
+            .unwrap()["revision"]
+            .clone();
         policy.dispatch(&json!({"op":"policy.set","scope":"global","expectedRevision":rev,"patch":{"pauseAll":enabled}})).unwrap();
     };
     let reads = || e.net.reads.lock().unwrap().len();
@@ -212,7 +215,11 @@ async fn tray_pause_with_zero_windows_stops_reads_without_erasing_instance_conse
     assert_eq!(e.inbox().len(), 1);
     assert!(e.f.system_actions().is_empty()); // resume establishes a quiet baseline
     let resumed = reads();
-    e.policy().dispatch_native(&json!({"op":"device.update","locked":true,"foreground":false,"eligible":false})).unwrap();
+    e.policy()
+        .dispatch_native(
+            &json!({"op":"device.update","locked":true,"foreground":false,"eligible":false}),
+        )
+        .unwrap();
     e.f.hint("notification_center_changed");
     let _ = worker::cycle(&e.f.binding, &mut schedule, e.t + Duration::from_secs(1100)).await;
     assert_eq!(reads(), resumed);

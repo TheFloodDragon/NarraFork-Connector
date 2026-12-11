@@ -11,7 +11,7 @@ import android.widget.ScrollView
 /** Manager-only adapter. Gecko lives in the separate, non-exported browser process. */
 internal object BrowserEdition {
     const val bundled = true
-    const val label = "NarraFork 内置引擎版"
+    const val label = "NarraFork 兼容版"
     private var nextOwner = 0L
     private var owner = 0L
     private var prepared: HostProxy? = null

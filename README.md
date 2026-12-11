@@ -104,7 +104,7 @@ Android 阅读器在内容未变时保留原有文本视图、滚动位置和选
 | --- | --- | --- |
 | Windows x64 / ARM64 | Tauri 2 本地管理界面 + 原生 WebView2；每个 NF 有独立持久用户数据目录。正式安装按 CPU 分包。 | x64 的 Server/RDP 合成引擎试验不代表普通用户 Win11；ARM64、真实 A/B 会话、安装升级及系统通知须各自验收。原页未经在线身份交接时，不会恢复私人布局。 |
 | Android 普通版：armeabi-v7a / arm64-v8a / x86_64 | Kotlin + AndroidX WebKit + JNI；minSdk 26；需要 WebView provider 真正支持 `MULTI_PROFILE`，不要求 GMS。 | 不支持分区的 provider 不会回退到共享存储。安全交付不了的 Blob 或下载不会通过第二次请求“补取”票据。已由 Actions 生成开发签名 APK；不同 provider 及真机前后台验收待做。 |
-| Android 内置引擎版：三种架构分别打包 | 随包 GeckoView 161 + Rust/JNI；minSdk 26；独立包名与数据目录，不依赖系统 WebView 的两项可选能力。 | API28 x86_64 已通过 17 项真实引擎场景；ARM 两包只验构建与字节。首版单网页窗，弹窗、外部身份提供者和网页文件选择/下载暂不支持；ARM32 引擎仅 4 KiB 页。 |
+| Android baseline 兼容版：armeabi-v7a / arm64-v8a / x86_64 | 标准宿主源码、Rust/JNI 与 CMake 输入共用；构建时加入 GeckoView 161、浏览进程和许可资源；minSdk 26。与标准版使用同一 `dev.narrafork.connector` applicationId。 | 旧 embedded.debug 包的 API28 回执是历史产物，不代表新身份的升级/迁移验收。baseline 与标准版不能并装；新版本首次使用需按实际签名与应用数据迁移策略处理。首版单网页窗，弹窗、外部身份提供者和网页文件选择/下载暂不支持；ARM32 引擎仅 4 KiB 页。 |
 | 商业 HarmonyOS 7 arm64 | ArkUI、N-API、系统安全存储和通知适配；匹配商业 SDK 26、OHOS Rust 目标。 | 缺商业 SDK、正式 profile 和真机证据。**正式宿主未启用远程 ArkWeb 原页**：应用分身、隐私窗口或两个 controller 不能证明每个 NF 有独占、可恢复、可独立清除的分区。不会改用共享网站数据，也不会把系统浏览器记为壳内通过。 |
 
 没有在本仓提供可冒充正式签发的 APK/HAP、私钥、生产账号、Chromium 或 NarraFork 服务端。Windows 标准包使用已有兼容 WebView2，或经同意通过微软引导器安装。不能访问公网时，选**同架构的 Baseline 离线套件**：验证发行签名、解压并运行其中唯一的 `-baseline.exe`。它内含微软签名的完整运行时和 Loader，无须先手工安装引擎。当前最低 WebView2 为 132；能离线安装不意味着兼容 Windows 7/8，亦不意味着离线可访问 NF 服务器。具体系统 build、架构和安装升级结果以该发行版实测矩阵为准。
@@ -146,9 +146,10 @@ Windows PowerShell 使用 `apps/android/gradlew.bat`。`:app` 是客户端，`:p
 
 默认构建同时包含 `armeabi-v7a`（32 位 ARM）、`arm64-v8a` 和 `x86_64` 的完整 Rust/JNI 库。只需要某一架构时可传 `-PnfAbis=arm64-v8a`；请同时安装对应 Rust target，不能只复制 JNI 外壳。最低系统为 Android 8.0（API 26），Android 9 是 API 28。
 
-也可在 GitHub Actions 手动运行 **Build installable Android APK**（[工作流](.github/workflows/android-apk.yml)）。它构建完整 `:app`，执行 JVM 与 lint 检查，逐 ABI 核验 ELF、16 KiB 页对齐和 API 28 签名，再将**同一份通用 APK**安装到全新的 Android 9 x86_64 模拟器。仪器测试验证两套真实原生库、系统证书验证器初始化、核心读写与主界面启动；同签名重装也须成功，才上传交付包。模拟器使用托管环境已获许可的 SDK；脚本不接受许可、不接触物理设备。
+提交触发的 [CI 工作流](.github/workflows/ci.yml)并行运行全量测试和平台/版本构建。Android standard 与 baseline 按 ABI 上传开发签名 APK；这些 APK 不代表发行签名或真机/API 28 验收。旧 Android 9 安装回执仍保留为对应历史包的证据。
+模拟器使用托管环境已获许可的 SDK；脚本不接受许可、不接触物理设备。
 
-成功后下载 `narrafork-connector-android-universal-<run-id>`，内含 APK、SHA256SUMS、签名、源码及 `android9-install.json`。包名为 `dev.narrafork.connector.debug`；不是商店正式签名，x86_64 模拟器成功不代表用户 ARM 手机或旧 WebView 已验收。构建与模拟器在独立 runner 上运行，输入主包及测试包均校验哈希；填入可选 `source_run` 可复用同一仓库已有成功构建任务的产物，记录会分别保存构建与验证提交。`android9-unverified-input-*` 仅为中间产物，不能作为已实装通过的交付包。当前 [0.2.1 回执](evidence/android9-install.json)与历史回执 [0.1.0](evidence/android-actions-build.json)、[0.2.0](evidence/network-performance-followup.json)分别保留。
+CI 工件名包含平台、版本、变体和架构，随 APK 提供配套测试包及校验记录。Android standard 与 baseline 都使用 `dev.narrafork.connector`（debug 追加 `.debug`），不能并装。跨版覆盖与数据迁移尚未验收，两个浏览引擎的站点数据不会自动互转；如需换版，先在原版处理未提交内容及登录状态，再决定是否干净安装。历史 [Android 9 回执](evidence/android9-install.json)、[0.1.0](evidence/android-actions-build.json) 和 [0.2.0](evidence/network-performance-followup.json)仍只适用于各自旧产物。
 
 **0.2.1 与之前交付的 0.2.0、0.1.0 开发签名不同，不能直接覆盖安装。** GitHub 托管构建生成的调试密钥没有跨运行固定；若选择卸载旧版再安装，本机设置、网站登录数据和阅读缓存会被删除。请先处理未提交内容并记录需要重新添加的服务器；这不等于删除服务器上的会话数据。正式稳定升级仍需维护者提供并持续保管同一签名密钥。
 
@@ -156,7 +157,7 @@ Windows PowerShell 使用 `apps/android/gradlew.bat`。`:app` 是客户端，`:p
 
 **0.3.0-engine 已通过 Android 9 的完整引擎验收：17 项场景、19 次浏览进程冷启、55 个验证步骤。** 同源服务器存储隔离、Cookie/localStorage/IndexedDB 重开保留、独立缓存、只清本服，以及 HTTP/SOCKS5、WebSocket 与断代理无直连均有真实网页和代理端计数。运行的是 x86_64 模拟器；ARM 两包完成编译、完整引擎字节审计和验签，不冒充 ARM 真机结果。详情见[特别版验证回执](evidence/android-embedded-engine.json)。
 
-系统 WebView 不支持独立持久分区或统一网络设置时，可使用单独的 **NarraFork 内置引擎版**。特别版直接携带 Mozilla GeckoView `161.0.20261130185826` 的完整引擎、资源和 Rust/JNI，包名为 `dev.narrafork.connector.embedded.debug`。它可与普通版并装，保留普通版数据；不会安装 Firefox、更换系统 provider，也不需要 root 或首启下载引擎。新版本第一次使用需要重新添加服务器和登录，不自动搬运另一应用的凭据。
+系统 WebView 不支持独立持久分区或统一网络设置时，可构建 **NarraFork baseline 兼容版**。它复用标准宿主、业务源码和 Rust/JNI，在构建时加入 Mozilla GeckoView `161.0.20261130185826` 的引擎、资源与浏览宿主。Android baseline 与标准版共用 `dev.narrafork.connector` applicationId，不能并装；不会安装 Firefox、更换系统 provider，也不需要 root 或首启下载引擎。既有 `dev.narrafork.connector.embedded.debug` 包是历史身份，不会被新包自动接管。
 
 特别版使用相同的连接管理、原生验证、阅读器和代理设置。一次打开一个服务器网页，在关闭该网页的独立浏览进程后再切换；每个服务器有独占的持久 profile 与缓存目录，包括同源不同挂载。关页保留已经写入的 Cookie、localStorage 和 IndexedDB；退出本服会等待浏览进程结束后只清对应目录，失败保持“待清理”。没有可靠交接的弹窗、外部身份提供者、网页文件选择与下载暂不支持，界面会明确提示。
 
@@ -170,15 +171,15 @@ Windows PowerShell 使用 `apps/android/gradlew.bat`。`:app` 是客户端，`:p
 | `armv7`（168.6 MB） | 32 位 ARM（`armeabi-v7a`） | Mozilla 的 ARM32 引擎为 4 KiB，不能声称支持 16 KiB。 |
 | `x86_64`（231.5 MB） | 64 位 x86 设备或模拟器 | 全部原生库校验 16 KiB；Android 9 行为验收使用此架构。 |
 
-特别版编译另需 SDK `37.2`；最低运行系统仍为 API 26。普通版不解析特别版依赖，原构建入口保持有效：
+Baseline 编译另需 SDK `37.2`；最低运行系统仍为 API 26。标准版不解析 GeckoView 依赖，baseline 仍复用标准版业务源码与 Rust/JNI：
 
 ```sh
 ./apps/android/gradlew -p apps/android -PnfEmbedded=true -PnfAbis=arm64-v8a :embedded:assembleDebug
 ```
 
-[特别版工作流](.github/workflows/android-embedded.yml)逐 ABI 构建并核对官方 AAR 字节、全套原生库、`omni.ja`、许可、签名及包名，再在独立 Android 9 模拟器运行真实网页测试。只有隔离、冷启、按服清理和实际代理流量的必跑检查全部通过，才生成 `narrafork-embedded-<ABI>-<run-id>` 交付产物。`embedded-candidate-*` 是尚未完成运行验收的中间包。
+统一 CI workflow 会逐 ABI 构建 baseline APK，并核对官方 AAR 字节、原生库、`omni.ja`、许可和统一包名。当前提交 workflow 只执行自动化构建与代码测试，不再提供独立 Android 9 设备验收门禁；此前 `0.3.0-engine` 的 API28 结果只适用于历史 embedded 包身份。
 
-在“设置 → 内置引擎与许可”可离线查看引擎来源、MPL-2.0 和更新说明。[引擎锁定清单](apps/android/embedded/engine-lock.json)记录官方来源、完整源代码修订、校验和与更新步骤。引擎安全补丁由新的特别版 APK 提供，不能依赖系统 WebView 更新；开发签名也不构成稳定的商店升级身份。本轮各架构由独立托管任务签发，签名证书不同；应选择匹配设备的架构，切换架构包或安装今后的开发构建不保证能覆盖升级。普通版与特别版包名不同，安装特别版不需要卸载普通版。
+在“设置 → 内置引擎与许可”可离线查看引擎来源、MPL-2.0 和更新说明。[引擎锁定清单](apps/android/embedded/engine-lock.json)记录官方来源、完整源代码修订、校验和与更新步骤。引擎安全补丁由新 baseline APK 提供，不能依赖系统 WebView 更新。standard 与 baseline 使用相同 applicationId；从旧 embedded.debug 身份切换不会自动搬运数据，开发签名也不构成稳定的商店升级身份。不同 ABI 包应按设备选择；CI 的跨 runner 开发签名不保证相互覆盖安装。
 
 ### 商业鸿蒙
 
@@ -206,7 +207,9 @@ python -B -m unittest discover -s tools/release -p 'test_*.py'
 node --test apps/ui/tests/*.test.cjs
 ```
 
-普通 PR 只使用[托管 CI](.github/workflows/ci.yml)，不持有签名权限。[签发候选](.github/workflows/signed-candidate.yml)和[独立验收](.github/workflows/accept-candidate.yml)需要分别审批、绑定**同一份成品**。没有证书、真实设备、商业工具或正确包体时必须阻断；不会用另一个平台的成功补足。仓库脚本不会替你发布 GitHub Release。
+唯一的 [CI workflow](.github/workflows/ci.yml)在 push 和 PR 上并行执行测试与[构建矩阵](distribution-matrix.json)。Android 两版各构建三种 ABI 的开发签名 APK；Windows x64/ARM64 原生测试和裸 EXE 编译仍在托管 runner 上运行。Windows 两版安装器与 Harmony standard 的未签名 HAP 仅在受保护默认分支 push 且[隔离 runner 和批准输入](supply-chain/release-operations.txt#L35)就绪时构建；未调度的组合在摘要中明确列出。Harmony baseline 不适用，`standalone` 和 `standalone-baseline` 尚未实现，不生成占位包。
+
+CI 只验构建与包结构，不进行正式发行签名、设备验收或 GitHub Release。Android APK 的 API 28 验签也不等同于安装或真实引擎验证。
 
 ## 代码从哪里读
 

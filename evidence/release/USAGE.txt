@@ -3,7 +3,7 @@ NarraFork Connector v4.2：正式设备证据（M6；不是交付报告）
 1. 起点与信任边界
 仅在经授权的专用 A/B 部署和物理设备上测量。本仓的 contract.json 是任务、预期、计量单位与硬门槛，不含通过结果。evidence/routes 的两份源代码清单也只表示该测什么。不得将源码核查、模型、调试签名、交叉编译、模拟器、管理员 RDP、外部浏览器或另一个平台当作正式验收。Python 3.9+，只用标准库，不访问网络或设备。
 
-发布操作者先从已签发、已核对来源的候选索引取得版本、完整源码提交、每件正式交付物的 SHA-256；从独立审阅的仓库路由锁取得 A/B SHA-256。不要从待验 matrix.json 自行确定任何一个预期值。发布流水线的 accept.py 已按此接口传值。例中大写变量指真实材料；不使用示例摘要。
+发布操作者先从已签发、已核对来源的候选索引取得版本、完整源码提交、每件正式交付物的 SHA-256；从独立审阅的仓库路由锁取得 A/B SHA-256。不要从待验 matrix.json 自行确定任何一个预期值。旧发布流水线曾按此接口传值；当前提交 CI 不进行正式设备验收。例中大写变量指真实材料；不使用示例摘要。
 
 2. 创建空表与验收命令（Git Bash 语法；其他终端使用相同参数）
   python tools/release/evidence.py template --bundle "$LAB/$SHA/windows-x64" --platform windows --arch x64 --version "$VERSION" --source-sha "$SHA" --artifact "standard=$STD" --artifact "offline=$OFF" --windows-version 11-24H2 --windows-version 10-22H2

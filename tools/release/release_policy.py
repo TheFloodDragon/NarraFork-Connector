@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = ('windows-x64', 'windows-arm64', 'android-arm64', 'harmony-arm64')
+# Historical provenance only: unsigned Connector CI runs must never replace this signer.
+LEGACY_SIGNER_WORKFLOW = '.github/workflows/signed-candidate.yml'
 SHA = re.compile(r'[0-9a-f]{64}\Z')
 SOURCE = re.compile(r'[0-9a-f]{40}\Z')
 VERSION = re.compile(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\Z')

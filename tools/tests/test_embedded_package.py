@@ -84,10 +84,10 @@ def fake_aar(path, *, omit=None, minor=2, license_present=True):
 
 
 def badging(path, abi="arm64-v8a", build_type="debug", package=None):
-    package = package or "dev.narrafork.connector.embedded" + (".debug" if build_type == "debug" else "")
-    path.write_text(f"package: name='{package}' versionCode='1' versionName='0.3.0-engine'\n"
+    package = package or "dev.narrafork.connector" + (".debug" if build_type == "debug" else "")
+    path.write_text(f"package: name='{package}' versionCode='4' versionName='0.3.0'\n"
                     "sdkVersion:'26'\ntargetSdkVersion:'36'\n"
-                    "application-label:'NarraFork 内置引擎版'\n"
+                    "application-label:'NarraFork 兼容版'\n"
                     f"native-code: '{abi}'\n", encoding="utf-8")
 
 
@@ -154,15 +154,22 @@ class EmbeddedAuditTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "16384-byte"):
                     audit.check_page_alignment(loads, 16384, "libxul.so")
 
-    def test_package_cannot_overwrite_the_ordinary_edition(self):
+    def test_baseline_reuses_the_ordinary_application_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "package.txt"
-            badging(path, package="dev.narrafork.connector.debug")
+            for kind, package in (("debug", "dev.narrafork.connector.debug"),
+                                  ("release", "dev.narrafork.connector")):
+                badging(path, build_type=kind)
+                self.assertEqual(audit.verify_badging(path, "arm64-v8a", kind), (package, "0.3.0", 4))
+            label_free = path.read_text(encoding="utf-8").replace("NarraFork 兼容版", "NarraFork")
+            path.write_text(label_free, encoding="utf-8")
+            self.assertEqual(audit.verify_badging(path, "arm64-v8a", "release", require_baseline_label=False),
+                             ("dev.narrafork.connector", "0.3.0", 4))
+            with self.assertRaisesRegex(ValueError, "baseline launcher"):
+                audit.verify_badging(path, "arm64-v8a", "release")
+            badging(path, package="dev.narrafork.connector.embedded.debug")
             with self.assertRaisesRegex(ValueError, "application ID"):
                 audit.verify_badging(path, "arm64-v8a", "debug")
-            for kind in ("debug", "release"):
-                badging(path, build_type=kind)
-                audit.verify_badging(path, "arm64-v8a", kind)
 
     def test_runner_in_main_dex_is_rejected_before_native_processing(self):
         with tempfile.TemporaryDirectory() as temporary:

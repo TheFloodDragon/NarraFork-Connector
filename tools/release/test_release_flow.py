@@ -37,17 +37,15 @@ class ReleaseControls(unittest.TestCase):
             with self.subTest(k=k),self.assertRaises(GateError):
                 admission.admit('accept','all','1.0.0',SOURCE,'123',dict(ENV,**{k:v}),lambda _:valid)
 
-    def test_preview_does_not_attest_other_arch_and_skipped_is_not_pass(self):
-        def api(endpoint):
-            if '/jobs?' in endpoint:
-                return {'jobs':[{'name':name,'conclusion':status} for name,status in
-                                [('Locked Rust and release gates','success'),('Windows x64 native candidate (unsigned)','success'),
-                                 ('Windows arm64 native candidate (unsigned)','skipped')]]}
-            return {'workflow_runs':[{'id':1, 'head_sha':SOURCE,'event':'push','head_branch':'main','head_repository':{'full_name':REPO}}]}
-        self.assertEqual(admission.admit('build','windows-x64','1.0.0',SOURCE,'',ENV,api)['include'][0]['target'],'windows-x64')
-        for scope in ('windows-arm64','all','android-arm64'):
-            with self.subTest(scope=scope), self.assertRaises(ValueError):
-                admission.admit('build',scope,'1.0.0',SOURCE,'',ENV,api)
+    def test_current_ci_never_admits_or_signs_a_candidate(self):
+        def api(_):
+            self.fail('retired release admission must not query CI')
+        with self.assertRaisesRegex(GateError, 'admission was retired'):
+            admission.admit('build', 'windows-x64', '1.0.0', SOURCE, '', ENV, api)
+        current = dict(ENV, GITHUB_WORKFLOW_REF=f'{REPO}/.github/workflows/ci.yml@{REF}')
+        with patch.dict('os.environ', current, clear=True), self.assertRaisesRegex(GateError, 'historical protected signer'):
+            candidate.Build('windows-x64', '1.0.0', self.temp / 'output', self.temp)
+        self.assertFalse((self.temp / 'output').exists())
 
     def test_wrong_and_unsigned_android_signatures(self):
         text = f'Verified using v2 scheme (APK Signature Scheme v2): true\nSigner #1 certificate SHA-256 digest: {SIGNER}\n'

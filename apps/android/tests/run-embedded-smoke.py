@@ -16,7 +16,7 @@ import subprocess
 import time
 import zipfile
 
-PACKAGE = 'dev.narrafork.connector.embedded.debug'
+PACKAGE = 'dev.narrafork.connector.debug'
 RUNNER = PACKAGE + '.test/dev.narrafork.connector.EmbeddedSmokeInstrumentation'
 IMAGE = 'system-images;android-28;google_apis;x86_64'
 POSITIVE_CASES = ('home_resume', 'pending_open_home', 'preload_http', 'preload_socks')

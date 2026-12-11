@@ -11,79 +11,195 @@ env:
   CARGO_TERM_COLOR: always
   PYTHONDONTWRITEBYTECODE: '1'
 jobs:
-  core:
-    name: Locked Rust and release gates
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {persist-credentials: false}
-      - run: rustup component add rustfmt
-      - run: cargo fmt --all -- --check
-      - run: cargo test --locked --workspace --all-targets
-      - run: cargo test --locked --workspace --doc
-      - run: node --test apps/ui/tests/*.test.cjs
-      - run: python3 -B -m unittest discover -s apps/android/probe -p 'test_*.py'
-      - run: python3 -B -m unittest discover -s tools/tests -p 'test_*.py'
-      - run: python3 -B apps/harmony/scripts/check-host-source.py
-      - run: python3 -B tools/release/routes.py check
-      - run: python3 -B -m unittest discover -s tools/release -p 'test_*.py'
-  windows:
-    name: Windows ${{ matrix.arch }} native candidate (unsigned)
+  test:
+    name: Tests (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {arch: x64, label: windows-2025, triple: x86_64-pc-windows-msvc}
-          - {arch: arm64, label: windows-11-arm, triple: aarch64-pc-windows-msvc}
-    runs-on: ${{ matrix.label }}
+          - {platform: linux, runner: ubuntu-24.04}
+          - {platform: windows-x64, runner: windows-2025, target: x86_64-pc-windows-msvc}
+          - {platform: windows-arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
-      - run: rustup target add ${{ matrix.triple }}
-      - run: cargo test --locked --workspace --all-targets --target ${{ matrix.triple }}
-      - name: Build independent Tauri shell without shipping inputs or signing
-        working-directory: apps/windows/shell
-        run: cargo build --locked --release --target ${{ matrix.triple }}
-      - name: Test x64 native host APIs (not ordinary-user/device acceptance)
-        if: matrix.arch == 'x64'
-        working-directory: apps/windows/shell
-        run: cargo test --locked --release --target ${{ matrix.triple }} -- --test-threads=1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Validate the distribution contract and report build coverage
+        if: matrix.platform == 'linux'
+        env:
+          NF_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          NF_HAS_INPUT_ROOT: ${{ vars.NF_RELEASE_INPUT_ROOT != '' }}
+          NF_HAS_WINDOWS_X64: ${{ vars.NF_POLICY_WINDOWS_X64 != '' }}
+          NF_HAS_WINDOWS_ARM64: ${{ vars.NF_POLICY_WINDOWS_ARM64 != '' }}
+          NF_HAS_HARMONY_ARM64: ${{ vars.NF_INVENTORY_HARMONY_ARM64 != '' }}
+        run: python3 -B tools/release/distribution_matrix.py --github-summary
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: matrix.platform == 'linux'
         with:
-          name: ci-unsigned-shell-${{ matrix.arch }}-${{ github.run_id }}
-          path: apps/windows/shell/target/${{ matrix.triple }}/release/connector-windows.exe
+          bun-version: 1.4.2
+      - name: Run shared tests and static checks
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          rustup component add rustfmt
+          cargo fmt --all -- --check
+          cargo test --locked --workspace --all-targets
+          cargo test --locked --workspace --doc
+          node --test apps/ui/tests/*.test.cjs
+          bun test apps/harmony/tests
+          python3 -B -m unittest discover -s apps/android/probe -p 'test_*.py'
+          python3 -B -m unittest discover -s tools/tests -p 'test_*.py'
+          python3 -B apps/harmony/scripts/check-host-source.py
+          python3 -B tools/release/routes.py check
+          python3 -B -m unittest discover -s tools/release -p 'test_*.py'
+      - name: Test and compile the native Windows host, without packaging inputs
+        if: startsWith(matrix.platform, 'windows-')
+        shell: pwsh
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+          BUILD_PLATFORM: ${{ matrix.platform }}
+        run: |
+          rustup target add $env:RUST_TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --workspace --all-targets --target $env:RUST_TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --manifest-path apps/windows/shell/Cargo.toml --locked --release --target $env:RUST_TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:BUILD_PLATFORM -eq 'windows-x64') {
+            cargo test --manifest-path apps/windows/shell/Cargo.toml --locked --release --target $env:RUST_TARGET -- --test-threads=1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: startsWith(matrix.platform, 'windows-')
+        with:
+          name: ci-unsigned-shell-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: apps/windows/shell/target/${{ matrix.target }}/release/connector-windows.exe
           if-no-files-found: error
           retention-days: 7
-  android:
-    name: Android arm64 development APK (not signed for release)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 75
+
+  build:
+    name: Build ${{ matrix.target }} (${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Decide runner eligibility before allocation. The runner group must ALSO
+        # restrict access to this workflow on the protected default branch.
+        target: >-
+          ${{ fromJSON(format('["android-armv7","android-arm64","android-x86_64"{0}{1}{2}]',
+            github.event_name == 'push' && github.ref_protected && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.NF_RELEASE_INPUT_ROOT != '' && vars.NF_POLICY_WINDOWS_X64 != '' && ',"windows-x64"' || '',
+            github.event_name == 'push' && github.ref_protected && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.NF_RELEASE_INPUT_ROOT != '' && vars.NF_POLICY_WINDOWS_ARM64 != '' && ',"windows-arm64"' || '',
+            github.event_name == 'push' && github.ref_protected && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.NF_RELEASE_INPUT_ROOT != '' && vars.NF_INVENTORY_HARMONY_ARM64 != '' && ',"harmony-arm64"' || '')) }}
+        variant: [standard, baseline]
+        exclude:
+          - {target: harmony-arm64, variant: baseline}
+    runs-on: >-
+      ${{ startsWith(matrix.target, 'android-') && 'ubuntu-24.04' ||
+        fromJSON('{"windows-x64":{"group":"nf-isolated-build","labels":"nf-windows-x64"},"windows-arm64":{"group":"nf-isolated-build","labels":"nf-windows-arm64"},"harmony-arm64":{"group":"nf-isolated-build","labels":"nf-commercial-harmony7"}}')[matrix.target] }}
+    timeout-minutes: 150
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
+      BUILD_VARIANT: ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
+      - name: Resolve the checked-in build row
+        id: distribution
+        shell: bash
+        run: python -B tools/release/distribution_matrix.py --github-output --target "$BUILD_TARGET" --variant "$BUILD_VARIANT"
+
+      - name: Build unsigned Windows installer from approved inputs
+        if: startsWith(matrix.target, 'windows-')
+        shell: pwsh
+        env:
+          NF_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          NF_RELEASE_INPUT_ROOT: ${{ vars.NF_RELEASE_INPUT_ROOT }}
+          NF_POLICY_SHA256: ${{ matrix.target == 'windows-x64' && vars.NF_POLICY_WINDOWS_X64 || vars.NF_POLICY_WINDOWS_ARM64 }}
+        run: python -B tools/release/ci_windows_build.py --variant $env:BUILD_VARIANT --target $env:BUILD_TARGET --out dist
+
       - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        if: startsWith(matrix.target, 'android-')
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: startsWith(matrix.target, 'android-')
         with:
           distribution: temurin
           java-version: '17'
           verify-signature: true
-      - run: rustup target add aarch64-linux-android
-      - name: Install pinned SDK packages on the licensed hosted image
+      - name: Install pinned Android SDK packages on the licensed hosted runner
+        if: startsWith(matrix.target, 'android-')
+        shell: bash
+        env:
+          RUST_TARGET: ${{ steps.distribution.outputs.rust_target }}
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'cmake;3.22.1'
-      - name: Build debug app and independent M0 probe without release identities
+          test -f "$ANDROID_HOME/licenses/android-sdk-license"
+          packages=('platforms;android-36' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'cmake;3.22.1')
+          if [ "$BUILD_VARIANT" = baseline ]; then packages+=('platforms;android-37.2'); fi
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "${packages[@]}" < /dev/null
+          rustup target add "$RUST_TARGET"
+      - name: Build the Android APK and instrumentation companion
+        if: startsWith(matrix.target, 'android-')
+        shell: bash
         working-directory: apps/android
-        run: bash gradlew --no-daemon -PnfAbis=arm64-v8a :app:testDebugUnitTest :app:assembleDebug :probe:assembleDebug
-      - name: Test APK page alignment and both actual native libraries
+        env:
+          ABI: ${{ steps.distribution.outputs.arch }}
+          CARGO_BUILD_JOBS: '2'
+          CARGO_INCREMENTAL: '0'
         run: |
-          apk=apps/android/app/build/outputs/apk/debug/app-debug.apk
-          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
-          python3 -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); s={i.filename for i in z.infolist() if i.filename.startswith('lib/') and i.filename.endswith('.so')}; assert {'lib/arm64-v8a/libconnector_app.so','lib/arm64-v8a/libnf_connector_jni.so'} <= s and all(i.startswith('lib/arm64-v8a/') for i in s), s" "$apk"
+          args=("-PnfAbis=$ABI")
+          module=app
+          if [ "$BUILD_VARIANT" = baseline ]; then
+            args+=(-PnfEmbedded=true)
+            module=embedded
+          fi
+          tasks=(":$module:lintDebug" ":$module:testDebugUnitTest" ":$module:assembleDebug" ":$module:assembleDebugAndroidTest")
+          if [ "$BUILD_TARGET/$BUILD_VARIANT" = android-arm64/standard ]; then tasks+=(:probe:assembleDebug); fi
+          bash gradlew --no-daemon --console=plain --stacktrace --max-workers=2 "${args[@]}" "${tasks[@]}"
+      - name: Verify and stage the Android APKs
+        if: startsWith(matrix.target, 'android-')
+        shell: bash
+        run: python3 -B tools/release/ci_android_build.py --target "$BUILD_TARGET" --variant "$BUILD_VARIANT" --out dist
+
+      - name: Build HarmonyOS unsigned HAP
+        if: matrix.target == 'harmony-arm64'
+        shell: pwsh
+        env:
+          NF_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          NF_RELEASE_INPUT_ROOT: ${{ vars.NF_RELEASE_INPUT_ROOT }}
+          NF_INVENTORY_SHA256: ${{ vars.NF_INVENTORY_HARMONY_ARM64 }}
+          RUST_TARGET: ${{ steps.distribution.outputs.rust_target }}
+        run: |
+          if ($env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF_PROTECTED -ne 'true' -or !$env:NF_DEFAULT_BRANCH -or $env:GITHUB_REF -cne "refs/heads/$env:NF_DEFAULT_BRANCH") { throw 'Harmony packaging requires a protected default-branch push.' }
+          git ls-files --error-unmatch apps/harmony/oh-package-lock.json5
+          if ($LASTEXITCODE -ne 0) { throw 'Harmony packaging requires a checked-in, independently reviewed OHPM lock.' }
+          $catalog = Join-Path $env:NF_RELEASE_INPUT_ROOT 'harmony/inventory.json'
+          if ($env:NF_INVENTORY_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -LiteralPath $catalog -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:NF_INVENTORY_SHA256) { throw 'Harmony inventory does not match the approved digest.' }
+          $app = (Get-Content -LiteralPath 'apps/harmony/AppScope/app.json5' -Raw | ConvertFrom-Json).app
+          $inventory = Join-Path $env:RUNNER_TEMP "nf-harmony-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          python -B tools/release/inventory.py --platform harmony --source-id $env:GITHUB_SHA --build-id "$env:GITHUB_RUN_ID.$env:GITHUB_RUN_ATTEMPT" --version $app.versionName --target $env:RUST_TARGET --cargo-manifest 'crates/connector-app/Cargo.toml' --out $inventory
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath (Join-Path $inventory 'THIRD-PARTY-NOTICES.txt') -Destination 'apps/harmony/entry/src/main/resources/rawfile/THIRD-PARTY-NOTICES.txt'
+          & 'apps/harmony/scripts/build-hap.ps1' -Mode Unsigned
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $base = 'apps/harmony/build/artifacts/entry-release-arm64-unsigned'
+          $receipt = Get-Content -LiteralPath "$base.json" -Raw | ConvertFrom-Json
+          if ($receipt.signing -cne 'unsigned' -or $receipt.bundleName -cne $app.bundleName) { throw 'Unexpected HAP build identity.' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          $name = "NarraFork-$($app.versionName)-harmony-standard-arm64-unsigned.hap"
+          $hap = Join-Path 'dist' $name
+          Copy-Item -LiteralPath "$base.hap" -Destination $hap
+          $hash = (Get-FileHash -LiteralPath $hap -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -cne $receipt.hapSha256) { throw 'HAP bytes differ from the build receipt.' }
+          [ordered]@{
+            schemaVersion = 1; sourceCommit = $env:GITHUB_SHA; runId = $env:GITHUB_RUN_ID
+            runAttempt = $env:GITHUB_RUN_ATTEMPT; platform = 'harmony'; variant = 'standard'
+            architecture = 'arm64'; applicationId = $app.bundleName; version = $app.versionName
+            versionCode = $app.versionCode; signing = 'unsigned-ci'; artifact = $name
+            bytes = (Get-Item -LiteralPath $hap).Length; sha256 = $hash
+          } | ConvertTo-Json | Set-Content -LiteralPath 'dist/build.json' -Encoding utf8
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ci-debug-android-arm64-${{ github.run_id }}
-          path: apps/android/app/build/outputs/apk/debug/app-debug.apk
+          name: connector-${{ matrix.target }}-${{ matrix.variant }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/
           if-no-files-found: error
-          retention-days: 7
+          compression-level: 0
+          retention-days: 14

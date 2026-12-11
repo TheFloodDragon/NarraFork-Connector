@@ -1,4 +1,4 @@
-"""Accept already signed, unchanged bytes against real per-target lab records. Never publishes."""
+"""Verify historical signed candidates against per-target lab records. Never accepts CI artifacts."""
 import argparse
 import json
 import os
@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from release_policy import ROOT, SOURCE, TARGETS, VERSION, checked, digest, dump, existing_root, load, must
+from release_policy import LEGACY_SIGNER_WORKFLOW, ROOT, SOURCE, TARGETS, VERSION, checked, digest, dump, existing_root, load, must
 
 CHANNELS = {'windows-x64':('standard','offline'), 'windows-arm64':('standard','offline'),
             'android-arm64':('apk',), 'harmony-arm64':('hap',)}
@@ -95,7 +95,7 @@ def main():
         must(os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch' and os.environ['GITHUB_REF_PROTECTED'] == 'true', 'QA requires protected dispatch')
         # Provenance is cryptographically checked for the checksum index BEFORE trusting any of its contents.
         cmd = ['gh','attestation','verify',str(args.candidate_dir / 'SHA256SUMS'),'--repo',repo,'--signer-workflow',
-               repo + '/.github/workflows/signed-candidate.yml','--source-digest',source,'--signer-digest',source,'--source-ref',ref]
+               repo + '/' + LEGACY_SIGNER_WORKFLOW,'--source-digest',source,'--signer-digest',source,'--source-ref',ref]
         subprocess.run(cmd,check=True,timeout=120)
         artifacts = bind(args.candidate_dir,target,version,source,args.candidate_run,args.candidate_attempt,repo,ref,os.environ['NF_POLICY_SHA256'])
         lab = existing_root(os.environ.get('NF_EVIDENCE_ROOT'))

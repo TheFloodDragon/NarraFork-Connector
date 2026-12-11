@@ -9,11 +9,11 @@ mod requests;
 #[cfg(all(test, debug_assertions))]
 mod tests;
 
+#[cfg(windows)]
+pub use connector_net::download;
 #[cfg(target_os = "android")]
 pub use connector_net::init_android_verifier;
 pub use connector_net::ProxyConfig;
-#[cfg(windows)]
-pub use connector_net::download;
 use connector_net::{Endpoint, MfaChallenge, NetError, Network, Server};
 use connector_policy::PolicyStore;
 use driver::Driver;

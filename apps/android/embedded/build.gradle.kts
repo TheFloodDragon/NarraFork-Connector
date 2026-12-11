@@ -20,6 +20,9 @@ val cargoOffline = gradle.startParameter.isOffline || providers.gradleProperty("
 val pinnedNdk = "30.0.16248370"
 val explicitNdk = providers.gradleProperty("nfNdkPath").orNull
 val notices = providers.gradleProperty("nfNoticesDir")
+val appId = providers.gradleProperty("nfApplicationId").get()
+val appVersionCode = providers.gradleProperty("nfVersionCode").get().toInt()
+val appVersionName = providers.gradleProperty("nfVersionName").get()
 val supportedAbis = setOf("armeabi-v7a", "arm64-v8a", "x86_64")
 val packagedAbis = providers.gradleProperty("nfAbis").orElse("armeabi-v7a,arm64-v8a,x86_64")
     .get().split(',')
@@ -52,11 +55,11 @@ android {
         ndkPath = directory.absolutePath
     }
     defaultConfig {
-        applicationId = "dev.narrafork.connector.embedded"
+        applicationId = appId
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.3.0-engine"
+        versionCode = appVersionCode
+        versionName = appVersionName
         testInstrumentationRunner = "dev.narrafork.connector.EmbeddedSmokeInstrumentation"
         externalNativeBuild {
             cmake {
@@ -192,7 +195,7 @@ androidComponents.onVariants { variant ->
         val abi = output.filters.single { it.filterType == FilterConfiguration.FilterType.ABI }.identifier
         val label = mapOf("armeabi-v7a" to "armv7", "arm64-v8a" to "arm64", "x86_64" to "x86_64").getValue(abi)
         val signing = if (variant.buildType == "release") "-unsigned" else ""
-        output.outputFileName.set("NarraFork-Embedded-0.3.0-engine-$label-${variant.name}$signing.apk")
+        output.outputFileName.set("NarraFork-Baseline-$appVersionName-$label-${variant.name}$signing.apk")
     }
     val engineNotices = tasks.register<StageEngineNotices>("stage${title}EngineNotices") {
         lockFile.set(engineLockFile)

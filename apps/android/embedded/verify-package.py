@@ -198,40 +198,50 @@ def check_zip_alignment(path, member, minimum):
     require(start % minimum == 0, f"Native ZIP entry lacks {minimum}-byte alignment: {member.filename}")
 
 
-def verify_badging(path, abi, build_type):
+def verify_badging(path, abi, build_type, *, require_baseline_label=True):
     badging = path.read_text(encoding="utf-8-sig")
     package_line = next((line for line in badging.splitlines() if line.startswith("package: ")), "")
     package = dict(re.findall(r"(\w+)='([^']*)'", package_line))
-    expected_package = "dev.narrafork.connector.embedded" + (".debug" if build_type == "debug" else "")
-    require(package.get("name") == expected_package, f"Unexpected embedded application ID: {package.get('name')}")
-    require(package.get("versionName") == "0.3.0-engine" and package.get("versionCode") == "1", "Unexpected embedded app version")
+    props = dict(line.split("=", 1) for line in (ROOT.parent / "gradle.properties").read_text(encoding="utf-8").splitlines()
+                 if "=" in line and not line.lstrip().startswith("#"))
+    expected_package = props["nfApplicationId"] + (".debug" if build_type == "debug" else "")
+    require(package.get("name") == expected_package, f"Unexpected baseline application ID: {package.get('name')}")
+    require(package.get("versionName") == props["nfVersionName"] and package.get("versionCode") == props["nfVersionCode"],
+            "Unexpected baseline app version")
     require(re.search(r"^sdkVersion:'26'$", badging, re.MULTILINE), "Embedded APK must preserve minSdk 26")
     require(re.search(r"^targetSdkVersion:'36'$", badging, re.MULTILINE), "Unexpected target SDK")
     native_line = next((line for line in badging.splitlines() if line.startswith("native-code:")), "")
     require(re.findall(r"'([^']*)'", native_line) == [abi], "APK must contain exactly its selected ABI")
-    require("application-label:'NarraFork 内置引擎版'" in badging, "Missing independent launcher name")
-    return expected_package
+    if require_baseline_label:
+        require("application-label:'NarraFork 兼容版'" in badging, "Missing baseline launcher name")
+    return expected_package, package["versionName"], int(package["versionCode"])
+
+
+def app_payload(archive, abi_name, library_names):
+    names = checked_members(archive)
+    require({"AndroidManifest.xml", "classes.dex"} <= names, "Missing main app manifest/DEX")
+    native = {name for name in names if name.startswith("lib/") and name.endswith(".so")}
+    expected = {f"lib/{abi_name}/{name}" for name in library_names}
+    require(native == expected, f"Incomplete/foreign native payload: missing={sorted(expected-native)}, extra={sorted(native-expected)}")
+    require(not any(name.startswith(("assets/probe/", "assets/fixtures/", "assets/androidTest/")) or
+                    any(marker.decode() in name for marker in TEST_MARKERS[:3]) for name in names),
+            "Test fixtures leaked into the main APK")
+    for name in sorted(names):
+        if name.endswith(".dex"):
+            dex = archive.read(name)
+            require(dex[:8] in DEX_MAGICS, f"DEX version incompatible with minSdk 26: {name}")
+            require(not any(marker in dex for marker in TEST_MARKERS), f"Test runner/dependency leaked into main DEX: {name}")
+    return names, native
 
 
 def verify_apk(path, aar_path, abi_name, build_type, badging_path, lock):
     require(path.is_file() and not path.is_symlink(), f"APK is missing or a symlink: {path}")
-    package = verify_badging(badging_path, abi_name, build_type)
+    package, version, version_code = verify_badging(badging_path, abi_name, build_type)
     abi = lock["abis"][abi_name]
     engine_minimum = abi["upstreamLoadAlignment"]
-    expected_names = CORE_LIBRARIES | set(lock["nativeLibraries"])
-    expected_native = {f"lib/{abi_name}/{name}" for name in expected_names}
     native_report = {}
     with zipfile.ZipFile(path) as archive, zipfile.ZipFile(aar_path) as upstream:
-        names = checked_members(archive)
-        require({"AndroidManifest.xml", "classes.dex"} <= names, "Missing main app manifest/DEX")
-        native = {name for name in names if name.startswith("lib/") and name.endswith(".so")}
-        require(native == expected_native, f"Incomplete/foreign native payload: missing={sorted(expected_native-native)}, extra={sorted(native-expected_native)}")
-        require(not any(name.startswith(("assets/probe/", "assets/fixtures/", "assets/androidTest/")) or any(marker.decode() in name for marker in TEST_MARKERS[:3]) for name in names), "Test fixtures leaked into the main APK")
-        for name in sorted(names):
-            if name.endswith(".dex"):
-                dex = archive.read(name)
-                require(dex[:8] in DEX_MAGICS, f"DEX version incompatible with minSdk 26: {name}")
-                require(not any(marker in dex for marker in TEST_MARKERS), f"Test runner/dependency leaked into main DEX: {name}")
+        names, native = app_payload(archive, abi_name, CORE_LIBRARIES | set(lock["nativeLibraries"]))
         for name in sorted(native):
             member = archive.getinfo(name)
             basename = PurePosixPath(name).name
@@ -262,7 +272,7 @@ def verify_apk(path, aar_path, abi_name, build_type, badging_path, lock):
         require(archive.testzip() is None, "APK ZIP CRC failure")
     return {
         "apk": path.name, "bytes": path.stat().st_size, "sha256": file_digest(path),
-        "package": package, "versionName": "0.3.0-engine", "versionCode": 1,
+        "package": package, "versionName": version, "versionCode": version_code,
         "minSdk": 26, "targetSdk": 36, "abis": [abi_name], "buildType": build_type,
         "engineVersion": lock["version"], "engineAarSha256": lock["aar"]["sha256"],
         "engineSourceRevision": lock["sourceRevision"], "completeBundledEngine": True,

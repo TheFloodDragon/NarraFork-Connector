@@ -150,7 +150,7 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
         step("environment.api28_fresh_target") {
             requireSmoke(Looper.myLooper() != Looper.getMainLooper(), "runner_on_main_thread")
             requireSmoke(Build.VERSION.SDK_INT == 28, "expected_api_28")
-            requireSmoke(targetContext.packageName == "dev.narrafork.connector.embedded.debug", "wrong_target_package")
+            requireSmoke(targetContext.packageName == "dev.narrafork.connector.debug", "wrong_target_package")
             requireSmoke(Build.SUPPORTED_ABIS.contains(arguments.getString("expectedAbi") ?: "x86_64"), "wrong_abi")
             for (name in listOf("connector", "embedded-profiles")) {
                 val existing = File(targetContext.noBackupFilesDir, name)

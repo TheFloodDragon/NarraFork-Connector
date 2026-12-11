@@ -10,6 +10,9 @@ val cargoOffline = gradle.startParameter.isOffline || providers.gradleProperty("
 val pinnedNdk = "30.0.16248370"
 val explicitNdk = providers.gradleProperty("nfNdkPath").orNull
 val notices = providers.gradleProperty("nfNoticesDir")
+val appId = providers.gradleProperty("nfApplicationId").get()
+val appVersionCode = providers.gradleProperty("nfVersionCode").get().toInt()
+val appVersionName = providers.gradleProperty("nfVersionName").get()
 val supportedAbis = setOf("armeabi-v7a", "arm64-v8a", "x86_64")
 val packagedAbis = providers.gradleProperty("nfAbis").orElse("armeabi-v7a,arm64-v8a,x86_64")
     .get().split(',')
@@ -37,11 +40,11 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.narrafork.connector"
+        applicationId = appId
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.2.1"
+        versionCode = appVersionCode
+        versionName = appVersionName
         testInstrumentationRunner = "dev.narrafork.connector.Api28SmokeInstrumentation"
         ndk { abiFilters += packagedAbis }
         externalNativeBuild { cmake { arguments += "-DNF_CARGO_OFFLINE=${if (cargoOffline) "ON" else "OFF"}" } }

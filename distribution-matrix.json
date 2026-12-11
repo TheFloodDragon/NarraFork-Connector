@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "product": "NarraFork Connector",
+  "packageNames": {
+    "android": "dev.narrafork.connector",
+    "windows": "app.narrafork.connector",
+    "harmony": "org.narrafork.connector"
+  },
+  "androidVersion": {
+    "versionCode": 4,
+    "versionName": "0.3.0"
+  },
+  "variants": {
+    "standard": {
+      "status": "available",
+      "platforms": ["windows", "android", "harmony"],
+      "artifacts": {
+        "windows": {"format": "exe", "runtime": "WebView2 Evergreen（已有或由引导器安装）", "ciSigning": "unsigned", "ciInstallable": true},
+        "android": {"format": "apk", "runtime": "系统 WebView", "ciSigning": "development", "ciInstallable": true},
+        "harmony": {"format": "hap", "runtime": "系统 ArkWeb", "ciSigning": "unsigned", "ciInstallable": false}
+      },
+      "description": "最小体积，不内置可选浏览引擎。"
+    },
+    "baseline": {
+      "status": "available",
+      "platforms": ["windows", "android"],
+      "artifacts": {
+        "windows": {"format": "exe", "runtime": "随安装程序分发的 WebView2 Evergreen", "ciSigning": "unsigned"},
+        "android": {"format": "apk", "runtime": "随包 GeckoView", "ciSigning": "development"}
+      },
+      "notApplicable": {
+        "harmony": "HarmonyOS 宿主使用系统 ArkWeb；当前没有独立内嵌引擎构建。"
+      },
+      "description": "复用标准版宿主与业务内核，只在构建/安装包中加入兼容 WebView 运行时。"
+    },
+    "standalone": {
+      "status": "deferred",
+      "platforms": [],
+      "reason": "NF 服务器操控宿主尚未实现；不生成占位工件。"
+    },
+    "standalone-baseline": {
+      "status": "deferred",
+      "platforms": [],
+      "reason": "standalone 宿主与对应 baseline 引擎组合均尚未实现；不生成占位工件。"
+    }
+  },
+  "ciMatrix": [
+    {"platform":"windows","variant":"standard","arch":"x64","runner":["self-hosted","Windows","nf-windows-x64"],"runnerGroup":"nf-isolated-build","policyVariable":"NF_POLICY_WINDOWS_X64","target":"x86_64-pc-windows-msvc","protectedOnly":true,"requiresApprovedInputs":true},
+    {"platform":"windows","variant":"standard","arch":"arm64","runner":["self-hosted","Windows","nf-windows-arm64"],"runnerGroup":"nf-isolated-build","policyVariable":"NF_POLICY_WINDOWS_ARM64","target":"aarch64-pc-windows-msvc","protectedOnly":true,"requiresApprovedInputs":true},
+    {"platform":"windows","variant":"baseline","arch":"x64","runner":["self-hosted","Windows","nf-windows-x64"],"runnerGroup":"nf-isolated-build","policyVariable":"NF_POLICY_WINDOWS_X64","target":"x86_64-pc-windows-msvc","protectedOnly":true,"requiresApprovedInputs":true},
+    {"platform":"windows","variant":"baseline","arch":"arm64","runner":["self-hosted","Windows","nf-windows-arm64"],"runnerGroup":"nf-isolated-build","policyVariable":"NF_POLICY_WINDOWS_ARM64","target":"aarch64-pc-windows-msvc","protectedOnly":true,"requiresApprovedInputs":true},
+    {"platform":"android","variant":"standard","arch":"armeabi-v7a","artifactArch":"armv7","protectedOnly":false,"runner":"ubuntu-24.04","target":"armv7-linux-androideabi"},
+    {"platform":"android","variant":"standard","arch":"arm64-v8a","artifactArch":"arm64","protectedOnly":false,"runner":"ubuntu-24.04","target":"aarch64-linux-android"},
+    {"platform":"android","variant":"standard","arch":"x86_64","artifactArch":"x86_64","protectedOnly":false,"runner":"ubuntu-24.04","target":"x86_64-linux-android"},
+    {"platform":"android","variant":"baseline","arch":"armeabi-v7a","artifactArch":"armv7","protectedOnly":false,"runner":"ubuntu-24.04","target":"armv7-linux-androideabi"},
+    {"platform":"android","variant":"baseline","arch":"arm64-v8a","artifactArch":"arm64","protectedOnly":false,"runner":"ubuntu-24.04","target":"aarch64-linux-android"},
+    {"platform":"android","variant":"baseline","arch":"x86_64","artifactArch":"x86_64","protectedOnly":false,"runner":"ubuntu-24.04","target":"x86_64-linux-android"},
+    {"platform":"harmony","variant":"standard","arch":"arm64","runner":["self-hosted","Windows","nf-commercial-harmony7"],"runnerGroup":"nf-isolated-build","policyVariable":"NF_INVENTORY_HARMONY_ARM64","target":"aarch64-unknown-linux-ohos","protectedOnly":true,"requiresLicensedSdk":true}
+  ]
+}
