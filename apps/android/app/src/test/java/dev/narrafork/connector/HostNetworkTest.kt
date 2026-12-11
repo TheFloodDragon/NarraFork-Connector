@@ -111,6 +111,37 @@ class HostNetworkTest {
     }
 
     @Test
+    fun credentialedRoutesExposeAFlagAndAllowPasswordOnlyChangesToStage() {
+        val authenticated = http.json().put("hasCredentials", true)
+        val route = HostProxy.parse(authenticated)
+        assertTrue(route.hasCredentials)
+        assertEquals(http.json().toString(), route.routeJson().toString())
+        assertThrows(IllegalArgumentException::class.java) { route.webViewConfig() }
+        for (restart in listOf(true, false)) {
+            val state = HostNetworkState.parse(JSONObject().put("proxy", authenticated)
+                .put("activeProxy", authenticated).put("restartRequired", restart))
+            assertEquals(restart, state.restartRequired)
+        }
+        assertThrows(Exception::class.java) { HostProxy.parse(direct.json().put("hasCredentials", true)) }
+        assertThrows(Exception::class.java) { HostProxy.parse(http.json().put("hasCredentials", false)) }
+    }
+
+    @Test
+    fun credentialsUseProtocolSpecificValidationAndUtf8ByteLimits() {
+        val username = "socks:user"
+        val password = " spaces:;/\\ "
+        assertEquals(username, socks.credentialInput(username, password).getString("username"))
+        assertEquals(password, http.credentialInput("proxy user", password).getString("password"))
+        assertThrows(IllegalArgumentException::class.java) { direct.credentialInput("user", password) }
+        assertThrows(IllegalArgumentException::class.java) { http.credentialInput(username, password) }
+        for (invalid in listOf("", "bad\nvalue", "密".repeat(86))) {
+            assertThrows(IllegalArgumentException::class.java) { socks.credentialInput(invalid, password) }
+            assertThrows(IllegalArgumentException::class.java) { socks.credentialInput(username, invalid) }
+        }
+        assertEquals("密".repeat(85), socks.credentialInput(username, "密".repeat(85)).getString("password"))
+    }
+
+    @Test
     fun webViewWaitsForCompletionAndSerializesAcrossActivityRecreation() {
         val started = mutableListOf<HostProxy>()
         val finishes = mutableListOf<(String?) -> Unit>()

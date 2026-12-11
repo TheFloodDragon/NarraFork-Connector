@@ -1,10 +1,13 @@
 //! Trusted application entry point. Never expose this dispatcher to a remote document.
 mod ffi;
 mod host;
+mod proxy_settings;
 mod registry;
 mod secrets;
 use connector_policy::PolicyStore;
-pub use connector_service::ProxyConfig;
+pub use connector_service::{ProxyConfig, ProxyCredentials};
+pub use proxy_settings::validate_proxy_request;
+use proxy_settings::{ProxyKey, ProxySetting};
 pub use registry::Server;
 use registry::{Registry, Result};
 use serde_json::{json, Value};
@@ -49,27 +52,45 @@ pub struct Engine {
     assets: Mutex<Option<connector_assets::AssetStore>>,
     layout: Mutex<Option<connector_layout::LayoutStore>>,
     services: connector_service::Services,
-    active_proxy: connector_service::ProxyConfig,
+    active_proxy: ProxySetting,
+    active_proxy_credentials: Result<Option<ProxyCredentials>>,
+    proxy_key: Option<ProxyKey>,
 }
 
 impl Engine {
     /// `dir` must be the OS-provided private app data directory, never input from a webpage.
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_with_proxy_key(dir, None)
+    }
+
+    /// The optional key is kept in the platform credential store by the native host.
+    pub fn open_with_proxy_key(dir: &Path, proxy_key: Option<&[u8; 32]>) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|_| "storeUnavailable".to_owned())?;
         let registry = Registry::open(dir)?;
         // Read before restoring selected servers so no request can use a stale or default route.
         let active_proxy = registry.proxy()?;
+        let proxy_key = proxy_key.copied().map(ProxyKey::new);
+        let active_proxy_credentials = active_proxy.credentials(proxy_key.as_ref());
         let policy = Arc::new(Mutex::new(PolicyStore::open(&dir.join("policy"))?));
-        let services = connector_service::Services::open_with_proxy(
-            dir,
-            policy.clone(),
-            active_proxy.clone(),
-        )?;
+        let services = match &active_proxy_credentials {
+            Ok(credentials) => connector_service::Services::open_with_proxy_credentials(
+                dir,
+                policy.clone(),
+                active_proxy.route.clone(),
+                credentials.clone(),
+            ),
+            Err(_) => connector_service::Services::open_with_unavailable_proxy_credentials(
+                dir,
+                policy.clone(),
+            ),
+        }?;
         let engine = Self {
             root: dir.to_owned(),
             policy,
             services,
             active_proxy,
+            active_proxy_credentials,
+            proxy_key,
             assets: Mutex::new(None),
             layout: Mutex::new(None),
             registry: Mutex::new(registry),
@@ -78,6 +99,16 @@ impl Engine {
         };
         engine.restore_selected()?;
         Ok(engine)
+    }
+    pub fn active_proxy(&self) -> &ProxyConfig {
+        &self.active_proxy.route
+    }
+    /// Native browser adapters may borrow the active credentials. Settings replies are redacted.
+    pub fn active_proxy_credentials(&self) -> Result<Option<&ProxyCredentials>> {
+        self.active_proxy_credentials
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(Clone::clone)
     }
     pub fn server(&self, id: &str) -> Result<Server> {
         lock(&self.registry)?.get(id)

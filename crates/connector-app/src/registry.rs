@@ -1,4 +1,5 @@
 //! A server's site partition is durable; selecting it and verifying a session are not.
+use crate::proxy_settings::ProxySetting;
 use connector_profile_scope::Endpoint;
 use connector_service::ProxyConfig;
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
@@ -103,6 +104,27 @@ fn check_open_binding(s: &Server, epoch: u64) -> Result<()> {
     }
 }
 
+fn read_proxy(conn: &Connection) -> Result<ProxySetting> {
+    let (raw, sealed): (String, Option<Vec<u8>>) = conn
+        .query_row(
+            "SELECT proxy,proxy_secret FROM network_settings WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| "networkSettingsUnavailable".to_owned())?;
+    if raw.len() > 1024 {
+        return Err("invalidProxy".into());
+    }
+    let route: ProxyConfig = serde_json::from_str(&raw).map_err(|_| "invalidProxy".to_owned())?;
+    let route = route
+        .canonicalized()
+        .map_err(|_| "invalidProxy".to_owned())?;
+    if matches!(route, ProxyConfig::Direct {}) && sealed.is_some() {
+        return Err("invalidProxy".into());
+    }
+    Ok(ProxySetting { route, sealed })
+}
+
 pub(crate) struct Registry {
     conn: Connection,
 }
@@ -141,7 +163,7 @@ impl Registry {
                     wanted INTEGER NOT NULL DEFAULT 0 CHECK(wanted IN (0,1))
                 ) STRICT; PRAGMA user_version=1;").map_err(db)?;
             }
-            1 | 2 | 3 => (),
+            1..=4 => (),
             _ => return Err("unsupportedRegistry".into()),
         }
         if version < 2 {
@@ -164,41 +186,49 @@ impl Registry {
             )
             .map_err(db)?;
         }
+        if version < 4 {
+            tx.execute_batch(
+                "ALTER TABLE network_settings ADD COLUMN proxy_secret BLOB
+                 CHECK(proxy_secret IS NULL OR length(proxy_secret) BETWEEN 43 AND 551);
+                 PRAGMA user_version=4;",
+            )
+            .map_err(db)?;
+        }
         tx.commit().map_err(db)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; CREATE TEMP TABLE selected(server_id TEXT PRIMARY KEY NOT NULL);").map_err(db)?;
         Ok(Self { conn })
     }
 
-    pub fn proxy(&self) -> Result<ProxyConfig> {
-        let raw: String = self
-            .conn
-            .query_row("SELECT proxy FROM network_settings WHERE id=1", [], |row| {
-                row.get(0)
-            })
-            .map_err(|_| "networkSettingsUnavailable".to_owned())?;
-        if raw.len() > 1024 {
-            return Err("invalidProxy".into());
-        }
-        let config: ProxyConfig =
-            serde_json::from_str(&raw).map_err(|_| "invalidProxy".to_owned())?;
-        config
-            .canonicalized()
-            .map_err(|_| "invalidProxy".to_owned())
+    pub fn proxy(&self) -> Result<ProxySetting> {
+        read_proxy(&self.conn)
     }
 
-    pub fn set_proxy(&mut self, config: &ProxyConfig) -> Result<()> {
-        let config = config
-            .canonicalized()
-            .map_err(|_| "invalidProxy".to_owned())?;
-        let raw = serde_json::to_string(&config).map_err(|_| "invalidProxy".to_owned())?;
-        let changed = self
+    pub fn update_proxy(
+        &mut self,
+        update: impl FnOnce(&ProxySetting) -> Result<ProxySetting>,
+    ) -> Result<ProxySetting> {
+        let unavailable = |_| "networkSettingsUnavailable".to_owned();
+        let tx = self
             .conn
-            .execute("UPDATE network_settings SET proxy=?1 WHERE id=1", [raw])
-            .map_err(|_| "networkSettingsUnavailable".to_owned())?;
-        if changed != 1 {
-            return Err("networkSettingsUnavailable".into());
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(unavailable)?;
+        let old = read_proxy(&tx)?;
+        let new = update(&old)?;
+        if new != old {
+            let raw = serde_json::to_string(&new.route).map_err(|_| "invalidProxy".to_owned())?;
+            if tx
+                .execute(
+                    "UPDATE network_settings SET proxy=?1,proxy_secret=?2 WHERE id=1",
+                    params![raw, new.sealed],
+                )
+                .map_err(unavailable)?
+                != 1
+            {
+                return Err("networkSettingsUnavailable".into());
+            }
         }
-        Ok(())
+        tx.commit().map_err(unavailable)?;
+        Ok(new)
     }
     pub fn list(&self) -> Result<Vec<Server>> {
         let mut stmt = self

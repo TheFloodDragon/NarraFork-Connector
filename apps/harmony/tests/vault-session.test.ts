@@ -94,7 +94,7 @@ mock.module('@kit.AssetStoreKit', () => ({ asset: { Tag, Accessibility, SyncType
 await Bun.plugin({ name: 'session-vault-ets', setup(build) {
   build.onLoad({ filter: /SessionVault\.ets$/ }, async args => ({ contents: await Bun.file(args.path).text(), loader: 'ts' }));
 } });
-const { saveSession, restoreSession, forgetSession, cacheKey } = await import('../entry/src/main/ets/platform/SessionVault.ets');
+const { saveSession, restoreSession, forgetSession, cacheKey, proxySettingsKey } = await import('../entry/src/main/ets/platform/SessionVault.ets');
 const S = 'a'.repeat(32), P = 'b'.repeat(32), OTHER = 'c'.repeat(32), E = 3;
 const valid = async () => true;
 function barrier() {
@@ -164,6 +164,25 @@ test('racing key creates use the native winner and wipe both candidates', async 
   const candidates = os.randomOutputs.filter(b => b.length === 32);
   expect(candidates.length).toBe(2);
   expect(candidates.every(b => b.every(v => v === 0))).toBe(true);
+});
+
+test('the proxy key is device protected and isolated from per-server erasure', async () => {
+  const settingsKey = await proxySettingsKey();
+  expect(settingsKey.length).toBe(32);
+  const row = Array.from(os.rows.values())[0];
+  expect(row.get(Tag.ACCESSIBILITY)).toBe(Accessibility.DEVICE_UNLOCKED);
+  expect(row.get(Tag.SYNC_TYPE)).toBe(SyncType.NEVER);
+  expect(row.get(Tag.REQUIRE_PASSWORD_SET)).toBe(false);
+  expect(await cacheKey(S, P, E, valid)).not.toEqual(settingsKey);
+  os.erasePartition(partitionKey(S, P));
+  expect(os.rows.size).toBe(1);
+  expect(await proxySettingsKey()).toEqual(settingsKey);
+  expect(os.queryOutputs.every(bytes => bytes.every(v => v === 0))).toBe(true);
+  settingsKey.fill(0);
+
+  os.readError = 24000007;
+  await expect(proxySettingsKey()).rejects.toThrow('READ_FAILED');
+  expect(os.rows.size).toBe(1);
 });
 
 test('logout during add removes just the late old write after whole-partition erasure', async () => {

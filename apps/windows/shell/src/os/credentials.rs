@@ -16,12 +16,14 @@ use zeroize::{Zeroize, Zeroizing};
 const MAX: usize = CRED_MAX_CREDENTIAL_BLOB_SIZE as usize;
 const LOGIN_TAG: &[u8; 4] = b"NFL1";
 const KEY_LEN: usize = 32;
+const PROXY_KEY_TARGET: &str = "NarraFork.Connector/v1/settings/proxy-key\0";
 
 #[derive(Clone, Copy)]
 enum Slot {
     Session,
     Login,
     CacheKey,
+    ProxyKey,
 }
 
 impl Slot {
@@ -30,6 +32,7 @@ impl Slot {
             Self::Session => "session",
             Self::Login => "login",
             Self::CacheKey => "cache-key",
+            Self::ProxyKey => return PROXY_KEY_TARGET.encode_utf16().collect(),
         };
         format!("NarraFork.Connector/v1/{profile}/{name}\0")
             .encode_utf16()
@@ -58,7 +61,11 @@ struct ProfileLock(OwnedHandle);
 impl ProfileLock {
     fn acquire(profile: &str) -> io::Result<Self> {
         check_profile(profile)?;
-        let name: Vec<_> = format!(r"Global\NarraFork.Connector.Vault.v1.{profile}")
+        Self::acquire_named(profile)
+    }
+
+    fn acquire_named(purpose: &str) -> io::Result<Self> {
+        let name: Vec<_> = format!(r"Global\NarraFork.Connector.Vault.v1.{purpose}")
             .encode_utf16()
             .chain(Some(0))
             .collect();
@@ -264,12 +271,21 @@ fn random_bytes(len: usize) -> io::Result<Zeroizing<Vec<u8>>> {
 }
 pub fn cache_key(profile: &str) -> io::Result<Zeroizing<Vec<u8>>> {
     let _guard = ProfileLock::acquire(profile)?;
-    match load(profile, Slot::CacheKey)? {
+    key(profile, Slot::CacheKey)
+}
+
+pub fn proxy_settings_key() -> io::Result<Zeroizing<Vec<u8>>> {
+    let _guard = ProfileLock::acquire_named("proxy-settings")?;
+    key("", Slot::ProxyKey)
+}
+
+fn key(profile: &str, slot: Slot) -> io::Result<Zeroizing<Vec<u8>>> {
+    match load(profile, slot)? {
         Some(key) if key.len() == KEY_LEN => Ok(key),
         Some(_) => Err(bad_blob()), // Never treat a corrupt key as a new cache.
         None => {
             let key = random_bytes(KEY_LEN)?;
-            store(profile, Slot::CacheKey, &key)?;
+            store(profile, slot, &key)?;
             Ok(key)
         }
     }

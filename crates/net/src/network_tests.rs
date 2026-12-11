@@ -3,7 +3,8 @@ use crate::{
     http::{Call, Dialer, Purpose},
     pool::Pool,
     proxy::Platform,
-    Endpoint, LegacyWsPolicy, Lifetime, NetError, Network, ProxyConfig, ReadRoute, SessionToken,
+    Endpoint, LegacyWsPolicy, Lifetime, NetError, Network, ProxyConfig, ProxyCredentials,
+    ReadRoute, SessionToken,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -357,13 +358,54 @@ async fn absolute_form_http_proxy_receives_origin_host_and_reuses_connection() {
 }
 
 #[tokio::test]
-async fn websocket_uses_same_http_proxy_with_connect_and_origin_form_upgrade() {
+async fn absolute_form_http_proxy_receives_basic_credentials_on_each_request() {
+    let mut proxy = Origin::new().await;
+    let parsed = Url::parse(proxy.endpoint.canonical()).unwrap();
+    let network = Network::with_proxy_credentials(
+        ProxyConfig::Http {
+            host: "127.0.0.1".into(),
+            port: parsed.port().unwrap(),
+        },
+        Some(ProxyCredentials::new("user".into(), "pass".into()).unwrap()),
+    )
+    .unwrap();
+    let server = network
+        .select(
+            Endpoint::parse("http://unresolvable.invalid:8080/site").unwrap(),
+            None,
+        )
+        .unwrap();
+    server.probe().await.unwrap();
+    let health = proxy.next().await;
+    let status = proxy.next().await;
+    assert_eq!(health.connection, status.connection);
+    for req in [health, status] {
+        assert!(req
+            .first_line
+            .starts_with("GET http://unresolvable.invalid:8080/site/api/"));
+        assert!(req.headers.iter().any(|line| {
+            line.split_once(": ").is_some_and(|(key, value)| {
+                key.eq_ignore_ascii_case("proxy-authorization") && value == "Basic dXNlcjpwYXNz\r\n"
+            })
+        }));
+        assert!(!req
+            .headers
+            .iter()
+            .any(|line| line.to_ascii_lowercase().starts_with("authorization:")));
+    }
+}
+
+#[tokio::test]
+async fn websocket_uses_proxy_credentials_in_connect_but_not_inside_tunnel() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let proxy_port = listener.local_addr().unwrap().port();
-    let network = Network::with_proxy(ProxyConfig::Http {
-        host: "127.0.0.1".into(),
-        port: proxy_port,
-    })
+    let network = Network::with_proxy_credentials(
+        ProxyConfig::Http {
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+        },
+        Some(ProxyCredentials::new("user".into(), "pass".into()).unwrap()),
+    )
     .unwrap();
     let server = network
         .select(
@@ -384,6 +426,10 @@ async fn websocket_uses_same_http_proxy_with_connect_and_origin_form_upgrade() {
             .headers
             .iter()
             .any(|h| h.to_ascii_lowercase().contains("nfs_")));
+        assert!(tunnel
+            .headers
+            .iter()
+            .any(|h| h == "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
         io.get_mut()
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
@@ -394,6 +440,7 @@ async fn websocket_uses_same_http_proxy_with_connect_and_origin_form_upgrade() {
             .unwrap();
         assert_eq!(req.uri().path(), "/site/ws/narrator");
         assert_eq!(req.headers()["host"], "unresolvable.invalid:8080");
+        assert!(!req.headers().contains_key("proxy-authorization"));
         assert_eq!(req.uri().query(), Some("token=nfs_loopback"));
         wire
     };

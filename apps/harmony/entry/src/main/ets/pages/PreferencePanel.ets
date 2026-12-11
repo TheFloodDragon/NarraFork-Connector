@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
-import { Assets, NetworkSettings, Policy, ProxyConfig, Scalar, Setting, proxyInput } from '../host/Connector';
+import { Assets, NetworkSettings, Policy, ProxyConfig, ProxyCredentials, ProxyStatus, Scalar, Setting,
+  proxyCredentialInput, proxyInput } from '../host/Connector';
 import { host } from '../host/SessionHost';
 import { applyAppearance, text } from '../host/Appearance';
 import { notificationPermission, requestNotificationPermission } from '../platform/NativePlatform';
@@ -25,6 +26,7 @@ const SERVICE: Option[] = [new Option('background','允许后台同步','Backgro
 export struct PreferencePanel {
   @Prop @Watch('reload') serverId: string = '';
   @StorageLink('nfLocale') locale: string = 'system';
+  @StorageLink('nfPrivateVisible') @Watch('conceal') private reveal: boolean = false;
   @State private values: Policy | null = null;
   @State private assets: Assets | null = null;
   @State private permission: string = 'unavailable';
@@ -38,15 +40,23 @@ export struct PreferencePanel {
   @State private proxyMode: string = 'direct';
   @State private proxyHost: string = '';
   @State private proxyPort: string = '';
+  @State private proxyUsername: string = '';
+  @State private proxyPassword: string = '';
+  @State private removeProxyCredentials: boolean = false;
   @State private networkMessage: string = '';
   private generation: number = 0;
   private t(zh: string, en: string): string { return text(this.locale, zh, en); }
   aboutToAppear(): void { this.reload(); }
-  aboutToDisappear(): void { this.generation++; }
+  aboutToDisappear(): void { this.generation++; this.clearProxyCredentialsDraft(); }
+  private conceal(): void { if (!this.reveal) this.clearProxyCredentialsDraft(); }
+  private clearProxyCredentialsDraft(): void {
+    this.proxyUsername = ''; this.proxyPassword = ''; this.removeProxyCredentials = false;
+  }
   private reload(): void {
     const generation = ++this.generation;
     this.values = null; this.assets = null; this.editKey = ''; this.confirm = ''; this.license = ''; this.message = ''; this.busy = false;
     this.network = null; this.proxyMode = 'direct'; this.proxyHost = ''; this.proxyPort = ''; this.networkMessage = '';
+    this.clearProxyCredentialsDraft();
     this.load(generation).catch(() => { if (generation === this.generation) this.message = this.t('设置暂不可用。','Settings are unavailable.'); });
   }
   private async load(gen: number): Promise<void> {
@@ -68,6 +78,7 @@ export struct PreferencePanel {
   }
   private setProxyDraft(proxy: ProxyConfig): void {
     this.proxyMode = proxy.mode; this.proxyHost = proxy.host || ''; this.proxyPort = proxy.port === undefined ? '' : String(proxy.port);
+    this.clearProxyCredentialsDraft();
   }
   private async loadNetwork(gen: number): Promise<void> {
     const core = host.core; if (!core || this.serverId) return;
@@ -80,18 +91,35 @@ export struct PreferencePanel {
     let proxy: ProxyConfig;
     try { proxy = proxyInput(this.proxyMode,this.proxyHost,this.proxyPort); }
     catch { this.networkMessage = this.t('请输入不带协议、账号或路径的代理主机，以及 1–65535 的整数端口。','Enter a proxy host without a scheme, credentials or path, and a whole-number port from 1 to 65535.'); return; }
+    let credentials: ProxyCredentials | null | undefined;
+    if (proxy.mode !== 'direct') {
+      if (this.removeProxyCredentials) credentials = null;
+      else if (this.proxyUsername || this.proxyPassword) {
+        try { credentials = proxyCredentialInput(proxy.mode, this.proxyUsername, this.proxyPassword); }
+        catch {
+          this.networkMessage = this.t('请同时填写有效的用户名和密码，每项 1–255 个 UTF-8 字节。HTTP 代理用户名不能包含冒号。',
+            'Enter both a valid username and password, each 1–255 UTF-8 bytes. An HTTP proxy username cannot contain a colon.');
+          return;
+        }
+      }
+    }
     const gen = this.generation; this.busy = true; this.networkMessage = '';
-    core.setNetwork(proxy).then((network: NetworkSettings) => {
+    this.clearProxyCredentialsDraft();
+    core.setNetwork(proxy, credentials).then((network: NetworkSettings) => {
       if (gen !== this.generation) return;
       this.network = network; this.setProxyDraft(network.proxy);
-    }).catch(() => {
-      if (gen === this.generation) this.networkMessage = this.t('未确认保存。请检查代理主机和端口后重试；当前生效的配置不变。','Save was not confirmed. Check the proxy host and port, then retry. The active configuration is unchanged.');
+    }).catch((err: Error) => {
+      if (gen !== this.generation) return;
+      this.networkMessage = err.message === 'proxyCredentialsUnavailable' ?
+        this.t('无法访问设备的凭证存储。请解锁设备并重新启动应用后再试。','The device credential store is unavailable. Unlock the device and restart the app before trying again.') :
+        this.t('无法保存代理设置。请检查主机、端口和凭证后重试。','Could not save proxy settings. Check the host, port and credentials, then try again.');
     }).finally(() => { if (gen === this.generation) this.busy = false; });
   }
-  private proxyLabel(proxy: ProxyConfig): string {
+  private proxyLabel(proxy: ProxyStatus): string {
     if (proxy.mode === 'direct') return this.t('直连','Direct');
     const hostname = proxy.host || '';
-    return (proxy.mode === 'http' ? 'HTTP' : 'SOCKS5') + ' ' + (hostname.includes(':') ? '[' + hostname + ']' : hostname) + ':' + String(proxy.port);
+    return (proxy.mode === 'http' ? 'HTTP' : 'SOCKS5') + ' ' + (hostname.includes(':') ? '[' + hostname + ']' : hostname) +
+      ':' + String(proxy.port) + (proxy.hasCredentials ? this.t('（已配置认证）',' (authentication configured)') : '');
   }
   private ctx(): common.UIAbilityContext { return this.getUIContext().getHostContext() as common.UIAbilityContext; }
   private run(job: () => Promise<void>): void {
@@ -149,16 +177,20 @@ export struct PreferencePanel {
   networkOptions() {
     Column({ space: 8 }) {
       Text(this.t('连接代理','Connection proxy')).fontSize(19).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-      Text(this.t('用于本应用的原生连接。仅支持无认证 HTTP / SOCKS5 代理，不支持用户名、密码或 PAC。','Used by this app’s native connections. HTTP / SOCKS5 proxies without authentication only; no username, password or PAC.')).fontSize(14).fontColor($r('app.color.muted'))
+      Text(this.t('用于本应用的原生连接。HTTP 和 SOCKS5 可选账号密码认证。','Used by native connections. HTTP and SOCKS5 support optional username and password authentication.')).fontSize(14).fontColor($r('app.color.muted'))
       if (this.network) {
         Text(this.t('当前生效：','Active now: ') + this.proxyLabel(this.network.activeProxy)).fontSize(14).fontColor($r('app.color.ink'))
         Text(this.t('已保存：','Saved: ') + this.proxyLabel(this.network.proxy)).fontSize(14).fontColor($r('app.color.muted'))
         Text(this.network.restartRequired ? this.t('已保存的配置将在完全退出并重新启动应用后生效。','The saved configuration takes effect after fully quitting and restarting the app.') : this.t('已保存的配置正在使用。后续修改在下次启动应用时生效。','The saved configuration is active. Further changes take effect on the next app launch.'))
           .fontSize(14).fontColor(this.network.restartRequired ? $r('app.color.caution') : $r('app.color.muted'))
         Text(this.t('代理模式','Proxy mode')).fontSize(14).fontColor($r('app.color.ink'))
-        Select([{ value: this.t('直连','Direct') },{ value: this.t('HTTP（无认证）','HTTP (no authentication)') },{ value: this.t('SOCKS5（无认证）','SOCKS5 (no authentication)') }])
+        Select([{ value: this.t('直连','Direct') },{ value: 'HTTP' },{ value: 'SOCKS5' }])
           .selected(this.proxyMode === 'direct' ? 0 : (this.proxyMode === 'http' ? 1 : 2)).enabled(!this.busy).accessibilityText(this.t('代理模式','Proxy mode'))
-          .onSelect((i: number) => { this.proxyMode = i === 0 ? 'direct' : (i === 1 ? 'http' : 'socks5'); this.networkMessage = ''; })
+          .onSelect((i: number) => {
+            this.proxyMode = i === 0 ? 'direct' : (i === 1 ? 'http' : 'socks5');
+            if (this.proxyMode === 'direct') this.clearProxyCredentialsDraft();
+            this.networkMessage = '';
+          })
         if (this.proxyMode !== 'direct') {
           Text(this.t('代理主机','Proxy host')).fontSize(14).fontColor($r('app.color.ink'))
           TextInput({ text: this.proxyHost, placeholder: 'proxy.example / 127.0.0.1 / ::1' }).maxLength(1024).enabled(!this.busy)
@@ -166,6 +198,27 @@ export struct PreferencePanel {
           Text(this.t('端口（1–65535）','Port (1–65535)')).fontSize(14).fontColor($r('app.color.ink'))
           TextInput({ text: this.proxyPort, placeholder: '8080' }).type(InputType.Number).maxLength(5).enabled(!this.busy)
             .accessibilityText(this.t('代理端口','Proxy port')).onChange((v: string) => { this.proxyPort = v; this.networkMessage = ''; })
+          Text(this.t('代理用户名（可选）','Proxy username (optional)')).fontSize(14).fontColor($r('app.color.ink'))
+          TextInput({ text: this.proxyUsername }).maxLength(255).copyOption(CopyOptions.None).enableAutoFill(false)
+            .enabled(!this.busy && !this.removeProxyCredentials).accessibilityText(this.t('代理用户名','Proxy username'))
+            .onChange((v: string) => { this.proxyUsername = v; this.networkMessage = ''; })
+          Text(this.t('代理密码（可选）','Proxy password (optional)')).fontSize(14).fontColor($r('app.color.ink'))
+          TextInput({ text: this.proxyPassword }).type(InputType.Password).maxLength(255).copyOption(CopyOptions.None).enableAutoFill(false)
+            .enabled(!this.busy && !this.removeProxyCredentials).accessibilityText(this.t('代理密码','Proxy password'))
+            .onChange((v: string) => { this.proxyPassword = v; this.networkMessage = ''; })
+          if (this.network.proxy.hasCredentials) {
+            Text(this.t('保留相同代理时，两项留空即可继续使用已保存的凭证。','Leave both fields blank to keep the saved credentials for this proxy.'))
+              .fontSize(14).fontColor($r('app.color.muted'))
+            Row({ space: 10 }) {
+              Text(this.t('移除已保存的凭证','Remove saved credentials')).fontSize(14).fontColor($r('app.color.ink')).layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.removeProxyCredentials }).enabled(!this.busy)
+                .accessibilityText(this.t('移除已保存的凭证','Remove saved credentials'))
+                .onChange((on: boolean) => {
+                  if (on) { this.proxyUsername = ''; this.proxyPassword = ''; }
+                  this.removeProxyCredentials = on; this.networkMessage = '';
+                })
+            }.width('100%')
+          }
         }
         this.small(this.t('保存代理设置','Save proxy settings'),() => this.saveNetwork())
       } else if (!this.networkMessage) {

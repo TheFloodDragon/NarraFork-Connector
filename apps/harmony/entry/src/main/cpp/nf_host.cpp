@@ -268,11 +268,12 @@ template<Op op> napi_value Submit(napi_env env, napi_callback_info info) noexcep
     try {
         constexpr bool call = op == Op::Call || op == Op::Native;
         constexpr size_t expected = op == Op::Auth || op == Op::Mfa ? 6 : op == Op::Restore || op == Op::CacheKey ? 5 :
-                                    op == Op::Session ? 4 : call ? 2 : 1;
+                                    op == Op::Session ? 4 : (call || op == Op::Open) ? 2 : 1;
         size_t argc = expected + 1; // Leave room to detect unexpected trailing arguments.
         napi_value argv[expected + 1]{};
         void *data = nullptr;
-        if (napi_get_cb_info(env, info, &argc, argv, nullptr, &data) != napi_ok || !data || argc != expected) {
+        if (napi_get_cb_info(env, info, &argc, argv, nullptr, &data) != napi_ok || !data ||
+            (argc != expected && !(op == Op::Open && argc == 1))) {
             Reject(env, promise, "Invalid connector arguments"); return result;
         }
         auto *h = static_cast<Host *>(data);
@@ -282,6 +283,9 @@ template<Op op> napi_value Submit(napi_env env, napi_callback_info info) noexcep
         if constexpr (op == Op::Open) {
             if (!GetString(env, argv[0], kMaxDir, j->input) || j->input.front() != '/') {
                 Reject(env, promise, "Expected absolute app-private directory"); return result;
+            }
+            if (argc == 2 && !CopyBytes(env, argv[1], kKeyBytes, kKeyBytes, j->argument)) {
+                Reject(env, promise, "Invalid proxy settings key"); return result;
             }
         } else {
             std::string key;

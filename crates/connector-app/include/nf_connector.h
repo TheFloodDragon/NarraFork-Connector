@@ -11,6 +11,12 @@ extern "C" {
  * nf_close is idempotent. Serialize platform UI destruction before acknowledging cleaned.
  * Do not attach these functions to remote HTML, plugins, deep links or a scripting bridge. */
 uint64_t nf_open(const char *dir);
+/* key is null/0 (unavailable), or exactly 32 bytes borrowed from the native vault. */
+uint64_t nf_open_with_proxy_key(const char *dir, const uint8_t *key, size_t key_len);
+/* Active-at-start credentials for a native browser adapter. Erase the caller buffer after use.
+ * Returns -1 on error, 0 when unset, or bytes written: username length (u8), username UTF-8,
+ * then password UTF-8. Buffer capacity of 511 bytes is sufficient. */
+int32_t nf_proxy_credentials(uint64_t handle, uint8_t *out, size_t capacity);
 char *nf_call(uint64_t handle, const char *json);
 char *nf_call_native(uint64_t handle, const char *trusted_fact_json);
 void nf_free(char *result);

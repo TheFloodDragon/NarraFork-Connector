@@ -14,14 +14,14 @@ import org.json.JSONObject
 /** The same explicit routing vocabulary as the native engine; never a system-proxy mode. */
 @ConsistentCopyVisibility
 internal data class HostProxy
-private constructor(val mode: String, val host: String?, val port: Int?) {
+private constructor(val mode: String, val host: String?, val port: Int?, val hasCredentials: Boolean = false) {
     val authority: String
         get() = (if (host?.contains(':') == true) "[$host]" else host.orEmpty()) + ":$port"
 
     val rule: String
         get() = if (mode == "direct") "direct://" else "$mode://$authority"
 
-    fun json(): JSONObject =
+    fun routeJson(): JSONObject =
         JSONObject().put("mode", mode).apply {
             if (mode != "direct") {
                 put("host", host)
@@ -29,8 +29,23 @@ private constructor(val mode: String, val host: String?, val port: Int?) {
             }
         }
 
-    fun webViewConfig(): ProxyConfig =
-        ProxyConfig.Builder()
+    fun json(): JSONObject = routeJson().apply {
+        if (hasCredentials) put("hasCredentials", true)
+    }
+
+    fun credentialInput(username: String, password: String): JSONObject {
+        require(mode != "direct" && (mode != "http" || ':' !in username))
+        for (value in listOf(username, password)) {
+            require(value.isNotEmpty() && value.none { it.isISOControl() })
+            val bytes = CoreUtf8.encode(value)
+            try { require(bytes.size <= 255) } finally { bytes.fill(0) }
+        }
+        return JSONObject().put("username", username).put("password", password)
+    }
+
+    fun webViewConfig(): ProxyConfig {
+        require(!hasCredentials)
+        return ProxyConfig.Builder()
             .apply {
                 if (mode == "direct") addDirect()
                 else {
@@ -40,6 +55,7 @@ private constructor(val mode: String, val host: String?, val port: Int?) {
                 }
             }
             .build()
+    }
 
     companion object {
         fun input(mode: String, host: String = "", port: String = ""): HostProxy {
@@ -94,16 +110,19 @@ private constructor(val mode: String, val host: String?, val port: Int?) {
 
         fun parse(o: JSONObject): HostProxy {
             val mode = o.get("mode") as? String ?: throw IllegalArgumentException()
-            val expected = if (mode == "direct") setOf("mode") else setOf("mode", "host", "port")
+            val hasCredentials = o.has("hasCredentials")
+            val expected = if (mode == "direct") setOf("mode") else
+                setOf("mode", "host", "port").let { if (hasCredentials) it + "hasCredentials" else it }
             require(o.keys().asSequence().toSet() == expected)
             if (mode == "direct") return input(mode)
+            require(!hasCredentials || o.get("hasCredentials") == true)
             val port = o.get("port")
             require(port is Int || port is Long)
             return input(
                 mode,
                 o.get("host") as? String ?: throw IllegalArgumentException(),
                 port.toString(),
-            )
+            ).copy(hasCredentials = hasCredentials)
         }
     }
 }
@@ -115,10 +134,11 @@ internal data class HostNetworkState(
 ) {
     companion object {
         fun parse(o: JSONObject): HostNetworkState {
+            require(o.keys().asSequence().toSet() == setOf("proxy", "activeProxy", "restartRequired"))
             val saved = HostProxy.parse(o.getJSONObject("proxy"))
             val active = HostProxy.parse(o.getJSONObject("activeProxy"))
             val restart = o.get("restartRequired") as? Boolean ?: throw IllegalArgumentException()
-            require(restart == (saved != active))
+            require(restart == (saved != active) || (restart && saved.hasCredentials))
             return HostNetworkState(saved, active, restart)
         }
     }
@@ -185,7 +205,9 @@ internal object WebViewNetwork {
     private val executor = Executor { main.post(it) }
     private val state = ProxySwitch { proxy, done ->
         try {
-            if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            if (proxy.hasCredentials) {
+                done("browserProxyCredentialsUnsupported")
+            } else if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
                 done("proxyOverrideUnavailable")
             } else {
                 val config = proxy.webViewConfig()

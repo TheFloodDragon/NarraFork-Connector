@@ -13,21 +13,18 @@ const REVISION: asset.Tag = asset.Tag.DATA_LABEL_NORMAL_1;
 const NOT_FOUND: number = 24000002;
 const DUPLICATED: number = 24000003;
 type IsCurrent = () => Promise<boolean>;
-enum Kind { Session, CacheKey }
+enum Kind { Session, CacheKey, ProxyKey }
 
 class Slot {
   readonly alias: Uint8Array;
   readonly partition: Uint8Array;
   readonly kind: Kind;
 
-  constructor(serverId: string, profile: string, epoch: number, kind: Kind) {
-    const scope = partitionKey(serverId, profile);
-    if (!Number.isSafeInteger(epoch) || epoch <= 0) throw new Error('VAULT_INVALID_EPOCH');
+  constructor(kind: Kind, alias: string, partition: string) {
     const encoder = new util.TextEncoder();
     this.kind = kind;
-    const purpose = kind === Kind.Session ? 'session:' : 'cache-kek:';
-    this.alias = encoder.encodeInto(purpose + scope + ':' + epoch.toString());
-    this.partition = encoder.encodeInto(scope); // The logout eraser matches exactly this label.
+    this.alias = encoder.encodeInto(alias);
+    this.partition = encoder.encodeInto(partition);
   }
 
   match(): asset.AssetMap {
@@ -36,6 +33,13 @@ class Slot {
     q.set(asset.Tag.DATA_LABEL_CRITICAL_1, this.partition);
     return q;
   }
+}
+
+function serverSlot(serverId: string, profile: string, epoch: number, kind: Kind): Slot {
+  const scope = partitionKey(serverId, profile); // Logout matches exactly this label.
+  if (!Number.isSafeInteger(epoch) || epoch <= 0) throw new Error('VAULT_INVALID_EPOCH');
+  const purpose = kind === Kind.Session ? 'session:' : 'cache-kek:';
+  return new Slot(kind, purpose + scope + ':' + epoch.toString(), scope);
 }
 
 async function live(isCurrent: IsCurrent): Promise<boolean> {
@@ -57,9 +61,9 @@ function sameBytes(value: asset.Value | undefined, expected: Uint8Array): boolea
   return true;
 }
 
-function deviceOnly(attrs: asset.AssetMap): void {
+function deviceOnly(attrs: asset.AssetMap, slot: Slot): void {
   attrs.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
-  attrs.set(asset.Tag.REQUIRE_PASSWORD_SET, true);
+  attrs.set(asset.Tag.REQUIRE_PASSWORD_SET, slot.kind !== Kind.ProxyKey);
   attrs.set(asset.Tag.SYNC_TYPE, asset.SyncType.NEVER);
 }
 
@@ -71,12 +75,12 @@ async function eraseWrite(slot: Slot, stamp: Uint8Array): Promise<void> {
 }
 
 async function writeExact(slot: Slot, bytes: Uint8Array, previous: Uint8Array | null, isCurrent: IsCurrent): Promise<void> {
-  if (slot.kind === Kind.CacheKey && previous !== null) throw new Error('VAULT_KEY_IMMUTABLE');
+  if (slot.kind !== Kind.Session && previous !== null) throw new Error('VAULT_KEY_IMMUTABLE');
   if (!await live(isCurrent)) throw new Error('VAULT_STALE_SCOPE');
   // Independent, non-secret write identifier: rollback must not remove a newer write to the same alias.
   const stamp = await randomBytes(STAMP_BYTES);
   const match = slot.match();
-  deviceOnly(match);
+  deviceOnly(match, slot);
   const attrs: asset.AssetMap = previous === null ? match : new Map<asset.Tag, asset.Value>();
   if (previous === null) attrs.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.THROW_ERROR);
   else match.set(REVISION, previous);
@@ -100,15 +104,15 @@ async function writeExact(slot: Slot, bytes: Uint8Array, previous: Uint8Array | 
     if (!conflict) await eraseWrite(slot, stamp);
     throw new Error(authorized ? 'VAULT_WRITE_FAILED' : 'VAULT_STALE_SCOPE');
   }
-  if (conflict && slot.kind !== Kind.CacheKey) throw new Error('VAULT_WRITE_CONFLICT');
-  // A duplicate KEK is not success on its own: cacheKey must read back the actual stored winner.
+  if (conflict && slot.kind === Kind.Session) throw new Error('VAULT_WRITE_CONFLICT');
+  // A duplicate key is not success on its own: read back the actual stored winner.
 }
 
 // Every query needs an exact alias. Only NOT_FOUND means absence, never a lock or IPC error.
 async function lookup(slot: Slot, type: asset.ReturnType, isCurrent: IsCurrent): Promise<Array<asset.AssetMap> | null> {
   const q = slot.match();
   q.set(asset.Tag.RETURN_TYPE, type);
-  if (type === asset.ReturnType.ALL) deviceOnly(q); // Reject weaker records before the OS decrypts anything.
+  if (type === asset.ReturnType.ALL) deviceOnly(q, slot); // Check the access policy before decryption.
   if (!await live(isCurrent)) throw new Error('VAULT_STALE_SCOPE');
   try { return await asset.query(q); }
   catch (err) {
@@ -137,9 +141,10 @@ async function readExact(slot: Slot, isCurrent: IsCurrent): Promise<Uint8Array |
     const row = rows[0];
     const value = row.get(asset.Tag.SECRET);
     if (!sameBytes(row.get(asset.Tag.ALIAS), slot.alias) || !sameBytes(row.get(asset.Tag.DATA_LABEL_CRITICAL_1), slot.partition) ||
-        row.get(asset.Tag.ACCESSIBILITY) !== asset.Accessibility.DEVICE_UNLOCKED || row.get(asset.Tag.REQUIRE_PASSWORD_SET) !== true ||
+        row.get(asset.Tag.ACCESSIBILITY) !== asset.Accessibility.DEVICE_UNLOCKED ||
+        row.get(asset.Tag.REQUIRE_PASSWORD_SET) !== (slot.kind !== Kind.ProxyKey) ||
         row.get(asset.Tag.SYNC_TYPE) !== asset.SyncType.NEVER || !(value instanceof Uint8Array) || value.byteLength === 0 ||
-        value.byteLength > MAX_SECRET || (slot.kind === Kind.CacheKey && value.byteLength !== KEY_BYTES)) throw new Error('VAULT_INVALID_RECORD');
+        value.byteLength > MAX_SECRET || (slot.kind !== Kind.Session && value.byteLength !== KEY_BYTES)) throw new Error('VAULT_INVALID_RECORD');
     if (!await live(isCurrent)) throw new Error('VAULT_STALE_SCOPE');
     return new Uint8Array(value);
   } finally {
@@ -152,7 +157,7 @@ async function readExact(slot: Slot, isCurrent: IsCurrent): Promise<Uint8Array |
 
 // Native auth UI calls only for an explicit remember-session choice. The input is borrowed; its owner wipes it.
 export async function saveSession(serverId: string, profile: string, epoch: number, token: Uint8Array, isCurrent: IsCurrent): Promise<void> {
-  const slot = new Slot(serverId, profile, epoch, Kind.Session);
+  const slot = serverSlot(serverId, profile, epoch, Kind.Session);
   if (!(token instanceof Uint8Array) || token.byteLength === 0 || token.byteLength > MAX_SECRET) throw new Error('VAULT_SESSION_SIZE');
   const owned = new Uint8Array(token); // Snapshot before the first await; never retain or modify the borrowed view.
   try {
@@ -163,12 +168,12 @@ export async function saveSession(serverId: string, profile: string, epoch: numb
 
 // Returned bytes are owned by the caller and must be wiped after handing them to the native core.
 export async function restoreSession(serverId: string, profile: string, epoch: number, isCurrent: IsCurrent): Promise<Uint8Array | null> {
-  return readExact(new Slot(serverId, profile, epoch, Kind.Session), isCurrent);
+  return readExact(serverSlot(serverId, profile, epoch, Kind.Session), isCurrent);
 }
 
 // Revoke the caller's previous remember choice before calling. No decryption; no removal of KEKs or newer writes.
 export async function forgetSession(serverId: string, profile: string, epoch: number, isCurrent: IsCurrent): Promise<void> {
-  const slot = new Slot(serverId, profile, epoch, Kind.Session);
+  const slot = serverSlot(serverId, profile, epoch, Kind.Session);
   const stamp = await revision(slot, isCurrent);
   if (stamp === null) return;
   if (!await live(isCurrent)) throw new Error('VAULT_STALE_SCOPE');
@@ -177,7 +182,15 @@ export async function forgetSession(serverId: string, profile: string, epoch: nu
 }
 
 export async function cacheKey(serverId: string, profile: string, epoch: number, isCurrent: IsCurrent): Promise<Uint8Array> {
-  const slot = new Slot(serverId, profile, epoch, Kind.CacheKey);
+  return readOrCreateKey(serverSlot(serverId, profile, epoch, Kind.CacheKey), isCurrent);
+}
+
+/** Proxy settings belong to the app and survive per-server logout. The caller wipes the copy. */
+export async function proxySettingsKey(): Promise<Uint8Array> {
+  return readOrCreateKey(new Slot(Kind.ProxyKey, 'proxy-key:v1', 'device:proxy:v1'), async () => true);
+}
+
+async function readOrCreateKey(slot: Slot, isCurrent: IsCurrent): Promise<Uint8Array> {
   const existing = await readExact(slot, isCurrent);
   if (existing !== null) return existing;
   const candidate = await randomBytes(KEY_BYTES);

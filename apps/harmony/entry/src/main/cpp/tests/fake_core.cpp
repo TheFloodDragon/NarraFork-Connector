@@ -32,11 +32,15 @@ char *reply(const std::string &s) {
 }
 }
 extern "C" uint64_t nf_open(const char *dir) {
-    if (!std::strcmp(dir, "/invalid")) return 0;
+    if (!std::strcmp(dir, "/invalid") || !std::strcmp(dir, "/key-fixture")) return 0;
     ++live;
     const uint64_t h = next++;
     if (!std::strcmp(dir, "/auth-fixture")) fixtureHandle = h;
     return h;
+}
+extern "C" uint64_t nf_open_with_proxy_key(const char *dir, const uint8_t *key, size_t keyLen) {
+    if (std::strcmp(dir, "/key-fixture") || !bytes(key, keyLen, 32, 32, 0xa0)) return 0;
+    return nf_open("/files");
 }
 extern "C" char *nf_call(uint64_t h, const char *s) {
     if (h < (1ULL << 60)) std::abort();

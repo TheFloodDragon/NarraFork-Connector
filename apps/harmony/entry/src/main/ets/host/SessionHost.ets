@@ -3,6 +3,7 @@ import { preferences } from '@kit.ArkData';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { commonEventManager } from '@kit.BasicServicesKit';
 import { deviceUnlocked } from '../platform/UnlockGate';
+import { proxySettingsKey } from '../platform/SessionVault';
 import { connection } from '@kit.NetworkKit';
 import nfHost from 'libnf_host.so';
 import { Bridge, Connector, DeviceFacts, Isolation, validId } from './Connector';
@@ -11,7 +12,13 @@ import { clearServerAssets, clearServerNotifications, notificationPermission, se
 import { clearPendingNoticeRoute, syncDeviceNotices } from './NoticeDelivery';
 
 class NativeBridge implements Bridge {
-  open(dir: string): Promise<string> { return nfHost.open(dir); }
+  async open(dir: string): Promise<string> {
+    let key: Uint8Array;
+    try { key = await proxySettingsKey(); }
+    catch { return nfHost.open(dir); }
+    try { return nfHost.open(dir, key); }
+    finally { key.fill(0); }
+  }
   call(handle: string, body: string): Promise<string> { return nfHost.call(handle, body); }
   callNative(handle: string, body: string): Promise<string> { return nfHost.callNative(handle, body); }
   close(handle: string): Promise<void> { return nfHost.close(handle); }

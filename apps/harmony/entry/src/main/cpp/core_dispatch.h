@@ -124,7 +124,9 @@ public:
                     c.token = NextToken();
                     if (!c.token) { c.error = "Handle space exhausted"; return; }
                     c.result = "nf-" + std::to_string(c.token); // Allocate before acquiring ownership.
-                    const uint64_t raw = nf_open(c.input.c_str());
+                    const uint64_t raw = c.argument.size()
+                        ? nf_open_with_proxy_key(c.input.c_str(), c.argument.data(), c.argument.size())
+                        : nf_open(c.input.c_str());
                     if (raw == 0) { c.error = "Connector open failed"; return; }
                     s = {c.token, raw};
                     return;

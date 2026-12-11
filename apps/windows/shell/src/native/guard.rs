@@ -5,6 +5,7 @@ use windows::{
     Win32::Foundation::E_POINTER,
     core::{Interface, Result, w},
 };
+use zeroize::Zeroizing;
 
 pub(super) fn install(
     owner: &Rc<State>,
@@ -137,10 +138,44 @@ pub(super) fn install(
                 })),
                 &mut token,
             )?;
+        let ticket = Rc::downgrade(owner);
+        let mut attempts = 0;
         core.cast::<ICoreWebView2_10>()?
             .add_BasicAuthenticationRequested(
-                &BasicAuthenticationRequestedEventHandler::create(Box::new(|_, a| {
-                    a.ok_or(E_POINTER)?.SetCancel(true)
+                &BasicAuthenticationRequestedEventHandler::create(Box::new(move |_, a| {
+                    let a = a.ok_or(E_POINTER)?;
+                    a.SetCancel(true)?;
+                    let Some(t) = ticket
+                        .upgrade()
+                        .filter(|t| !t.closed.get() && t.allowed.get() && t.navigated.get())
+                    else {
+                        return Ok(());
+                    };
+                    if let Some(auth) = &t.proxy_auth {
+                        let uri = string(|p| a.Uri(p))?;
+                        let challenge = string(|p| a.Challenge(p))?;
+                        if attempts < 3 && auth.accepts_challenge(&uri, &challenge) {
+                            attempts += 1;
+                            let pair = &auth.credentials;
+                            let username = Zeroizing::new(
+                                pair.username()
+                                    .encode_utf16()
+                                    .chain(Some(0))
+                                    .collect::<Vec<_>>(),
+                            );
+                            let password = Zeroizing::new(
+                                pair.password()
+                                    .encode_utf16()
+                                    .chain(Some(0))
+                                    .collect::<Vec<_>>(),
+                            );
+                            let response = a.Response()?;
+                            response.SetUserName(windows::core::PCWSTR(username.as_ptr()))?;
+                            response.SetPassword(windows::core::PCWSTR(password.as_ptr()))?;
+                            a.SetCancel(false)?;
+                        }
+                    }
+                    Ok(())
                 })),
                 &mut token,
             )?;

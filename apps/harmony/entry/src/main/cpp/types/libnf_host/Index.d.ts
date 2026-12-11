@@ -1,6 +1,7 @@
 /** Native ArkTS only. Do not expose the host or its handle to Web content. */
 interface NativeConnector {
-  open(dir: string): Promise<string>;
+  /** An optional 32-byte proxy key is copied before returning. Erase the caller's bytes. */
+  open(dir: string, proxyKey?: Uint8Array): Promise<string>;
   call(handle: string, requestJson: string): Promise<string>;
   /** Trusted lifecycle and cleanup receipt ABI. */
   callNative(handle: string, requestJson: string): Promise<string>;
