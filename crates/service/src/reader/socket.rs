@@ -5,8 +5,8 @@ use connector_sync::scheduler::InterestKind;
 use serde::Deserialize;
 use std::{collections::BTreeSet, sync::Weak};
 
-const QUANTUM: Duration = Duration::from_secs(30);
-const LEASE: Duration = Duration::from_secs(15 * 60);
+const ONLINE_PROOF: Duration = Duration::from_secs(15 * 60);
+pub(super) const MAX_FAILURES: u8 = 6;
 const ACK_DEADLINE: Duration = Duration::from_secs(15);
 const RECHECK: Duration = Duration::from_secs(3);
 
@@ -28,7 +28,12 @@ impl Reader {
                 || s.hot == 0
                 || s.check_net(net).is_err()
                 || s.next_socket.is_some_and(|t| t > Instant::now())
-                || !s.panes.values().any(eligible)
+                || s.socket_failures >= MAX_FAILURES
+                || !s
+                    .plan
+                    .desired
+                    .iter()
+                    .any(|n| s.panes.get(n).is_some_and(eligible))
             {
                 return;
             }
@@ -48,10 +53,11 @@ impl Reader {
             if !s.run_current(run) || s.check_net(net).is_err() {
                 return false;
             }
+            s.replan(now(), Instant::now());
             let Some((pane, key)) = s.session.next_refresh() else {
                 return false;
             };
-            if key != PageKey::Tail || !s.panes.get(pane.narrator_id()).is_some_and(eligible) {
+            if key != PageKey::Tail || !s.plan.desired.iter().any(|id| id == pane.narrator_id()) {
                 return true;
             }
             let id = (pane.narrator_id().to_owned(), key);
@@ -87,65 +93,8 @@ impl Reader {
         });
     }
 }
-fn eligible(d: &Demand) -> bool {
-    !d.denied && !d.unavailable && d.tail.is_some_and(|(_, t)| t.elapsed() < LEASE)
-}
-
-#[derive(Default)]
-struct Plan {
-    inputs: Option<(
-        usize,
-        usize,
-        Option<(usize, bool)>,
-        Vec<(String, u64, Priority)>,
-    )>,
-    desired: Vec<String>,
-    last: Option<Instant>,
-    attempted: BTreeSet<String>,
-}
-impl Plan {
-    fn update(&mut self, s: &mut Inner) {
-        let mut refs = Vec::new();
-        for (id, d) in &s.panes {
-            if eligible(d) {
-                refs.push((id.clone(), d.pane.epoch(), d.priority));
-            } else {
-                s.scheduler.release(d.pane.epoch());
-            }
-        }
-        let inputs = (s.hot, s.total, s.coverage, refs);
-        if self.inputs.as_ref() == Some(&inputs) && self.last.is_some_and(|t| t.elapsed() < QUANTUM)
-        {
-            return;
-        }
-        self.last = Some(Instant::now());
-        self.inputs = Some(inputs);
-        // A proven v2 document alone is not an activity subscription capability. Until an
-        // independent deployment-scoped activity proof exists, report the overflow as untracked.
-        let schedule = s.scheduler.plan(
-            if MOBILE {
-                Device::Mobile
-            } else {
-                Device::Desktop
-            },
-            s.family,
-            false,
-            true,
-        );
-        let overflow = schedule.messages.len().saturating_sub(s.hot.min(s.total));
-        self.desired = schedule
-            .messages
-            .into_iter()
-            .filter(|n| !s.suppressed.contains(n))
-            .take(s.hot.min(s.total))
-            .collect();
-        s.untracked = schedule.untracked.saturating_add(overflow).saturating_add(
-            self.desired
-                .iter()
-                .filter(|n| !s.panes.get(*n).is_some_and(eligible))
-                .count(),
-        );
-    }
+pub(super) fn eligible(d: &Demand) -> bool {
+    !d.denied && !d.unavailable && d.tail.is_some_and(|(_, t)| t.elapsed() < ONLINE_PROOF)
 }
 struct Active {
     pane: Pane,
@@ -173,15 +122,19 @@ async fn worker(
             return;
         }
         s.stop_socket();
-        s.clear_proofs();
-        s.next_socket = Some(Instant::now() + RECHECK);
         match result {
+            Ok(()) => {
+                s.next_socket = None;
+                None
+            }
             Err(
                 NetError::RequiresProbe
                 | NetError::Unauthorized(_)
                 | NetError::Forbidden
                 | NetError::AccountMismatch
-                | NetError::NotVerified,
+                | NetError::NotVerified
+                | NetError::Tls
+                | NetError::Redirect,
             ) => {
                 s.freeze();
                 s.access_lost.clone()
@@ -190,13 +143,32 @@ async fn worker(
                 s.freeze();
                 s.access_lost.clone()
             }
-            Err(NetError::Offline | NetError::Tls | NetError::Redirect) => {
-                s.pause();
+            Err(
+                NetError::PolicyDenied
+                | NetError::UnsupportedPlatform
+                | NetError::NotFound
+                | NetError::WrongContentType,
+            ) => {
+                s.socket_failures = MAX_FAILURES;
+                s.next_socket = None;
                 None
             }
-            // A missed ACK, overload or unsupported handshake is not an account denial. The
-            // next explicit authorized tail may restart; this worker never retries by itself.
-            _ => None,
+            Err(e) => {
+                // The coordinator gets a fresh authorized tail before reconnecting.
+                s.clear_proofs();
+                s.socket_failures = s.socket_failures.saturating_add(1);
+                let seconds = match e {
+                    NetError::RateLimited { retry_after_secs } => retry_after_secs.max(1),
+                    _ => (3_u64 << s.socket_failures.saturating_sub(1).min(5)).min(60) + s.jitter(),
+                };
+                s.next_socket = Instant::now().checked_add(Duration::from_secs(seconds));
+                if matches!(e, NetError::RateLimited { .. }) && s.next_socket.is_some() {
+                    s.socket_failures = s.socket_failures.min(MAX_FAILURES - 1);
+                } else if s.next_socket.is_none() {
+                    s.socket_failures = MAX_FAILURES;
+                }
+                None
+            }
         }
     };
     if let Some(f) = notify {
@@ -214,7 +186,14 @@ async fn connected(
     let (scope, hint) = {
         let r = weak.upgrade().ok_or(NetError::Cancelled)?;
         let mut s = r.inner();
-        if !s.run_current(run) || s.check_net(net).is_err() || !s.panes.values().any(eligible) {
+        if !s.run_current(run)
+            || s.check_net(net).is_err()
+            || !s
+                .plan
+                .desired
+                .iter()
+                .any(|n| s.panes.get(n).is_some_and(eligible))
+        {
             return Err(NetError::Cancelled);
         }
         let scope = s.session.open_socket().map_err(|_| NetError::Cancelled)?;
@@ -230,8 +209,6 @@ async fn connected(
     if let Some((f, which)) = hint {
         f(which);
     }
-    discovery::start(weak.clone(), net.clone(), run.clone());
-    let mut plan = Plan::default();
     let mut book = Book::new();
     let mut replan = true;
     let mut check_after = None;
@@ -240,8 +217,7 @@ async fn connected(
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if replan {
-            reconcile(weak, net, run, &scope, &mut ws, &mut plan, &mut book).await?;
-            if plan.desired.is_empty() {
+            if !reconcile(weak, net, run, &scope, &mut ws, &mut book).await? {
                 return Ok(());
             }
         }
@@ -272,20 +248,28 @@ async fn reconcile(
     run: &Arc<SocketRun>,
     scope: &SocketScope,
     ws: &mut NarratorSocket,
-    plan: &mut Plan,
     book: &mut Book,
-) -> std::result::Result<(), NetError> {
-    let remove = {
+) -> std::result::Result<bool, NetError> {
+    let (remove, scheduled) = {
         let r = weak.upgrade().ok_or(NetError::Cancelled)?;
         let mut s = r.inner();
         if !s.run_current(run) || s.check_net(net).is_err() {
             return Err(NetError::Cancelled);
         }
-        plan.update(&mut s);
-        let desired: BTreeSet<_> = plan.desired.iter().collect();
+        let wall = now();
+        s.replan(wall, Instant::now());
+        s.session.tick(wall).map_err(|_| NetError::RequiresProbe)?;
+        let desired: BTreeSet<_> = s.plan.desired.iter().collect();
         let remove: Vec<_> = book
             .iter()
-            .filter(|(id, b)| !desired.contains(id) || !s.holds(&b.pane))
+            .filter(|(id, b)| {
+                !desired.contains(id)
+                    || !s.holds(&b.pane)
+                    || !s.panes.get(*id).is_some_and(eligible)
+                    || !s
+                        .session
+                        .subscription_current(scope, &b.pane, &b.request, wall)
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in &remove {
@@ -296,13 +280,13 @@ async fn reconcile(
                 d.tracking = Tracking::None;
             }
         }
-        remove
+        (remove, s.plan.desired.clone())
     };
     if !remove.is_empty() {
         let ids: Vec<_> = remove.iter().map(String::as_str).collect();
         ws.unsubscribe(&ids).await?;
     }
-    for id in &plan.desired {
+    for id in &scheduled {
         if book.values().filter(|b| !b.acked).count() >= 2 {
             break;
         }
@@ -315,29 +299,18 @@ async fn reconcile(
             if !s.run_current(run) || s.check_net(net).is_err() {
                 return Err(NetError::Cancelled);
             }
+            s.replan(now(), Instant::now());
+            if !s.plan.desired.contains(id) {
+                continue;
+            }
             let Some(pane) = s
                 .panes
                 .get(id)
                 .filter(|d| eligible(d))
                 .map(|d| d.pane.clone())
             else {
-                if s.discovery
-                    && s.coverage.is_some()
-                    && !s.panes.contains_key(id)
-                    && !s.suppressed.contains(id)
-                    && s.flights.len() < 2
-                    && plan.attempted.len() < MAX_PANES
-                    && ResourceId::parse(id).is_ok()
-                    && plan.attempted.insert(id.clone())
-                {
-                    if let Ok(candidate) = s.open(id) {
-                        s.panes.get_mut(id).expect("new pane").priority =
-                            Priority::RunningOrWaiting;
-                        let key = (id.clone(), PageKey::Tail);
-                        if let Ok((flight, true)) = Reader::flight(&mut s, key.clone(), candidate) {
-                            r.spawn_tail(net, run, key, flight);
-                        }
-                    }
+                if let Some((window, flight)) = Reader::prepare_tail(&mut s, id, Instant::now()) {
+                    r.spawn_tail(net, run, window, flight);
                 }
                 continue;
             };
@@ -371,8 +344,13 @@ async fn reconcile(
             if !s.run_current(run) || s.check_net(net).is_err() {
                 return Err(NetError::Cancelled);
             }
+            s.replan(now(), Instant::now());
             match sent {
-                Ok(ref request) if s.holds(&pane) && s.panes.get(id).is_some_and(eligible) => {
+                Ok(ref request)
+                    if s.holds(&pane)
+                        && s.plan.desired.contains(id)
+                        && s.panes.get(id).is_some_and(eligible) =>
+                {
                     s.session
                         .associate_request_id(scope, &mut sub, request.as_str())
                         .map_err(|_| NetError::Protocol)?;
@@ -388,7 +366,10 @@ async fn reconcile(
                     );
                     true
                 }
-                Ok(_) => false,
+                Ok(_) => {
+                    let _ = s.session.unsubscribe(scope, &pane);
+                    false
+                }
                 Err(NetError::Busy) => {
                     let _ = s.session.unsubscribe(scope, &pane);
                     break;
@@ -403,7 +384,7 @@ async fn reconcile(
             ws.unsubscribe(&[id.as_str()]).await?;
         }
     }
-    Ok(())
+    Ok(!scheduled.is_empty())
 }
 
 #[derive(Deserialize)]
@@ -483,6 +464,7 @@ fn ingest(
                             && s.holds(&b.pane)
                         {
                             b.acked = true;
+                            s.socket_failures = 0;
                             if let Some(d) = s.panes.get_mut(n) {
                                 d.tracking = Tracking::Messages;
                             }
@@ -577,7 +559,7 @@ mod tests {
                 .replan
         );
         let view = r.inner().project(&pane, PageKey::Tail, true).unwrap();
-        assert_eq!(view["tracking"], "messages");
+        assert_eq!(view["tracking"], "untracked");
         assert_eq!(view["status"], "syncing");
         assert_eq!(view["gap"], true);
         let denied = br#"{"type":"subscribe_denied","narratorId":"alpha","requestId":"wire-17"}"#;

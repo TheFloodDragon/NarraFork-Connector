@@ -451,6 +451,39 @@ internal class NativeSettings(
         if (model != null) resetControl(p, model)
     }
 
+    private fun legacyStreaming(p: LinearLayout, s: Server) {
+        if (!s.selected || s.user == null) return
+        val control = ui.column().also(p::addView)
+        fun load() {
+            a.core.request(cmd("service.status", "serverId" to s.id)) { reply ->
+                if (!current()) return@request
+                control.removeAllViews()
+                val status = reply.optJSONObject("data").takeIf { reply.optBoolean("ok") }
+                if (status?.opt("verified") != true || wireInteger(status.opt("authEpoch")) != s.epoch) return@request
+                val enabled = status.opt("legacySocketConsent") as? Boolean ?: return@request
+                fun setConsent(allow: Boolean) {
+                    if (!current() || !a.canRequestWeb) return
+                    a.core.nativeRequest(cmd("service.streaming", "serverId" to s.id, "authEpoch" to s.epoch, "allow" to allow)) { result ->
+                        if (!current()) return@nativeRequest
+                        if (!result.optBoolean("ok") || result.optJSONObject("data")?.opt("allowed") != allow)
+                            a.notice("未更新旧版实时连接许可。", "Legacy live connection consent was not updated.")
+                        load()
+                    }
+                }
+                control.addView(ui.section(t("旧版原生实时连接", "Legacy native live connection")))
+                control.addView(ui.button(if (enabled) t("撤销许可", "Revoke consent") else t("允许旧版实时连接…", "Allow legacy live connection…")) {
+                    if (!current()) return@button
+                    if (enabled) setConsent(false)
+                    else confirm(t("允许此服务器的旧版实时连接？", "Allow a legacy live connection to this server?"), t(
+                        "旧版连接会在 WebSocket URL 中携带会话凭据；服务器或代理可能将其写入日志。仅为此已验证的服务器授权，与网页后台任务无关。",
+                        "This legacy connection puts a session credential in the WebSocket URL. Servers or proxies may write it to logs. Consent applies only to this verified server and does not enable web background tasks."
+                    ), t("我了解，允许", "Allow")) { setConsent(true) }
+                })
+            }
+        }
+        load()
+    }
+
     private fun details(p: LinearLayout, category: SettingsGroup, model: Snapshot?) {
         if (category == SettingsGroup.SYNC) {
             p.addView(ui.note(t("此设备没有消息后台运行资格。离开应用时暂停同步。",
@@ -459,6 +492,7 @@ internal class NativeSettings(
             if (limits.isNotEmpty()) p.addView(ui.note(t("当前限制：", "Current restrictions: ") + limits.joinToString(t("；", "; ")), true))
         }
         val action = categoryActions(p, category)
+        if (category == SettingsGroup.SYNC && server != null) legacyStreaming(p, server)
         if (model == null) return
         val keys = SettingsCatalog.keys(category, server != null, model.rows)
         if (keys.isEmpty()) {
@@ -471,7 +505,13 @@ internal class NativeSettings(
         )))
         val shown = if (category == SettingsGroup.SYNC) reasons(model.data.optJSONArray("blockedReasons")).toSet() else emptySet()
         if (category == SettingsGroup.SYNC) {
-            keys.groupBy { key ->
+            if ("autoFollowActive" in keys) {
+                p.addView(ui.section(t("自动跟踪", "Automatic tracking")))
+                p.addView(ui.note(t("仅控制自动发现，不影响打开的阅读窗格或最近人工查看。",
+                    "Controls automatic discovery, not open readers or recent manual views.")))
+                settingRow(p, model, "autoFollowActive", shown)
+            }
+            keys.filterNot { it == "autoFollowActive" }.groupBy { key ->
                 when (key) {
                     "background", "pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving" -> t("运行条件", "Run conditions")
                     "hotLimit", "activityLimit", "gitLimit", "gitIntervalSeconds", "taskIntervalSeconds" -> t("数量与频率", "Limits and frequency")

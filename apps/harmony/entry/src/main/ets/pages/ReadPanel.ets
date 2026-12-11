@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { Inbox, InboxItem, NoticeBinding, NoticeRoute, ReaderBlock, ReaderPage, ReaderRow, Server, displayLeaseMs, lockedPage } from '../host/Connector';
+import { Connector, Inbox, InboxItem, NoticeBinding, NoticeRoute, ReaderBlock, ReaderPage, ReaderPane, ReaderRow, RecentNarrator, Server, displayLeaseMs, lockedPage } from '../host/Connector';
 import { syncDeviceNotices } from '../host/NoticeDelivery';
 import { host } from '../host/SessionHost';
 import { text } from '../host/Appearance';
@@ -9,7 +9,11 @@ export struct ReadPanel {
   @Prop @Watch('reset') serverId: string = '';
   @Prop @Watch('reset') mode: string = 'read';
   @Prop @Watch('reset') selected: boolean = false;
+  @Prop @Watch('reset') profile: string = '';
+  @Prop @Watch('reset') authEpoch: number = 0;
   @Prop @Watch('reset') initialNarrator: string = '';
+  @Prop @Watch('reset') initialIntent: number = 0;
+  claimInitial: (id: string, narrator: string, seq: number) => boolean = (_id: string, _narrator: string, _seq: number) => false;
   openChecked: (route: NoticeRoute) => void = (_route: NoticeRoute) => {};
   openSite: () => void = () => {};
   @StorageLink('nfPrivateVisible') @Watch('reset') reveal: boolean = false;
@@ -20,55 +24,63 @@ export struct ReadPanel {
   @State private inbox: Inbox = { locked: true, items: [] };
   @State private busy: boolean = false;
   @State private message: string = '';
-  private activeServer: string = '';
+  @State private recent: RecentNarrator[] = [];
   private inboxOwner: Server | null = null;
+  private readerOwner: Server | null = null;
+  private readerCore: Connector | null = null;
+  private pane: ReaderPane | null = null;
+  private cursor: number | null = null;
+  private latestLocked: boolean = false;
   private attached: boolean = false;
-  private usedInitial: string = '';
   private generation: number = 0;
   private concealTimer: number = -1;
+  private previewTimer: number = -1;
   private cancelTimer(): void { if (this.concealTimer !== -1) clearTimeout(this.concealTimer); this.concealTimer = -1; }
-  private concealAfter(gen: number, ms: number): void {
-    this.cancelTimer();
-    this.concealTimer = setTimeout(() => { if (gen === this.generation) this.invalidate(); }, ms);
-  }
+  private cancelPreview(): void { if (this.previewTimer !== -1) clearTimeout(this.previewTimer); this.previewTimer = -1; }
   private t(zh: string,en: string): string { return text(this.locale,zh,en); }
   aboutToAppear(): void { this.attached = true; this.reset(); }
-  aboutToDisappear(): void { this.attached = false; this.usedInitial = ''; this.invalidate(); }
+  aboutToDisappear(): void { this.attached = false; this.invalidate(); }
+  private leaveReader(): void {
+    this.generation++; this.cancelTimer(); this.cancelPreview();
+    const core = this.readerCore, pane = this.pane;
+    this.readerOwner = null; this.readerCore = null; this.pane = null; this.cursor = null; this.latestLocked = false;
+    this.source = ''; this.page = lockedPage(); this.message = ''; this.busy = false;
+    if (core && pane) core.releaseRead(pane).catch(() => {});
+  }
   private invalidate(): void {
-    this.generation++; this.cancelTimer();
-    const core = host.core;
-    if (core && this.activeServer && this.source) core.releaseRead(this.activeServer,this.source).catch(() => {});
-    this.inboxOwner = null; this.source = ''; this.activeServer = ''; this.name = ''; this.page = lockedPage(); this.inbox = { locked: true, items: [] }; this.message = ''; this.busy = false;
+    this.leaveReader();
+    this.inboxOwner = null; this.name = ''; this.recent = []; this.inbox = { locked: true, items: [] };
   }
   private active(gen: number, id: string): boolean {
     return this.attached && gen === this.generation && this.reveal && AppStorage.get<boolean>('nfPrivateVisible') === true && this.selected && this.serverId === id;
   }
+  private validNarrator(name: string): boolean { return name.length > 0 && name.length <= 128 && !/[^A-Za-z0-9_-]/.test(name); }
+  private ownerMatches(row: Server): boolean { return row.id === this.serverId && row.selected && !row.cleanup && !!row.userId && row.profile === this.profile && row.authEpoch === this.authEpoch; }
   private reset(): void {
     this.invalidate();
-    if (this.mode !== 'read' || !this.initialNarrator) this.usedInitial = '';
     const gen = this.generation, id = this.serverId;
-    // Parent may change mode, server and initial target in a single render. Observe the finished selection only once.
+    // Property watches can fire separately. Consume the parent's one-shot click only after they settle.
     Promise.resolve().then(() => {
       if (!this.active(gen,id)) return;
       if (this.mode === 'inbox') { this.refreshInbox(); return; }
-      const name = this.initialNarrator, key = id + ':' + name;
-      if (this.mode === 'read' && name.length > 0 && name.length <= 128 && !/[^A-Za-z0-9_-]/.test(name) && this.usedInitial !== key) {
-        this.usedInitial = key; this.name = name; this.read(false);
-      }
+      const name = this.initialNarrator;
+      if (this.mode === 'read' && this.validNarrator(name)) this.openLatest(name,this.claimInitial(id,name,this.initialIntent));
+      else this.loadRecent();
     });
   }
   private async refreshInbox(): Promise<void> {
     const core = host.core, gen = ++this.generation, id = this.serverId;
     if (!core || !this.active(gen,id) || this.mode !== 'inbox') return;
-    this.activeServer = id; this.cancelTimer(); this.inboxOwner = null; this.inbox = { locked: true, items: [] }; this.message = ''; this.busy = true;
+    this.cancelTimer(); this.inboxOwner = null; this.inbox = { locked: true, items: [] }; this.message = ''; this.busy = true;
     try {
       await core.scope(id,true,1);
       if (!this.active(gen,id)) return;
-      const owner = (await core.list()).find(row => row.id === id && row.selected && !row.cleanup && !!row.userId);
+      const owner = (await core.list()).find(row => this.ownerMatches(row));
       if (!owner || !this.active(gen,id)) return;
       const response = await core.inbox(id);
       if (response.locked || !this.active(gen,id) || !await core.bound(owner) || !this.active(gen,id)) return;
-      this.inbox = response; this.inboxOwner = owner; this.concealAfter(gen,60000);
+      this.inbox = response; this.inboxOwner = owner;
+      this.concealTimer = setTimeout(() => { if (this.active(gen,id)) this.invalidate(); },60000);
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       syncDeviceNotices(ctx,core,() => this.active(gen,id) && host.core === core).catch(() => {});
     }
@@ -97,34 +109,107 @@ export struct ReadPanel {
     } catch { if (this.active(gen,id)) this.message = this.t('提醒已不可用。','Alert unavailable.'); }
     finally { if (gen === this.generation) this.busy = false; }
   }
-  private async read(older: boolean): Promise<void> {
-    const core = host.core, id = this.serverId, name = this.name.trim();
-    if (!this.active(this.generation,id) || !core || this.mode !== 'read' || !name || (older && (this.source !== name || this.page.beforeSeq === null))) return;
-    const gen = ++this.generation;
-    const cursor = older ? this.page.beforeSeq : null;
-    if (this.source && this.source !== name) core.releaseRead(id,this.source).catch(() => {});
-    // Discard the previous projection before the new authorization result; keep one bounded page, never an unbounded local archive.
-    this.cancelTimer(); this.page = lockedPage(); this.message = ''; this.busy = true; this.activeServer = id; this.source = name;
+  private async loadRecent(): Promise<void> {
+    const core = host.core, gen = this.generation, id = this.serverId;
+    if (!core || this.mode !== 'read' || !this.active(gen,id)) return;
+    try {
+      const owner = (await core.list()).find(row => this.ownerMatches(row));
+      if (!owner || !this.active(gen,id) || host.core !== core) return;
+      const recent = await core.recentRead(id);
+      if (this.active(gen,id) && await core.bound(owner) && this.active(gen,id) && host.core === core) this.recent = recent;
+    } catch { if (this.active(gen,id)) this.recent = []; }
+  }
+  private async forgetRecent(narrator?: string): Promise<void> {
+    const core = host.core, gen = this.generation, id = this.serverId;
+    if (!core || this.busy || !this.active(gen,id)) return;
+    this.busy = true;
+    try {
+      const owner = (await core.list()).find(row => this.ownerMatches(row));
+      if (!owner || !this.active(gen,id) || host.core !== core) return;
+      await core.forgetRead(id,narrator);
+      if (this.active(gen,id)) await this.loadRecent();
+    } catch { if (this.active(gen,id)) this.message = this.t('无法清除查看记录。','Could not forget recent views.'); }
+    finally { if (this.active(gen,id)) this.busy = false; }
+  }
+  private async openLatest(name: string, manual: boolean): Promise<void> {
+    const core = host.core, id = this.serverId;
+    if (!core || this.mode !== 'read' || !this.validNarrator(name) || !this.active(this.generation,id)) return;
+    this.leaveReader();
+    const gen = this.generation;
+    const live = (): boolean => this.active(gen,id) && host.core === core;
+    this.name = name; this.source = name; this.busy = true;
+    let unclaimed: ReaderPane | null = null;
     try {
       await core.scope(id,true,1);
-      if (!this.active(gen,id)) return;
-      const owner = (await core.list()).find(row => row.id === id && row.selected && !row.cleanup && !!row.userId);
-      if (!owner || !this.active(gen,id)) return;
-      const p = await core.read(id,name,cursor);
-      if (!this.active(gen,id) || !await core.bound(owner) || !this.active(gen,id)) return;
-      if (!p.rows.length) { this.page = p; return; }
-      const policy = await core.policy(id);
-      if (!this.active(gen,id) || !await core.bound(owner) || !this.active(gen,id)) return;
-      const remaining = displayLeaseMs(p,policy.settings['offlineLeaseMinutes']?.value,Date.now());
-      if (remaining > 0) { this.page = p; this.concealAfter(gen,remaining); }
+      if (!live()) return;
+      const owner = (await core.list()).find(row => this.ownerMatches(row));
+      if (!owner || !live()) return;
+      const opened = await core.openRead(id,name,manual,live);
+      unclaimed = opened.pane;
+      if (!live() || !await core.bound(owner) || !live()) return;
+      this.readerCore = core; this.readerOwner = owner; this.pane = unclaimed; unclaimed = null;
+      this.showProjection(gen,id,opened.preview);
+      if (manual && this.pane) await this.loadProjection(core,owner,this.pane,gen,false);
+    } catch { if (live()) this.message = this.t('未取得授权阅读窗口。','No authorized reading window.'); }
+    finally {
+      if (unclaimed) core.releaseRead(unclaimed).catch(() => {});
+      if (live()) { this.busy = false; this.schedulePreview(gen,id); this.loadRecent(); }
     }
-    catch { if (gen === this.generation) this.message = this.t('未取得授权阅读窗口。','No authorized reading window.'); }
-    finally { if (gen === this.generation) this.busy = false; }
+  }
+  private async loadProjection(core: Connector, owner: Server, pane: ReaderPane, gen: number, local: boolean): Promise<void> {
+    const id = owner.id;
+    const live = (): boolean => this.active(gen,id) && this.pane === pane && host.core === core;
+    if (!live()) return;
+    const page = local ? await core.previewRead(pane,this.cursor) : await core.read(pane,this.cursor);
+    if (!live()) return;
+    if (!await core.bound(owner)) { if (live()) this.invalidate(); return; }
+    if (live()) this.showProjection(gen,id,page);
+  }
+  private schedulePreview(gen: number, id: string): void {
+    this.cancelPreview();
+    if (!this.active(gen,id) || !this.pane) return;
+    this.previewTimer = setTimeout(() => {
+      if (this.active(gen,id)) this.read(false,true);
+    },15000);
+  }
+  private showProjection(gen: number, id: string, page: ReaderPage): void {
+    this.cancelTimer();
+    if (this.cursor === null) this.latestLocked = page.status === 'locked';
+    const remaining = displayLeaseMs(page,Date.now());
+    this.page = remaining > 0 || (page.confirmedAt === null && !page.rows.length) ? page : lockedPage();
+    if (remaining > 0) this.concealTimer = setTimeout(() => {
+      if (this.active(gen,id)) this.page = lockedPage();
+    },remaining);
+  }
+  private async read(older: boolean, local: boolean = false): Promise<void> {
+    const id = this.serverId, gen = this.generation, name = this.name.trim();
+    if (!this.active(gen,id) || this.mode !== 'read' || !this.validNarrator(name)) return;
+    if (this.busy) { if (local) this.schedulePreview(gen,id); return; }
+    const core = this.readerCore, owner = this.readerOwner, pane = this.pane;
+    if (!core || !owner || !pane || this.source !== name || (!older && !local && this.latestLocked)) {
+      if (!older && !local) await this.openLatest(name,true);
+      return;
+    }
+    if (!local) {
+      const next = older ? this.page.beforeSeq : null;
+      if (older && (next === null || (this.cursor !== null && next >= this.cursor))) return;
+      if (this.cursor !== next) { this.cancelTimer(); this.page = lockedPage(); }
+      this.cursor = next;
+    }
+    this.busy = true; this.message = '';
+    try { await this.loadProjection(core,owner,pane,gen,local); }
+    catch {
+      if (this.active(gen,id)) {
+        this.cancelTimer(); this.page = lockedPage();
+        if (!local) this.message = this.t('未取得授权阅读窗口。','No authorized reading window.');
+      }
+    }
+    finally { if (this.active(gen,id)) { this.busy = false; this.schedulePreview(gen,id); } }
   }
   private status(): string {
     switch (this.page.status) {
       case 'firstSync': return this.t('首次同步：尚无缓存','First sync: no cache');
-      case 'syncing': return this.t('缓存 · 同步中','Cached · syncing');
+      case 'syncing': return this.page.source === 'online' ? this.t('已确认的在线快照','Authorized online snapshot') : this.t('缓存 · 同步中','Cached · syncing');
       case 'offline': return this.t('缓存 · 离线','Cached · offline');
       case 'online': return this.t('已确认的只读窗口','Verified read-only window');
       case 'lostAccess': return this.t('失去访问权限','Access revoked');
@@ -137,6 +222,10 @@ export struct ReadPanel {
       case 'chat': return this.t('聊天','Chat'); case 'review': return this.t('待审核','Review'); default: return this.t('待查看','To review'); }
   }
   private stamp(): string { return this.page.confirmedAt !== null ? new Date(this.page.confirmedAt * 1000).toLocaleString() : ''; }
+  private recentTime(item: RecentNarrator): string {
+    const date = new Date(item.lastViewedAt * 1000).toLocaleString(), until = item.trackingUntil;
+    return until !== null && until * 1000 > Date.now() ? date + this.t(' · 跟踪至 ',' · Tracking until ') + new Date(until * 1000).toLocaleString() : date;
+  }
   private block(block: ReaderBlock): string { return block.kind === 'text' ? (block.text || '') : (block.kind === 'tool' ? this.t('工具活动','Tool activity') : this.t('未支持的消息块','Unsupported block')); }
   @Builder
   action(label: string, click: () => void, enabled: boolean = true) {
@@ -162,13 +251,28 @@ export struct ReadPanel {
         this.action(this.t('刷新收件箱','Refresh inbox'),() => this.refreshInbox(),this.reveal)
       } else {
         Text(this.t('只读阅读','Read-only history')).fontSize(23).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-        TextInput({ text: this.name, placeholder: this.t('叙述者 ID','Narrator ID') }).maxLength(256).enabled(this.reveal).onChange((value: string) => {
-          if (this.source && this.source !== value.trim()) { this.invalidate(); } this.name = value;
+        TextInput({ text: this.name, placeholder: this.t('叙述者 ID','Narrator ID') }).maxLength(128).enabled(this.reveal).onChange((value: string) => {
+          if (this.source && this.source !== value.trim()) this.leaveReader();
+          this.name = value;
         })
         Flex({ wrap: FlexWrap.Wrap }) {
-          this.action(this.t('读取最新页','Read latest page'), () => this.read(false), this.reveal && !!this.name.trim())
+          this.action(this.t('读取最新页','Read latest page'), () => this.read(false), this.reveal && this.validNarrator(this.name.trim()))
           this.action(this.t('读取更早一页','Read earlier page'), () => this.read(true), this.reveal && this.page.beforeSeq !== null)
           this.action(this.t('打开在线原页','Open original site'), () => this.openSite(), this.reveal)
+        }
+        if (this.reveal && this.recent.length > 0) {
+          Text(this.t('最近人工查看','Recently viewed')).fontSize(17).fontColor($r('app.color.ink'))
+          ForEach(this.recent, (item: RecentNarrator) => {
+            Row({ space: 6 }) {
+              Column() {
+                Text(item.narratorId).fontColor($r('app.color.ink'))
+                Text(this.recentTime(item)).fontSize(12).fontColor($r('app.color.muted'))
+              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+              this.action(this.t('打开','Open'), () => this.openLatest(item.narratorId,true))
+              this.action(this.t('忘记','Forget'), () => this.forgetRecent(item.narratorId))
+            }.width('100%')
+          }, (item: RecentNarrator): string => item.narratorId)
+          this.action(this.t('忘记全部','Forget all'), () => this.forgetRecent())
         }
         Text(this.status()).fontColor($r('app.color.signal')).fontWeight(FontWeight.Medium).accessibilityText(this.status())
         if (this.reveal && this.page.confirmedAt !== null) { Text(this.t('上次确认：','Last verified: ') + this.stamp()).fontSize(13).fontColor($r('app.color.muted')) }

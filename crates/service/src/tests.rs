@@ -24,15 +24,29 @@ fn probe() -> Vec<SyntheticReply> {
 fn me(id: &str) -> SyntheticReply {
     reply("GET", "api/auth/me", json!({"id":id}))
 }
+fn set_follow(p: &mut PolicyStore, enabled: bool) {
+    let revision = p
+        .dispatch(&json!({"op":"policy.get","scope":"global"}))
+        .unwrap()["revision"]
+        .clone();
+    p.dispatch(
+        &json!({"op":"policy.set","scope":"global","expectedRevision":revision,
+        "patch":{"autoFollowActive":enabled}}),
+    )
+    .unwrap();
+}
 fn fixture(script: Vec<SyntheticReply>) -> (TempDir, Services) {
     let dir = tempdir().unwrap();
-    let policy = Arc::new(Mutex::new(PolicyStore::open(dir.path()).unwrap()));
+    let mut policy = PolicyStore::open(dir.path()).unwrap();
+    // Existing command-sequence fixtures script only the explicitly requested reads.
+    set_follow(&mut policy, false);
+    let policy = Arc::new(Mutex::new(policy));
     let n = Network::scripted_fixture(script).unwrap();
     let services = Services::new(dir.path(), policy, n).unwrap();
     (dir, services)
 }
 fn device(s: &Services, locked: bool, online: bool, foreground: bool) {
-    let r = json!({"op":"device.update","locked":locked,"online":online,"foreground":foreground});
+    let r = json!({"op":"device.update","locked":locked,"online":online,"foreground":foreground,"powerSaving":false});
     s.core.policy.lock().unwrap().dispatch_native(&r).unwrap();
     s.reconcile(&r).unwrap();
 }
@@ -243,4 +257,207 @@ fn locking_while_the_first_party_me_is_in_flight_aborts_without_waiting_or_bindi
     assert_eq!(binds.load(Ordering::SeqCst), 0);
     assert!(!s.is_verified(ID, 1));
     assert_eq!(s.request(&reader(ID)).unwrap()["rows"], json!([]));
+}
+
+#[test]
+fn scoped_reader_does_not_need_an_original_web_pane_and_only_manual_open_records_recent() {
+    let mut script = probe();
+    script.push(me("reader-account"));
+    script.push(reply(
+        "GET",
+        "api/narrators/story/pretext-document?limit=40",
+        json!({
+            "narratorId":"story","messages":[],"minSeq":null,"maxSeq":null,
+            "hasPrev":false,"hasNext":false,"messageVersion":1
+        }),
+    ));
+    let (_d, s) = fixture(script);
+    device(&s, false, true, true);
+    s.select(ID, URL, 2, None).unwrap();
+    s.apply_scope(&json!({"op":"device.scope","serverId":ID,"selected":true,"visiblePanes":0}))
+        .unwrap();
+    assert_eq!(s.restore(ID, 2, b"nfs_fixture", true, |_| Ok(())), 0);
+    let begin = |manual| {
+        s.request(&json!({"op":"reader.open","serverId":ID,"narratorId":"story","manual":manual}))
+            .unwrap()["paneHandle"]
+            .as_u64()
+            .unwrap()
+    };
+    let rows = || {
+        s.request(&json!({"op":"reader.recent","serverId":ID}))
+            .unwrap()["items"]
+            .clone()
+    };
+    let read = |h| {
+        s.request(&json!({"op":"reader.view","serverId":ID,"narratorId":"story","paneHandle":h}))
+            .unwrap()
+    };
+    let preview = |h| {
+        s.request(&json!({"op":"reader.preview","serverId":ID,"narratorId":"story","paneHandle":h}))
+            .unwrap()
+    };
+    let release = |h| {
+        s.request(&json!({"op":"reader.release","serverId":ID,"narratorId":"story","paneHandle":h}))
+            .unwrap()
+    };
+    let restored = begin(false);
+    assert_eq!(read(restored)["source"], "online");
+    assert_eq!(rows(), json!([]));
+    let manual = begin(true);
+    assert_ne!(manual, restored);
+    assert_eq!(preview(manual)["source"], "online");
+    assert_eq!(rows(), json!([]));
+    assert_eq!(read(manual)["source"], "online");
+    let recent = rows();
+    assert_eq!(recent[0]["narratorId"], "story");
+    assert_eq!(
+        recent[0]["trackingUntil"].as_i64().unwrap() - recent[0]["lastViewedAt"].as_i64().unwrap(),
+        900
+    );
+    release(restored);
+    assert_eq!(preview(restored)["status"], "locked");
+    assert_eq!(preview(manual)["source"], "online");
+    release(manual);
+    assert_eq!(rows(), recent);
+    device(&s, true, true, true);
+    assert_eq!(rows(), json!([]));
+    assert_eq!(preview(manual)["status"], "locked");
+}
+
+#[test]
+fn verified_selection_can_discover_without_web_pane_or_legacy_consent() {
+    let mut script = probe();
+    script.push(me("reader-account"));
+    for state in ["working", "waiting"] {
+        script.push(reply("GET", &format!("api/narrators?standalone=all&status={state}&limit=40"), json!({"items":[{"id":state,"status":state}],"totalCount":1,"hasMore":false,"nextCursor":null})));
+    }
+    let (_d, s) = fixture(script);
+    set_follow(&mut lock(&s.core.policy), true);
+    device(&s, false, true, true);
+    s.select(ID, URL, 2, None).unwrap();
+    s.apply_scope(&json!({"op":"device.scope","serverId":ID,"selected":true,"visiblePanes":0}))
+        .unwrap();
+    assert_eq!(s.restore(ID, 2, b"nfs_fixture", true, |_| Ok(())), 0);
+    let scope = s.core.scope(ID).unwrap();
+    let reader = lock(&scope.state).private.as_ref().unwrap().reader.clone();
+    s.driver.handle.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let status = reader.tracking_status();
+                if status["discovery"]["state"] == "checked" {
+                    assert_eq!(status["discovery"]["candidates"], 2);
+                    assert_eq!(status["streamingAllowed"], false);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    });
+    set_follow(&mut lock(&s.core.policy), false);
+    s.reconcile(&json!({"op":"policy.set"})).unwrap();
+    assert_eq!(reader.tracking_status()["discovery"]["state"], "disabled");
+    assert!(s.is_verified(ID, 2));
+}
+
+#[test]
+fn ordinary_network_suspend_rechecks_identity_and_does_not_reuse_plaintext() {
+    let mut script = probe();
+    let tail = |word: &str| {
+        reply(
+            "GET",
+            "api/narrators/story/pretext-document?limit=40",
+            json!({
+                "narratorId":"story","messages":[{"id":"m1","narratorId":"story","role":"assistant","seq":1,"contentJson":[{"type":"text","text":word}],"parentToolUseId":null}],
+                "minSeq":1,"maxSeq":1,"hasPrev":false,"hasNext":false,"messageVersion":2
+            }),
+        )
+    };
+    script.extend([me("same-account"), tail("before")]);
+    script.extend(probe());
+    script.extend([me("same-account"), tail("after")]);
+    let (_d, s) = fixture(script);
+    device(&s, false, true, true);
+    s.select(ID, URL, 2, None).unwrap();
+    s.apply_scope(&json!({"op":"device.scope","serverId":ID,"selected":true,"visiblePanes":0}))
+        .unwrap();
+    let restore = || s.restore(ID, 2, b"nfs_fixture", true, |_| Ok(()));
+    assert_eq!(restore(), 0);
+    assert_eq!(s.cache_key(ID, 2, &[13; 32], true), 0);
+    let handle = s
+        .request(&json!({"op":"reader.open","serverId":ID,"narratorId":"story","manual":true}))
+        .unwrap()["paneHandle"]
+        .clone();
+    let query = |op| {
+        s.request(&json!({"op":op,"serverId":ID,"narratorId":"story","paneHandle":handle}))
+            .unwrap()
+    };
+    let recents = || {
+        s.request(&json!({"op":"reader.recent","serverId":ID}))
+            .unwrap()["items"]
+            .clone()
+    };
+    assert_eq!(
+        query("reader.view")["rows"][0]["blocks"][0]["text"],
+        "before"
+    );
+    let recent = recents();
+    device(&s, false, false, true);
+    assert_eq!(
+        s.request(&json!({"op":"service.status","serverId":ID}))
+            .unwrap()["cacheKeyMounted"],
+        false
+    );
+    assert!(key_store::has_store(&s.core.root, ID, 2).unwrap());
+    assert_eq!(query("reader.preview")["rows"], json!([]));
+    assert_eq!(recents(), recent);
+    device(&s, false, true, true);
+    assert_eq!(query("reader.preview")["rows"], json!([]));
+    assert_eq!(restore(), 0);
+    assert_eq!(query("reader.preview")["rows"], json!([]));
+    assert_eq!(
+        query("reader.view")["rows"][0]["blocks"][0]["text"],
+        "after"
+    );
+    assert_eq!(recents(), recent);
+}
+
+#[test]
+fn foreground_reverification_after_permitted_background_keeps_same_bound_reader() {
+    let mut script = probe();
+    script.push(me("same-account"));
+    let (_d, s) = fixture(script);
+    let settings = {
+        let mut policy = lock(&s.core.policy);
+        let revision = policy
+            .dispatch(&json!({"op":"policy.get","scope":"global"}))
+            .unwrap()["revision"]
+            .clone();
+        let change = json!({"op":"policy.set","scope":"global","expectedRevision":revision,"patch":{"background":true,"status":false,"prefetch":true}});
+        policy.dispatch(&change).unwrap();
+        change
+    };
+    s.reconcile(&settings).unwrap();
+    let applied = |fg| {
+        let facts = json!({"op":"device.update","foreground":fg,"online":true,"locked":false,"powerSaving":false,"eligible":true});
+        lock(&s.core.policy).dispatch_native(&facts).unwrap();
+        s.reconcile(&facts).unwrap();
+    };
+    applied(true);
+    s.select(ID, URL, 2, None).unwrap();
+    s.apply_scope(&json!({"op":"device.scope","serverId":ID,"selected":true,"visiblePanes":0}))
+        .unwrap();
+    assert_eq!(s.restore(ID, 2, b"nfs_fixture", true, |_| Ok(())), 0);
+    let scope = s.core.scope(ID).unwrap();
+    let reader = lock(&scope.state).private.as_ref().unwrap().reader.clone();
+    applied(false);
+    assert!(s.is_verified(ID, 2));
+    applied(true);
+    assert!(!s.is_verified(ID, 2));
+    assert!(reader.is_paused());
+    assert!(Arc::ptr_eq(
+        &reader,
+        &lock(&scope.state).private.as_ref().unwrap().reader
+    ));
 }

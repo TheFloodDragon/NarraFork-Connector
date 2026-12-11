@@ -22,6 +22,20 @@ async function test() {
   assert.equal(typeof h, 'string');
   assert.equal(await host.call(h, 'a'), 'call:a');
   assert.equal(await host.callNative(h, 'a'), 'native:a');
+  const serverId = 'a'.repeat(32), narratorId = 'story', paneHandle = Number.MAX_SAFE_INTEGER;
+  for (const request of [
+    { op: 'reader.open', narratorId, manual: false },
+    { op: 'reader.preview', narratorId, paneHandle, beforeSeq: 4 },
+    { op: 'reader.release', narratorId, paneHandle },
+    { op: 'reader.recent' }, { op: 'reader.forget' }, { op: 'service.status' },
+  ]) {
+    const body = JSON.stringify({ ...request, serverId });
+    assert.equal(await host.call(h, body), 'call:' + body);
+  }
+  for (const allow of [true, false]) {
+    const body = JSON.stringify({ op: 'service.streaming', serverId, authEpoch: 7, allow });
+    assert.equal(await host.callNative(h, body), 'native:' + body);
+  }
   const backing = Uint8Array.from({length: 34}, (_, i) => 0x9f + i);
   const key = backing.subarray(1, 33);
   const pending = host.call(h, 'slow');

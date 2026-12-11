@@ -2,7 +2,7 @@
 //! Inputs from IPC are object IDs and validated page edges, never documents, frames or grants.
 use connector_net::{NetError, ReadRoute, ResourceId, Server, Window};
 use connector_sync::{
-    scheduler::{Device, Priority, Scheduler},
+    scheduler::{Priority, Scheduler},
     store::{Limits, Store},
     AccessClass, HttpWindow, Identity, PageKey, Pane, Protocol, ReadTicket, ReaderStatus,
     ReaderView, Session, SocketScope, SyncError,
@@ -10,7 +10,10 @@ use connector_sync::{
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{watch, Semaphore};
@@ -29,6 +32,12 @@ const MAX_FLIGHTS: usize = 32;
 const MAX_READS_PER_WINDOW: usize = 24;
 const RATE_WINDOW: Duration = Duration::from_secs(10);
 const COALESCE: Duration = Duration::from_secs(2);
+const RECENT_SECS: i64 = 15 * 60;
+const MAX_RECENT: usize = 50;
+const MAX_CANDIDATES: usize = 320;
+const ACTIVE_EVIDENCE: Duration = Duration::from_secs(180);
+const QUANTUM: Duration = Duration::from_secs(30);
+static NEXT_VIEW: AtomicU64 = AtomicU64::new(1);
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
 const MOBILE: bool = cfg!(any(
     target_os = "android",
@@ -73,7 +82,7 @@ enum Tracking {
 }
 struct Demand {
     pane: Pane,
-    priority: Priority,
+    retry_tail: Option<Instant>,
     tail: Option<(Protocol, Instant)>,
     tracking: Tracking,
     denied: bool,
@@ -93,16 +102,56 @@ struct Flight {
 struct SocketRun {
     stop: watch::Sender<bool>,
 }
+/// Host views are separate from the one shared data pane for each narrator.
+struct Viewport {
+    narrator: String,
+    manual: bool,
+}
+#[derive(Clone, Copy)]
+struct RecentVisit {
+    at: i64,
+    mono: Instant,
+}
+impl RecentVisit {
+    fn until(self) -> i64 {
+        self.at.saturating_add(RECENT_SECS)
+    }
+    fn remaining(self, wall: i64, mono: Instant) -> Duration {
+        if wall < self.at || wall >= self.until() {
+            return Duration::ZERO;
+        }
+        Duration::from_secs((self.until() - wall) as u64).min(
+            Duration::from_secs(RECENT_SECS as u64)
+                .saturating_sub(mono.saturating_duration_since(self.mono)),
+        )
+    }
+}
+#[derive(Default)]
+struct FollowPlan {
+    priorities: BTreeMap<String, Priority>,
+    desired: Vec<String>,
+    limits: Option<(Option<Protocol>, usize, usize)>,
+    planned_at: Option<Instant>,
+}
 struct Inner {
     session: Session,
     bound: Option<Server>,
     phase: Phase,
     panes: BTreeMap<String, Demand>,
+    views: BTreeMap<u64, Viewport>,
+    legacy: BTreeSet<String>,
+    recent: BTreeMap<String, RecentVisit>,
+    active_ids: BTreeMap<String, Instant>,
     flights: BTreeMap<WindowId, Arc<Flight>>,
     history: VecDeque<Instant>,
     scheduler: Scheduler,
+    plan: FollowPlan,
     streaming: bool,
     discovery: bool,
+    coordinator: Option<Arc<SocketRun>>,
+    next_scan: Option<Instant>,
+    scan_blocked: bool,
+    scan_stale: bool,
     unsupported: bool,
     coverage: Option<(usize, bool)>,
     suppressed: BTreeSet<String>,
@@ -113,6 +162,7 @@ struct Inner {
     run: Option<Arc<SocketRun>>,
     scope: Option<SocketScope>,
     next_socket: Option<Instant>,
+    socket_failures: u8,
     ever_connected: bool,
     hint: Option<Hint>,
     access_lost: Option<AccessLost>,
@@ -125,11 +175,20 @@ impl Inner {
             bound: None,
             phase: Phase::Active,
             panes: BTreeMap::new(),
+            views: BTreeMap::new(),
+            legacy: BTreeSet::new(),
+            recent: BTreeMap::new(),
+            active_ids: BTreeMap::new(),
             flights: BTreeMap::new(),
             history: VecDeque::new(),
             scheduler: Scheduler::default(),
+            plan: FollowPlan::default(),
             streaming: false,
             discovery: false,
+            coordinator: None,
+            next_scan: None,
+            scan_blocked: false,
+            scan_stale: false,
             unsupported: false,
             coverage: None,
             suppressed: BTreeSet::new(),
@@ -140,6 +199,7 @@ impl Inner {
             run: None,
             scope: None,
             next_socket: None,
+            socket_failures: 0,
             ever_connected: false,
             hint: None,
             access_lost: None,
@@ -162,7 +222,7 @@ impl Inner {
             id.to_owned(),
             Demand {
                 pane: pane.clone(),
-                priority: Priority::Visible,
+                retry_tail: None,
                 tail: None,
                 tracking: Tracking::None,
                 denied: false,
@@ -171,6 +231,138 @@ impl Inner {
             },
         );
         Ok(pane)
+    }
+    fn view_current(&self, n: &str, handle: u64) -> bool {
+        self.views.get(&handle).is_some_and(|v| v.narrator == n)
+    }
+    fn note_view(&mut self, n: &str, handle: u64, value: &Value, wall: i64, mono: Instant) {
+        if wall < 0
+            || !matches!(
+                value["status"].as_str(),
+                Some("online" | "syncing" | "offline")
+            )
+            || !value["confirmedAt"].is_i64()
+        {
+            return;
+        }
+        let Some(v) = self.views.get_mut(&handle) else {
+            return;
+        };
+        if v.narrator != n || !std::mem::take(&mut v.manual) {
+            return;
+        }
+        self.recent
+            .insert(n.to_owned(), RecentVisit { at: wall, mono });
+        if self.recent.len() > MAX_RECENT {
+            let oldest = self
+                .recent
+                .iter()
+                .min_by_key(|(_, r)| r.mono)
+                .map(|(id, _)| id.clone());
+            if let Some(id) = oldest {
+                self.recent.remove(&id);
+            }
+        }
+    }
+    fn visible(&self, id: &str) -> bool {
+        self.legacy.contains(id) || self.views.values().any(|v| v.narrator == id)
+    }
+    fn priorities(&self, wall: i64, mono: Instant) -> BTreeMap<String, Priority> {
+        let mut desired = BTreeMap::new();
+        for (n, visit) in &self.recent {
+            if !visit.remaining(wall, mono).is_zero() {
+                desired.insert(n.clone(), Priority::Recent);
+            }
+        }
+        for (n, &seen) in &self.active_ids {
+            if mono.saturating_duration_since(seen) < ACTIVE_EVIDENCE {
+                desired.insert(n.clone(), Priority::RunningOrWaiting);
+            }
+        }
+        for n in self
+            .legacy
+            .iter()
+            .chain(self.views.values().map(|v| &v.narrator))
+        {
+            desired.insert(n.clone(), Priority::Visible);
+        }
+        desired
+    }
+    fn drop_pane(&mut self, id: &str) {
+        self.forget_flights(Some(id));
+        if let Some(d) = self.panes.remove(id) {
+            self.session.close(&d.pane);
+        }
+    }
+    fn replan(&mut self, wall: i64, mono: Instant) {
+        self.active_ids
+            .retain(|_, seen| mono.saturating_duration_since(*seen) < ACTIVE_EVIDENCE);
+        let demand = self.priorities(wall, mono);
+        let limits = (self.family, self.hot, self.total);
+        let limit = match self.family {
+            Some(Protocol::Blocks) => self.hot.min(self.total),
+            _ => self.hot.min(self.total).min(5),
+        };
+        let ready: BTreeMap<_, _> = demand
+            .iter()
+            .filter(|(n, _)| {
+                !self.suppressed.contains(*n)
+                    && self
+                        .panes
+                        .get(*n)
+                        .is_none_or(|d| !d.denied && !d.unavailable)
+            })
+            .map(|(n, &p)| (n.clone(), p))
+            .collect();
+        if self.plan.priorities != ready
+            || self.plan.limits != Some(limits)
+            || self
+                .plan
+                .planned_at
+                .is_none_or(|at| mono.saturating_duration_since(at) >= QUANTUM)
+        {
+            self.plan.desired = if self.streaming {
+                self.scheduler.messages(&ready, limit)
+            } else {
+                vec![]
+            };
+            self.plan.priorities = ready;
+            self.plan.limits = Some(limits);
+            self.plan.planned_at = Some(mono);
+        }
+        let cold: Vec<_> = self
+            .panes
+            .keys()
+            .filter(|n| !self.visible(n) && !self.plan.desired.contains(n))
+            .cloned()
+            .collect();
+        for id in cold {
+            self.drop_pane(&id);
+        }
+        self.untracked = demand
+            .keys()
+            .filter(|n| {
+                !self
+                    .panes
+                    .get(*n)
+                    .is_some_and(|d| d.tracking == Tracking::Messages)
+            })
+            .count();
+    }
+    fn next_expiry(&self, wall: i64, mono: Instant) -> Option<Instant> {
+        self.recent
+            .values()
+            .filter_map(|r| {
+                let span = r.remaining(wall, mono);
+                (!span.is_zero()).then(|| mono + span)
+            })
+            .chain(
+                self.active_ids
+                    .values()
+                    .map(|&t| t + ACTIVE_EVIDENCE)
+                    .filter(|&t| t > mono),
+            )
+            .min()
     }
     fn holds(&self, pane: &Pane) -> bool {
         self.panes
@@ -202,73 +394,112 @@ impl Inner {
         for d in self.panes.values_mut() {
             d.tracking = Tracking::None;
         }
-        self.untracked = self.panes.len();
+    }
+    fn stop_coordinator(&mut self) {
+        if let Some(run) = self.coordinator.take() {
+            run.stop.send_replace(true);
+        }
     }
     fn clear_proofs(&mut self) {
         self.family = None;
-        self.coverage = None;
-        self.suppressed.clear();
-        self.scheduler = Scheduler::default();
+        self.plan = FollowPlan::default();
         for d in self.panes.values_mut() {
-            self.scheduler.release(d.pane.epoch());
             d.tail = None;
+            d.retry_tail = None;
             d.tracking = Tracking::None;
             d.last_success = None;
         }
+    }
+    fn clear_discovery(&mut self) {
+        self.active_ids.clear();
+        self.coverage = None;
+        self.next_scan = None;
+        self.scan_stale = false;
+        self.scan_blocked = false;
     }
     fn pause(&mut self) {
         if self.phase == Phase::Cancelled {
             return;
         }
         self.phase = Phase::Paused;
+        self.stop_coordinator();
         self.stop_socket();
         self.forget_flights(None);
+        self.clear_discovery();
         self.clear_proofs();
         self.session.disconnect();
     }
     fn freeze(&mut self) {
+        self.pause();
         self.phase = Phase::Cancelled;
-        self.stop_socket();
-        self.forget_flights(None);
-        self.clear_proofs();
+        self.views.clear();
+        self.legacy.clear();
+        self.recent.clear();
         let _ = self.session.lock(now());
         self.bound = None;
     }
     fn deny(&mut self, id: &str) {
         self.forget_flights(Some(id));
-        let _ = self.session.deny(id, now());
+        self.recent.remove(id);
+        self.active_ids.remove(id);
+        if self.suppressed.len() < MAX_CANDIDATES {
+            self.suppressed.insert(id.to_owned());
+        }
+        if self.session.deny(id, now()).is_err() {
+            self.freeze();
+            return;
+        }
         if let Some(d) = self.panes.get_mut(id) {
             d.denied = true;
             d.tail = None;
             d.last_success = None;
             d.tracking = Tracking::None;
-            self.scheduler.release(d.pane.epoch());
         }
     }
     fn domain_unavailable(&mut self) {
         self.unsupported = true;
+        self.stop_coordinator();
         self.stop_socket();
+        self.clear_discovery();
         self.clear_proofs();
         self.forget_flights(None);
         let ids: Vec<_> = self.panes.keys().cloned().collect();
         for n in ids {
-            let _ = self.session.deny(&n, now());
+            self.deny(&n);
         }
     }
     fn tail_success(&mut self, pane: &Pane, family: Protocol) {
         if self.family.is_some_and(|f| f != family) {
-            // Mixed authoritative wire families on a single verified deployment are not a
-            // negotiated protocol change. Hide old panes until the host revalidates it.
+            // Mixed wire families are not a negotiated deployment change.
             self.domain_unavailable();
             return;
         }
         self.family = Some(family);
         if let Some(d) = self.panes.get_mut(pane.narrator_id()) {
             d.tail = Some((family, Instant::now()));
-            let _ = self
-                .scheduler
-                .retain(pane.epoch(), pane.narrator_id(), d.priority);
+            d.retry_tail = None;
+            self.suppressed.remove(pane.narrator_id());
         }
+    }
+    fn jitter(&self) -> u64 {
+        self.session
+            .identity()
+            .server_id()
+            .bytes()
+            .fold(0_u64, |v, b| (v * 31 + u64::from(b)) % 4)
+    }
+    fn discovery_status(&self) -> Value {
+        let state = match () {
+            _ if self.unsupported || self.scan_blocked => "unavailable",
+            _ if !self.discovery => "disabled",
+            _ if self.scan_stale => "stale",
+            _ if self.coverage.is_some() => "checked",
+            _ => "notChecked",
+        };
+        let observed = self
+            .coverage
+            .map(|(remaining, truncated)| (remaining, truncated || self.scan_stale));
+        json!({"state":state,"remaining":observed.map(|v|v.0),"truncated":observed.map(|v|v.1),"candidates":self.active_ids.len()})
     }
     fn project(&mut self, pane: &Pane, key: PageKey, online: bool) -> Result<Value> {
         if self.phase == Phase::Cancelled {
@@ -278,18 +509,21 @@ impl Inner {
             return Err("staleReader".into());
         }
         let d = &self.panes[pane.narrator_id()];
-        if d.denied {
-            return Ok(hidden(ReaderStatus::LostAccess, self.session.revision()));
-        }
         if d.unavailable || self.unsupported {
             return Ok(hidden(ReaderStatus::Unavailable, self.session.revision()));
         }
+        if d.denied {
+            return Ok(hidden(ReaderStatus::LostAccess, self.session.revision()));
+        }
         let online = online && self.phase == Phase::Active;
         let when = now();
-        let mut view: ReaderView = self
-            .session
-            .view(pane, key, when, online)
-            .map_err(sync_error)?;
+        let mut view: ReaderView = match self.session.view(pane, key, when, online) {
+            Ok(view) => view,
+            Err(SyncError::NoEarlierPage) if !online => {
+                return Ok(hidden(ReaderStatus::Locked, self.session.revision()));
+            }
+            Err(error) => return Err(sync_error(error)),
+        };
         let tracking = if online { d.tracking } else { Tracking::None };
         let surface = matches!(view.status, ReaderStatus::Syncing | ReaderStatus::Online) && online;
         // A temporarily growing overlay may exceed the host window before its merged
@@ -301,25 +535,33 @@ impl Inner {
         }
         let mut result = serde_json::to_value(&view).map_err(|_| "readerProjection")?;
         result["omittedRows"] = omitted.into();
-        result["readOnly"] = true.into();
-        result["tracking"] = (if !surface {
+        result["source"] = if surface {
+            json!("online")
+        } else if matches!(view.status, ReaderStatus::Offline) {
+            json!("cache")
+        } else {
+            Value::Null
+        };
+        result["tracking"] = (if !surface || key != PageKey::Tail {
             "untracked"
         } else {
             match tracking {
-                Tracking::None => "untracked",
                 Tracking::Pending => "awaitingAck",
-                Tracking::Messages => "messages",
+                Tracking::Messages if !view.gap && self.session.tracks_messages(pane, when) => {
+                    "messages"
+                }
+                Tracking::None | Tracking::Messages => "untracked",
             }
         })
         .into();
-        result["stream"] = if key == PageKey::Tail && surface && tracking == Tracking::Messages {
+        result["stream"] = if result["tracking"] == "messages" {
             serde_json::to_value(self.session.stream_view(pane, when).map_err(sync_error)?)
                 .map_err(|_| "readerProjection")?
         } else {
             json!([])
         };
         result["untracked"] = self.untracked.into();
-        result["discovery"] = self.coverage.map_or_else(||json!({"state":"notChecked"}),|(remaining,truncated)|json!({"state":"checked","remaining":remaining,"truncated":truncated}));
+        result["discovery"] = self.discovery_status();
         Ok(result)
     }
     fn check_net(&self, net: &Server) -> Result<()> {
@@ -419,8 +661,7 @@ impl Reader {
         if s.limits == Some(limits) {
             return Ok(());
         }
-        s.stop_socket();
-        s.clear_proofs();
+        // Changing disk policy does not cancel an existing online subscription.
         s.forget_flights(None);
         if let Err(e) = s.session.set_cache_limits(limits, now()) {
             s.freeze();
@@ -474,45 +715,48 @@ impl Reader {
         self.changed.send_replace(());
         Ok(())
     }
-    /// This is a native transport policy, not an IPC capability. A subsequent authorized
-    /// Tail is necessary before a connection is attempted after toggling this policy.
-    pub fn allow_streaming(&self, enable: bool) {
+    pub fn hide_views(&self) {
         let mut s = self.inner();
-        if s.streaming != enable {
-            s.streaming = enable;
-            s.stop_socket();
-            s.clear_proofs();
-            s.forget_flights(None);
-            self.changed.send_replace(());
-        }
-    }
-    /// A separate native message-work policy. Reducing it also cancels any discovery GET or
-    /// candidate tail already in progress. Only the next explicitly authorized Tail restarts.
-    pub fn set_discovery(&self, enable: bool) {
-        let mut s = self.inner();
-        if s.discovery == enable {
-            return;
-        }
-        s.discovery = enable;
-        s.stop_socket();
-        s.clear_proofs();
-        Self::drop_candidates(&mut s);
+        s.views.clear();
+        s.legacy.clear();
+        s.replan(now(), Instant::now());
         self.changed.send_replace(());
     }
-    fn drop_candidates(s: &mut Inner) {
-        let ids: Vec<_> = s
-            .panes
-            .iter()
-            .filter(|(_, d)| d.priority == Priority::RunningOrWaiting)
-            .map(|(n, _)| n.clone())
-            .collect();
-        for n in ids {
-            s.forget_flights(Some(&n));
-            if let Some(d) = s.panes.remove(&n) {
-                s.scheduler.release(d.pane.epoch());
-                s.session.close(&d.pane);
-            }
+    /// Called only after an independent first-party `/me` and the binding CAS succeed.
+    /// No plaintext or tail/socket evidence survives pause, but the current cache and MRU can.
+    pub fn resume(&self, net: &Server, identity: &Identity) -> Result<()> {
+        let mut s = self.inner();
+        if s.phase != Phase::Paused
+            || s.session.identity() != identity
+            || !net.is_verified_subject(identity.user_id())
+        {
+            return Err("readerNotVerified".into());
         }
+        s.session.reconnect(identity, now()).map_err(sync_error)?;
+        s.phase = Phase::Active;
+        s.bound = Some(net.clone());
+        s.next_socket = None;
+        s.socket_failures = 0;
+        self.changed.send_replace(());
+        Ok(())
+    }
+    pub fn suspended_cache_secs(&self) -> u64 {
+        self.inner().session.suspended_cache_secs(now())
+    }
+    pub fn detach_suspended_store(&self) -> bool {
+        let mut s = self.inner();
+        if s.phase != Phase::Paused {
+            return false;
+        }
+        s.session.detach_suspended_store();
+        true
+    }
+    pub fn is_paused(&self) -> bool {
+        self.inner().phase == Phase::Paused
+    }
+    pub fn tracking_status(&self) -> Value {
+        let s = self.inner();
+        json!({"discovery":s.discovery_status(),"untracked":s.untracked,"streamingAllowed":s.streaming})
     }
     pub fn pause(&self) {
         self.inner().pause();
@@ -531,26 +775,138 @@ impl Reader {
         self.inner().deny(narrator);
         self.changed.send_replace(());
     }
-    pub fn release(&self, narrator: &str) {
+    pub fn release(&self, narrator: &str, handle: Option<u64>) {
         let mut s = self.inner();
-        s.forget_flights(Some(narrator));
-        if s.discovery && s.suppressed.len() < MAX_PANES && s.panes.contains_key(narrator) {
-            s.suppressed.insert(narrator.to_owned());
+        if let Some(h) = handle {
+            if !s.view_current(narrator, h) {
+                return;
+            }
+            s.views.remove(&h);
+        } else {
+            s.legacy.remove(narrator);
         }
-        if let Some(d) = s.panes.remove(narrator) {
-            s.scheduler.release(d.pane.epoch());
-            s.session.close(&d.pane);
-        }
-        if !s
-            .panes
-            .values()
-            .any(|d| d.tail.is_some() && d.priority != Priority::RunningOrWaiting)
-        {
-            s.stop_socket();
-            Self::drop_candidates(&mut s);
-            s.clear_proofs();
+        s.replan(now(), Instant::now());
+        if !s.priorities(now(), Instant::now()).contains_key(narrator) {
+            s.drop_pane(narrator);
         }
         self.changed.send_replace(());
+    }
+    pub fn recent(&self) -> Value {
+        let s = self.inner();
+        let wall = now();
+        let mut items: Vec<_> = s.recent.iter().filter(|(_, r)| wall >= r.at).collect();
+        items.sort_by(|(n1, a), (n2, b)| b.mono.cmp(&a.mono).then_with(|| n1.cmp(n2)));
+        json!({"items": items.into_iter().map(|(n, r)| json!({"narratorId":n,"lastViewedAt":r.at,"trackingUntil":r.until()})).collect::<Vec<_>>()})
+    }
+    pub fn forget_recent(&self, narrator: Option<&str>) {
+        let mut s = self.inner();
+        if let Some(n) = narrator {
+            s.recent.remove(n);
+        } else {
+            s.recent.clear();
+        }
+        s.replan(now(), Instant::now());
+        self.changed.send_replace(());
+    }
+    pub fn open_view(&self, narrator: &str, manual: bool, online: bool) -> Result<Value> {
+        ResourceId::parse(narrator).map_err(|_| "invalidNarrator")?;
+        let mut s = self.inner();
+        if s.phase == Phase::Cancelled {
+            return Ok(
+                json!({"paneHandle":null,"preview":hidden(ReaderStatus::Locked, s.session.revision())}),
+            );
+        }
+        if s.views.len() >= MAX_PANES {
+            return Err("readerPaneBudget".into());
+        }
+        let handle = NEXT_VIEW
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n <= MAX_SAFE as u64).then(|| n + 1)
+            })
+            .map_err(|_| "readerPaneExhausted")?;
+        let preview = Self::cached(&mut s, narrator, online)?;
+        s.views.insert(
+            handle,
+            Viewport {
+                narrator: narrator.to_owned(),
+                manual,
+            },
+        );
+        s.note_view(narrator, handle, &preview, now(), Instant::now());
+        self.changed.send_replace(());
+        Ok(json!({"paneHandle":handle,"preview":preview}))
+    }
+    fn cached(s: &mut Inner, narrator: &str, online: bool) -> Result<Value> {
+        if s.unsupported {
+            return Ok(hidden(ReaderStatus::Unavailable, s.session.revision()));
+        }
+        if s.panes.get(narrator).is_some_and(|d| d.denied) {
+            return Ok(hidden(ReaderStatus::LostAccess, s.session.revision()));
+        }
+        let view = s.session.cached_tail(narrator, now()).map_err(sync_error)?;
+        if matches!(view.status, ReaderStatus::Offline) {
+            let mut result = serde_json::to_value(view).map_err(|_| "readerProjection")?;
+            result["source"] = "cache".into();
+            result["readOnly"] = true.into();
+            result["tracking"] = "untracked".into();
+            return Ok(result);
+        }
+        let status = match view.status {
+            ReaderStatus::Locked if online => ReaderStatus::FirstSync,
+            status => status,
+        };
+        Ok(hidden(status, view.revision))
+    }
+    pub fn preview(
+        &self,
+        narrator: &str,
+        handle: u64,
+        before: Option<i64>,
+        online: bool,
+    ) -> Result<Value> {
+        let key = page_key(before)?;
+        let mut s = self.inner();
+        if !s.view_current(narrator, handle) {
+            return Ok(hidden(ReaderStatus::Locked, s.session.revision()));
+        }
+        if let Some(p) = s.panes.get(narrator).map(|d| d.pane.clone()) {
+            return s.project(&p, key, online);
+        }
+        if key == PageKey::Tail {
+            return Self::cached(&mut s, narrator, online);
+        }
+        Ok(hidden(ReaderStatus::Locked, s.session.revision()))
+    }
+    /// Invoked only after the service rechecks its outer publication generations.
+    pub fn finish_view(
+        &self,
+        narrator: &str,
+        handle: u64,
+        before: Option<i64>,
+        result: Value,
+    ) -> Result<Value> {
+        let mut s = self.inner();
+        if !s.view_current(narrator, handle) {
+            return Ok(hidden(ReaderStatus::Locked, s.session.revision()));
+        }
+        // ACL events (including a child's revocation) can arrive between the HTTP completion
+        // and the service publication lock. Re-project at the current Session gate before IPC.
+        let value = if result["confirmedAt"].is_i64() {
+            if s.phase != Phase::Active {
+                return Ok(hidden(ReaderStatus::Locked, s.session.revision()));
+            }
+            let Some(pane) = s.panes.get(narrator).map(|d| d.pane.clone()) else {
+                return Ok(hidden(ReaderStatus::Locked, s.session.revision()));
+            };
+            s.project(&pane, page_key(before)?, true)?
+        } else {
+            result
+        };
+        if before.is_none() {
+            s.note_view(narrator, handle, &value, now(), Instant::now());
+            self.changed.send_replace(());
+        }
+        Ok(value)
     }
     /// No network, no new authorization and no online-only plaintext, even if a Server exists.
     pub fn snapshot(&self, narrator: &str, before: Option<i64>) -> Result<Value> {
@@ -569,33 +925,44 @@ impl Reader {
         };
         s.project(&pane, key, false)
     }
+    #[cfg(all(test, debug_assertions))]
     pub async fn read(
         self: &Arc<Self>,
         net: &Server,
         narrator: &str,
         before: Option<i64>,
     ) -> Result<Value> {
+        self.read_scoped(net, narrator, before, None).await
+    }
+    pub async fn read_scoped(
+        self: &Arc<Self>,
+        net: &Server,
+        narrator: &str,
+        before: Option<i64>,
+        handle: Option<u64>,
+    ) -> Result<Value> {
         ResourceId::parse(narrator).map_err(|_| "invalidNarrator")?;
         let key = page_key(before)?;
         let (pane, flight, leader) = {
             let mut s = self.inner();
+            if handle.is_some_and(|h| !s.view_current(narrator, h)) {
+                return Ok(hidden(ReaderStatus::Locked, s.session.revision()));
+            }
             if s.phase != Phase::Active {
                 drop(s);
-                return self.snapshot(narrator, before);
+                return if let Some(h) = handle {
+                    self.preview(narrator, h, before, false)
+                } else {
+                    self.snapshot(narrator, before)
+                };
             }
             if s.unsupported {
                 return Ok(hidden(ReaderStatus::Unavailable, s.session.revision()));
             }
             s.check_net(net)?;
             let pane = s.open(narrator)?;
-            s.suppressed.remove(narrator);
-            if let Some(d) = s.panes.get_mut(narrator) {
-                d.priority = Priority::Visible;
-            }
-            if s.panes[narrator].tail.is_some() {
-                let _ = s
-                    .scheduler
-                    .retain(pane.epoch(), narrator, Priority::Visible);
+            if handle.is_none() {
+                s.legacy.insert(narrator.to_owned());
             }
             if s.panes[narrator].denied || s.panes[narrator].unavailable {
                 return s.project(&pane, key, true);
@@ -627,6 +994,9 @@ impl Reader {
             }
         }
         let mut s = self.inner();
+        if handle.is_some_and(|h| !s.view_current(narrator, h)) {
+            return Ok(hidden(ReaderStatus::Locked, s.session.revision()));
+        }
         // Recheck after the last await. An invalidated transport is never sufficient for any
         // online projection, even if its old HTTP future yielded a successful body.
         if s.phase == Phase::Active {
@@ -698,7 +1068,6 @@ impl Reader {
             r=async { if req.before_seq.is_some() {net.read_foreground(route).await} else {net.read(route).await} }=>r,
         };
         let mut loss = None;
-        let mut start_socket = false;
         {
             let mut s = self.inner();
             if !s.flight_current(id, f) {
@@ -737,7 +1106,6 @@ impl Reader {
                                     _ => return Err("readerUnsupported".into()),
                                 };
                                 s.tail_success(&f.pane, family);
-                                start_socket = true;
                             }
                         }
                         Err(SyncError::Unsupported) => {
@@ -766,8 +1134,9 @@ impl Reader {
                 }
                 Err(NetError::Cancelled) => return Err("staleReader".into()),
                 Err(NetError::PostgresUnsupported) => s.domain_unavailable(),
-                Err(NetError::Offline | NetError::Timeout | NetError::Tls | NetError::Redirect) => {
-                    s.pause()
+                Err(NetError::Tls | NetError::Redirect) => {
+                    s.freeze();
+                    loss = Some((s.access_lost.clone(), None));
                 }
                 Err(NetError::Conflict) => {
                     let _ = s
@@ -800,9 +1169,6 @@ impl Reader {
         drop(guard);
         if let Some((Some(cb), n)) = loss {
             cb(n.as_deref());
-        }
-        if start_socket {
-            self.maybe_start(net);
         }
         self.changed.send_replace(());
         Ok(())
@@ -845,6 +1211,7 @@ impl Drop for ReadGuard<'_> {
 impl Drop for Reader {
     fn drop(&mut self) {
         let s = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        s.stop_coordinator();
         s.stop_socket();
         s.forget_flights(None);
     }

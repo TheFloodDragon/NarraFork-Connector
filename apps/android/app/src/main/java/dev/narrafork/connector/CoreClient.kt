@@ -48,13 +48,13 @@ internal object CoreUtf8 {
 internal class CoreQueue(private val serial: Executor, private val main: Executor, private val io: Executor = serial) {
     private val gate = Any()
     @Volatile private var closed = false
-    private class Ticket(val server: String, val reader: Boolean) { @Volatile var cancelled = false }
+    private class Ticket(val server: String, val paneHandle: Long?) { @Volatile var cancelled = false }
     private val tickets = mutableSetOf<Ticket>() // gate; includes results waiting on the main looper
     private var leases = 0 // serial executor only
     private var releaseWhenIdle: (() -> Unit)? = null
 
-    fun revoke(server: String? = null, readerOnly: Boolean = false) = synchronized(gate) {
-        tickets.filter { (server == null || server == it.server) && (!readerOnly || it.reader) }
+    fun revoke(server: String? = null, paneHandle: Long? = null) = synchronized(gate) {
+        tickets.filter { (server == null || server == it.server) && (paneHandle == null || paneHandle == it.paneHandle) }
             .forEach { it.cancelled = true }
     }
 
@@ -83,7 +83,7 @@ internal class CoreQueue(private val serial: Executor, private val main: Executo
         synchronized(gate) {
             if (closed) { discardInput(); return }
             invalidate() // Same admission gate as leases: nobody can enter between revoke and enqueue.
-            val ticket = scope?.let { Ticket(it, false).also(tickets::add) }
+            val ticket = scope?.let { Ticket(it, null).also(tickets::add) }
             serial.execute {
                 if ((skipIfClosed && closed) || ticket?.cancelled == true) {
                     if (ticket != null) synchronized(gate) { tickets.remove(ticket) }
@@ -96,12 +96,12 @@ internal class CoreQueue(private val serial: Executor, private val main: Executo
     }
 
     // Take a handle on the ordered control executor; never hold its queue or the gate across IO.
-    fun <T> lease(server: String, reader: Boolean, acquire: () -> Long, work: (Long) -> T,
+    fun <T> lease(server: String, paneHandle: Long?, acquire: () -> Long, work: (Long) -> T,
                   failure: (Throwable) -> T, callback: (T) -> Unit, discardInput: () -> Unit = {},
                   onCancelled: () -> Unit = {}) {
         synchronized(gate) {
             if (closed) { discardInput(); return }
-            val ticket = Ticket(server, reader); tickets.add(ticket)
+            val ticket = Ticket(server, paneHandle); tickets.add(ticket)
             serial.execute control@{
                 fun cancelled() = synchronized(gate) {
                     if (ticket.cancelled) { tickets.remove(ticket); true } else false
@@ -206,7 +206,7 @@ internal class CoreClient(context: Context) : Closeable {
                 || !json.optBoolean("foreground", true)) -> queue.revoke()
             trusted && (op == "device.revoke" || op == "device.scope" && !json.optBoolean("selected", true)) -> queue.revoke(id)
             !trusted && op in setOf("disconnect", "logout", "remove") -> queue.revoke(id)
-            !trusted && op == "reader.release" -> queue.revoke(id, readerOnly = true)
+            !trusted && op == "reader.release" -> wireInteger(json.opt("paneHandle"))?.let { queue.revoke(id, it) }
         } }
         fun invoke(h: Long): JSONObject {
             val bytes = CoreUtf8.encode(snapshot)
@@ -226,11 +226,12 @@ internal class CoreClient(context: Context) : Closeable {
         })
         if (!trusted && (op == "reader.view" || op == "reader.page")) {
             // Revocation still discards the private result, but the reader must release its busy slot.
-            queue.lease(id, true, ::opened, ::invoke, ::error, callback,
+            queue.lease(id, wireInteger(json.opt("paneHandle")), ::opened, ::invoke, ::error, callback,
                 onCancelled = { callback(failure("readerCancelled")) })
         } else {
             queue.submit({ try { invoke(opened()) } catch (e: LinkageError) { error(e) }
-                catch (e: Exception) { error(e) } }, callback, skipIfClosed = !trusted, invalidate = ::revokeAffected)
+                catch (e: Exception) { error(e) } }, callback, skipIfClosed = !trusted && op != "reader.release",
+                invalidate = ::revokeAffected)
         }
     }
 
@@ -246,7 +247,7 @@ internal class CoreClient(context: Context) : Closeable {
             wipe(); queue.submit({ if (consent) FAILED else -4 }, callback); return
         }
         val invoke = { h: Long -> work(h, CoreUtf8.encode(id), owned) }
-        if (remote) queue.lease(id, false, ::opened, invoke, { if (it is RejectedExecutionException) -6 else -3 }, callback, wipe)
+        if (remote) queue.lease(id, null, ::opened, invoke, { if (it is RejectedExecutionException) -6 else -3 }, callback, wipe)
         else queue.submit({ try { invoke(opened()) } catch (_: LinkageError) { -3 } catch (_: Exception) { -3 } }, callback, discardInput = wipe, scope = id)
     }
 

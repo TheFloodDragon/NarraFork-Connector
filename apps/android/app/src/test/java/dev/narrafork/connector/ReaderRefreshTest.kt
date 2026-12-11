@@ -30,8 +30,7 @@ class ReaderRefreshTest {
     @Test
     fun renewedAuthorizationAndStatusDoNotChangeSelectableContent() {
         val first = ReaderWindow.parse(page())
-        val renewed =
-            page().put("confirmedAt", 101L).put("expiresAt", 201L).put("status", "syncing")
+        val renewed = page().put("confirmedAt", 101L).put("expiresAt", 201L).put("status", "syncing")
         assertEquals(first, ReaderWindow.parse(renewed))
         assertNotEquals(first, ReaderWindow.parse(page("Changed message")))
         assertNotEquals(first, ReaderWindow.parse(page().put("anchorLost", true)))
@@ -44,65 +43,65 @@ class ReaderRefreshTest {
     @Test
     fun unchangedRowsStillRequireCurrentAccessAndUnexpiredLease() {
         for (status in listOf("online", "offline", "syncing")) {
-            assertTrue(ReaderWindow.visible(status, 100, 200, 199999))
-            assertFalse(ReaderWindow.visible(status, 100, 200, 200000))
-            assertFalse(ReaderWindow.visible(status, 0, 200, 199999))
-            assertFalse(ReaderWindow.visible(status, 100, -1, 199999))
-            assertFalse(ReaderWindow.visible(status, 100, Long.MAX_VALUE, 199999))
+            assertEquals(200000L, ReaderWindow.leaseDue(status, null, 100, 200, 199999))
+            assertEquals(0L, ReaderWindow.leaseDue(status, null, 100, 200, 200000))
+            assertEquals(0L, ReaderWindow.leaseDue(status, null, 201, 300, 199999))
+            assertEquals(0L, ReaderWindow.leaseDue(status, null, 0, 200, 199999))
+            assertEquals(0L, ReaderWindow.leaseDue(status, null, 100, -1, 199999))
+            assertEquals(0L, ReaderWindow.leaseDue(status, null, 100, Long.MAX_VALUE, 199999))
         }
-        for (status in
-            listOf(null, "locked", "lostAccess", "firstSync", "unavailable")) assertFalse(
-            ReaderWindow.visible(status, 100, 200, 199999)
-        )
-        assertFalse(ReaderWindow.visible("offline", 100, 0, 199999))
-        assertTrue(ReaderWindow.visible("online", 100, 0, 199999))
+        for (status in listOf(null, "locked", "lostAccess", "firstSync", "unavailable"))
+            assertEquals(0L, ReaderWindow.leaseDue(status, null, 100, 200, 199999))
+        assertEquals(0L, ReaderWindow.leaseDue("offline", "cache", 100, 0, 159999))
+        assertEquals(0L, ReaderWindow.leaseDue("online", "online", 100, 0, 159999))
+        assertEquals(160000L, ReaderWindow.leaseDue("online", null, 100, 0, 159999))
+        assertEquals(200000L, ReaderWindow.leaseDue("syncing", "online", 100, 200, 199999))
     }
 
     @Test
-    fun onlyNewestDesiredPageRunsAfterInFlightRead() {
-        val reads = LatestRead<String>()
-        val first = requireNotNull(reads.request("latest"))
-        repeat(100) { assertNull(reads.request("latest")) }
-        assertNull(reads.request("before-100"))
-        assertNull(reads.request("before-50"))
-        assertNull(reads.request("before-10"))
-        val result = requireNotNull(reads.complete(first))
-        assertFalse(result.display)
-        val next = requireNotNull(result.next)
-        assertEquals("before-10", next.value)
-        assertTrue(reads.busy)
-        assertNull(reads.complete(first))
-        val done = requireNotNull(reads.complete(next))
-        assertTrue(done.display)
-        assertNull(done.next)
-        assertFalse(reads.busy)
+    fun manualAndRestoreOpensAreDistinctAndOtherRequestsNeverCarryIntent() {
+        assertTrue(openReaderCommand("server", "story", true).getBoolean("manual"))
+        assertFalse(openReaderCommand("server", "story", false).getBoolean("manual"))
+        val pane = ReaderPane("server", "story", 9_007_199_254_740_991L)
+        for ((op, command) in listOf("reader.preview" to pane.preview(18L), "reader.view" to pane.read(null),
+            "reader.page" to pane.read(18L), "reader.release" to pane.release())) {
+            assertEquals(op, command.getString("op"))
+            assertEquals("server", command.getString("serverId"))
+            assertEquals("story", command.getString("narratorId"))
+            assertEquals(pane.handle, wireInteger(command.opt("paneHandle")))
+            assertFalse(command.has("manual"))
+            assertEquals(op in setOf("reader.preview", "reader.page"), command.has("beforeSeq"))
+        }
+        for (value in listOf(null, "7", 7.5, -1, 0, Long.MAX_VALUE)) assertNull(wireInteger(value))
     }
 
     @Test
-    fun returningToInFlightWindowRemovesUnnecessaryPendingRead() {
-        val reads = LatestRead<String>()
-        val first = requireNotNull(reads.request("latest"))
-        reads.request("older")
-        reads.request("latest")
-        val result = requireNotNull(reads.complete(first))
-        assertTrue(result.display)
-        assertNull(result.next)
-        assertFalse(reads.busy)
+    fun closedOrSupersededOpenReleasesOnlyItsOwnHandleEvenForTheSameNarrator() {
+        val released = mutableListOf<ReaderPane>()
+        val slot = ReaderPaneSlot { released += it }
+        val old = ReaderPane("server", "story", 1)
+        val new = old.copy(handle = 2)
+        val first = slot.begin()
+        val second = slot.begin()
+        assertTrue(slot.complete(second, new, true))
+        assertFalse(slot.complete(first, old, true))
+        assertEquals(new, slot.pane)
+        assertEquals(listOf(old), released)
+        slot.clear(); slot.clear()
+        assertEquals(listOf(old, new), released)
+        val abandoned = old.copy(handle = 3)
+        assertFalse(slot.complete(slot.begin(), abandoned, false))
+        assertNull(slot.pane)
+        assertEquals(listOf(old, new, abandoned), released)
     }
 
     @Test
-    fun privacyExpiryAndNavigationCancelPendingAndRejectLateResults() {
-        val reads = LatestRead<String>()
-        val old = requireNotNull(reads.request("private"))
-        reads.request("older private")
-        reads.cancel()
-        assertFalse(reads.busy)
-        val fresh = requireNotNull(reads.request("private"))
-        assertNotEquals(old, fresh)
-        assertNull(reads.complete(old))
-        assertTrue(reads.busy)
-        assertTrue(requireNotNull(reads.complete(fresh)).display)
-        assertFalse(reads.busy)
+    fun recentViewsAreBoundedAndDoNotInterpretUrlsOrNonIntegerDates() {
+        val recent = JSONObject("""{"items":[{"narratorId":"story","lastViewedAt":100,"trackingUntil":200},
+            {"narratorId":"story","lastViewedAt":90,"trackingUntil":190},
+            {"narratorId":"https://x.test","lastViewedAt":100,"trackingUntil":200},
+            {"narratorId":"invalid","lastViewedAt":"100","trackingUntil":200}]}""")
+        assertEquals(listOf(RecentNarrator("story", 100, 200)), RecentNarrator.parse(recent))
     }
 
     @Test

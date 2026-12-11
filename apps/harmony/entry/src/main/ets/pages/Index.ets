@@ -23,6 +23,8 @@ struct Index {
   @State private name: string = '';
   @State private confirmation: string = '';
   @State private narrator: string = '';
+  @State private readerIntent: number = 0;
+  private pendingReaderIntent: NoticeRoute | null = null;
   @StorageLink('nfNoticeTick') @Watch('noticeArrived') noticeTick: number = 0;
   @State private online: Server | null = null;
   @StorageLink('nfPrivateVisible') @Watch('changeVisibility') reveal: boolean = false;
@@ -34,7 +36,7 @@ struct Index {
   private current(): Server | undefined { return this.servers.find((s: Server) => s.id === this.serverId); }
   private ctx(): common.UIAbilityContext { return this.getUIContext().getHostContext() as common.UIAbilityContext; }
   aboutToAppear(): void { this.initialize(); }
-  aboutToDisappear(): void { this.gen++; this.hideWeb(); this.setPresented(''); }
+  aboutToDisappear(): void { this.gen++; this.pendingReaderIntent = null; this.hideWeb(); this.setPresented(''); }
   onBackPress(): boolean { if (this.screen === 'home') return false; this.back(); return true; }
   private back(): void {
     if (this.widthVp < 720 && ['global','policy'].includes(this.screen) && this.settingsCategory) { this.settingsCategory=''; return; }
@@ -50,7 +52,7 @@ struct Index {
       try { const p = await core.policy(); if (gen === this.gen) applyAppearance(p,this.ctx()); } catch {}
     } catch { if (gen === this.gen) this.phase = 'failed'; }
   }
-  private changeVisibility(): void { if (!this.reveal) { this.hideWeb(); this.narrator = ''; this.setPresented(''); } else { this.syncPresented(); this.noticeArrived(); } }
+  private changeVisibility(): void { if (!this.reveal) { this.hideWeb(); this.narrator = ''; this.pendingReaderIntent = null; this.setPresented(''); } else { this.syncPresented(); this.noticeArrived(); } }
   private setPresented(id:string): void {
     if (id === this.presentedServer) return;
     const core = host.core, old = this.presentedServer; this.presentedServer = id;
@@ -75,9 +77,21 @@ struct Index {
     let list:Server[]; try { list = await core.list(); } catch { return; }
     if (!this.reveal || view !== this.viewEpoch || this.busy || !guard()) return;
     const row = list.find((s:Server) => s.id === route.serverId);
-    if (!row || !row.selected || row.cleanup || row.profile !== route.profile || row.authEpoch !== route.authEpoch) return;
+    if (!row || !row.selected || row.cleanup || !row.userId || row.profile !== route.profile || row.authEpoch !== route.authEpoch) return;
     this.servers = list;
-    this.go(route.narratorId ? 'read' : 'inbox',row.id); this.narrator = route.narratorId;
+    this.go(route.narratorId ? 'read' : 'inbox',row.id);
+    if (route.narratorId) {
+      this.pendingReaderIntent = route;
+      this.narrator = route.narratorId;
+      this.readerIntent++;
+    }
+  }
+  private claimReaderIntent(id: string, narrator: string, seq: number): boolean {
+    const intent = this.pendingReaderIntent, row = this.current();
+    if (!this.reveal || this.screen !== 'read' || seq !== this.readerIntent || !intent || !row?.selected || row.cleanup ||
+        row.id !== id || intent.serverId !== id || intent.narratorId !== narrator || intent.profile !== row.profile || intent.authEpoch !== row.authEpoch) return false;
+    this.pendingReaderIntent = null; // Never consume the same click again after a redraw or a reattachment.
+    return true;
   }
   private hideWeb(): void {
     this.viewEpoch++;
@@ -85,7 +99,7 @@ struct Index {
     if (this.screen === 'web') this.screen = 'details';
   }
   private go(screen: string,id: string = ''): void {
-    this.hideWeb(); this.confirmation = ''; this.narrator = ''; this.message = ''; this.settingsCategory = ''; this.screen = screen;
+    this.hideWeb(); this.confirmation = ''; this.narrator = ''; this.pendingReaderIntent = null; this.message = ''; this.settingsCategory = ''; this.screen = screen;
     if (id) this.serverId = id;
     if (screen === 'add') { this.url = ''; this.name = ''; }
     if (screen === 'details' && this.current()) this.name = this.current()!.name;
@@ -224,9 +238,15 @@ struct Index {
     } else if (this.screen === 'auth' && this.current()) { AuthPanel({serverId:this.serverId,serverName:this.current()!.name,mount:this.current()!.url,profile:this.current()!.profile,authEpoch:this.current()!.authEpoch,changed:()=>this.refreshBinding(),reader:()=>this.go('read',this.serverId)}) }
     else if (this.screen === 'global') { PreferencePanel({ serverId:'', wide:this.widthVp >= 720, category:this.$settingsCategory }) }
     else if (this.screen === 'policy' && this.current()) {
-      PreferencePanel({ serverId:this.serverId, serverName:this.current()!.name, wide:this.widthVp >= 720, category:this.$settingsCategory })
+      PreferencePanel({ serverId:this.serverId, serverName:this.current()!.name, profile:this.current()!.profile,
+        authEpoch:this.current()!.authEpoch, selected:this.current()!.selected, wide:this.widthVp >= 720, category:this.$settingsCategory })
     }
-    else if ((this.screen === 'inbox' || this.screen === 'read') && this.current()) { ReadPanel({ serverId:this.serverId,mode:this.screen,selected:this.current()?.selected === true,initialNarrator:this.narrator,openChecked:(r:NoticeRoute)=>this.openChecked(r),openSite: () => this.openSite() }) }
+    else if ((this.screen === 'inbox' || this.screen === 'read') && this.current()) {
+      ReadPanel({ serverId:this.serverId, mode:this.screen, selected:this.current()!.selected, profile:this.current()!.profile,
+        authEpoch:this.current()!.authEpoch, initialNarrator:this.narrator, initialIntent:this.readerIntent,
+        claimInitial:(id:string,narrator:string,seq:number) => this.claimReaderIntent(id,narrator,seq),
+        openChecked:(r:NoticeRoute)=>this.openChecked(r), openSite:() => this.openSite() })
+    }
     else if (this.current() && this.screen === 'details') { this.details(this.current()!) }
     else if (this.widthVp < 720) { this.serverList() }
     else { Text(this.t('选择一个服务器','Choose a server')).fontColor($r('app.color.muted')).fontSize(19) }

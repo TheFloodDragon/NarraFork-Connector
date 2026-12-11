@@ -394,10 +394,11 @@ internal class MainActivity : Activity(), SitePane.Events {
                 }
                 restoring = false
                 blockedUntilReload = false
+                scopes()
                 render() // reattaches the validated views before returning any file grant
                 pendingPicker?.let { files.onActivityResult(it.first, it.second, it.third) }
                 pendingPicker = null
-                scopes(); restoreCurrent()
+                restoreCurrent()
                 val notification = notifications.takePendingAction()
                 pageTasks.managerReturned(launcherReturn && notification == null)
                 launcherReturn = false
@@ -807,8 +808,11 @@ internal class MainActivity : Activity(), SitePane.Events {
         id: String? = null,
         topic: String? = null,
         confirmed: Boolean = false,
+        readerIntent: Server? = null,
     ) {
         if (!canRequestWeb || (dest == "settingsCategory" && topic.isNullOrBlank())) return
+        if (readerIntent != null && (dest != "reader" || readerIntent.id != id ||
+                !sameBinding(readerIntent, servers[id]) || readerIntent.user != servers[id]?.user)) return
         if (restoring && dest in setOf("auth", "reader", "inbox", "web")) {
             notice("正在核对连接，请稍后重试。", "Checking the connection. Retry shortly."); return
         }
@@ -821,12 +825,10 @@ internal class MainActivity : Activity(), SitePane.Events {
                 ),
                 t("离开", "Leave"),
             ) {
-                navigate(dest, id, topic, true)
+                navigate(dest, id, topic, true, readerIntent)
             }
             return
         }
-        if (screen == "reader" && (dest != "reader" || id != current || topic != narrator))
-            releaseReader()
         if (screen == "auth" && (dest != "auth" || current != id)) auth.abort()
         if (current != id || dest !in setOf("auth", "reader", "inbox"))
             current?.let { previous ->
@@ -849,7 +851,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         narrator = if (dest == "reader") topic else null
         settingsCategoryKey = if (dest == "settingsCategory") topic else null
         scopes()
-        render()
+        render(manualReader = readerIntent != null)
         restoreCurrent()
     }
 
@@ -858,13 +860,11 @@ internal class MainActivity : Activity(), SitePane.Events {
         navigate("settingsCategory", current, key)
     }
 
-    private fun releaseReader() {
-        val id = current ?: return
-        val topic = narrator ?: return
-        core.request(cmd("reader.release", "serverId" to id, "narratorId" to topic)) {}
+    internal fun openReader(server: Server, topic: String) {
+        if (narratorId.matches(topic)) navigate("reader", server.id, topic, readerIntent = server)
     }
 
-    internal fun render() {
+    internal fun render(manualReader: Boolean = false) {
         if (isDestroyed) return
         refreshWebRendering()
         paneLayoutDirty = false
@@ -973,7 +973,7 @@ internal class MainActivity : Activity(), SitePane.Events {
             }
             "network" -> pages.network(body)
             "inbox" -> pages.inbox(body, current?.let(servers::get))
-            "reader" -> pages.reader(body, current?.let(servers::get), narrator)
+            "reader" -> pages.reader(body, current?.let(servers::get), narrator, manualReader)
             "auth" -> auth.page(body, current?.let(servers::get))
         }
     }
@@ -1162,11 +1162,7 @@ internal class MainActivity : Activity(), SitePane.Events {
                 }
             }
             options[t("原生身份验证", "Verify native identity")] = { navigate("auth", s.id) }
-            options[t("只读历史", "Read-only history")] = {
-                ui.prompt(t("打开会话历史", "Open history"), t("叙述者 ID", "Narrator ID"), max = 128) {
-                    if (it.matches(Regex("[A-Za-z0-9_-]{1,128}"))) navigate("reader", s.id, it)
-                }
-            }
+            options[t("只读历史", "Read-only history")] = { pages.chooseReader(s) }
             options[t("断开连接", "Disconnect")] = {
                 generation++ // Invalidate an earlier asynchronous open before revoking this server.
                 revokeServerWeb(s)
@@ -1322,7 +1318,6 @@ internal class MainActivity : Activity(), SitePane.Events {
                 panes.forEach { it.setPresented(false) }
                 panes.clear()
             }
-            if (screen == "reader") releaseReader()
             if (screen == "auth") auth.abort()
             pages.invalidate()
             panes += p

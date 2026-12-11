@@ -1,7 +1,7 @@
 use crate::{
     model::*,
     scheduler::InterestKind,
-    store::{Access, CachePolicy, DeviceState, ObjectPermit, Store},
+    store::{Access, CachePolicy, CachedPage, DeviceState, Limits, ObjectPermit, Store},
     wire, SyncError,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -17,7 +17,7 @@ const MAX_PANES: usize = 256;
 const MAX_OPEN_PAGES: usize = 16;
 const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
 const READ_SECS: i64 = 15;
-const LEASE_SECS: i64 = 15 * 60;
+const ONLINE_PROOF_SECS: i64 = 15 * 60;
 
 #[derive(Clone)]
 pub struct Pane {
@@ -102,14 +102,21 @@ impl<'a> HttpWindow<'a> {
         }
     }
 }
+// Only a current-session REST response may populate an online projection.
 struct Loaded {
     page: WindowPage,
     overlay: Option<WindowPage>,
     confirmed: i64,
-    expires: i64,
     gap: bool,
-    durable: bool,
     seen: u64,
+}
+impl Loaded {
+    fn expires_at(&self) -> i64 {
+        self.confirmed.saturating_add(ONLINE_PROOF_SECS)
+    }
+    fn fresh_at(&self, now: i64) -> bool {
+        self.confirmed <= now && now < self.expires_at()
+    }
 }
 struct Object {
     class: AccessClass,
@@ -144,10 +151,13 @@ impl Object {
         self.pages.clear();
         self.known_edges.clear();
         self.sub = None;
-        self.live.clear();
-        self.children.clear();
+        self.live = Default::default();
+        self.children = Vec::new();
         self.protocol = None;
         self.stamp = self.stamp.saturating_add(1);
+    }
+    fn cache_allowed(&self) -> bool {
+        self.class == AccessClass::OwnedOrdinary && !self.volatile
     }
 }
 /// One verified NF/identity; not `Sync`. A worker serializes reads, socket events and privacy transitions.
@@ -155,18 +165,23 @@ pub struct Session {
     identity: Identity,
     store: Option<Store>,
     frozen: bool,
+    cache_needs_purge: bool,
     online: bool,
     unsupported: bool,
     last_now: i64,
+    // Configured offline lease, used only to interpret Cache-Control. Store enforces expiry.
     lease: i64,
     backoff: i64,
     revision: u64,
     panes: BTreeMap<u64, (String, PaneState)>,
     objects: BTreeMap<String, Object>,
+    // Tail receipts issued in this Session; mounting a volume alone must never
+    // make a previously revoked (but still physically present) snapshot visible.
+    cache_writes: BTreeMap<String, i64>,
     pending: BTreeMap<u64, Pending>,
     refresh: VecDeque<(String, PageKey)>,
     socket: Option<u64>,
-    ws_queue: VecDeque<Vec<u8>>,
+    ws_queue: VecDeque<stream::QueuedFrame>,
     ws_bytes: usize,
 }
 impl Session {
@@ -176,14 +191,16 @@ impl Session {
             identity,
             store: None,
             frozen: false,
+            cache_needs_purge: false,
             online: true,
             unsupported: false,
             last_now: 0,
-            lease: LEASE_SECS,
+            lease: 0,
             backoff: 0,
             revision: 0,
             panes: BTreeMap::new(),
             objects: BTreeMap::new(),
+            cache_writes: BTreeMap::new(),
             pending: BTreeMap::new(),
             refresh: VecDeque::new(),
             socket: None,
@@ -203,35 +220,16 @@ impl Session {
                 .map_err(|_| SyncError::Storage)?,
             Err(_) => return Err(SyncError::Storage),
         }
-        let configured = store
-            .effective_limits(a)
-            .map_err(|_| SyncError::Storage)?
-            .lease_secs;
-        let lease = if configured == 0 {
-            LEASE_SECS
-        } else {
-            configured.min(LEASE_SECS as u64) as i64
-        };
+        let configured = store.effective_limits(a).map_err(|_| SyncError::Storage)?;
         let mut s = Self::memory(identity);
         s.store = Some(store);
-        s.lease = lease;
+        s.lease = configured.lease_secs as i64;
         s.last_now = now;
         Ok(s)
     }
-    /// A policy change cancels existing writes. Fresh reads may still be shown online
-    /// with storage disabled; a zero quota never creates an offline grant.
-    pub fn set_cache_limits(
-        &mut self,
-        limits: crate::store::Limits,
-        now: i64,
-    ) -> Result<(), SyncError> {
-        self.pending.clear();
-        self.ws_queue.clear();
-        self.ws_bytes = 0;
-        for o in self.objects.values_mut() {
-            o.clear();
-        }
-        self.mark_all_gaps();
+    /// Cancel existing write permits. Store applies the new offline policy, but it
+    /// does not change the lifetime of a current REST projection or its WS proof.
+    pub fn set_cache_limits(&mut self, limits: Limits, now: i64) -> Result<(), SyncError> {
         self.time(now)?;
         if let Some(store) = &self.store {
             if store
@@ -245,11 +243,14 @@ impl Session {
                 return Err(SyncError::Storage);
             }
         }
-        self.lease = if limits.lease_secs == 0 {
-            LEASE_SECS
-        } else {
-            limits.lease_secs.min(LEASE_SECS as u64) as i64
-        };
+        self.lease = limits.lease_secs.min(Limits::default().lease_secs) as i64;
+        for (_, pending) in std::mem::take(&mut self.pending) {
+            self.queue(&pending.narrator, pending.key);
+        }
+        for (_, state) in self.panes.values_mut() {
+            state.location = None;
+        }
+        self.touch();
         Ok(())
     }
     pub fn identity(&self) -> &Identity {
@@ -263,8 +264,59 @@ impl Session {
             self.freeze_memory();
             return Err(SyncError::Locked);
         }
-        self.last_now = now;
+        if now != self.last_now {
+            self.last_now = now;
+            self.expire_online(now);
+        }
         Ok(())
+    }
+    fn expire_online(&mut self, now: i64) {
+        let mut expired = Vec::new();
+        for (n, o) in &mut self.objects {
+            let mut lost_tail = false;
+            o.pages.retain(|key, page| {
+                if page.fresh_at(now) {
+                    return true;
+                }
+                expired.push((n.clone(), *key));
+                lost_tail |= *key == PageKey::Tail;
+                false
+            });
+            if lost_tail {
+                o.live.clear();
+                if let Some(sub) = &mut o.sub {
+                    sub.expired = true;
+                }
+            }
+        }
+        if expired.is_empty() {
+            return;
+        }
+        let tails = expired
+            .iter()
+            .filter_map(|(n, key)| (*key == PageKey::Tail).then_some(n.as_str()))
+            .collect();
+        self.discard_expired_frames(&tails);
+        for (n, key) in expired {
+            for (_, state) in self.panes.values_mut().filter(|(name, _)| name == &n) {
+                if state.key == key {
+                    state.fresh_read = false;
+                    state.ready = false;
+                }
+                if key == PageKey::Tail {
+                    state.location = None;
+                }
+            }
+            // An already-in-flight revalidation can still replace the expired proof.
+            if !self
+                .pending
+                .values()
+                .any(|p| p.narrator == n && p.key == key)
+            {
+                self.queue(&n, key);
+            }
+        }
+        self.touch();
     }
     fn touch(&mut self) {
         self.revision = self.revision.saturating_add(1);
@@ -306,9 +358,13 @@ impl Session {
         }
     }
     fn invalidate_disk(&mut self, n: &str, now: i64) -> Result<(), SyncError> {
+        self.cache_writes.remove(n);
         if let Some(db) = &mut self.store {
             let a = Access::new(&self.identity, now, DeviceState::Unlocked);
             if db.invalidate_object(a, n).is_err() {
+                // Do not restore a possibly revoked snapshot after a transient failure,
+                // even if the last pane (and its in-memory denial marker) is gone.
+                self.cache_needs_purge = true;
                 self.freeze_memory();
                 return Err(SyncError::Storage);
             }
@@ -317,21 +373,24 @@ impl Session {
     }
     fn freeze_memory(&mut self) {
         self.frozen = true;
-        self.online = false;
+        self.cache_writes.clear();
+        self.disconnect();
+    }
+    fn clear_runtime(&mut self) {
         self.socket = None;
         self.pending.clear();
-        self.refresh.clear();
-        self.ws_queue.clear();
+        self.refresh = VecDeque::new();
+        self.ws_queue = VecDeque::new();
         self.ws_bytes = 0;
         for obj in self.objects.values_mut() {
             obj.clear();
         }
         for (_, s) in self.panes.values_mut() {
+            s.document = 0;
             s.fresh_read = false;
             s.ready = false;
             s.location = None;
         }
-        self.touch();
     }
     /// Both 401 and device lock close the read gate before a potentially failing disk operation.
     pub fn lock(&mut self, now: i64) -> Result<(), SyncError> {
@@ -360,36 +419,53 @@ impl Session {
             return Err(SyncError::Denied);
         }
         if self.frozen {
-            if let Some(db) = &mut self.store {
-                db.resume_after_revalidation(Access::new(
-                    &self.identity,
-                    now,
-                    DeviceState::Unlocked,
-                ))
-                .map_err(|_| SyncError::Storage)?;
+            if let Some(db) = &self.store {
+                let access = Access::new(&self.identity, now, DeviceState::Unlocked);
+                if self.cache_needs_purge {
+                    db.clear_identity_cache(access)
+                        .map_err(|_| SyncError::Storage)?;
+                }
+                db.resume_after_revalidation(access)
+                    .map_err(|_| SyncError::Storage)?;
             }
+            self.cache_needs_purge = false;
+        }
+        if self.online {
+            self.clear_runtime();
         }
         self.frozen = false;
         self.online = true;
         self.mark_all_gaps();
         Ok(())
     }
+    /// Upper bound for keeping the sealed-store handle during a non-revoking suspend.
+    pub fn suspended_cache_secs(&self, now: i64) -> u64 {
+        if self.online
+            || self.frozen
+            || self.store.is_none()
+            || now < self.last_now
+            || self.lease == 0
+        {
+            return 0;
+        }
+        self.cache_writes.values().max().map_or(0, |at| {
+            at.saturating_add(self.lease).saturating_sub(now).max(0) as u64
+        })
+    }
+    pub fn detach_suspended_store(&mut self) {
+        if !self.online {
+            self.store = None;
+            self.cache_writes.clear();
+            self.lease = 0;
+        }
+    }
+    /// Pause this identity without freezing its Store. Existing panes keep their access
+    /// class, but preview lazily reloads only eligible Store data; all online proofs,
+    /// pending requests, document readiness and socket scopes are discarded.
     pub fn disconnect(&mut self) {
         self.online = false;
-        self.socket = None;
-        self.pending.clear();
-        self.ws_queue.clear();
-        self.ws_bytes = 0;
-        self.mark_all_gaps();
-        for o in self.objects.values_mut() {
-            o.sub = None;
-            o.live.clear();
-            o.children.clear();
-            o.pages.retain(|_, p| p.durable);
-            for p in o.pages.values_mut() {
-                p.overlay = None;
-            }
-        }
+        self.clear_runtime();
+        self.touch();
     }
     fn mark_all_gaps(&mut self) {
         for o in self.objects.values_mut() {
@@ -406,7 +482,18 @@ impl Session {
         let keys: Vec<_> = self
             .panes
             .values()
-            .map(|(n, s)| (n.clone(), s.key))
+            .map(|(n, s)| {
+                let o = &self.objects[n];
+                let key = match s.key {
+                    PageKey::Before(edge)
+                        if !o.known_edges.contains(&edge) && !o.pages.contains_key(&s.key) =>
+                    {
+                        PageKey::Tail
+                    }
+                    key => key,
+                };
+                (n.clone(), key)
+            })
             .collect();
         for (n, k) in keys {
             self.queue(&n, k);
@@ -609,9 +696,9 @@ impl Session {
             .objects
             .iter()
             .filter(|(_, o)| {
-                o.sub
-                    .as_ref()
-                    .is_some_and(|s| !s.acked && now.saturating_sub(s.issued) >= READ_SECS)
+                o.sub.as_ref().is_some_and(|s| {
+                    !s.expired && !s.acked && now.saturating_sub(s.issued) >= READ_SECS
+                })
             })
             .map(|(n, _)| n.clone())
             .collect();
@@ -698,17 +785,15 @@ impl Session {
                 message_version: None,
             },
         };
-        let policy = if o.volatile {
-            CachePolicy::NoStore
-        } else {
-            CachePolicy::Owned
-        };
         let stamp = o.stamp;
-        let permit = if let Some(db) = &mut self.store {
+        let permit = if !o.cache_allowed() {
+            self.invalidate_disk(&p.narrator, now)?;
+            None
+        } else if let Some(db) = &self.store {
             db.authorize_object(
                 Access::new(&self.identity, now, DeviceState::Unlocked),
                 &p.narrator,
-                policy,
+                CachePolicy::Owned,
             )
             .map_err(|_| SyncError::Storage)?
         } else {
@@ -856,13 +941,12 @@ impl Session {
             self.gap(n, k);
             return Err(SyncError::NeedsRefresh);
         }
-        // A successful REST read authorizes exactly this window. WS revisions never extend its lease.
+        // A successful REST read authorizes exactly this window. WS cannot renew its proof.
         // Child ACLs may change independently. Do not persist a mixed-ownership window at all.
         let has_child = page.rows.iter().any(|r| r.stream != n);
         if has_child && !volatile {
             self.make_volatile(n, now)?;
         }
-        let mut durable = false;
         if !volatile && !has_child {
             if let (Some(db), Some(permit)) = (&mut self.store, pending.permit.as_ref()) {
                 if db
@@ -877,7 +961,19 @@ impl Session {
                     self.freeze_memory();
                     return Err(SyncError::Storage);
                 }
-                durable = true;
+                if k == PageKey::Tail {
+                    self.cache_writes.insert(n.to_owned(), now);
+                    if self.cache_writes.len() > MAX_PANES {
+                        if let Some(old) = self
+                            .cache_writes
+                            .iter()
+                            .min_by_key(|(_, at)| *at)
+                            .map(|(id, _)| id.clone())
+                        {
+                            self.cache_writes.remove(&old);
+                        }
+                    }
+                }
             }
         }
         self.touch();
@@ -904,9 +1000,7 @@ impl Session {
                 page,
                 overlay: None,
                 confirmed: now,
-                expires: now.saturating_add(self.lease),
                 gap: false,
-                durable,
                 seen: self.revision,
             },
         );
@@ -982,6 +1076,66 @@ impl Session {
         s.ready = true;
         Ok(())
     }
+    // An online REST page need not still be in Store. Preserve the Store's identity,
+    // device and clock gate for cache-eligible objects without tying it to page expiry.
+    fn check_online_store(&mut self, n: &str, now: i64) -> Result<(), SyncError> {
+        if self.objects[n].cache_allowed()
+            && self.store.as_ref().is_some_and(|store| {
+                store
+                    .effective_limits(Access::new(&self.identity, now, DeviceState::Unlocked))
+                    .is_err()
+            })
+        {
+            self.freeze_memory();
+            return Err(SyncError::Locked);
+        }
+        Ok(())
+    }
+    fn load_cached(&mut self, n: &str, key: PageKey, now: i64) -> Option<CachedPage> {
+        let store = self.store.as_ref()?;
+        match store.load(
+            Access::new(&self.identity, now, DeviceState::Unlocked),
+            n,
+            &key,
+        ) {
+            Ok(page) => page,
+            Err(_) => {
+                self.freeze_memory();
+                None
+            }
+        }
+    }
+    /// An offline Tail from this verified identity's Store, including after the last
+    /// pane closed. Only a previously authorized encrypted entry can supply rows.
+    /// This does not open a pane, populate online proof, or renew the Store lease.
+    pub fn cached_tail(&mut self, narrator: &str, now: i64) -> Result<ReaderView, SyncError> {
+        if !valid_id(narrator) {
+            return Err(SyncError::Invalid);
+        }
+        if self.time(now).is_err() || self.frozen {
+            return Ok(ReaderView::hidden(ReaderStatus::Locked, self.revision));
+        }
+        if let Some(o) = self.objects.get(narrator) {
+            if o.denied {
+                return Ok(ReaderView::hidden(ReaderStatus::LostAccess, self.revision));
+            }
+            if o.unsupported {
+                return Ok(ReaderView::hidden(ReaderStatus::Unavailable, self.revision));
+            }
+            if !o.cache_allowed() {
+                return Ok(ReaderView::hidden(ReaderStatus::Locked, self.revision));
+            }
+        } else if !self.cache_writes.contains_key(narrator) {
+            return Ok(ReaderView::hidden(ReaderStatus::Locked, self.revision));
+        }
+        if self.unsupported {
+            return Ok(ReaderView::hidden(ReaderStatus::Unavailable, self.revision));
+        }
+        let Some(cache) = self.load_cached(narrator, PageKey::Tail, now) else {
+            return Ok(ReaderView::hidden(ReaderStatus::Locked, self.revision));
+        };
+        Ok(cached_view(cache, false, self.revision))
+    }
     pub fn view(
         &mut self,
         p: &Pane,
@@ -1007,88 +1161,47 @@ impl Session {
                 return Err(SyncError::NoEarlierPage);
             }
         }
-        if !online && (o.volatile || self.store.is_none()) {
-            return Ok(ReaderView::hidden(ReaderStatus::Locked, self.revision));
-        }
-        if !o.volatile && self.store.is_some() && o.pages.get(&key).is_none_or(|p| p.durable) {
-            let result = self.store.as_mut().unwrap().load(
-                Access::new(&self.identity, now, DeviceState::Unlocked),
-                n,
-                &key,
-            );
-            let found = match result {
-                Ok(v) => v,
-                Err(_) => {
-                    self.freeze_memory();
-                    return Ok(ReaderView::hidden(ReaderStatus::Locked, self.revision));
-                }
-            };
-            let o = self.objects.get_mut(n).ok_or(SyncError::Stale)?;
-            if let Some(cache) = found {
-                if o.pages
-                    .get(&key)
-                    .is_none_or(|p| p.page != cache.page || p.confirmed != cache.confirmed_at)
-                {
-                    let page = cache.page;
-                    if page.has_prev {
-                        if let Some(i) = page.min_seq {
-                            o.known_edges.insert(i);
-                        }
-                    }
-                    o.pages.insert(
-                        key,
-                        Loaded {
-                            page,
-                            confirmed: cache.confirmed_at,
-                            expires: cache.expires_at,
-                            gap: true,
-                            overlay: None,
-                            durable: true,
-                            seen: self.revision,
-                        },
-                    );
-                } else if let Some(p) = o.pages.get_mut(&key) {
-                    p.expires = cache.expires_at;
-                }
-            } else if o.pages.remove(&key).is_some() {
+        if !online {
+            if !o.cache_allowed() {
                 return Ok(ReaderView::hidden(ReaderStatus::Locked, self.revision));
             }
+            let Some(cache) = self.load_cached(n, key, now) else {
+                return Ok(ReaderView::hidden(ReaderStatus::Locked, self.revision));
+            };
+            if let Some(edge) = cache.page.has_prev.then_some(cache.page.min_seq).flatten() {
+                self.objects.get_mut(n).unwrap().known_edges.insert(edge);
+            }
+            let state = &self.panes[&p.id].1;
+            let anchor_lost = state.key == key
+                && (state.anchor.as_ref().is_some_and(|(stream, id)| {
+                    !cache
+                        .page
+                        .rows
+                        .iter()
+                        .any(|r| &r.stream == stream && &r.id == id)
+                }) || (key != PageKey::Tail && cache.page.rows.is_empty()));
+            return Ok(cached_view(cache, anchor_lost, self.revision));
         }
-        let o = &self.objects[n];
-        let Some(loaded) = o.pages.get(&key) else {
-            return Ok(ReaderView::hidden(
-                if online {
-                    ReaderStatus::FirstSync
-                } else {
-                    ReaderStatus::Locked
-                },
-                self.revision,
-            ));
-        };
-        if (!online && !loaded.durable) || loaded.confirmed > now || now >= loaded.expires {
+        if !o.pages.get(&key).is_some_and(|p| p.fresh_at(now)) {
+            return Ok(ReaderView::hidden(ReaderStatus::FirstSync, self.revision));
+        }
+        if self.check_online_store(n, now).is_err() {
             return Ok(ReaderView::hidden(ReaderStatus::Locked, self.revision));
         }
+        let loaded = &self.objects[n].pages[&key];
         let s = &self.panes[&p.id].1;
-        let handoff = online
-            && s.key == key
+        let handoff = s.key == key
             && s.fresh_read
             && s.ready
             && !s.reading_earlier
             && !s.draft
             && !s.anchor_lost
             && !loaded.gap;
-        let status = if handoff {
-            ReaderStatus::Online
-        } else if online {
-            ReaderStatus::Syncing
-        } else {
-            ReaderStatus::Offline
-        };
         if handoff {
             return Ok(ReaderView {
-                status,
+                status: ReaderStatus::Online,
                 confirmed_at: Some(loaded.confirmed),
-                expires_at: Some(loaded.expires),
+                expires_at: Some(loaded.expires_at()),
                 rows: vec![],
                 before_seq: None,
                 anchor_lost: false,
@@ -1096,15 +1209,11 @@ impl Session {
                 revision: self.revision,
             });
         }
-        let display = if online {
-            loaded.overlay.as_ref().unwrap_or(&loaded.page)
-        } else {
-            &loaded.page
-        };
+        let display = loaded.overlay.as_ref().unwrap_or(&loaded.page);
         Ok(ReaderView {
-            status,
+            status: ReaderStatus::Syncing,
             confirmed_at: Some(loaded.confirmed),
-            expires_at: Some(loaded.expires),
+            expires_at: Some(loaded.expires_at()),
             rows: display.rows.iter().map(ReaderRow::from).collect(),
             before_seq: loaded
                 .page
@@ -1117,7 +1226,25 @@ impl Session {
         })
     }
 }
+fn cached_view(cache: CachedPage, anchor_lost: bool, revision: u64) -> ReaderView {
+    ReaderView {
+        status: ReaderStatus::Offline,
+        confirmed_at: Some(cache.confirmed_at),
+        expires_at: Some(cache.expires_at),
+        rows: cache.page.rows.iter().map(ReaderRow::from).collect(),
+        before_seq: cache.page.has_prev.then_some(cache.page.min_seq).flatten(),
+        anchor_lost,
+        gap: true,
+        revision,
+    }
+}
 fn restricts_storage(value: Option<&str>, lease: i64) -> bool {
+    // Keep restrictive directives sticky even while persistence is disabled.
+    let required = if lease == 0 {
+        Limits::default().lease_secs
+    } else {
+        lease as u64
+    };
     value.is_some_and(|raw| {
         raw.split(',').any(|part| {
             let (name, v) = part.trim().split_once('=').unwrap_or((part.trim(), ""));
@@ -1130,7 +1257,7 @@ fn restricts_storage(value: Option<&str>, lease: i64) -> bool {
                         .trim_matches('"')
                         .parse::<u64>()
                         .ok()
-                        .is_none_or(|s| s < lease as u64)
+                        .is_none_or(|s| s < required)
         })
     })
 }

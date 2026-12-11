@@ -184,6 +184,18 @@ test("an explicit false differs from inheritance even when the effective value i
   assert.equal(h.confirmations.length, 0);
 });
 
+test("automatic narrator discovery is editable separately from disabled background and message sync", async () => {
+  const rows={background:row(false),messages:row(false),autoFollowActive:row(true)};
+  const changed={...rows,autoFollowActive:row(false,{parentValue:true,override:false,source:"server"})};
+  const h=fixture([model(a,3,rows),model(a,4,changed)]);
+  await renderSettings(h.ctx);
+  assert.match(h.root.textContent,/Controls automatic discovery of active narrators/);
+  const control=await edit(h,"Automatically follow active narrators");
+  assert.match(control.textContent,/Inherit device value: On/);
+  control.value="false";await control.fire("change");await save(h);
+  assert.deepEqual(h.calls,[["policy.get",sid(a)],["policy.set",{...sid(a),expectedRevision:3,patch:{autoFollowActive:false}}]]);
+});
+
 test("scope quotas distinguish the saved and effective limits and send zero as an integer", async () => {
   const q = row(8, { parentValue: 8, override: 16, source: "server", blockedReasons: ["globalCeiling"], type: "integer", min: 0, max: 8 });
   const h = fixture([model(a, 0, { messageBudgetMiB: q }), model(a, 1, { messageBudgetMiB: { ...q, value: 0, override: 0, blockedReasons: [] } })]);

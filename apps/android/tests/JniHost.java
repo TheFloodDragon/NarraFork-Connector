@@ -23,6 +23,19 @@ public final class JniHost {
             byte[] sample = text("{\"name\":\"\u4e2d\ud83d\ude42\"}");
             for (int i=0; i<32; i++) check(Arrays.equals(sample,core.request(h,sample)));
             check(Arrays.equals(text("trusted"),core.nativeRequest(h,sample)));
+            String server = "a".repeat(32);
+            for (String body : new String[]{
+                    "\"op\":\"reader.open\",\"narratorId\":\"story\",\"manual\":false",
+                    "\"op\":\"reader.preview\",\"narratorId\":\"story\",\"paneHandle\":9007199254740991,\"beforeSeq\":4",
+                    "\"op\":\"reader.release\",\"narratorId\":\"story\",\"paneHandle\":9007199254740991",
+                    "\"op\":\"reader.recent\"", "\"op\":\"reader.forget\"", "\"op\":\"service.status\""}) {
+                byte[] command = text("{\"serverId\":\""+server+"\","+body+"}");
+                check(Arrays.equals(command,core.request(h,command)));
+            }
+            for (String allow : new String[]{"true", "false"}) {
+                byte[] consent = text("{\"op\":\"service.streaming\",\"serverId\":\""+server+"\",\"authEpoch\":7,\"allow\":"+allow+"}");
+                check(Arrays.equals(text("trusted"),core.nativeRequest(h,consent)));
+            }
             rejected(() -> core.request(h,text("NULL")));
             rejected(() -> core.request(h,new byte[]{65,0,66}));
             rejected(() -> core.request(h,new byte[32769]));

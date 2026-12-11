@@ -17,7 +17,7 @@ class SettingsCatalogTest {
         "preloadWebPage", "backgroundWebRendering",
     )
     private val shared = listOf(
-        "background", "status", "messages", "chat", "git", "tasks", "review", "prefetch", "notifyDone", "notifyWaiting", "notifyChat",
+        "background", "autoFollowActive", "status", "messages", "chat", "git", "tasks", "review", "prefetch", "notifyDone", "notifyWaiting", "notifyChat",
         "notifyReview", "sound", "allowApprove", "accelerate", "cacheMessages", "messageBudgetMiB", "retentionDays", "offlineLeaseMinutes",
         "hotLimit", "activityLimit", "gitLimit", "gitIntervalSeconds", "taskIntervalSeconds",
     )

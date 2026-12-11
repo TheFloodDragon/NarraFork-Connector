@@ -39,6 +39,8 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
     paneNotReady:['等待所有窗格就绪，或关闭加载失败的窗格后再保存。','Wait for all panes to be ready or close failed panes before saving.'],
     deviceLocked:['设备已锁定。解锁后重试。','This device is locked. Unlock it and try again.'],
     notSelected:['请先选择连接此服务器。','Select this server for connection first.'],
+    notVerified:['当前账号尚未核验；请验证会话后重试。','The current account is unverified. Verify the session and retry.'],
+    foregroundConsentRequired:['请在前台管理器中确认旧版实时连接。','Confirm legacy streaming in the foreground manager.'],
     unknownServer:['该服务器已移除，请刷新列表。','That server has been removed. Refresh the list.'],
     unverified_layout_context:['需要重新验证每台服务器的当前账号才能保存布局。','Verify the current account on each server before saving its layout.'],
     layout_withheld:['部分账号尚未验证，不能覆盖已有布局。','Some accounts are unverified; the saved layout cannot be replaced.'],
@@ -64,8 +66,9 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
   const account = s=>s.userId || t('未登录','Not signed in');
   function dispose() {for (const f of state.disposers.splice(0)) { try { f(); } catch { /* disposed */ } } ++state.view;}
   function context(root, server) {
-    const ticket=state.view, side=server?.id, epoch=server?.authEpoch;
-    const current=()=>ticket===state.view && (!side || state.servers.some(s=>s.id===side && s.authEpoch===epoch && !s.cleanup));
+    const ticket=state.view;
+    const current=()=>ticket===state.view && (!server || state.servers.some(s=>s.id===server.id &&
+      s.authEpoch===server.authEpoch && s.userId===server.userId && s.selected===server.selected && !s.cleanup));
     return {root,server,native,registryKnown:state.known,servers:state.servers,panes:state.panes,ratio:state.ratio,maxPanes:prefs.maxPanes,restoreEnabled:prefs.restoreLayout,
       focusedPane:state.focus,focusPaneId:id=>{state.focus=id;},setRatio:r=>{state.ratio=r;},goLayout:()=>navigate('layout'),
       t,notify,error,confirm:ask,model:M,refresh:()=>refresh(),openOriginal:()=>openOriginal(server),
@@ -80,7 +83,7 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
   function section(title) {const s=el('section','section'),h=el('div','section-head');h.append(el('h2','section-title',title));s.append(h);return s;}
   function note(text,other='') {return el('p','status-note '+other,text);}
   function offlineStrip() {const strip=el('div','preview-strip');strip.append(icon('info'),el('p',null,t('浏览器预览：未连接本机宿主，无法读取服务器或打开原页。','Browser preview: no native host is attached. Server records and original pages are unavailable.')));return strip;}
-  function navigate(screen, id=null, tab='details') {
+  function navigate(screen, id=null, tab='details', noticeNarrator=null) {
     if (!Object.hasOwn(pages,screen) && screen!=='server') return;
     if (screen==='server' && tab==='settings') {screen='settings';tab='details';}
     if ((screen==='server' || screen==='settings' && id!==null) && !state.servers.some(s=>s.id===id)) return;
@@ -88,7 +91,7 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
     const from=state.screen;
     if(screen==='settings' && from!=='settings') state.settingsView={};
     state.screen=screen;state.tab=Object.hasOwn(tabs,tab)?tab:'details';state.selected=screen==='server'||screen==='settings'?id:null;
-    draw();const main=$('workspace');main.scrollTop=0;
+    draw(noticeNarrator);const main=$('workspace');main.scrollTop=0;
     if(from==='server'||screen==='server'){main.classList.remove('changing');void main.offsetWidth;main.classList.add('changing');}
     $('page-title').focus({preventScroll:true});
   }
@@ -124,6 +127,8 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
     try{
       const notice=await call('takeNotice');
       if(ticket!==state.view || load!==state.load || document.hidden || $('dialog').open)return;
+      const reader=M.noticeReader(notice,state.servers);
+      if(reader){navigate('server',reader.serverId,'reader',reader.narratorId);return;}
       const id=M.noticeInbox(notice,state.servers);if(id)navigate('server',id,'inbox');
     }catch{ /* Older hosts have no notification activation queue. */ }
     finally{takingNotice=false;if(rerunNotice){rerunNotice=false;queueMicrotask(consumeNotice);}}
@@ -172,7 +177,7 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     $('status-count').textContent=!native?t('未接入宿主','No native host'):!state.panesKnown?t('状态未读取','Status unavailable'):state.known?t(`${state.servers.length} 台服务器 · ${state.panes.length} 个活窗格`,`${state.servers.length} servers · ${state.panes.length} live panes`):t(`清单不可用 · ${state.panes.length} 个活窗格`,`Directory unavailable · ${state.panes.length} live panes`);
   }
   function setPageNote(text){const subtitle=$('page-note');subtitle.textContent=text;subtitle.hidden=!text;}
-  function draw(){
+  function draw(noticeNarrator=null){
     dispose();chrome();const root=$('page-body'),s=selected(),screen=state.screen;
     for(const id of ['page-body','page-tools','head-actions','tabs'])$(id).replaceChildren();
     $('tabs').hidden=true;setPageNote('');
@@ -212,12 +217,12 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
       if(s.cleanup){root.append(note(t('本站分区待清理。完成前不会挂载旧页面或显示私有数据。','This site is pending cleanup. Its old partition and private data are unavailable.'),'warning'));return;}
       if(state.tab==='details')drawServer(root,s);
       if(state.tab==='inbox')delegate(globalThis.NFPolicy?.renderInbox,root,s);
-      if(state.tab==='reader')delegate(globalThis.NFReader?.renderReader,root,s);
+      if(state.tab==='reader')delegate(globalThis.NFReader?.renderReader,root,s,{noticeNarrator});
       if(state.tab==='assets')delegate(globalThis.NFReader?.renderAssets,root,s);
     }
   }
-  function delegate(fn,root,s) {
-    const ctx=context(root,s);const failed=e=>{if(ctx.current())root.replaceChildren(note(error(e),'error'));};
+  function delegate(fn,root,s,extra) {
+    const ctx={...context(root,s),...extra};const failed=e=>{if(ctx.current())root.replaceChildren(note(error(e),'error'));};
     if(!fn){failed(M.fail('operationNotAllowed'));return;}
     try{Promise.resolve(fn(ctx)).catch(failed);}catch(e){failed(e);}
   }
@@ -455,12 +460,16 @@ if(prefs.shortcutMode!=='disabled'&&e.isTrusted&&!e.isComposing&&e.keyCode!==229
   // Focus can move to a native child view without the manager window leaving the screen.
   // A return to visibility re-reads host state; ordinary focus changes do not rebuild the page.
   if(native){
-    const refreshVisible=()=>{if(!document.hidden)refresh({appearance:true});};
+    let readerHidden=false;
+    const refreshVisible=()=>{if(!document.hidden){readerHidden=false;refresh({appearance:true});}};
     window.addEventListener('focus',()=>{
-      if(!state.known || !state.panesKnown)refreshVisible();
+      if(readerHidden || !state.known || !state.panesKnown)refreshVisible();
       else consumeNotice();
     });
-    document.addEventListener('visibilitychange',refreshVisible);
+    function hideReader(){if(state.screen==='server'&&state.tab==='reader'){readerHidden=true;dispose();}}
+    document.addEventListener('visibilitychange',()=>{if(document.hidden)hideReader();else refreshVisible();});
+    window.addEventListener('pagehide',hideReader);
+    window.addEventListener('connector:reader-inactive',hideReader);
     window.addEventListener('pageshow',e=>{if(e.persisted)refreshVisible();});
   }
   window.addEventListener('languagechange',()=>{applyPrefs(prefs);draw();});

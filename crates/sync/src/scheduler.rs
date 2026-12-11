@@ -60,6 +60,50 @@ impl Scheduler {
         self.undiscovered = completed.remaining();
         self.discovered = completed.ids;
     }
+    /// Plan from a source-aware ledger at the service boundary. Its keys are already
+    /// deduplicated and denied objects are filtered before they can consume a slot.
+    /// Visible subscriptions keep stable precedence; only overflowing non-visible
+    /// groups rotate. The service calls this on demand changes and scheduling quanta.
+    pub fn messages(&mut self, demand: &BTreeMap<String, Priority>, limit: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        for class in [
+            Priority::Visible,
+            Priority::Pinned,
+            Priority::RunningOrWaiting,
+            Priority::Recent,
+        ] {
+            let space = limit.saturating_sub(out.len());
+            if space == 0 {
+                break;
+            }
+            let group: Vec<_> = demand
+                .iter()
+                .filter_map(|(id, &p)| (p == class).then_some(id))
+                .collect();
+            if group.len() <= space {
+                out.extend(group.into_iter().cloned());
+            } else {
+                let ix = class as usize;
+                let start = if class == Priority::Visible {
+                    0
+                } else {
+                    self.round[ix] % group.len()
+                };
+                out.extend(
+                    group
+                        .iter()
+                        .cycle()
+                        .skip(start)
+                        .take(space)
+                        .map(|id| (*id).clone()),
+                );
+                if class != Priority::Visible {
+                    self.round[ix] = (start + space) % group.len();
+                }
+            }
+        }
+        out
+    }
     /// Call once per scheduling quantum, not on every incoming frame: one noisy narrator
     /// must not keep a slot by producing messages. Rotation is inside each priority class.
     pub fn plan(
@@ -258,6 +302,9 @@ impl Discovery {
         }
         Ok(())
     }
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.ids.iter().map(String::as_str)
+    }
     pub fn remaining(&self) -> usize {
         self.totals[0]
             .saturating_sub(self.seen[0])
@@ -265,5 +312,28 @@ impl Discovery {
     }
     pub fn truncated(&self) -> bool {
         self.truncated || self.state.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ordered_messages_keep_visible_slots_and_rotate_overflow() {
+        let mut scheduler = Scheduler::default();
+        let mut demand = BTreeMap::from([
+            ("visible".to_owned(), Priority::Visible),
+            ("pin".to_owned(), Priority::Pinned),
+            ("a".to_owned(), Priority::RunningOrWaiting),
+            ("b".to_owned(), Priority::RunningOrWaiting),
+            ("c".to_owned(), Priority::RunningOrWaiting),
+            ("recent".to_owned(), Priority::Recent),
+        ]);
+        for expected in ["a", "b", "c", "a"] {
+            assert_eq!(scheduler.messages(&demand, 3), ["visible", "pin", expected]);
+        }
+        demand.retain(|_, p| *p != Priority::RunningOrWaiting);
+        assert_eq!(scheduler.messages(&demand, 3), ["visible", "pin", "recent"]);
+        assert!(scheduler.messages(&demand, 0).is_empty());
     }
 }

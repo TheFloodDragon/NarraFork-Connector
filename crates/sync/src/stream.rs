@@ -39,7 +39,15 @@ pub(super) struct Sub {
     pub(super) kind: InterestKind,
     pub(super) issued: i64,
     pub(super) acked: bool,
+    // Keep the request ID for correlated denials, but never accept content after expiry.
+    pub(super) expired: bool,
 }
+
+pub(super) struct QueuedFrame {
+    narrator: Option<String>,
+    body: Vec<u8>,
+}
+
 #[derive(Default)]
 pub(super) struct Live {
     items: Vec<LiveCell>,
@@ -68,6 +76,8 @@ struct Route {
     kind: String,
     #[serde(rename = "requestId", default)]
     request: Option<String>,
+    #[serde(rename = "narratorId", default)]
+    narrator: Option<String>,
 }
 
 impl Session {
@@ -88,6 +98,42 @@ impl Session {
         } else {
             Ok(())
         }
+    }
+    fn current_subscription(&self, p: &Pane, now: i64) -> Option<&Sub> {
+        if self.frozen
+            || !self.online
+            || self.socket.is_none()
+            || now < self.last_now
+            || self.check_pane(p).is_err()
+        {
+            return None;
+        }
+        let object = self.objects.get(&p.narrator)?;
+        if object.denied
+            || object.unsupported
+            || self.unsupported
+            || !object.pages.get(&PageKey::Tail)?.fresh_at(now)
+        {
+            return None;
+        }
+        object.sub.as_ref().filter(|sub| !sub.expired)
+    }
+    /// Compare the physical worker's receipt with the engine's current subscription generation.
+    pub fn subscription_current(
+        &self,
+        socket: &SocketScope,
+        p: &Pane,
+        request: &str,
+        now: i64,
+    ) -> bool {
+        self.check_socket(socket).is_ok()
+            && self
+                .current_subscription(p, now)
+                .is_some_and(|sub| sub.request == request)
+    }
+    pub fn tracks_messages(&self, p: &Pane, now: i64) -> bool {
+        self.current_subscription(p, now)
+            .is_some_and(|sub| sub.acked && sub.kind == InterestKind::Messages)
     }
     pub fn socket_lost(&mut self, socket: &SocketScope) -> Result<(), SyncError> {
         self.check_socket(socket)?;
@@ -114,33 +160,23 @@ impl Session {
         self.check_socket(socket)?;
         self.check_pane(p)?;
         self.tick(now)?;
-        if self
-            .view(p, PageKey::Tail, now, true)?
-            .confirmed_at
-            .is_none()
-        {
-            return Err(SyncError::NeedsRefresh);
-        }
-        if self.unsupported {
-            return Err(SyncError::Unsupported);
-        }
+        self.check_online_store(&p.narrator, now)?;
         let o = &self.objects[&p.narrator];
         if o.denied {
             return Err(SyncError::Denied);
         }
-        if o.unsupported
-            || o.protocol.is_none()
-            || kind == InterestKind::Activity && o.protocol != Some(Protocol::Blocks)
-        {
+        if self.unsupported || o.unsupported {
             return Err(SyncError::Unsupported);
         }
-        let Some(tail) = o.pages.get(&PageKey::Tail) else {
-            return Err(SyncError::NeedsRefresh);
-        };
-        if tail.confirmed > now || now - tail.confirmed >= self.lease {
-            return Err(SyncError::Expired);
+        let tail = o
+            .pages
+            .get(&PageKey::Tail)
+            .filter(|p| p.fresh_at(now))
+            .ok_or(SyncError::NeedsRefresh)?;
+        if kind == InterestKind::Activity && o.protocol != Some(Protocol::Blocks) {
+            return Err(SyncError::Unsupported);
         }
-        if o.sub.as_ref().is_some_and(|s| s.kind == kind) {
+        if o.sub.as_ref().is_some_and(|s| !s.expired && s.kind == kind) {
             return Err(SyncError::Busy);
         }
         if kind == InterestKind::Messages
@@ -150,7 +186,7 @@ impl Session {
                 .filter(|o| {
                     o.sub
                         .as_ref()
-                        .is_some_and(|s| s.kind == InterestKind::Messages && !s.acked)
+                        .is_some_and(|s| !s.expired && s.kind == InterestKind::Messages && !s.acked)
                 })
                 .count()
                 >= 2
@@ -175,6 +211,7 @@ impl Session {
             kind,
             issued: now,
             acked: false,
+            expired: false,
         });
         o.live.clear();
         Ok(res)
@@ -198,7 +235,7 @@ impl Session {
             .objects
             .get_mut(&sub.narrator_id)
             .and_then(|o| o.sub.as_mut())
-            .filter(|s| s.request == sub.request_id && !s.acked)
+            .filter(|s| !s.expired && s.request == sub.request_id && !s.acked)
             .ok_or(SyncError::Stale)?;
         pending.request = net_id.to_owned();
         sub.request_id = net_id.to_owned();
@@ -219,6 +256,7 @@ impl Session {
     /// Optional batch input; privacy events bypass normal work and are never delayed by a full queue.
     pub fn enqueue(&mut self, s: &SocketScope, body: &[u8], now: i64) -> Result<(), SyncError> {
         self.check_socket(s)?;
+        self.time(now)?;
         if body.len() > QUEUE_BYTES {
             self.socket_lost(s)?;
             return Err(SyncError::BackPressure);
@@ -240,17 +278,39 @@ impl Session {
             self.socket_lost(s)?;
             return Err(SyncError::BackPressure);
         }
+        let narrator = route.narrator;
+        if narrator.as_ref().is_some_and(|n| {
+            self.objects.get(n).is_none_or(|o| {
+                o.sub.as_ref().is_none_or(|s| s.expired)
+                    || !o.pages.get(&PageKey::Tail).is_some_and(|p| p.fresh_at(now))
+            })
+        }) {
+            return Err(SyncError::Stale);
+        }
         self.ws_bytes += body.len();
-        self.ws_queue.push_back(body.to_vec());
+        self.ws_queue.push_back(QueuedFrame {
+            narrator,
+            body: body.to_vec(),
+        });
         Ok(())
+    }
+    pub(super) fn discard_expired_frames(&mut self, expired: &BTreeSet<&str>) {
+        self.ws_queue.retain(|f| {
+            let keep = f.narrator.as_deref().is_none_or(|n| !expired.contains(n));
+            if !keep {
+                self.ws_bytes -= f.body.len();
+            }
+            keep
+        });
     }
     pub fn drain_one(&mut self, s: &SocketScope, now: i64) -> Result<bool, SyncError> {
         self.check_socket(s)?;
-        let Some(buf) = self.ws_queue.pop_front() else {
+        self.time(now)?;
+        let Some(frame) = self.ws_queue.pop_front() else {
             return Ok(false);
         };
-        self.ws_bytes -= buf.len();
-        self.ingest(s, &buf, now)?;
+        self.ws_bytes -= frame.body.len();
+        self.ingest(s, &frame.body, now)?;
         Ok(true)
     }
     /// Conservative single-connection recovery. Only REST can replace a durable window or clear a gap.
@@ -324,7 +384,12 @@ impl Session {
             Some(o) if !o.denied && !o.unsupported => (
                 o.protocol.ok_or(SyncError::Unsupported)?,
                 &o.children,
-                o.sub.as_ref().ok_or(SyncError::Stale)?,
+                o.sub
+                    .as_ref()
+                    .filter(|s| {
+                        !s.expired && o.pages.get(&PageKey::Tail).is_some_and(|p| p.fresh_at(now))
+                    })
+                    .ok_or(SyncError::Stale)?,
             ),
             _ => return Err(SyncError::Stale),
         };
@@ -652,24 +717,24 @@ impl Session {
     pub fn stream_view(&mut self, p: &Pane, now: i64) -> Result<Vec<StreamView>, SyncError> {
         self.check_pane(p)?;
         self.time(now)?;
-        if self.frozen || !self.online {
-            return Ok(vec![]);
-        }
-        let authorized = self.view(p, PageKey::Tail, now, true)?;
-        if !matches!(
-            authorized.status,
-            ReaderStatus::Syncing | ReaderStatus::Online
-        ) {
-            return Ok(vec![]);
-        }
         let o = &self.objects[&p.narrator];
-        if o.sub
-            .as_ref()
-            .is_none_or(|s| !s.acked || s.kind != InterestKind::Messages)
+        if self.frozen
+            || !self.online
+            || self.unsupported
+            || o.denied
+            || o.unsupported
+            || !o.pages.get(&PageKey::Tail).is_some_and(|p| p.fresh_at(now))
+            || o.sub
+                .as_ref()
+                .is_none_or(|s| s.expired || !s.acked || s.kind != InterestKind::Messages)
         {
             return Ok(vec![]);
         }
-        Ok(o.live
+        if self.check_online_store(&p.narrator, now).is_err() {
+            return Ok(vec![]);
+        }
+        Ok(self.objects[&p.narrator]
+            .live
             .items
             .iter()
             .map(|c| StreamView {

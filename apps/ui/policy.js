@@ -78,6 +78,7 @@
     ]],
     ['sync', '后台同步', 'Background sync', [
       ['background', '允许后台同步', 'Allow background sync'], ['status', '状态与提醒', 'Status and alerts'],
+      ['autoFollowActive', '自动跟踪活跃叙述者', 'Automatically follow active narrators'],
       ['messages', '叙述者消息正文', 'Narrator messages'], ['chat', '聊天室', 'Chat rooms'],
       ['git', 'Git 摘要', 'Git summaries'], ['tasks', '计划任务', 'Scheduled tasks'],
       ['review', '知识审核', 'Knowledge reviews'], ['prefetch', '预取公共资源', 'Prefetch public assets']
@@ -414,6 +415,7 @@
         info.append(node('p','subtle',t('当前受限','Restricted')+(r.blockedReasons.length?': '+reasonText(t,r.blockedReasons):'')));
       }
       if (key==='background') info.append(node('p','subtle',t('允许不表示已经在同步；还需要连接、有效授权和本机运行条件。','Permission does not mean syncing has started. A connection, valid access and device conditions are still required.')));
+      if (key==='autoFollowActive') info.append(node('p','subtle',t('只控制是否自动发现活跃叙述者，不会开启后台同步或正文同步，也不影响手动查看。','Controls automatic discovery of active narrators. It does not enable background sync or message sync, or affect manual viewing.')));
       if (key==='allowApprove') info.append(node('p','subtle',t('不授予审批权限。批准仍须在线核权和原生确认。','Does not grant approval rights. Approval still requires online authorization and native confirmation.')));
       const actions=node('div','actions');item.append(info,actions);wrap.append(item);
       if (key.startsWith('soundTone')) {

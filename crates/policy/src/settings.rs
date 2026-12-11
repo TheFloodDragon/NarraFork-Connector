@@ -102,6 +102,7 @@ const DEFS: &[Def] = &[
     ),
     global("publicBudgetMiB", Int(1024, 0, 1024)),
     global("privateBudgetMiB", Int(500, 0, 500)),
+    both("autoFollowActive", Bool(true)),
     both("background", Bool(false)),
     both("status", Bool(true)),
     both("messages", Bool(false)),

@@ -77,6 +77,10 @@ impl Host {
             && self.unlocked.load(Ordering::SeqCst)
             && self.generation.load(Ordering::SeqCst) == n
     }
+    fn manager_call_active(&self, generation: u64, release: bool) -> bool {
+        // An unlocked, hidden manager may retire scoped handles, but not perform any other command.
+        self.active(generation) && (release || self.manager_wanted.load(Ordering::SeqCst))
+    }
     pub(crate) fn preload_current(&self, ticket: &Reservation) -> bool {
         self.preloads
             .lock()
@@ -156,6 +160,41 @@ fn trusted(url: &url::Url) -> bool {
         && url.query().is_none()
         && url.fragment().is_none()
 }
+fn confirm_legacy_streaming(hwnd: windows_sys::Win32::Foundation::HWND, url: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+    };
+    if hwnd.is_null() {
+        return false;
+    }
+    let text: Vec<_> = format!(
+        "Allow legacy WebSocket streaming for this server?\n\n{url}\n\n\
+         The legacy connection sends a sign-in credential in the URL query. Server or proxy logs may record it even with HTTPS. HTTP is not encrypted."
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            text.as_ptr(),
+            windows_sys::core::w!("NarraFork Connector"),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+        ) == IDYES
+    }
+}
+fn reader_number(value: &Value) -> bool {
+    value
+        .as_u64()
+        .is_some_and(|n| (1..(1u64 << 53)).contains(&n))
+}
+fn narrator_id(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        (1..=128).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    })
+}
 fn validate(q: &Value) -> Result<&str, &'static str> {
     let obj = q.as_object().ok_or("invalidRequest")?;
     let op = q["op"].as_str().ok_or("invalidRequest")?;
@@ -186,8 +225,14 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
         "policy.set" => &["scope", "serverId", "expectedRevision", "patch"],
         "policy.reset" => &["scope", "serverId", "expectedRevision"],
         "inbox.view" => &["actionId"],
-        "reader.view" | "reader.page" => &["serverId", "narratorId", "beforeSeq"],
-        "reader.release" => &["serverId", "narratorId"],
+        "service.status" | "reader.recent" => &["serverId"],
+        "reader.open" => &["serverId", "narratorId", "manual"],
+        "reader.view" | "reader.page" | "reader.preview" => {
+            &["serverId", "narratorId", "paneHandle", "beforeSeq"]
+        }
+        "reader.release" => &["serverId", "narratorId", "paneHandle"],
+        "reader.forget" => &["serverId", "narratorId"],
+        "reader.streaming" => &["serverId", "allow"],
         _ => return Err("operationNotAllowed"),
     };
     if obj
@@ -220,6 +265,28 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
             }
         }
     }
+    if op.starts_with("reader.") || op == "service.status" {
+        let pane = matches!(
+            op,
+            "reader.view" | "reader.page" | "reader.preview" | "reader.release"
+        );
+        if !obj.contains_key("serverId") {
+            return Err("invalidId");
+        }
+        if (pane || op == "reader.open" || obj.contains_key("narratorId"))
+            && !narrator_id(&q["narratorId"])
+        {
+            return Err("invalidNarrator");
+        }
+        if (pane && !reader_number(&q["paneHandle"]))
+            || (op == "reader.open" && !q["manual"].is_boolean())
+            || (op == "reader.streaming" && !q["allow"].is_boolean())
+            || ((op == "reader.page" || obj.contains_key("beforeSeq"))
+                && !reader_number(&q["beforeSeq"]))
+        {
+            return Err("invalidArguments");
+        }
+    }
     if matches!(
         op,
         "layout.savePreset" | "layout.restorePreset" | "layout.removePreset"
@@ -247,11 +314,12 @@ async fn connector(window: WebviewWindow, request: Value) -> Value {
     {
         return envelope(Err("untrustedDocument".into()));
     }
-    if let Err(e) = validate(&request) {
-        return envelope(Err(e.into()));
-    }
+    let op = match validate(&request) {
+        Ok(op) => op,
+        Err(e) => return envelope(Err(e.into())),
+    };
     let generation = host.generation.load(Ordering::SeqCst);
-    if !host.active(generation) || !host.manager_wanted.load(Ordering::Acquire) {
+    if !host.manager_call_active(generation, op == "reader.release") {
         return envelope(Err("managerUnavailable".into()));
     }
     if host
@@ -302,6 +370,14 @@ fn has_surface(w: &tauri::Window) -> bool {
             s.height,
         )
     })
+}
+fn conceal_manager_reader(app: &AppHandle) {
+    if let Some(w) = app
+        .get_webview_window("manager")
+        .filter(|w| w.url().is_ok_and(|u| trusted(&u)))
+    {
+        let _ = w.eval("window.dispatchEvent(new Event('connector:reader-inactive'))");
+    }
 }
 pub(crate) fn show_manager(app: &AppHandle, host: &Host, downloads: bool) -> bool {
     let generation = host.generation.load(Ordering::SeqCst);
@@ -599,6 +675,59 @@ impl Worker {
         } else {
             Err("cancelled".into())
         }
+    }
+    fn reader_status(&self, server: &Server) -> Reply {
+        let data = core(
+            &self.engine,
+            json!({"op":"service.status","serverId":server.id}),
+            false,
+        )?;
+        let verified = data["verified"].as_bool().ok_or("invalidCoreReply")?;
+        let allowed = data["legacySocketConsent"]
+            .as_bool()
+            .ok_or("invalidCoreReply")?;
+        if data["authEpoch"].as_u64() != Some(server.auth_epoch) {
+            return Err("notVerified".into());
+        }
+        Ok(
+            json!({"authEpoch":server.auth_epoch,"verified":verified && server.user_id.is_some(),
+            "legacySocketConsent":allowed}),
+        )
+    }
+    fn reader_streaming(&self, server: Server, allow: bool, generation: u64) -> Reply {
+        if self.reader_status(&server)?["verified"] != true {
+            return Err("notVerified".into());
+        }
+        if allow {
+            // The native confirmation is bound to this selected account epoch. JavaScript cannot
+            // lend its previous confirmation to a new account after a sign-in or device change.
+            let app = self.app.clone();
+            let host = self.host.clone();
+            let url = server.url.clone();
+            let consent = ui(&self.app, move || {
+                host.active(generation)
+                    && app
+                        .get_window("manager")
+                        .filter(|w| w.is_visible().unwrap_or(false))
+                        .and_then(|w| w.hwnd().ok())
+                        .is_some_and(|h| confirm_legacy_streaming(h.0, &url))
+            })?;
+            if !consent {
+                return Err("cancelled".into());
+            }
+        }
+        if !self.host.active(generation) || !self.host.manager_wanted.load(Ordering::SeqCst) {
+            return Err("managerUnavailable".into());
+        }
+        let current = selected(&self.engine, &server.id)?;
+        if current.auth_epoch != server.auth_epoch || current.user_id != server.user_id {
+            return Err("notVerified".into());
+        }
+        core(
+            &self.engine,
+            json!({"op":"service.streaming","serverId":server.id,"authEpoch":server.auth_epoch,"allow":allow}),
+            true,
+        )
     }
     fn restore_layout(&self, revision: u64, generation: u64) -> Reply {
         if !self.host.active(generation) {
@@ -1010,6 +1139,12 @@ impl Worker {
                 self.restore_layout(q["revision"].as_u64().ok_or("invalidRevision")?, generation)
             }
             "inbox.view" => crate::workspace_actions::view_challenge(core(&self.engine, q, false)?),
+            "service.status" => self.reader_status(&selected(&self.engine, id)?),
+            "reader.streaming" => self.reader_streaming(
+                selected(&self.engine, id)?,
+                q["allow"].as_bool().ok_or("invalidArguments")?,
+                generation,
+            ),
             "nativeLogin" | "nativeMfa" | "nativeRestore" => Err("nativeGestureRequired".into()),
             _ => core(&self.engine, q, false),
         }
@@ -1233,6 +1368,7 @@ impl Worker {
                         return;
                     }
                     host.manager_wanted.store(false, Ordering::SeqCst);
+                    conceal_manager_reader(&app);
                     host.resident.store(true, Ordering::SeqCst);
                     host.clear_preloads();
                     workspace::drop_warm(None);
@@ -1245,6 +1381,7 @@ impl Worker {
                         if !tray && other {
                             workspace::drop_window(&label);
                             let _ = w.minimize(); // no tray: preserve the local manager as a taskbar recovery surface
+                            conceal_manager_reader(&app);
                             host.visibility();
                             return;
                         }
@@ -1253,6 +1390,7 @@ impl Worker {
                             host.want_manager();
                             return;
                         }
+                        conceal_manager_reader(&app);
                     }
                     host.resident.store(false, Ordering::SeqCst);
                     workspace::drop_window(&label);
@@ -1567,8 +1705,9 @@ impl Worker {
             }
             match job {
                 Job::Call(q, generation, reply) => {
-                    if !self.host.active(generation)
-                        || !self.host.manager_wanted.load(Ordering::SeqCst)
+                    if !self
+                        .host
+                        .manager_call_active(generation, q["op"] == "reader.release")
                     {
                         let _ = reply.send(envelope(Err("managerUnavailable".into())));
                         continue;
@@ -1755,6 +1894,7 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Stri
                 workspace::drop_where(|_| true);
                 if let Some(w) = local.get_webview_window("manager") {
                     let _ = w.hide();
+                    conceal_manager_reader(&local);
                     let _ = w.navigate(
                         url::Url::parse("https://tauri.localhost/index.html").expect("bundled URL"),
                     );
@@ -2002,6 +2142,65 @@ mod tests {
             json!({"op":"network.set","proxy":{"mode":"http","host":"proxy --no-proxy-server","port":80}}),
         ] {
             assert!(validate(&q).is_err());
+        }
+    }
+    #[test]
+    fn manager_reader_commands_keep_scope_and_consent_narrow() {
+        let id = "0123456789abcdef0123456789abcdef";
+        for (op, q) in [
+            (
+                "reader.open",
+                json!({"op":"reader.open","serverId":id,"narratorId":"thread_1","manual":false}),
+            ),
+            (
+                "reader.view",
+                json!({"op":"reader.view","serverId":id,"narratorId":"thread_1","paneHandle":1}),
+            ),
+            (
+                "reader.page",
+                json!({"op":"reader.page","serverId":id,"narratorId":"thread_1","paneHandle":1,"beforeSeq":5}),
+            ),
+            (
+                "reader.preview",
+                json!({"op":"reader.preview","serverId":id,"narratorId":"thread_1","paneHandle":1,"beforeSeq":5}),
+            ),
+            (
+                "reader.release",
+                json!({"op":"reader.release","serverId":id,"narratorId":"thread_1","paneHandle":1}),
+            ),
+            ("reader.recent", json!({"op":"reader.recent","serverId":id})),
+            (
+                "reader.forget",
+                json!({"op":"reader.forget","serverId":id,"narratorId":"thread_1"}),
+            ),
+            ("reader.forget", json!({"op":"reader.forget","serverId":id})),
+            (
+                "reader.streaming",
+                json!({"op":"reader.streaming","serverId":id,"allow":true}),
+            ),
+            (
+                "service.status",
+                json!({"op":"service.status","serverId":id}),
+            ),
+        ] {
+            assert_eq!(validate(&q), Ok(op), "{q}");
+        }
+        for q in [
+            json!({"op":"reader.open","serverId":id,"narratorId":"thread_1"}),
+            json!({"op":"reader.open","serverId":id,"narratorId":"https://example.invalid/","manual":true}),
+            json!({"op":"reader.view","serverId":id,"narratorId":"thread_1"}),
+            json!({"op":"reader.page","serverId":id,"narratorId":"thread_1","paneHandle":1}),
+            json!({"op":"reader.page","serverId":id,"narratorId":"thread_1","paneHandle":1,"beforeSeq":0}),
+            json!({"op":"reader.preview","serverId":id,"narratorId":"thread_1","paneHandle":1u64 << 53}),
+            json!({"op":"reader.release","serverId":id,"narratorId":"thread_1","paneHandle":1,"beforeSeq":5}),
+            json!({"op":"reader.recent"}),
+            json!({"op":"reader.forget","serverId":id,"narratorId":null}),
+            json!({"op":"service.status","serverId":id,"token":"fixture"}),
+            json!({"op":"reader.streaming","serverId":id,"authEpoch":1,"allow":true}),
+            json!({"op":"reader.streaming","serverId":id,"allow":"true"}),
+            json!({"op":"service.streaming","serverId":id,"authEpoch":1,"allow":true}),
+        ] {
+            assert!(validate(&q).is_err(), "{q}");
         }
     }
     #[test]

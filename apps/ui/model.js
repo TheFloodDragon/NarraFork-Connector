@@ -5,6 +5,8 @@
   const record = x => x !== null && typeof x === 'object' && !Array.isArray(x);
   const plain = x => record(x) && (Object.getPrototypeOf(x) === Object.prototype || Object.getPrototypeOf(x) === null);
   const number = x => Number.isSafeInteger(x) && x >= 0;
+  const positive = x => number(x) && x > 0;
+  const narratorId = s => typeof s === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(s);
   const cleanText = (s, max) => typeof s === 'string' && s.length > 0 && s.length <= max*2 && [...s].length <= max && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(s);
   const fields = Object.freeze({
     list: [], panes: [], paneGeometry: [], takeNotice: [], 'diagnostics.export': [], add: ['url','name'], rename: ['serverId','name'], connect: ['serverId'], disconnect: ['serverId'],
@@ -17,9 +19,13 @@
     restoreLayout: ['revision'], 'network.get': [], 'network.set': ['proxy','credentials'], 'policy.get': ['scope','serverId'],
     'policy.set': ['scope','serverId','expectedRevision','patch'], 'policy.reset': ['scope','serverId','expectedRevision'],
     'inbox.list': ['serverId'], 'inbox.view': ['actionId'], 'assets.usage': ['serverId'], 'assets.clear': ['serverId'],
-    'assets.gc': ['serverId'], 'assets.rebuild': ['serverId'], 'reader.view': ['serverId','narratorId'],
-    'reader.page': ['serverId','narratorId','beforeSeq'], 'reader.release': ['serverId','narratorId']
+    'assets.gc': ['serverId'], 'assets.rebuild': ['serverId'], 'service.status':['serverId'],
+    'reader.open':['serverId','narratorId','manual'], 'reader.view':['serverId','narratorId','paneHandle','beforeSeq'],
+    'reader.page':['serverId','narratorId','paneHandle','beforeSeq'], 'reader.preview':['serverId','narratorId','paneHandle','beforeSeq'],
+    'reader.release':['serverId','narratorId','paneHandle'], 'reader.recent':['serverId'], 'reader.forget':['serverId','narratorId'],
+    'reader.streaming':['serverId','allow']
   });
+  const paneReader = new Set(['reader.view', 'reader.page', 'reader.preview', 'reader.release']);
   function fail(code) { return Object.assign(new Error(code), {code}); }
   function trustedInvoke(w) {
     try {
@@ -32,6 +38,14 @@
     return async (op, args = {}) => {
       if (!Object.hasOwn(fields, op) || !plain(args) || Object.keys(args).some(k => !fields[op].includes(k))) throw fail('invalidRequest');
       for (const k of ['serverId','paneId','actionId','id']) if (Object.hasOwn(args, k) && !id(args[k])) throw fail('invalidId');
+      if (op.startsWith('reader.') || op === 'service.status') {
+        if (!id(args.serverId)) throw fail('invalidId');
+        if ((paneReader.has(op) || op === 'reader.open' || Object.hasOwn(args,'narratorId')) && !narratorId(args.narratorId)) throw fail('invalidNarrator');
+        if ((paneReader.has(op) && !positive(args.paneHandle)) ||
+            (op === 'reader.open' && typeof args.manual !== 'boolean') ||
+            (op === 'reader.streaming' && typeof args.allow !== 'boolean') ||
+            ((op === 'reader.page' || Object.hasOwn(args,'beforeSeq')) && !positive(args.beforeSeq))) throw fail('invalidRequest');
+      }
       if ((op === 'downloads.cancel' || op === 'downloads.reveal') && !id(args.id)) throw fail('invalidId');
       if (op === 'sound.preview' && !['done','waiting','chat','review','error','download'].includes(args.kind)) throw fail('invalidRequest');
       if (Object.hasOwn(args,'mode') && (!['tab','window'].includes(args.mode) || Object.hasOwn(args,'slot'))) throw fail('invalidRequest');
@@ -165,6 +179,11 @@
     const s = records.find(r => paneMatchesServer(notice,r));
     return s?.userId ? s.id : null; // No URL, target or action leaves this projection.
   }
+  function noticeReader(notice, records) {
+    const serverId = noticeInbox(notice, records);
+    return serverId && notice.status === 'open' && notice.targetKind === 'narrator' && narratorId(notice.targetId)
+      ? {serverId, narratorId: notice.targetId} : null;
+  }
   function layoutFromPanes(rows, all, ratio = 50, focused = null) {
     if (!Number.isInteger(ratio) || ratio < 20 || ratio > 80) throw fail('invalidRequest');
     const known = new Map(all.map(s => [s.id, s]));
@@ -207,7 +226,7 @@
     if (e.target?.closest?.('input,textarea,select,[contenteditable=true],dialog')) return null;
     return {KeyN:'add', KeyL:'layout', KeyS:'servers'}[e.code] || null;
   }
-  const api={id, number, cleanText, fail, trustedInvoke, client, mount, proxy, proxyCredentials, network, serverView, servers, panes, paneMatchesServer, noticeInbox, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
+  const api={id, number, cleanText, fail, trustedInvoke, client, mount, proxy, proxyCredentials, network, serverView, servers, panes, paneMatchesServer, noticeInbox, noticeReader, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
   if (typeof module === 'object' && module.exports) module.exports = Object.freeze(api);
   else globalThis.NFModel = Object.freeze(api);
 })();

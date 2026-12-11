@@ -80,6 +80,7 @@ struct Device {
     metered: bool,
     charging: bool,
     power_saving: bool,
+    power_saving_known: bool,
     notification_permission: bool,
     minute: Option<u16>,
 }
@@ -93,6 +94,7 @@ impl Default for Device {
             metered: true,
             charging: false,
             power_saving: true,
+            power_saving_known: false,
             notification_permission: false,
             minute: None,
         }
@@ -198,12 +200,27 @@ impl PolicyStore {
             .ok_or_else(|| bad("identityUnverified"))?;
         let user = l.user.as_deref().ok_or_else(|| bad("identityUnverified"))?;
         let epoch = l.epoch.ok_or_else(|| bad("identityUnverified"))?;
-        let valid:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM bindings WHERE server=?1 AND epoch=?2 AND subject=?3 AND revoked=0)",params![s,epoch,self.digest(&["subject",s,user])],|r|r.get(0)).map_err(db_err)?;
+        let valid = self.registered_binding(s, epoch, user)?;
         if valid {
             Ok((user, epoch))
         } else {
             Err(bad("staleIdentity"))
         }
+    }
+    fn registered_binding(&self, id: &str, epoch: u64, subject: &str) -> PResult<bool> {
+        self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bindings WHERE server=?1 AND epoch=?2 AND subject=?3 AND revoked=0)",
+            params![id, epoch, self.digest(&["subject", id, subject])], |r| r.get(0),
+        ).map_err(db_err)
+    }
+    /// Retention only, never an online authorization. Device facts may have cleared
+    /// `verified` before a foreground `/me`; no revoked/different binding can be kept.
+    pub fn retained_scope_binding(&self, id: &str, epoch: u64, subject: &str) -> bool {
+        !self.device.locked
+            && self.live.get(id).is_some_and(|l| {
+                l.selected && l.epoch == Some(epoch) && l.user.as_deref() == Some(subject)
+            })
+            && self.registered_binding(id, epoch, subject).unwrap_or(false)
     }
     /// Recheck a callback against both the live selection and the durable revocation fence.
     pub fn verified_scope(&self, id: &str, epoch: u64, subject: &str) -> bool {
@@ -260,6 +277,19 @@ impl PolicyStore {
             v.push("identityUnverified");
         }
         v.into_iter().map(str::to_owned).collect()
+    }
+    /// Foreground automatic work does not require a Web pane or consent to background
+    /// execution. Manual reads remain separate from these automatic work restrictions.
+    pub fn foreground_narrator_work(&self, s: &str) -> bool {
+        let d = &self.device;
+        d.foreground
+            && !d.locked
+            && d.online
+            && self.identity(s).is_ok()
+            && !self.cfg.b("", "pauseAll")
+            && (!self.cfg.b("", "unmeteredOnly") || !d.metered)
+            && (!self.cfg.b("", "chargingOnly") || d.charging)
+            && (!self.cfg.b("", "respectPowerSaving") || !d.power_saving_known || !d.power_saving)
     }
     /// Background eligibility only. Foreground user-opened original Web is separately owned by the host.
     pub fn allowed(&self, s: &str, domain: &str) -> bool {
@@ -456,6 +486,9 @@ impl PolicyStore {
                 *p = flag(r, k)?;
             }
         }
+        // Some hosts cannot observe power state. Unknown still blocks background work,
+        // but does not masquerade as active power saving in the foreground.
+        d.power_saving_known |= r.get("powerSaving").is_some();
         if r.get("minuteOfDay").is_some() {
             let n = num(r, "minuteOfDay")?;
             if n >= 1440 {

@@ -50,6 +50,7 @@ internal object SettingsCatalog {
         ),
         SettingsGroup.SYNC to listOf(
             shared("background", "允许后台同步", "Allow background sync"),
+            shared("autoFollowActive", "自动跟踪活跃叙述者", "Auto-follow active narrators"),
             device("pauseAll", "暂停所有服务器的后台同步", "Pause background sync for all servers"),
             device("unmeteredOnly", "仅在非计量网络同步", "Sync only on unmetered networks"),
             device("chargingOnly", "仅在充电时同步", "Sync only while charging"),

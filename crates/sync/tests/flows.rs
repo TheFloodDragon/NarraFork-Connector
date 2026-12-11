@@ -332,6 +332,12 @@ fn disk_restart_lease_cutoff_no_store_retroactively_purges_and_user_isolated() {
             .unwrap()
             .rows
             .is_empty());
+        s.close(&p);
+        s.disconnect();
+        assert_eq!(
+            s.cached_tail("n1", 914).unwrap().status,
+            ReaderStatus::Locked
+        );
     }
     {
         let mut s = stored(&db, keys.clone(), 915);
@@ -446,6 +452,17 @@ fn bounded_and_cancellable_work_does_not_cross_panes_or_capabilities() {
         ),
         Err(SyncError::RateLimited)
     );
+    s.set_cache_limits(
+        Limits {
+            lease_secs: 0,
+            ..Limits::default()
+        },
+        3,
+    )
+    .unwrap();
+    s.disconnect();
+    s.reconnect(&identity(), 4).unwrap();
+    assert!(s.next_refresh().is_none());
     assert!(matches!(
         s.begin_read(&b, PageKey::Tail, 41),
         Err(SyncError::RateLimited)
@@ -506,31 +523,376 @@ fn tightened_limit_cancels_pending_and_never_replays_volatile_data() {
     let p = obj(&mut s, "n1", 1);
     let b = tree("n1", 5, "before");
     read(&mut s, &p, PageKey::Tail, &b, None, 1).unwrap();
-    let stale = s.begin_read(&p, PageKey::Tail, 2).unwrap();
-    s.set_cache_limits(
-        Limits {
-            per_identity_bytes: 0,
-            ..Limits::default()
-        },
-        2,
+    let ws = s.open_socket().unwrap();
+    let mut sub = s.subscribe(&ws, &p, InterestKind::Messages, 1).unwrap();
+    s.associate_request_id(&ws, &mut sub, "r1").unwrap();
+    for (now, lease_secs) in [(2, 300), (3, 0)] {
+        if now == 3 {
+            read(&mut s, &p, PageKey::Tail, &b, None, 2).unwrap();
+        }
+        assert_eq!(
+            s.cached_tail("n1", now).unwrap().status,
+            ReaderStatus::Offline
+        );
+        let stale = s.begin_read(&p, PageKey::Tail, now).unwrap();
+        s.set_cache_limits(
+            Limits {
+                lease_secs,
+                ..Limits::default()
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            s.finish_read(
+                &stale,
+                HttpWindow::ok(&serde_json::to_vec(&tree("n1", 5, "stale")).unwrap(), None),
+                now
+            ),
+            Err(SyncError::Stale)
+        );
+        assert!(s
+            .view(&p, PageKey::Tail, now, false)
+            .unwrap()
+            .rows
+            .is_empty());
+        assert_eq!(
+            text(s.view(&p, PageKey::Tail, now, true).unwrap()),
+            ["before"]
+        );
+    }
+    json_frame(&mut s, &ws, &fixture("a")["events"][2]["frame"], 3).unwrap();
+    let online = s.view(&p, PageKey::Tail, 3, true).unwrap();
+    assert_eq!(online.rows.len(), 2);
+    assert_eq!(online.expires_at, Some(902));
+    read(&mut s, &p, PageKey::Tail, &b, None, 4).unwrap();
+    assert_eq!(
+        text(s.view(&p, PageKey::Tail, 4, true).unwrap()),
+        ["before"]
+    );
+    assert!(s.view(&p, PageKey::Tail, 4, false).unwrap().rows.is_empty());
+}
+#[test]
+fn offline_lease_and_online_rest_proof_have_independent_cutoffs() {
+    for lease_secs in [0, 300, 900] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = stored(
+            &tmp.path().join("cache.sqlite"),
+            Arc::new(TestVault::default()),
+            100,
+        );
+        s.set_cache_limits(
+            Limits {
+                lease_secs,
+                ..Limits::default()
+            },
+            100,
+        )
+        .unwrap();
+        let owned = obj(&mut s, "owned", 100);
+        let online_only = s.open("n1", AccessClass::OnlineOnly, 100).unwrap();
+        read(
+            &mut s,
+            &owned,
+            PageKey::Tail,
+            &tree("owned", 5, "owned"),
+            None,
+            100,
+        )
+        .unwrap();
+        let f = fixture("b");
+        read(
+            &mut s,
+            &online_only,
+            PageKey::Tail,
+            &f["events"][0]["body"],
+            Some("no-store"),
+            100,
+        )
+        .unwrap();
+
+        let offline = s.view(&owned, PageKey::Tail, 100, false).unwrap();
+        if lease_secs == 0 {
+            assert_eq!(offline.status, ReaderStatus::Locked);
+        } else {
+            assert_eq!(offline.status, ReaderStatus::Offline);
+            assert_eq!(offline.expires_at, Some(100 + lease_secs as i64));
+            assert_eq!(text(offline), ["owned"]);
+        }
+        assert_eq!(
+            s.view(&online_only, PageKey::Tail, 100, false)
+                .unwrap()
+                .status,
+            ReaderStatus::Locked
+        );
+        if lease_secs == 300 {
+            assert_eq!(
+                s.view(&owned, PageKey::Tail, 399, false).unwrap().status,
+                ReaderStatus::Offline
+            );
+            assert_eq!(
+                s.view(&owned, PageKey::Tail, 400, false).unwrap().status,
+                ReaderStatus::Locked
+            );
+        }
+        let sock = s.open_socket().unwrap();
+        let sub = s
+            .subscribe(&sock, &online_only, InterestKind::Messages, 998)
+            .unwrap();
+        let ack = json!({"type":"sync_ok","narratorId":"n1","version":10,"subscriptionRequestId":sub.request_id});
+        json_frame(&mut s, &sock, &ack, 998).unwrap();
+        let snapshot = json!({"type":"streaming_snapshot","narratorId":"n1","protocol":2,"streamingBlocks":[{"type":"text","blockId":"b-open","text":"in flight"}],"toolChunks":[]});
+        json_frame(&mut s, &sock, &snapshot, 999).unwrap();
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        s.enqueue(&sock, &bytes, 999).unwrap();
+        for pane in [&owned, &online_only] {
+            let online = s.view(pane, PageKey::Tail, 999, true).unwrap();
+            assert_eq!(online.status, ReaderStatus::Syncing);
+            assert_eq!(online.expires_at, Some(1000));
+            assert!(!online.rows.is_empty());
+        }
+        assert_eq!(s.stream_view(&online_only, 999).unwrap().len(), 1);
+
+        // A new REST response may replace the expired proof, but no old WS data may.
+        let renewal = s.begin_read(&online_only, PageKey::Tail, 999).unwrap();
+        s.tick(1000).unwrap();
+        assert_eq!(s.drain_one(&sock, 1000), Ok(false));
+        assert_eq!(s.ingest(&sock, &bytes, 1000), Err(SyncError::Stale));
+        assert!(s.stream_view(&online_only, 1000).unwrap().is_empty());
+        for pane in [&owned, &online_only] {
+            assert!(s
+                .view(pane, PageKey::Tail, 1000, true)
+                .unwrap()
+                .rows
+                .is_empty());
+        }
+        assert_eq!(
+            s.cached_tail("owned", 1000).unwrap().status,
+            ReaderStatus::Locked
+        );
+        s.finish_read(
+            &renewal,
+            HttpWindow::ok(
+                &serde_json::to_vec(&f["events"][0]["body"]).unwrap(),
+                Some("no-store"),
+            ),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(
+            s.view(&online_only, PageKey::Tail, 1000, true)
+                .unwrap()
+                .expires_at,
+            Some(1900)
+        );
+        assert!(s
+            .subscribe(&sock, &online_only, InterestKind::Messages, 1000)
+            .is_ok());
+    }
+}
+
+#[test]
+fn expired_subscription_still_applies_a_correlated_denial() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("cache.sqlite");
+    let keys = Arc::new(TestVault::default());
+    let mut s = stored(&path, keys.clone(), 100);
+    let p = obj(&mut s, "n1", 100);
+    read(&mut s, &p, PageKey::Tail, &tree("n1", 6, "tail"), None, 100).unwrap();
+    let mut earlier = tree("n1", 5, "still within its offline lease");
+    earlier["hasNext"] = json!(true);
+    let history = PageKey::Before(6);
+    read(&mut s, &p, history, &earlier, None, 500).unwrap();
+    let ws = s.open_socket().unwrap();
+    let sub = s.subscribe(&ws, &p, InterestKind::Messages, 998).unwrap();
+    s.tick(1000).unwrap();
+    assert_eq!(
+        s.view(&p, history, 1000, false).unwrap().status,
+        ReaderStatus::Offline
+    );
+    let denied = json!({"type":"subscribe_denied","narratorId":"n1","requestId":sub.request_id});
+    assert_eq!(
+        json_frame(&mut s, &ws, &denied, 1000),
+        Err(SyncError::Denied)
+    );
+    assert_eq!(
+        s.cached_tail("n1", 1000).unwrap().status,
+        ReaderStatus::LostAccess
+    );
+    let db = Store::open(path, keys, Limits::default()).unwrap();
+    assert_eq!(
+        db.usage(Access::new(&identity(), 1000, DeviceState::Unlocked))
+            .unwrap()
+            .identity_bytes,
+        0
+    );
+}
+
+#[test]
+fn disconnect_drops_runtime_and_late_callbacks_but_reloads_only_encrypted_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = stored(
+        &tmp.path().join("cache.sqlite"),
+        Arc::new(TestVault::default()),
+        100,
+    );
+    let f = fixture("b");
+    let p = obj(&mut s, "n1", 100);
+    let transient = s.open("temp", AccessClass::OnlineOnly, 100).unwrap();
+    let doc = s.new_document(&p).unwrap();
+    s.document_ready(&p, doc).unwrap();
+    read(
+        &mut s,
+        &p,
+        PageKey::Tail,
+        &f["events"][0]["body"],
+        None,
+        100,
+    )
+    .unwrap();
+    read(
+        &mut s,
+        &transient,
+        PageKey::Tail,
+        &tree("temp", 5, "transient"),
+        None,
+        100,
     )
     .unwrap();
     assert_eq!(
-        s.finish_read(
-            &stale,
-            HttpWindow::ok(&serde_json::to_vec(&b).unwrap(), None),
-            2
-        ),
+        s.view(&p, PageKey::Tail, 100, true).unwrap().status,
+        ReaderStatus::Online
+    );
+    let ws = s.open_socket().unwrap();
+    let mut sub = s.subscribe(&ws, &p, InterestKind::Messages, 100).unwrap();
+    s.associate_request_id(&ws, &mut sub, "r1").unwrap();
+    json_frame(&mut s, &ws, &f["events"][2]["frame"], 101).unwrap();
+    let snap = json!({"type":"streaming_snapshot","narratorId":"n1","protocol":2,"streamingBlocks":[{"type":"text","blockId":"b-open","text":"temporary stream"}],"toolChunks":[]});
+    json_frame(&mut s, &ws, &snap, 101).unwrap();
+    s.enqueue(&ws, &serde_json::to_vec(&snap).unwrap(), 101)
+        .unwrap();
+    assert_eq!(s.view(&p, PageKey::Tail, 101, true).unwrap().rows.len(), 2);
+    assert_eq!(s.stream_view(&p, 101).unwrap().len(), 1);
+    let location = s.begin_location(&p, "n1", "m1", 101).unwrap();
+    let ticket = s.begin_read(&p, PageKey::Tail, 101).unwrap();
+    s.disconnect();
+
+    assert!(s.next_refresh().is_none());
+    assert!(matches!(s.open_socket(), Err(SyncError::Offline)));
+    assert_eq!(s.document_ready(&p, doc), Err(SyncError::Stale));
+    assert!(s.stream_view(&p, 102).unwrap().is_empty());
+    let cached = s.view(&p, PageKey::Tail, 102, false).unwrap();
+    assert_eq!(cached.status, ReaderStatus::Offline);
+    assert_eq!(cached.confirmed_at, Some(100));
+    assert_eq!(cached.rows.len(), 1);
+    assert!(cached.gap);
+    assert_eq!(
+        s.view(&transient, PageKey::Tail, 102, false)
+            .unwrap()
+            .status,
+        ReaderStatus::Locked
+    );
+
+    s.reconnect(&identity(), 103).unwrap();
+    assert_eq!(s.drain_one(&ws, 103), Err(SyncError::Stale));
+    assert_eq!(s.document_ready(&p, doc), Err(SyncError::Stale));
+    assert_eq!(
+        s.finish_location(&location, HttpWindow::status(401), 103),
         Err(SyncError::Stale)
     );
-    assert!(s.view(&p, PageKey::Tail, 2, false).unwrap().rows.is_empty());
-    read(&mut s, &p, PageKey::Tail, &b, None, 3).unwrap();
     assert_eq!(
-        text(s.view(&p, PageKey::Tail, 3, true).unwrap()),
-        ["before"]
+        s.finish_read(&ticket, HttpWindow::status(401), 103),
+        Err(SyncError::Stale)
     );
-    assert!(s.view(&p, PageKey::Tail, 3, false).unwrap().rows.is_empty());
+    let ws = s.open_socket().unwrap();
+    assert_eq!(s.drain_one(&ws, 103), Ok(false));
+    assert!(matches!(
+        s.subscribe(&ws, &p, InterestKind::Messages, 103),
+        Err(SyncError::NeedsRefresh)
+    ));
+    read(
+        &mut s,
+        &p,
+        PageKey::Tail,
+        &f["events"][0]["body"],
+        None,
+        103,
+    )
+    .unwrap();
+    assert_ne!(
+        s.view(&p, PageKey::Tail, 103, true).unwrap().status,
+        ReaderStatus::Online
+    );
+    assert!(s.subscribe(&ws, &p, InterestKind::Messages, 103).is_ok());
 }
+
+#[test]
+fn closed_pane_cache_preview_has_no_implicit_grant_or_downgrade() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keys = Arc::new(TestVault::default());
+    let mut s = stored(&tmp.path().join("cache.sqlite"), keys.clone(), 10);
+    let p = obj(&mut s, "n1", 10);
+    read(&mut s, &p, PageKey::Tail, &tree("n1", 1, "saved"), None, 10).unwrap();
+    s.close(&p);
+    assert_eq!(
+        s.cached_tail("missing", 11).unwrap().status,
+        ReaderStatus::Locked
+    );
+    let cache = s.cached_tail("n1", 11).unwrap();
+    assert_eq!(cache.status, ReaderStatus::Offline);
+    assert_eq!(cache.confirmed_at, Some(10));
+    assert_eq!(text(cache), ["saved"]);
+    s.disconnect();
+    assert_eq!(text(s.cached_tail("n1", 12).unwrap()), ["saved"]);
+
+    // A local purge failure closes the gate; revalidating identity must not revive the data.
+    let root = keys.0.lock().unwrap().remove(&KeyId::Catalog).unwrap();
+    assert_eq!(s.deny("n1", 13), Err(SyncError::Storage));
+    keys.0.lock().unwrap().insert(KeyId::Catalog, root);
+    assert_eq!(
+        s.cached_tail("n1", 13).unwrap().status,
+        ReaderStatus::Locked
+    );
+    s.reconnect(&identity(), 14).unwrap();
+    assert_eq!(
+        s.cached_tail("n1", 14).unwrap().status,
+        ReaderStatus::Locked
+    );
+}
+
+#[test]
+fn closed_pane_preview_cannot_survive_store_lock_or_a_backward_clock() {
+    for device_lock in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cache.sqlite");
+        let keys = Arc::new(TestVault::default());
+        let mut s = stored(&path, keys.clone(), 10);
+        let p = obj(&mut s, "n1", 10);
+        read(&mut s, &p, PageKey::Tail, &tree("n1", 1, "saved"), None, 10).unwrap();
+        s.close(&p);
+        s.disconnect();
+        assert_eq!(
+            s.cached_tail("n1", 11).unwrap().status,
+            ReaderStatus::Offline
+        );
+        let other = Store::open(&path, keys, Limits::default()).unwrap();
+        let who = identity();
+        if device_lock {
+            other
+                .lock_device(Access::new(&who, 12, DeviceState::Locked))
+                .unwrap();
+        } else {
+            other
+                .effective_limits(Access::new(&who, 13, DeviceState::Unlocked))
+                .unwrap();
+        }
+        assert_eq!(
+            s.cached_tail("n1", 12).unwrap().status,
+            ReaderStatus::Locked
+        );
+    }
+}
+
 #[test]
 fn escaped_denial_and_ambiguous_routes_hide_before_next_render() {
     for (bytes, state) in [
@@ -667,4 +1029,58 @@ fn scheduler_distinct_union_fair_rotation_and_paged_discovery() {
     assert_eq!(seen.len(), 63);
     let off = s.plan(Device::Mobile, Some(Protocol::Blocks), true, false);
     assert!(off.messages.is_empty() && off.activity.is_empty());
+}
+
+#[test]
+fn restored_store_alone_cannot_resurrect_cache_after_failed_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.sqlite");
+    let keys = Arc::new(TestVault::default());
+    let mut session = stored(&path, keys.clone(), 10);
+    let pane = obj(&mut session, "n1", 10);
+    read(
+        &mut session,
+        &pane,
+        PageKey::Tail,
+        &tree("n1", 1, "saved"),
+        None,
+        10,
+    )
+    .unwrap();
+    let root = keys.0.lock().unwrap().remove(&KeyId::Catalog).unwrap();
+    assert_eq!(session.deny("n1", 11), Err(SyncError::Storage));
+    assert_eq!(session.lock(11), Err(SyncError::Storage));
+    drop(session);
+    keys.0.lock().unwrap().insert(KeyId::Catalog, root);
+    let mut reopened = stored(&path, keys, 12);
+    assert_eq!(
+        reopened.cached_tail("n1", 12).unwrap().status,
+        ReaderStatus::Locked
+    );
+}
+
+#[test]
+fn new_tail_cannot_revive_an_expired_subscription_receipt() {
+    let mut s = Session::memory(identity());
+    let p = obj(&mut s, "n1", 10);
+    read(&mut s, &p, PageKey::Tail, &tree("n1", 5, "first"), None, 10).unwrap();
+    let ws = s.open_socket().unwrap();
+    let old = s.subscribe(&ws, &p, InterestKind::Messages, 10).unwrap();
+    json_frame(&mut s, &ws, &json!({"type":"sync_ok","narratorId":"n1","subscriptionRequestId":old.request_id,"version":10}), 11).unwrap();
+    assert!(s.subscription_current(&ws, &p, &old.request_id, 11));
+    assert!(s.tracks_messages(&p, 11));
+    read(
+        &mut s,
+        &p,
+        PageKey::Tail,
+        &tree("n1", 5, "fresh"),
+        None,
+        911,
+    )
+    .unwrap();
+    assert!(!s.subscription_current(&ws, &p, &old.request_id, 911));
+    assert!(!s.tracks_messages(&p, 911));
+    let current = s.subscribe(&ws, &p, InterestKind::Messages, 911).unwrap();
+    assert_ne!(current.request_id, old.request_id);
+    assert!(s.subscription_current(&ws, &p, &current.request_id, 911));
 }

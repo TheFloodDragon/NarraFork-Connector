@@ -86,7 +86,7 @@ struct State {
     auth_until: Option<Instant>,
     private: Option<BoundReader>,
     ws_opt_in: bool,
-    was_visible: bool,
+    was_foreground: bool,
     cache_mounted: bool,
     timer: Option<tokio::task::AbortHandle>,
 }
@@ -104,6 +104,7 @@ struct Facts {
     visible: bool,
     background: bool,
     messages: bool,
+    reader_foreground: bool,
 }
 impl Facts {
     fn interactive(self) -> bool {
@@ -140,6 +141,7 @@ impl Core {
             visible,
             background,
             messages,
+            reader_foreground: p.foreground_narrator_work(id),
         })
     }
     fn set_proof(&self, s: &Scope, st: &State, yes: bool) -> Result<()> {
@@ -192,8 +194,9 @@ impl Core {
         });
         Ok(())
     }
-    // Revoke transport lifetimes before touching projections. A slow network call cannot hold this lock.
-    fn stop(&self, s: &Scope, st: &mut State, offline: bool, update_policy: bool) {
+    // Fence publication and invalidate reader work before cancelling the transport. Otherwise
+    // a socket worker can mistake an ordinary suspend for credential revocation.
+    fn stop(&self, s: &Arc<Scope>, st: &mut State, offline: bool, update_policy: bool) {
         st.generation = st.generation.checked_add(1).unwrap_or_else(|| {
             st.dead = true;
             u64::MAX
@@ -205,9 +208,6 @@ impl Core {
         if let Some(task) = st.timer.take() {
             task.abort();
         }
-        if let Some(n) = st.net.take() {
-            n.disconnect();
-        }
         if let Some(b) = st.private.as_ref() {
             b.stop.send_replace(true);
             if offline {
@@ -216,14 +216,59 @@ impl Core {
                 b.reader.cancel();
             }
         }
+        if let Some(n) = st.net.take() {
+            n.disconnect();
+        }
         if !offline {
             st.private = None;
             st.cache_mounted = false;
+        } else {
+            self.reap_suspended_cache(s, st);
         }
         st.probe = ProbePhase::Deferred;
         if update_policy && !st.dead {
             let _ = self.set_proof(s, st, false);
         }
+    }
+    fn reap_suspended_cache(&self, scope: &Arc<Scope>, st: &mut State) {
+        if !st.cache_mounted || st.dead {
+            return;
+        }
+        let Some(reader) = st.private.as_ref().map(|p| &p.reader) else {
+            return;
+        };
+        if !reader.is_paused() {
+            return;
+        }
+        if let Some(task) = st.timer.take() {
+            task.abort();
+        }
+        let delay = reader.suspended_cache_secs();
+        if delay == 0 {
+            st.cache_mounted = !reader.detach_suspended_store();
+            return;
+        }
+        let generation = st.generation;
+        let scope = Arc::downgrade(scope);
+        st.timer = Some(
+            self.handle
+                .spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    if let Some(scope) = scope.upgrade() {
+                        let mut st = lock(&scope.state);
+                        if st.generation == generation
+                            && st.cache_mounted
+                            && st
+                                .private
+                                .as_ref()
+                                .is_some_and(|p| p.reader.detach_suspended_store())
+                        {
+                            st.cache_mounted = false;
+                        }
+                    }
+                })
+                .abort_handle(),
+        );
     }
     fn freeze(weak: &Weak<Core>, scope: &Weak<Scope>, generation: u64) {
         if let (Some(c), Some(s)) = (weak.upgrade(), scope.upgrade()) {

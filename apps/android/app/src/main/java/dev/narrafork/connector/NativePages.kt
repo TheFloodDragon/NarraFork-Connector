@@ -21,18 +21,16 @@ internal class NativePages(private val a: MainActivity) {
     private var token = 0L
     private var currentBody: LinearLayout? = null
     private var settingsView: NativeSettings? = null
-    private var pageBefore: Long? = null
+    private class ReadRoute(val server: Server, val topic: String, val generation: Long) {
+        var before: Long? = null
+        var busy = false
+        var latestLocked = false
+    }
 
-    private data class ReadTarget(
-        val server: Server,
-        val topic: String,
-        val before: Long?,
-        val box: LinearLayout,
-        val generation: Long,
-        val token: Long,
-    )
-
-    private val reads = LatestRead<ReadTarget>()
+    private var readRoute: ReadRoute? = null
+    private val readerPane = ReaderPaneSlot { a.core.request(it.release()) {} }
+    private var readerChooser: android.app.AlertDialog? = null
+    private var actionSequence = 0L
     private var displayedWindow: ReaderWindow? = null
     private var readerStatus: android.widget.TextView? = null
     private var networkStatus: android.widget.TextView? = null
@@ -54,8 +52,11 @@ internal class NativePages(private val a: MainActivity) {
         token++
         currentBody?.removeAllViews()
         currentBody = null
-        pageBefore = null
-        reads.cancel()
+        actionSequence++
+        readerChooser?.dismiss()
+        readerChooser = null
+        readerPane.clear()
+        readRoute = null
         displayedWindow = null
         readerStatus = null
         networkStatus = null
@@ -381,14 +382,17 @@ internal class NativePages(private val a: MainActivity) {
     }
 
     fun viewAction(id: String) {
-        if (!opaqueId.matches(id) || !a.ready) return
+        if (!opaqueId.matches(id) || !a.canRequestWeb) return
+        val sequence = ++actionSequence
+        val generation = a.generation
+        fun current() = a.canRequestWeb && generation == a.generation && actionSequence == sequence
         a.request(cmd("inbox.view", "actionId" to id)) { d ->
+            if (!current()) return@request
             val item = d as? JSONObject ?: return@request
             val s = a.servers[item.optString("serverId")]
             if (
-                item.optString("status") != "revalidate" ||
-                    s == null ||
-                    !s.selected ||
+                item.optString("status") != "revalidate" || item.optString("actionId") != id ||
+                    s == null || !s.selected || s.user == null || s.cleanup != null ||
                     s.epoch != item.optLong("authEpoch", -1)
             ) {
                 a.notice(
@@ -401,16 +405,15 @@ internal class NativePages(private val a: MainActivity) {
             a.core.nativeRequest(
                 cmd("service.notice", "serverId" to s.id, "authEpoch" to s.epoch, "actionId" to id)
             ) { reply ->
-                if (g != a.generation || !a.ready || !sameBinding(s, a.servers[s.id]))
+                if (g != a.generation || !current() || !sameBinding(s, a.servers[s.id]) || s.user != a.servers[s.id]?.user)
                     return@nativeRequest
-                val resolved = reply.optJSONObject("data")
+                val resolved = reply.optJSONObject("data").takeIf { reply.optBoolean("ok") }
                 val target = resolved?.optString("targetId").orEmpty()
                 if (
                     resolved?.optString("status") == "open" &&
-                        resolved.optString("targetKind") == "narrator" &&
-                        target.matches(Regex("[A-Za-z0-9_-]{1,128}"))
+                        resolved.optString("targetKind") == "narrator" && narratorId.matches(target)
                 )
-                    a.navigate("reader", s.id, target)
+                    a.openReader(s, target)
                 else {
                     a.navigate("inbox", s.id)
                     a.notice(
@@ -422,26 +425,112 @@ internal class NativePages(private val a: MainActivity) {
         }
     }
 
-    fun reader(box: LinearLayout, s: Server?, topic: String?) {
+    fun chooseReader(s: Server) {
+        if (!a.canRequestWeb || !sameBinding(s, a.servers[s.id])) return
+        readerChooser?.dismiss()
+        val generation = a.generation
+        val panel = ui.column().apply { setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(8)) }
+        val dialog = ui.dialog(ui.dialogBuilder().setTitle(t("打开会话历史", "Open history"))
+            .setView(ScrollView(ui.controlContext).apply { addView(panel) })
+            .setNegativeButton(t("关闭", "Close"), null))
+        readerChooser = dialog
+        dialog.setOnDismissListener { if (readerChooser === dialog) readerChooser = null }
+        fun current() = readerChooser === dialog && a.canRequestWeb && generation == a.generation &&
+            sameBinding(s, a.servers[s.id]) && s.user == a.servers[s.id]?.user
+        fun open(topic: String) {
+            if (!current()) return
+            dialog.dismiss()
+            a.openReader(s, topic)
+        }
+        val input = android.widget.EditText(ui.controlContext).apply {
+            hint = t("叙述者 ID", "Narrator ID")
+            setSingleLine(true)
+            filters = arrayOf(android.text.InputFilter.LengthFilter(128))
+        }
+        panel.addView(input)
+        panel.addView(ui.primary(t("按 ID 打开", "Open by ID")) {
+            val topic = input.text.toString().trim()
+            if (narratorId.matches(topic)) open(topic)
+            else input.error = t("请输入有效的叙述者 ID。", "Enter a valid narrator ID.")
+        })
+        panel.addView(ui.section(t("最近人工查看", "Recently viewed")))
+        val list = ui.column().also(panel::addView)
+        fun load() {
+            a.core.request(cmd("reader.recent", "serverId" to s.id)) { reply ->
+                if (!current()) return@request
+                list.removeAllViews()
+                val items = RecentNarrator.parse(reply.optJSONObject("data").takeIf { reply.optBoolean("ok") })
+                if (items.isEmpty()) list.addView(ui.note(t("没有可显示的最近查看记录。", "No recent views to show.")))
+                val format = DateFormat.getDateTimeInstance()
+                fun forget(topic: String?) {
+                    if (!current()) return
+                    a.core.request(cmd("reader.forget", "serverId" to s.id, "narratorId" to topic)) { result ->
+                        if (current() && result.optBoolean("ok")) load()
+                        else if (current()) a.notice("未能清除查看记录。", "Could not forget recent views.")
+                    }
+                }
+                items.forEach { item ->
+                    val expiry = item.trackingUntil?.takeIf { it * 1000 > System.currentTimeMillis() }
+                        ?.let { t(" · 跟踪至 ", " · Tracking until ") + format.format(Date(it * 1000)) }.orEmpty()
+                    list.addView(ui.entry(item.id, format.format(Date(item.lastViewedAt * 1000)) + expiry) { open(item.id) })
+                    list.addView(ui.button(t("忘记 ${item.id}", "Forget ${item.id}")) { forget(item.id) })
+                }
+                if (items.isNotEmpty()) list.addView(ui.button(t("忘记全部", "Forget all")) { forget(null) })
+            }
+        }
+        load()
+    }
+
+    fun reader(box: LinearLayout, s: Server?, topic: String?, manual: Boolean) {
         cancelExpiry()
         token++
         currentBody?.takeUnless { it === box }?.removeAllViews()
         currentBody = box
         clearReader(box)
-        if (s == null || topic == null || !sameBinding(s, a.servers[s.id])) {
-            reads.cancel()
+        if (s == null || topic == null || !narratorId.matches(topic) || !a.canRequestWeb || !sameBinding(s, a.servers[s.id])) {
+            readerPane.clear()
+            readRoute = null
             box.addView(ui.note(t("无法打开阅读页。请返回并重新验证当前服务器。", "Reader unavailable. Return and verify the server again."), true))
             return
         }
-        readPage(s, topic, pageBefore, box, fromTick = false)
+        val active = readRoute?.takeIf { it.server.id == s.id && it.topic == topic && readCurrent(it) }
+        val route = active ?: ReadRoute(s, topic, a.generation).also { readRoute = it }
+        readNote(route, t("正在检查只读权限…", "Checking read access…"))
+        if (route.busy) return
+        if (readerPane.pane == null || active == null) openRead(route, manual) else recheck()
     }
 
+    private fun readCurrent(route: ReadRoute): Boolean = readRoute === route && a.canRequestWeb &&
+        route.generation == a.generation && a.screen == "reader" && a.current == route.server.id && a.narrator == route.topic &&
+        sameBinding(route.server, a.servers[route.server.id]) && route.server.user == a.servers[route.server.id]?.user
+
+    private fun openRead(route: ReadRoute, manual: Boolean) {
+        if (!readCurrent(route) || route.busy) return
+        val ticket = readerPane.begin()
+        route.before = null
+        route.latestLocked = false
+        route.busy = true
+        a.core.request(openReaderCommand(route.server.id, route.topic, manual)) { reply ->
+            val data = reply.optJSONObject("data").takeIf { reply.optBoolean("ok") }
+            val opened = wireInteger(data?.opt("paneHandle"))?.let { ReaderPane(route.server.id, route.topic, it) }
+            if (!readerPane.complete(ticket, opened, readCurrent(route))) return@request
+            route.busy = false
+            displayRead(route, if (opened == null) null else data?.optJSONObject("preview"))
+            if (manual && opened != null) readPage(route, null)
+        }
+    }
+
+    // A shell redraw or timer observes the current projection, never implicitly fetches history.
     fun recheck() {
-        if (reads.busy) return
-        val box = currentBody ?: return
-        val s = a.servers[a.current] ?: return
-        val topic = a.narrator ?: return
-        if (a.screen == "reader") readPage(s, topic, pageBefore, box, true)
+        val route = readRoute ?: return
+        val pane = readerPane.pane ?: return
+        if (!readCurrent(route) || route.busy) return
+        route.busy = true
+        a.core.request(pane.preview(route.before)) { reply ->
+            if (!readCurrent(route) || readerPane.pane != pane) return@request
+            route.busy = false
+            displayRead(route, reply.optJSONObject("data").takeIf { reply.optBoolean("ok") })
+        }
     }
 
     private fun clearReader(box: LinearLayout) {
@@ -450,124 +539,69 @@ internal class NativePages(private val a: MainActivity) {
         box.removeAllViews()
     }
 
-    private fun coverReader(target: ReadTarget) {
-        cancelExpiry()
-        reads.cancel()
-        token++ // An in-flight success from before expiry cannot uncover the page.
-        clearReader(target.box)
-        a.core.request(
-            cmd("reader.release", "serverId" to target.server.id, "narratorId" to target.topic)
-        ) {}
-        target.box.addView(ui.heading(target.server.name))
-        target.box.addView(ui.note(t("已锁定：需要重新验证授权。", "Locked. Verify access again."), true))
-        target.box.addView(
-            ui.primary(t("重新验证", "Recheck access")) {
-                reader(target.box, a.servers[target.server.id], target.topic)
-            }
-        )
+    private fun readerActions(box: LinearLayout, route: ReadRoute) {
+        box.addView(ui.button(t("刷新最新消息", "Refresh latest messages")) {
+            if (readerPane.pane == null || route.latestLocked) openRead(route, manual = true) else readPage(route, null)
+        })
+        box.addView(ui.button(t("打开在线原页", "Open original site")) { if (readCurrent(route)) a.open(route.server) })
     }
 
-    private fun readPage(
-        s: Server,
-        topic: String,
-        before: Long?,
-        box: LinearLayout,
-        fromTick: Boolean,
-    ) {
-        if (!sameBinding(s, a.servers[s.id])) {
-            clearReader(box)
-            return
-        }
-        if (!fromTick) {
+    private fun readNote(route: ReadRoute, marker: String, warning: Boolean = false) {
+        if (!readCurrent(route)) return
+        val box = currentBody ?: return
+        if (displayedWindow == null && readerStatus?.text?.toString() == marker) return
+        clearReader(box)
+        box.addView(ui.heading(route.server.name + " / " + route.topic))
+        readerStatus = ui.note(marker, warning).also(box::addView)
+        readerActions(box, route)
+    }
+
+    private fun readPage(route: ReadRoute, before: Long?) {
+        val pane = readerPane.pane ?: return
+        if (!readCurrent(route) || route.busy) return
+        route.busy = true
+        if (before != route.before) {
             cancelExpiry()
-            clearReader(box)
-            box.addView(ui.heading(s.name))
-            box.addView(ui.text(t("正在检查只读权限…", "Checking read access…")))
-            (box.parent as? ScrollView)?.scrollTo(0, 0)
+            readNote(route, t("正在检查只读权限…", "Checking read access…"))
+            (currentBody?.parent as? ScrollView)?.scrollTo(0, 0)
         }
-        reads.request(ReadTarget(s, topic, before, box, a.generation, token))?.let(::launchRead)
-    }
-
-    private fun launchRead(ticket: LatestRead.Ticket<ReadTarget>) {
-        val target = ticket.value
-        val s = target.server
-        val op = if (target.before == null) "reader.view" else "reader.page"
-        a.core.request(
-            cmd(op, "serverId" to s.id, "narratorId" to target.topic, "beforeSeq" to target.before)
-        ) { reply ->
-            val finished = reads.complete(ticket) ?: return@request
-            if (!a.ready) {
-                invalidate()
-                return@request
-            }
-            // A shell redraw can replace the desired view while this request is still running.
-            val desired = finished.next?.value ?: target
-            if (
-                desired.token != token ||
-                    desired.generation != a.generation ||
-                    a.screen != "reader" ||
-                    currentBody !== desired.box
-            ) {
-                if (finished.next != null) reads.cancel()
-                return@request
-            }
-            if (!sameBinding(desired.server, a.servers[desired.server.id])) {
-                coverReader(desired)
-                return@request
-            }
-            if (finished.next != null) {
-                launchRead(finished.next)
-                return@request
-            }
-            // Privacy and binding checks above remain mandatory even for a cancellation notice.
-            if (finished.display && reply.optString("error") != "readerCancelled")
-                displayRead(target, reply)
+        route.before = before
+        a.core.request(pane.read(before)) { reply ->
+            if (!readCurrent(route) || readerPane.pane != pane) return@request
+            route.busy = false
+            displayRead(route, reply.optJSONObject("data").takeIf { reply.optBoolean("ok") })
         }
     }
 
-    private fun displayRead(target: ReadTarget, reply: JSONObject) {
-        val (s, topic, before, box) = target
+    private fun displayRead(route: ReadRoute, data: JSONObject?) {
+        val box = currentBody ?: return
         cancelExpiry()
-        val data = reply.optJSONObject("data")
-        val status = if (reply.optBoolean("ok")) data?.optString("status") else "unavailable"
-        val at = data?.optLong("confirmedAt", 0) ?: 0
-        val expiresAt = data?.optLong("expiresAt", 0) ?: 0
+        val status = data?.opt("status") as? String
+        if (route.before == null) route.latestLocked = status == "locked"
+        val at = wireInteger(data?.opt("confirmedAt")) ?: 0L
+        val expiresAt = if (data == null || data.isNull("expiresAt")) 0L else wireInteger(data.opt("expiresAt")) ?: -1L
+        val source = data?.opt("source") as? String
         val now = System.currentTimeMillis()
-        val marker =
-            when (status) {
-                "offline" -> t("缓存 · 离线", "Cached · offline")
-                "syncing" -> t("缓存 · 同步中", "Cached · synchronizing")
-                "online" -> t("在线授权快照", "Authorized online snapshot")
-                "locked" -> t("已锁定", "Locked")
-                "lostAccess" -> t("失去访问", "Access lost")
-                "firstSync" -> t("尚未取得授权历史", "No authorized history yet")
-                else -> t("当前不可用", "Unavailable")
-            }
-        // Visibility is checked before equality: unchanged private rows never defeat revocation.
-        if (!ReaderWindow.visible(status, at, expiresAt, now)) {
-            if (status in setOf("online", "offline", "syncing")) coverReader(target)
-            else {
-                clearReader(box)
-                box.addView(ui.heading(s.name + " / " + topic))
-                box.addView(ui.note(marker, status != "firstSync"))
-                box.addView(ui.button(t("打开在线原页", "Open original site")) { a.open(s) })
-            }
+        val locked = t("已锁定：需要重新验证授权。", "Locked. Verify access again.")
+        val marker = when {
+            status == "offline" -> t("缓存 · 离线", "Cached · offline")
+            status == "online" || (status == "syncing" && source == "online") -> t("在线授权快照", "Authorized online snapshot")
+            status == "syncing" -> t("缓存 · 同步中", "Cached · synchronizing")
+            status == "lostAccess" -> t("失去访问", "Access lost")
+            status == "firstSync" -> t("尚未取得授权历史", "No authorized history yet")
+            status == null || status == "locked" -> locked
+            else -> t("当前不可用", "Unavailable")
+        }
+        // Check the actual display deadline even when the next projection has identical rows.
+        val due = ReaderWindow.leaseDue(status, source, at, expiresAt, now)
+        if (due == 0L) {
+            readNote(route, if (status in setOf("online", "offline", "syncing")) locked else marker, status != "firstSync")
             return
         }
         val window = data?.let { runCatching { ReaderWindow.parse(it) }.getOrNull() }
-        if (window == null) {
-            coverReader(target)
-            return
-        }
-        val due = ReaderWindow.due(expiresAt)
-        if (due > now) {
-            expire =
-                Runnable {
-                    if (target.token == token && currentBody === box && a.screen == "reader")
-                        coverReader(target)
-                }
-                    .also { timer.postDelayed(it, due - now) }
-        }
+        if (window == null) { readNote(route, locked, true); return }
+        expire = Runnable { if (readCurrent(route) && currentBody === box) readNote(route, locked, true) }
+            .also { timer.postDelayed(it, due - now) }
         val summary = marker + " · " + DateFormat.getDateTimeInstance().format(Date(at * 1000))
         if (displayedWindow == window && readerStatus != null) {
             if (readerStatus?.text?.toString() != summary) readerStatus?.text = summary
@@ -577,39 +611,26 @@ internal class NativePages(private val a: MainActivity) {
         val y = scroll?.scrollY ?: 0
         clearReader(box)
         displayedWindow = window
-        box.addView(ui.heading(s.name + " / " + topic))
+        box.addView(ui.heading(route.server.name + " / " + route.topic))
         readerStatus = ui.text(summary, 15, true).also(box::addView)
-        box.addView(ui.button(t("打开在线原页", "Open original site")) { a.open(s) })
-        if (window.anchorLost)
-            box.addView(ui.text(t("原阅读锚点已失效。", "The previous reading position is unavailable.")))
+        readerActions(box, route)
+        if (window.anchorLost) box.addView(ui.text(t("原阅读锚点已失效。", "The previous reading position is unavailable.")))
+        val before = route.before
         if (window.older > 0 && (before == null || window.older < before))
-            box.addView(
-                ui.button(t("查看更早消息", "Earlier messages")) {
-                    pageBefore = window.older
-                    readPage(s, topic, pageBefore, box, false)
-                }
-            )
-        if (before != null)
-            box.addView(
-                ui.button(t("回到最近消息", "Latest messages")) {
-                    pageBefore = null
-                    readPage(s, topic, null, box, false)
-                }
-            )
+            box.addView(ui.button(t("查看更早消息", "Earlier messages")) { readPage(route, window.older) })
         if (window.rows.isEmpty()) box.addView(ui.note(t("本页没有可显示的消息。", "No messages on this page.")))
         window.rows.forEach { row ->
             ui.rule(box)
             box.addView(ui.text(row.role + " · " + row.time, 14, true))
             row.blocks.forEach { block ->
-                val text =
-                    when (block.kind) {
-                        "text" -> block.text
-                        "tool" -> t("工具活动", "Tool activity")
-                        else -> t("未支持的消息块", "Unsupported content block")
-                    }
+                val text = when (block.kind) {
+                    "text" -> block.text
+                    "tool" -> t("工具活动", "Tool activity")
+                    else -> t("未支持的消息块", "Unsupported content block")
+                }
                 box.addView(ui.text(text).apply { setTextIsSelectable(true) })
             }
         }
-        scroll?.post { if (target.token == token && currentBody === box) scroll.scrollTo(0, y) }
+        scroll?.post { if (readCurrent(route) && currentBody === box) scroll.scrollTo(0, y) }
     }
 }

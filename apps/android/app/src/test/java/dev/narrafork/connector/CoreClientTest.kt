@@ -68,7 +68,7 @@ class CoreClientTest {
         val disconnected = CountDownLatch(1); val cancelRust = CountDownLatch(1); val freed = CountDownLatch(1)
         val callbacks = AtomicInteger(); val wipes = AtomicInteger(); val releases = AtomicInteger()
         try {
-            q.lease("one", false, { 42L }, { h ->
+            q.lease("one", null, { 42L }, { h ->
                 assertEquals(42L, h); inside.countDown(); assertTrue(unblock.await(10, TimeUnit.SECONDS))
                 assertEquals(0, releases.get()); 1
             }, { -1 }, { callbacks.incrementAndGet() }, { wipes.incrementAndGet() })
@@ -84,23 +84,23 @@ class CoreClientTest {
         } finally { unblock.countDown(); control.shutdownNow(); network.shutdownNow() }
     }
 
-    @Test fun revokeOnlyDropsTheSelectedServerAndReaderKind() {
+    @Test fun revokeOnlyDropsTheSelectedServerAndPane() {
         val control = Pump(); val main = Pump(); val io = Pump(); val q = CoreQueue(control, main, io)
         val returned = mutableListOf<String>(); var cleaned = 0
-        fun launch(id: String, reader: Boolean) = q.lease(id, reader, { 4L }, { "$id:$reader" },
+        fun launch(id: String, pane: Long?) = q.lease(id, pane, { 4L }, { "$id:$pane" },
             { "error" }, { returned += it }, { cleaned++ })
-        launch("a", false); launch("a", true); launch("b", true)
-        control.runAll(); io.runAll() // All three responses are waiting on the main thread.
-        q.revoke("a", readerOnly = true); main.runAll(); control.runAll()
-        assertEquals(listOf("a:false", "b:true"), returned); assertEquals(3, cleaned)
-        launch("a", false); q.revoke("a"); control.runAll(); io.runAll(); main.runAll()
-        assertEquals(2, returned.size); assertEquals(4, cleaned)
+        launch("a", null); launch("a", 7L); launch("a", 8L); launch("b", 7L)
+        control.runAll(); io.runAll() // All four responses are waiting on the main thread.
+        q.revoke("a", 7L); main.runAll(); control.runAll()
+        assertEquals(listOf("a:null", "a:8", "b:7"), returned); assertEquals(4, cleaned)
+        launch("a", null); q.revoke("a"); control.runAll(); io.runAll(); main.runAll()
+        assertEquals(3, returned.size); assertEquals(5, cleaned)
     }
 
     @Test fun rejectingBusyNetworkReleasesCredentialAndLease() {
         val control = Pump(); val main = Pump(); val q = CoreQueue(control, main, Executor { throw RejectedExecutionException() })
         var cleaned = false; var freed = false; var rc = 0
-        q.lease("a", false, { 5L }, { fail("busy executor cannot run work"); 0 }, { -6 }, { rc = it }, { cleaned = true })
+        q.lease("a", null, { 5L }, { fail("busy executor cannot run work"); 0 }, { -6 }, { rc = it }, { cleaned = true })
         control.runAll(); main.runAll(); q.close { freed = true }; control.runAll()
         assertTrue(cleaned); assertTrue(freed); assertEquals(-6, rc)
     }
@@ -108,28 +108,23 @@ class CoreClientTest {
     @Test fun canceledReaderReleasesItsBusySlotBeforeAcquireDuringIoAndBeforeDelivery() {
         for (stage in 0..2) {
             val control = Pump(); val main = Pump(); val io = Pump(); val q = CoreQueue(control, main, io)
-            val reads = LatestRead<String>()
-            val ticket = requireNotNull(reads.request("private window"))
             var privateCallbacks = 0; var cancellations = 0; var cleaned = 0
-            q.lease("one", true, { 42L }, { "private result" }, { "error" },
-                { privateCallbacks++; reads.complete(ticket) }, { cleaned++ },
-                onCancelled = { cancellations++; reads.complete(ticket) })
+            q.lease("one", 7L, { 42L }, { "private result" }, { "error" },
+                { privateCallbacks++ }, { cleaned++ }, onCancelled = { cancellations++ })
             if (stage >= 1) control.runAll()
             if (stage >= 2) io.runAll()
-            q.revoke("one", readerOnly = true)
+            q.revoke("one", 7L)
             control.runAll(); io.runAll(); main.runAll(); control.runAll()
-            q.revoke("one", readerOnly = true); main.runAll()
+            q.revoke("one", 7L); main.runAll()
             assertEquals(0, privateCallbacks)
             assertEquals(1, cancellations)
             assertEquals(1, cleaned)
-            assertFalse(reads.busy)
-            assertNotNull(reads.request("fresh window"))
         }
     }
 
     @Test fun destroyedOwnerReceivesNeitherPrivateNorCancellationCallback() {
         val control = Pump(); val main = Pump(); val io = Pump(); val q = CoreQueue(control, main, io)
-        q.lease("one", true, { 42L }, { "private" }, { "error" },
+        q.lease("one", 7L, { 42L }, { "private" }, { "error" },
             { fail("closed owner") }, onCancelled = { fail("closed owner cancellation") })
         control.runAll(); io.runAll()
         q.close {}

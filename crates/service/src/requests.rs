@@ -35,6 +35,13 @@ impl Core {
                     .is_ok_and(|p| p.verified_scope(&s.id, s.epoch, u))
             })
     }
+    fn retained_binding(&self, s: &Scope, st: &State) -> bool {
+        st.bound.as_deref().is_some_and(|subject| {
+            self.policy
+                .lock()
+                .is_ok_and(|p| p.retained_scope_binding(&s.id, s.epoch, subject))
+        })
+    }
     fn settings(&self, id: &str) -> Result<Value> {
         let mut p = self.policy.lock().map_err(policy_err)?;
         let v = p.dispatch(&json!({"op":"policy.get","scope":"server","serverId":id}))?;
@@ -43,7 +50,7 @@ impl Core {
     pub(super) fn configure_reader(
         &self,
         s: &Scope,
-        reader: &Reader,
+        reader: &Arc<Reader>,
         ws: bool,
         f: Facts,
     ) -> Result<()> {
@@ -51,8 +58,10 @@ impl Core {
         let hot = v["hotLimit"]["value"].as_u64().unwrap_or(0).min(50) as usize;
         let total = v["activityLimit"]["value"].as_u64().unwrap_or(0).min(99) as usize;
         reader.set_budget(hot, total.max(hot))?;
-        reader.set_discovery(f.messages);
-        reader.allow_streaming(ws && (f.interactive() && f.visible || f.messages));
+        let work = f.reader_foreground || f.messages;
+        let discover = work && v["autoFollowActive"]["value"] == true;
+        let _runtime = self.handle.enter();
+        reader.configure_work(discover, ws && work);
         Ok(())
     }
     pub(super) fn deny_object(
@@ -246,6 +255,8 @@ impl Services {
                 continue;
             }
             let f = self.core.facts(&s.id)?;
+            let foreground_return = op == "device.update" && f.foreground && !st.was_foreground;
+            st.was_foreground = f.foreground;
             let has_resources =
                 st.net.is_some() || st.private.is_some() || st.auth_busy || st.challenge.is_some();
             let unselected =
@@ -253,27 +264,6 @@ impl Services {
             if f.locked || unselected {
                 if has_resources {
                     self.core.stop(&s, &mut st, false, !unselected);
-                }
-                continue;
-            }
-            if !f.online {
-                if st.verified || st.net.is_some() || st.auth_busy {
-                    self.core.stop(&s, &mut st, true, true);
-                    self.offline_timeout(&s, &mut st);
-                }
-                continue;
-            }
-            let requires_verify = st.verified && !self.core.policy_proof(&s, &st);
-            // Initial selection from the local management UI has no Web pane yet. This must
-            // not cancel its credential-free probe. A true visible-to-hidden transition does.
-            let closed_last = op == "device.scope" && st.was_visible && !f.visible;
-            if op == "device.scope" {
-                st.was_visible = f.visible;
-            }
-            let no_demand = !f.background && (!f.foreground || closed_last);
-            if requires_verify || no_demand {
-                if has_resources {
-                    self.core.stop(&s, &mut st, false, true);
                 }
                 continue;
             }
@@ -288,6 +278,39 @@ impl Services {
                         continue;
                     }
                 }
+                if !f.foreground {
+                    b.reader.hide_views();
+                }
+            }
+            if matches!(op, "policy.set" | "policy.reset") {
+                self.core.reap_suspended_cache(&s, &mut st);
+            }
+            if !f.online {
+                if st.verified || st.net.is_some() || st.auth_busy {
+                    self.core.stop(&s, &mut st, true, true);
+                }
+                continue;
+            }
+            if st.verified && !self.core.policy_proof(&s, &st) {
+                let retain = foreground_return
+                    && self.core.retained_binding(&s, &st)
+                    && st.bound.as_deref().is_some_and(|subject| {
+                        st.net
+                            .as_ref()
+                            .is_some_and(|n| n.is_verified_subject(subject))
+                    });
+                self.core.stop(&s, &mut st, retain, true);
+                continue;
+            }
+            if !f.foreground && !f.background {
+                if st.verified || st.net.is_some() || st.auth_busy || st.challenge.is_some() {
+                    // Non-revoking suspension: invalidate network / publication generations, but
+                    // keep only this binding's eligible sealed snapshots and in-memory MRU.
+                    self.core.stop(&s, &mut st, true, true);
+                }
+                continue;
+            }
+            if let Some(b) = &st.private {
                 self.core.configure_reader(&s, &b.reader, st.ws_opt_in, f)?;
             }
             let deferred = matches!(st.probe, ProbePhase::Deferred) && !st.auth_busy;
@@ -297,19 +320,6 @@ impl Services {
             }
         }
         Ok(())
-    }
-    fn offline_timeout(&self, s: &Arc<Scope>, st: &mut State) {
-        if st.private.is_none() {
-            return;
-        }
-        let c = Arc::downgrade(&self.core);
-        let w = Arc::downgrade(s);
-        let generation = st.generation;
-        let task = self.driver.handle.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(15 * 60)).await;
-            Core::freeze(&c, &w, generation);
-        });
-        st.timer = Some(task.abort_handle());
     }
     /// No cache content or bearer is returned by this native key operation.
     pub fn cache_key(&self, id: &str, epoch: u64, key: &[u8], consent: bool) -> i32 {
@@ -373,11 +383,14 @@ impl Services {
         let id = server_id(r)?;
         let op = field(r, "op")?;
         match op {
-            "service.status" | "reader.clear" => keys(r, &["op", "serverId"])?,
-            "reader.view" | "reader.page" => {
-                keys(r, &["op", "serverId", "narratorId", "beforeSeq"])?
-            }
-            "reader.release" => keys(r, &["op", "serverId", "narratorId"])?,
+            "service.status" | "reader.clear" | "reader.recent" => keys(r, &["op", "serverId"])?,
+            "reader.open" => keys(r, &["op", "serverId", "narratorId", "manual"])?,
+            "reader.view" | "reader.page" | "reader.preview" => keys(
+                r,
+                &["op", "serverId", "narratorId", "beforeSeq", "paneHandle"],
+            )?,
+            "reader.release" => keys(r, &["op", "serverId", "narratorId", "paneHandle"])?,
+            "reader.forget" => keys(r, &["op", "serverId", "narratorId"])?,
             _ => return Err("unsupportedServiceOperation".into()),
         }
         if op == "reader.clear" {
@@ -393,9 +406,16 @@ impl Services {
             key_store::clear(&self.core.root, id)?;
             return Ok(json!({"cleared":true}));
         }
+        let masked = || match op {
+            "reader.open" => json!({"paneHandle":null,"preview":hidden("locked")}),
+            "reader.recent" => json!({"items":[]}),
+            "reader.forget" => json!({"forgotten":false}),
+            "reader.release" => json!({"released":true}),
+            _ => hidden("locked"),
+        };
         let s = match self.core.scope(id) {
             Ok(s) => s,
-            Err(_) if op.starts_with("reader.") => return Ok(hidden("locked")),
+            Err(_) if op.starts_with("reader.") => return Ok(masked()),
             Err(e) => return Err(e),
         };
         let mut st = lock(&s.state);
@@ -409,18 +429,60 @@ impl Services {
             };
             let verified = self.core.policy_proof(&s, &st) && !f.locked && f.online;
             return Ok(
-                json!({"probe":probe,"errorCode":code,"authEpoch":s.epoch,"verified":verified,"cacheKeyMounted":st.cache_mounted,"offlinePreview":"requiresOwnedOrdinaryEvidence","legacySocketConsent":st.ws_opt_in,"feed":if verified{st.private.as_ref().map(|b|b.feed.status())}else{None}}),
+                json!({"probe":probe,"errorCode":code,"authEpoch":s.epoch,"verified":verified,"cacheKeyMounted":st.cache_mounted,"offlinePreview":"requiresOwnedOrdinaryEvidence","legacySocketConsent":st.ws_opt_in,"tracking":if verified {st.private.as_ref().map(|b|b.reader.tracking_status())} else {None},"feed":if verified{st.private.as_ref().map(|b|b.feed.status())}else{None}}),
             );
         }
-        let n = field(r, "narratorId")?;
-        ResourceId::parse(n).map_err(|_| "invalidNarrator".to_owned())?;
+        let handle = r
+            .get("paneHandle")
+            .map(|v| {
+                v.as_u64()
+                    .filter(|&n| epoch_ok(n))
+                    .ok_or("invalidReaderPane")
+            })
+            .transpose()?;
+        let target = || {
+            let n = field(r, "narratorId")?;
+            ResourceId::parse(n).map_err(|_| "invalidNarrator".to_owned())?;
+            Ok::<_, String>(n)
+        };
         if op == "reader.release" {
-            st.view_generation = st.view_generation.saturating_add(1);
+            let n = target()?;
+            if handle.is_none() {
+                st.view_generation = st.view_generation.saturating_add(1);
+            }
             if let Some(b) = &st.private {
-                b.reader.release(n);
+                b.reader.release(n, handle);
             }
             return Ok(json!({"released":true}));
         }
+        if st.dead || f.locked || !f.foreground {
+            return Ok(masked());
+        }
+        if !f.online && st.verified {
+            self.core.stop(&s, &mut st, true, true);
+        }
+        let online = f.online && self.core.policy_proof(&s, &st);
+        let Some(reader) = st.private.as_ref().map(|b| b.reader.clone()) else {
+            return Ok(masked());
+        };
+        if !online && (st.auth_busy || !self.core.retained_binding(&s, &st) || !reader.is_paused())
+        {
+            return Ok(masked());
+        }
+        match op {
+            "reader.recent" => return Ok(reader.recent()),
+            "reader.forget" => {
+                let n = r.get("narratorId").map(|_| target()).transpose()?;
+                reader.forget_recent(n);
+                return Ok(json!({"forgotten":true}));
+            }
+            "reader.open" => {
+                let manual = r["manual"].as_bool().ok_or("invalidRequest")?;
+                return reader.open_view(target()?, manual, online);
+            }
+            _ => {}
+        }
+        let n = target()?;
         let before = match r.get("beforeSeq") {
             None | Some(Value::Null) => None,
             Some(v) => Some(
@@ -432,33 +494,29 @@ impl Services {
         if op == "reader.page" && before.is_none() {
             return Err("invalidReaderEdge".into());
         }
-        if st.dead || f.locked || !f.foreground || !f.visible {
-            return Ok(hidden("locked"));
+        if op == "reader.preview" {
+            return reader.preview(n, handle.ok_or("invalidReaderPane")?, before, online);
         }
-        if !f.online {
-            if st.verified {
-                self.core.stop(&s, &mut st, true, true);
-                self.offline_timeout(&s, &mut st);
-            }
-            return match &st.private {
-                Some(b) => b.reader.snapshot(n, before),
-                None => Ok(hidden("locked")),
+        if handle.is_none() && !f.visible {
+            return Ok(masked());
+        }
+        if !online {
+            return match handle {
+                Some(h) => reader.preview(n, h, before, false),
+                None => reader.snapshot(n, before),
             };
         }
-        if !self.core.policy_proof(&s, &st) {
-            return Ok(hidden("locked"));
-        }
-        let (net, reader, generation, view_generation) = (
+        let (net, generation, view_generation) = (
             st.net.clone().ok_or("notVerified")?,
-            st.private.as_ref().ok_or("notVerified")?.reader.clone(),
             st.generation,
             st.view_generation,
         );
         drop(st);
-        let n = n.to_owned();
+        let topic = n.to_owned();
+        let worker = reader.clone();
         let result = self
             .driver
-            .run(async move { reader.read(&net, &n, before).await })
+            .run(async move { worker.read_scoped(&net, &topic, before, handle).await })
             .map_err(|c| {
                 if c == -6 {
                     "readerBusy"
@@ -471,7 +529,7 @@ impl Services {
         if st.generation != generation
             || !self.core.policy_proof(&s, &st)
             || !f.interactive()
-            || !f.visible
+            || handle.is_none() && !f.visible
         {
             return Ok(hidden("locked"));
         }
@@ -484,6 +542,9 @@ impl Services {
                 },
             ));
         }
-        result
+        match (handle, result) {
+            (Some(h), Ok(value)) => reader.finish_view(n, h, before, value),
+            (_, result) => result,
+        }
     }
 }

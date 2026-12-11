@@ -18,6 +18,21 @@ test('native DTO stays nested, no arbitrary bridge, secrets or native lifecycle/
   for(const [op,args] of [['cleaned',{serverId:A}],['device.scope',{serverId:A}],['open',{serverId:A,profile:X}],['open',{serverId:A,url:'https://else.invalid/'}],['nativeLogin',{serverId:A,password:'fixture'}],['policy.set',{scope:'global',op:'remove'}],['toString',{}],['back',{paneId:'wrong'}],['movePane',{paneId:X,slot:'other'}],['tile',{ratio:99}],['restoreLayout',{revision:-1}]])await assert.rejects(f(op,args));
   assert.equal(calls.length,1);await assert.rejects(m.client(null)('list'),{code:'preview'});
 });
+test('reader management IPC requires scoped positive handles and keeps host consent native', async()=>{
+  const requests=[],client=m.client(async(_,body)=>{requests.push(body.request);return {ok:true,data:null};});
+  const server={serverId:A}, subject={...server,narratorId:'thread_1'}, pane={...subject,paneHandle:3};
+  for(const [op,args] of [['reader.open',{...subject,manual:false}],['reader.view',pane],['reader.page',{...pane,beforeSeq:5}],
+    ['reader.preview',{...pane,beforeSeq:5}],['reader.release',pane],['reader.recent',server],['reader.forget',server],
+    ['reader.forget',subject],['service.status',server],['reader.streaming',{...server,allow:true}]])await client(op,args);
+  assert.equal(requests.length,10);
+  for(const [op,args] of [['reader.open',subject],['reader.open',{...subject,manual:1}],['reader.view',subject],
+    ['reader.view',{...pane,narratorId:'https://example.invalid'}],['reader.page',pane],['reader.page',{...pane,beforeSeq:0}],
+    ['reader.preview',{...pane,paneHandle:2**53}],['reader.release',{...pane,beforeSeq:5}],['reader.release',{...pane,paneHandle:null}],
+    ['reader.recent',{}],['reader.forget',{...server,narratorId:null}],['reader.streaming',{...server,allow:true,authEpoch:2}],
+    ['reader.streaming',{...server,allow:'yes'}],['service.status',{...server,token:'rejected'}],['service.streaming',{...server,allow:true}],
+    ['reader.clear',server]])await assert.rejects(client(op,args));
+  assert.equal(requests.length,10);
+});
 test('preset slots are small integers, not native left/right window positions',async()=>{
   const queued=[];const c=m.client(async(_,args)=>{queued.push(args.request);return {ok:true,data:null};});
   for(const op of ['layout.savePreset','layout.restorePreset','layout.removePreset']){await c(op,{slot:8,revision:2});for(const slot of [0,9,'left','1',1.5])await assert.rejects(c(op,{slot,revision:2}));}
@@ -153,11 +168,16 @@ test('appearance is local and bounded; system language and preference overrides 
   const pref=m.appearance({theme:'dark',language:'en',reduceMotion:true,shortcutMode:'disabled',maxPanes:99,unknown:'omit'});assert.equal(pref.maxPanes,6);assert.equal(pref.unknown,undefined);
   assert.deepEqual(m.policyAppearance({settings:Object.fromEntries(Object.entries(pref).map(([k,value])=>[k,{value}]))}),pref);
 });
-test('a native notice resolves only to the matching bound inbox, never its remote target',()=>{
-  const n={status:'open',serverId:A,authEpoch:2,targetId:'https://unused.invalid/',targetKind:'room'};
-  assert.equal(m.noticeInbox(n,[server()]),A);assert.equal(m.noticeInbox({...n,status:'inbox'},[server()]),A);
-  for(const record of [{...server(),selected:false},{...server(),cleanup:'remove'},{...server(),authEpoch:3},{...server(),userId:null},server(B)])assert.equal(m.noticeInbox(n,[record]),null);
-  for(const other of [null,{}, {...n,status:'approve'},{...n,authEpoch:'2'},{...n,serverId:'not-a-local-id'}])assert.equal(m.noticeInbox(other,[server()]),null);
+test('a native notice routes only a verified, opaque narrator to its reader; other notices fall back to the inbox',()=>{
+  const n={status:'open',serverId:A,authEpoch:2,targetId:'n_42',targetKind:'narrator',url:'https://unused.invalid/'};
+  assert.deepEqual(m.noticeReader(n,[server()]),{serverId:A,narratorId:'n_42'});
+  for(const notice of [{...n,targetKind:'room'},{...n,status:'inbox'},{...n,targetId:'https://unused.invalid/'},{...n,targetId:'x'.repeat(129)}]){
+    assert.equal(m.noticeInbox(notice,[server()]),A);assert.equal(m.noticeReader(notice,[server()]),null);
+  }
+  for(const record of [{...server(),selected:false},{...server(),cleanup:'remove'},{...server(),authEpoch:3},{...server(),userId:null},server(B)]){
+    assert.equal(m.noticeInbox(n,[record]),null);assert.equal(m.noticeReader(n,[record]),null);
+  }
+  for(const other of [null,{}, {...n,status:'approve'},{...n,authEpoch:'2'},{...n,serverId:'not-a-local-id'}])assert.equal(m.noticeReader(other,[server()]),null);
 });
 test('shell shortcuts never intercept composition, editable content, terminal search or disabled mode',()=>{
   const key={code:'KeyN',altKey:true,shiftKey:true,target:{closest(){return null;}}};assert.equal(m.shellShortcut(key,'standard'),'add');

@@ -18,10 +18,16 @@ export interface NoticeRoute { serverId: string; profile: string; authEpoch: num
 interface NoticeHint { status: string; serverId?: string; actionId?: string; authEpoch?: number; }
 interface CheckedNotice { status: string; targetKind?: string; targetId?: string; }
 interface NoticeBatch { actionIds: string[]; withdrawnActionIds: string[]; }
-interface ServiceStatus { verified: boolean; authEpoch: number; }
+interface ServiceStatus { verified: boolean; authEpoch: number; legacySocketConsent?: boolean; }
+interface StreamingStatus { allowed: boolean; }
 export interface ReaderBlock { kind: string; text?: string; }
 export interface ReaderRow { id: string; stream: string; role: string; seq: number; time: string | number | null; blocks: ReaderBlock[]; }
-export interface ReaderPage { status: string; confirmedAt: number | null; expiresAt?: number | null; rows: ReaderRow[]; beforeSeq: number | null; anchorLost: boolean; }
+export interface ReaderPage { status: string; source?: 'online' | 'cache'; confirmedAt: number | null; expiresAt?: number | null; rows: ReaderRow[]; beforeSeq: number | null; anchorLost: boolean; }
+export interface ReaderPane { serverId: string; narratorId: string; paneHandle: number; }
+interface ReaderOpenReply { paneHandle: number | null; preview: ReaderPage; }
+export interface ReaderOpen { pane: ReaderPane | null; preview: ReaderPage; }
+export interface RecentNarrator { narratorId: string; lastViewedAt: number; trackingUntil: number | null; }
+interface ReaderRecentReply { items: RecentNarrator[]; }
 export interface DeviceFacts { foreground: boolean; locked: boolean; eligible: boolean; online: boolean; metered: boolean; notificationPermission: boolean; minuteOfDay: number; }
 export interface Bridge {
   open(dir: string): Promise<string>; call(handle: string, request: string): Promise<string>;
@@ -40,7 +46,7 @@ export interface Isolation {
   forgetProof(id: string, profile: string): Promise<void>;
   clearSecrets(id: string, profile: string): Promise<void>; clearAlerts(id: string, profile: string): Promise<void>;
 }
-interface Command { op: string; proxy?: ProxyConfig; credentials?: ProxyCredentials | null; serverId?: string; name?: string; url?: string; profile?: string; authEpoch?: number; scope?: string; expectedRevision?: number; patch?: Record<string, Scalar | null>; actionId?: string; narratorId?: string; beforeSeq?: number; selected?: boolean; visiblePanes?: number; verified?: boolean; foreground?: boolean; locked?: boolean; eligible?: boolean; online?: boolean; metered?: boolean; notificationPermission?: boolean; minuteOfDay?: number; }
+interface Command { op: string; proxy?: ProxyConfig; credentials?: ProxyCredentials | null; serverId?: string; name?: string; url?: string; profile?: string; authEpoch?: number; scope?: string; expectedRevision?: number; patch?: Record<string, Scalar | null>; actionId?: string; narratorId?: string; paneHandle?: number; beforeSeq?: number; manual?: boolean; allow?: boolean; selected?: boolean; visiblePanes?: number; verified?: boolean; foreground?: boolean; locked?: boolean; eligible?: boolean; online?: boolean; metered?: boolean; notificationPermission?: boolean; minuteOfDay?: number; }
 interface Reply<T> { ok: boolean; data?: T; error?: string; }
 export function validId(id: string): boolean { return typeof id === 'string' && id.length === 32 && /^[a-f0-9]{32}$/.test(id); }
 // Presentation only: the core remains responsible for validating and canonicalizing service URLs.
@@ -104,18 +110,19 @@ function validServer(s: Server): boolean {
     typeof s.selected === 'boolean' && Number.isSafeInteger(s.authEpoch) && s.authEpoch >= 0 &&
     (s.userId === null || typeof s.userId === 'string') && (s.cleanup === null || s.cleanup === 'remove' || s.cleanup === 'logout');
 }
+const MAX_READER_SECONDS = 32503680000;
+function validNarrator(narrator: string): boolean { return typeof narrator === 'string' && narrator.length > 0 && narrator.length <= 128 && !/[^A-Za-z0-9_-]/.test(narrator); }
+function wireInteger(value: number): boolean { return Number.isSafeInteger(value) && value > 0; }
 export function lockedPage(): ReaderPage { return { status: 'locked', confirmedAt: null, rows: [], beforeSeq: null, anchorLost: false }; }
-// A visible projection cannot outlive its originating read just because the app was left open.
-export function displayLeaseMs(page: ReaderPage, minutes: Scalar | undefined, now: number): number {
-  if (page.confirmedAt === null || !Number.isSafeInteger(page.confirmedAt) || page.confirmedAt <= 0 || page.confirmedAt * 1000 > now) return 0;
-  const cached = page.status === 'offline' || page.status === 'syncing';
-  const allowed = typeof minutes === 'number' && Number.isSafeInteger(minutes) ? Math.min(15, Math.max(0, minutes)) * 60000 : 0;
-  const lifetime = cached ? allowed : (page.status === 'online' ? 60000 : 0);
-  const until = page.confirmedAt * 1000 + lifetime;
-  if (page.expiresAt !== undefined && page.expiresAt !== null && (!Number.isSafeInteger(page.expiresAt) || page.expiresAt <= 0)) return 0;
-  // Offline material must carry its own access deadline, not just a local preference.
-  if (cached && !page.expiresAt) return 0;
-  return Math.max(0, Math.min(until, page.expiresAt ? page.expiresAt * 1000 : until) - now);
+// The core's display lease is independent of both manual tracking and the offline preference.
+export function displayLeaseMs(page: ReaderPage, now: number): number {
+  if (!['online','offline','syncing'].includes(page.status) || page.confirmedAt === null || !wireInteger(page.confirmedAt) ||
+      page.confirmedAt > MAX_READER_SECONDS || page.confirmedAt * 1000 > now) return 0;
+  const expires = page.expiresAt;
+  if (expires === undefined || expires === null) {
+    return page.status === 'online' && page.source === undefined ? Math.max(0, page.confirmedAt * 1000 + 60000 - now) : 0;
+  }
+  return wireInteger(expires) && expires <= MAX_READER_SECONDS ? Math.max(0, expires * 1000 - now) : 0;
 }
 export function displayPage(page: ReaderPage): ReaderPage {
   if (!page || !['firstSync','syncing','offline','locked','lostAccess','unavailable','online'].includes(page.status)) return lockedPage();
@@ -125,7 +132,9 @@ export function displayPage(page: ReaderPage): ReaderPage {
   // Only the verified core may project rows. Never render raw objects, markup, tool parameters, or arbitrary new block types.
   if (page.rows.length > 100 || page.rows.some(row => !row || typeof row.id !== 'string' || typeof row.stream !== 'string' ||
       typeof row.role !== 'string' || !Array.isArray(row.blocks) || row.blocks.length > 1024)) return lockedPage();
-  return { status: page.status, confirmedAt: page.confirmedAt, expiresAt: page.expiresAt, beforeSeq: Number.isSafeInteger(page.beforeSeq) ? page.beforeSeq : null,
+  const source = page.source === 'cache' || page.source === 'online' ? page.source : undefined;
+  return { status: page.status, source, confirmedAt: page.confirmedAt, expiresAt: page.expiresAt,
+    beforeSeq: page.beforeSeq !== null && wireInteger(page.beforeSeq) ? page.beforeSeq : null,
     anchorLost: !!page.anchorLost, rows: page.rows.map(row => ({ id: row.id, stream: row.stream, role: row.role,
       seq: row.seq, time: row.time, blocks: row.blocks.map(block => block && block.kind === 'text' && typeof block.text === 'string' ?
         { kind: 'text', text: block.text } : { kind: block && block.kind === 'tool' ? 'tool' : 'unknown' }) })) };
@@ -286,10 +295,20 @@ export class Connector {
   usage(id: string): Promise<Assets> { return this.ask({ op: 'assets.usage', serverId: id }); }
   async clearPublic(id: string): Promise<void> { await this.ask({ op: 'assets.clear', serverId: id }); await this.ask({ op: 'assets.gc', serverId: id }); }
   async clearReader(id: string): Promise<void> { await this.ask({ op: 'reader.clear', serverId: id }); }
-  async verified(row: Server): Promise<boolean> {
-    if (!row.selected || row.cleanup || !row.userId || !await this.bound(row)) return false;
+  private async verifiedStatus(row: Server): Promise<ServiceStatus | null> {
+    if (!row.selected || row.cleanup || !row.userId || !await this.bound(row)) return null;
     const status = await this.ask<ServiceStatus>({op:'service.status',serverId:row.id});
-    return status?.verified === true && status.authEpoch === row.authEpoch && await this.bound(row);
+    return status?.verified === true && status.authEpoch === row.authEpoch && await this.bound(row) ? status : null;
+  }
+  async verified(row: Server): Promise<boolean> { return await this.verifiedStatus(row) !== null; }
+  async legacyConsent(row: Server): Promise<boolean | null> {
+    const status = await this.verifiedStatus(row);
+    return typeof status?.legacySocketConsent === 'boolean' ? status.legacySocketConsent : null;
+  }
+  async setLegacyConsent(row: Server, allow: boolean, live: () => boolean): Promise<void> {
+    if (typeof allow !== 'boolean' || !live() || await this.legacyConsent(row) === null || !live()) throw new Error('STALE_SCOPE');
+    const status = await this.ask<StreamingStatus>({ op:'service.streaming', serverId:row.id, authEpoch:row.authEpoch, allow },true);
+    if (status?.allowed !== allow) throw new Error('INVALID_CONSENT_REPLY');
   }
   async rebuild(id: string): Promise<void> { await this.ask({ op: 'assets.rebuild', serverId: id }); }
   async inbox(id: string): Promise<Inbox> {
@@ -325,12 +344,46 @@ export class Connector {
     const current = await this.row(row.id);
     return current.selected && !current.cleanup && !!current.userId && current.userId === row.userId && current.profile === row.profile && current.authEpoch === row.authEpoch;
   }
-  async releaseRead(id: string, narrator: string): Promise<void> {
-    if (validId(id) && narrator) await this.ask({ op: 'reader.release', serverId: id, narratorId: narrator });
+  async openRead(id: string, narrator: string, manual: boolean, live: () => boolean = () => true): Promise<ReaderOpen> {
+    if (!validId(id) || !validNarrator(narrator) || typeof manual !== 'boolean' || !live()) return { pane:null, preview:lockedPage() };
+    const result = await this.ask<ReaderOpenReply>({ op:'reader.open', serverId:id, narratorId:narrator, manual });
+    if (!result || result.paneHandle === null || !wireInteger(result.paneHandle)) return { pane:null, preview:lockedPage() };
+    const pane: ReaderPane = { serverId:id, narratorId:narrator, paneHandle:result.paneHandle };
+    if (!live()) {
+      await this.releaseRead(pane).catch(() => {});
+      return { pane:null, preview:lockedPage() };
+    }
+    return { pane, preview:displayPage(result.preview) };
   }
-  async read(id: string, narrator: string, before: number | null = null): Promise<ReaderPage> {
-    if (!id || !narrator.trim() || narrator.length > 256 || (before !== null && (!Number.isSafeInteger(before) || before < 0))) return lockedPage();
-    return displayPage(await this.ask({ op: before === null ? 'reader.view' : 'reader.page', serverId: id,
-      narratorId: narrator.trim(), beforeSeq: before === null ? undefined : before }));
+  private readerCommand(op: string, pane: ReaderPane, before: number | null): Command {
+    if (!pane || !validId(pane.serverId) || !validNarrator(pane.narratorId) || !wireInteger(pane.paneHandle) ||
+        (before !== null && !wireInteger(before))) throw new Error('INVALID_READER_SCOPE');
+    return { op, serverId:pane.serverId, narratorId:pane.narratorId, paneHandle:pane.paneHandle, beforeSeq:before === null ? undefined : before };
+  }
+  async releaseRead(pane: ReaderPane): Promise<void> { await this.ask(this.readerCommand('reader.release',pane,null)); }
+  async previewRead(pane: ReaderPane, before: number | null = null): Promise<ReaderPage> {
+    return displayPage(await this.ask(this.readerCommand('reader.preview',pane,before)));
+  }
+  async read(pane: ReaderPane, before: number | null = null): Promise<ReaderPage> {
+    return displayPage(await this.ask(this.readerCommand(before === null ? 'reader.view' : 'reader.page',pane,before)));
+  }
+  async recentRead(id: string): Promise<RecentNarrator[]> {
+    if (!validId(id)) return [];
+    const reply = await this.ask<ReaderRecentReply>({ op:'reader.recent', serverId:id });
+    if (!reply || !Array.isArray(reply.items)) return [];
+    const seen = new Set<string>();
+    const items: RecentNarrator[] = [];
+    for (const item of reply.items.slice(0,100)) {
+      if (!item || !validNarrator(item.narratorId) || seen.has(item.narratorId) ||
+          !wireInteger(item.lastViewedAt) || item.lastViewedAt > MAX_READER_SECONDS ||
+          (item.trackingUntil !== null && (!wireInteger(item.trackingUntil) || item.trackingUntil > MAX_READER_SECONDS))) continue;
+      seen.add(item.narratorId);
+      items.push({ narratorId:item.narratorId, lastViewedAt:item.lastViewedAt, trackingUntil:item.trackingUntil });
+    }
+    return items;
+  }
+  async forgetRead(id: string, narrator?: string): Promise<void> {
+    if (!validId(id) || (narrator !== undefined && !validNarrator(narrator))) throw new Error('INVALID_READER_SCOPE');
+    await this.ask({ op:'reader.forget', serverId:id, narratorId:narrator });
   }
 }

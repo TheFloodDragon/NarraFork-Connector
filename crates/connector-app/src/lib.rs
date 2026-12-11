@@ -190,8 +190,8 @@ impl Engine {
             ) => self.manage_layout(&r),
             (
                 false,
-                "reader.view" | "reader.page" | "reader.release" | "reader.clear"
-                | "service.status",
+                "reader.open" | "reader.preview" | "reader.view" | "reader.page" | "reader.release"
+                | "reader.recent" | "reader.forget" | "reader.clear" | "service.status",
             ) => self.service_request(&r),
             (true, "device.update" | "device.state" | "device.scope" | "device.revoke") => {
                 self.native_device(&r)

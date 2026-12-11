@@ -228,7 +228,10 @@ impl Engine {
 
     pub(crate) fn service_request(&self, req: &Value) -> Result<Value, String> {
         match req.get("op").and_then(Value::as_str) {
-            Some("reader.view" | "reader.page") => {
+            Some(
+                "reader.open" | "reader.preview" | "reader.view" | "reader.page" | "reader.recent"
+                | "reader.forget",
+            ) => {
                 self.service_scope_selected(req)?;
                 self.services.request(req)
             }

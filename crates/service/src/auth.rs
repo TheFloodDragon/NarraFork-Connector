@@ -59,13 +59,25 @@ impl Services {
     }
     fn activate(&self, s: &Arc<Scope>, st: &mut State, net: &Server, subject: &str) -> Code<()> {
         let identity = Identity::new(&s.id, subject, s.epoch).map_err(|_| -7)?;
-        let reader = Arc::new(Reader::new(identity));
-        reader.bind_transport(net).map_err(|_| -2)?;
-        if let Some(old) = st.private.take() {
+        let resumed = if let Some(old) = st.private.take() {
             old.stop.send_replace(true);
-            old.reader.cancel();
-        }
-        st.cache_mounted = false;
+            if old.reader.resume(net, &identity).is_ok() {
+                Some(old.reader)
+            } else {
+                old.reader.cancel();
+                None
+            }
+        } else {
+            None
+        };
+        let reader = if let Some(reader) = resumed {
+            reader
+        } else {
+            st.cache_mounted = false;
+            let reader = Arc::new(Reader::new(identity));
+            reader.bind_transport(net).map_err(|_| -2)?;
+            reader
+        };
         self.core.set_proof(s, st, true).map_err(|_| -2)?;
         let (stop, watch) = watch::channel(false);
         let _enter = self.driver.handle.enter();
@@ -96,6 +108,7 @@ impl Services {
             Some(id) => Core::deny_object(&weak, &scope, generation, id),
         }));
         let f = self.core.facts(&s.id).map_err(|_| -2)?;
+        st.was_foreground = f.foreground;
         self.core
             .configure_reader(s, &reader, st.ws_opt_in, f)
             .map_err(|_| -3)?;

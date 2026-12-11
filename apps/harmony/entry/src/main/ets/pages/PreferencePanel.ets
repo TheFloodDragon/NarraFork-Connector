@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
-import { Assets, NetworkSettings, Policy, ProxyConfig, ProxyCredentials, ProxyStatus, Scalar, Setting,
+import { Assets, NetworkSettings, Policy, ProxyConfig, ProxyCredentials, ProxyStatus, Scalar, Server, Setting,
   proxyCredentialInput, proxyInput } from '../host/Connector';
 import { host } from '../host/SessionHost';
 import { applyAppearance, text } from '../host/Appearance';
@@ -15,7 +15,8 @@ const GENERAL: Option[] = [new Option('restoreSelected','启动时恢复所选�
   new Option('quietEnabled','设备勿扰时段','Use quiet hours'),new Option('quietStart','勿扰开始时间','Quiet hours start'),new Option('quietEnd','勿扰结束时间','Quiet hours end'),
   new Option('publicBudgetMiB','公共仓总限额（MiB）','Public store cap (MiB)'),new Option('privateBudgetMiB','私有仓总限额（MiB）','Private store cap (MiB)'),
   new Option('language','壳语言','App language',['system','zh-CN','en']),new Option('theme','壳外观','App appearance',['system','light','dark']),new Option('reduceMotion','减少动态效果','Reduce motion')];
-const SERVICE: Option[] = [new Option('background','允许后台同步','Background sync'),new Option('status','状态与收件箱','Status and inbox'),new Option('messages','叙述者正文','Narrator messages'),
+const SERVICE: Option[] = [new Option('background','允许后台同步','Background sync'),new Option('autoFollowActive','自动跟踪活跃叙述者','Auto-follow active narrators'),
+  new Option('status','状态与收件箱','Status and inbox'),new Option('messages','叙述者正文','Narrator messages'),
   new Option('chat','聊天','Chat'),new Option('git','Git 摘要','Git summary'),new Option('tasks','计划任务','Scheduled tasks'),new Option('review','知识审核','Knowledge review'),new Option('prefetch','资源预取','Resource prefetch'),
   new Option('notifyDone','完成提醒','Completion alerts'),new Option('notifyWaiting','等待提醒','Waiting alerts'),new Option('notifyChat','聊天提醒','Chat alerts'),new Option('notifyReview','审核提醒','Review alerts'),new Option('sound','提醒声音','Alert sound'),
   new Option('cacheMessages','允许缓存正文','Cache message text'),new Option('accelerate','前端资源加速偏好','Prefer frontend acceleration'),new Option('messageBudgetMiB','正文限额（MiB）','Messages cap (MiB)'),new Option('retentionDays','正文保留天数','Retention (days)'),
@@ -37,7 +38,7 @@ class PreferenceCategory {
 const CATEGORIES: PreferenceCategory[] = [
   new PreferenceCategory('appearance','通用与外观','General and appearance','主题、语言、减少动效','Theme, language and reduced motion',['theme','language','reduceMotion'],true),
   new PreferenceCategory('connection','连接与代理','Connections and proxy','代理与启动时恢复','Proxy and startup',['restoreSelected'],true),
-  new PreferenceCategory('sync','后台同步','Background sync','同步内容、设备限制与频率','Content, device conditions and frequency',['background','status','messages','chat','git','tasks','review','prefetch','pauseAll','unmeteredOnly','chargingOnly','respectPowerSaving','hotLimit','activityLimit','gitLimit','gitIntervalSeconds','taskIntervalSeconds']),
+  new PreferenceCategory('sync','后台同步','Background sync','同步内容、设备限制与频率','Content, device conditions and frequency',['background','autoFollowActive','status','messages','chat','git','tasks','review','prefetch','pauseAll','unmeteredOnly','chargingOnly','respectPowerSaving','hotLimit','activityLimit','gitLimit','gitIntervalSeconds','taskIntervalSeconds']),
   new PreferenceCategory('notifications','通知与声音','Notifications and sound','事件提醒、声音与勿扰','Alerts, sound and quiet hours',['notifyDone','notifyWaiting','notifyChat','notifyReview','sound','quietEnabled','quietStart','quietEnd']),
   new PreferenceCategory('storage','存储与缓存','Storage and cache','公共资源、私有记录与保留期','Public assets, private records and retention',['accelerate','cacheMessages','publicBudgetMiB','privateBudgetMiB','messageBudgetMiB','retentionDays','offlineLeaseMinutes']),
   new PreferenceCategory('about','诊断与关于','Diagnostics and about','开源组件和第三方许可','Open-source components and third-party notices',[],true)
@@ -46,6 +47,9 @@ const CATEGORIES: PreferenceCategory[] = [
 export struct PreferencePanel {
   @Prop @Watch('reload') serverId: string = '';
   @Prop serverName: string = '';
+  @Prop @Watch('reload') profile: string = '';
+  @Prop @Watch('reload') authEpoch: number = 0;
+  @Prop @Watch('reload') selected: boolean = false;
   @Prop wide: boolean = false;
   @Link @Watch('changeCategory') category: string;
   @StorageLink('nfLocale') locale: string = 'system';
@@ -67,17 +71,25 @@ export struct PreferencePanel {
   @State private proxyPassword: string = '';
   @State private removeProxyCredentials: boolean = false;
   @State private networkMessage: string = '';
+  @State private legacy: boolean | null = null;
+  @State private confirmLegacy: boolean = false;
+  private legacyOwner: Server | null = null;
   private generation: number = 0;
   private t(zh: string, en: string): string { return text(this.locale, zh, en); }
   aboutToAppear(): void { this.reload(); }
   aboutToDisappear(): void { this.generation++; this.clearProxyCredentialsDraft(); }
-  private conceal(): void { if (!this.reveal) this.clearProxyCredentialsDraft(); }
+  private conceal(): void {
+    this.confirmLegacy = false; this.legacy = null; this.legacyOwner = null;
+    if (!this.reveal) this.clearProxyCredentialsDraft();
+    else this.loadLegacy(this.generation);
+  }
   private clearProxyCredentialsDraft(): void {
     this.proxyUsername = ''; this.proxyPassword = ''; this.removeProxyCredentials = false;
   }
   private reload(): void {
     const generation = ++this.generation;
     this.values = null; this.assets = null; this.editKey = ''; this.confirm = ''; this.license = ''; this.message = ''; this.busy = false;
+    this.confirmLegacy = false; this.legacy = null; this.legacyOwner = null;
     this.network = null; this.proxyMode = 'direct'; this.proxyHost = ''; this.proxyPort = ''; this.networkMessage = '';
     this.clearProxyCredentialsDraft();
     this.load(generation).catch(() => { if (generation === this.generation) this.message = this.t('设置暂不可用。','Settings are unavailable.'); });
@@ -89,6 +101,7 @@ export struct PreferencePanel {
     this.values = policy;
     if (this.serverId) {
       try { const usage = await core.usage(this.serverId); if (gen === this.generation) this.assets = usage; } catch {}
+      await this.loadLegacy(gen);
     } else {
       // Policy/permission refreshes must not replace an unsaved proxy draft.
       if (!this.network) {
@@ -98,6 +111,27 @@ export struct PreferencePanel {
       if (gen !== this.generation) return;
       const perm = await notificationPermission(); if (gen === this.generation) this.permission = perm;
     }
+  }
+  private legacyCurrent(gen: number, row?: Server): boolean {
+    return gen === this.generation && !!this.serverId && this.selected && this.reveal && AppStorage.get<boolean>('nfPrivateVisible') === true &&
+      (!row || (row.id === this.serverId && row.profile === this.profile && row.authEpoch === this.authEpoch && row.selected && !!row.userId && !row.cleanup));
+  }
+  private async loadLegacy(gen: number): Promise<void> {
+    const core = host.core;
+    if (!core || !this.legacyCurrent(gen)) return;
+    this.legacy = null; this.legacyOwner = null;
+    try {
+      const current = (await core.list()).find(row => this.legacyCurrent(gen,row));
+      if (!current || !this.legacyCurrent(gen,current) || host.core !== core) return;
+      const status = await core.legacyConsent(current);
+      if (status !== null && this.legacyCurrent(gen,current) && host.core === core) { this.legacy = status; this.legacyOwner = current; }
+    } catch { /* No verified legacy permission to expose. */ }
+  }
+  private updateLegacy(allow: boolean): void {
+    const core = host.core, row = this.legacyOwner, gen = this.generation;
+    if (!core || !row || !this.legacyCurrent(gen,row) || this.legacy === null || this.legacy === allow || (allow && !this.confirmLegacy)) return;
+    this.confirmLegacy = false;
+    this.run(() => core.setLegacyConsent(row,allow,() => this.legacyCurrent(gen,row) && host.core === core));
   }
   private setProxyDraft(proxy: ProxyConfig): void {
     this.proxyMode = proxy.mode; this.proxyHost = proxy.host || ''; this.proxyPort = proxy.port === undefined ? '' : String(proxy.port);
@@ -180,7 +214,7 @@ export struct PreferencePanel {
     if (this.serverId) return setting.override === null ? this.t('继承本机','Inherited from this device') : this.t('本服自定义','Server override');
     return setting.source === 'global' ? this.t('本机自定义','Device override') : this.t('内置默认','Built-in');
   }
-  private changeCategory(): void { this.editKey=''; this.input=''; this.confirm=''; }
+  private changeCategory(): void { this.editKey=''; this.input=''; this.confirm=''; this.confirmLegacy = false; }
   private groups(): PreferenceCategory[] { return CATEGORIES.filter((group: PreferenceCategory) => !this.serverId || !group.device); }
   private activeGroup(): PreferenceCategory | undefined {
     const groups = this.groups();
@@ -367,6 +401,9 @@ export struct PreferencePanel {
         if (this.values && this.values.blockedReasons.length > 0) {
           Text(this.values.blockedReasons.map((v: string) => this.reason(v)).join(' / ')).fontSize(13).fontColor($r('app.color.muted'))
         }
+        if (this.values?.settings['autoFollowActive']) {
+          Text(this.t('自动跟踪只控制自动发现，不影响打开的阅读窗格或最近人工查看。','Auto-follow controls automatic discovery, not open readers or recent manual views.')).fontSize(14).fontColor($r('app.color.muted'))
+        }
       }
       if (this.values) {
         ForEach(this.options(group),(opt: Option) => {
@@ -374,6 +411,21 @@ export struct PreferencePanel {
         },(opt: Option):string => opt.key)
       } else if (!this.message && group.id !== 'about') {
         Text(this.t('正在读取设置…','Loading settings…')).fontSize(13).fontColor($r('app.color.muted'))
+      }
+      if (group.id === 'sync' && this.reveal && this.legacy !== null) {
+        Text(this.t('旧版原生实时连接','Legacy native live connection')).fontSize(19).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        if (this.legacy) {
+          this.small(this.t('撤销许可','Revoke consent'),() => this.updateLegacy(false))
+        } else if (this.confirmLegacy) {
+          Text(this.t('旧版连接会在 WebSocket URL 中携带会话凭据；服务器或代理可能将其写入日志。仅为此已验证的服务器授权，与网页后台任务无关。',
+            'This legacy connection puts a session credential in the WebSocket URL. Servers or proxies may write it to logs. Consent applies only to this verified server and does not enable web background tasks.')).fontColor($r('app.color.caution'))
+          Row({ space:8 }) {
+            this.small(this.t('我了解，允许','Allow'),() => this.updateLegacy(true))
+            this.small(this.t('取消','Cancel'),() => { this.confirmLegacy = false; })
+          }
+        } else {
+          this.small(this.t('允许旧版实时连接…','Allow legacy live connection…'),() => { this.confirmLegacy = true; })
+        }
       }
       if (group.id === 'storage' && this.serverId && this.values) {
         Text(this.t('公共资源仓','Public resources')).fontSize(19).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))

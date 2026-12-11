@@ -153,7 +153,7 @@ async fn wrong_handle_even_with_matching_subject_and_released_ticket_are_stale()
         let t = s.session.begin_read(&p, PageKey::Tail, now()).unwrap();
         (p, f, t)
     };
-    r.release("n1");
+    r.release("n1", None);
     let mut s = r.inner();
     let next = s.open("n1").unwrap();
     assert_ne!(next.epoch(), pane.epoch());
@@ -206,9 +206,9 @@ async fn policy_changes_and_cache_clear_drop_tickets_not_login_or_denial() {
         let p = s.open("n1").unwrap();
         Reader::flight(&mut s, id, p).unwrap().0
     };
-    r.allow_streaming(true);
-    assert!(*f.signal.borrow() == FlightState::Stale);
-    r.allow_streaming(false);
+    r.configure_work(true, false);
+    assert!(*f.signal.borrow() == FlightState::Waiting);
+    r.configure_work(false, false);
     r.apply_cache_limits(Limits {
         lease_secs: 60,
         ..Limits::default()
@@ -221,7 +221,7 @@ async fn policy_changes_and_cache_clear_drop_tickets_not_login_or_denial() {
     assert_eq!(v["rows"][0]["id"], "two");
     assert_eq!(
         v["expiresAt"].as_i64().unwrap() - v["confirmedAt"].as_i64().unwrap(),
-        60
+        900
     );
     r.deny("n1");
     assert_eq!(
@@ -234,4 +234,37 @@ async fn policy_changes_and_cache_clear_drop_tickets_not_login_or_denial() {
     r.disable_cache();
     r.clear_cache().unwrap();
     assert!(r.bind_transport(&net).is_err());
+}
+
+#[test]
+fn recent_deadline_and_reasons_are_independent_of_cache_and_socket() {
+    let r = Reader::new(identity());
+    let t = Instant::now();
+    let wall = 10_000;
+    let page = json!({"status":"syncing","confirmedAt":wall});
+    let mut s = r.inner();
+    s.views.insert(
+        7,
+        Viewport {
+            narrator: "story".to_owned(),
+            manual: true,
+        },
+    );
+    s.active_ids.insert("story".into(), t);
+    s.note_view("story", 7, &page, wall, t);
+    s.note_view("story", 7, &page, wall + 30, t + Duration::from_secs(30));
+    assert_eq!(s.recent["story"].at, wall);
+    assert_eq!(s.priorities(wall, t)["story"], Priority::Visible);
+    s.views.remove(&7);
+    assert_eq!(s.priorities(wall, t)["story"], Priority::RunningOrWaiting);
+    s.clear_discovery();
+    assert_eq!(
+        s.priorities(wall + 899, t + Duration::from_secs(899))["story"],
+        Priority::Recent
+    );
+    assert!(!s
+        .priorities(wall + 900, t + Duration::from_secs(900))
+        .contains_key("story"));
+    assert!(s.recent.contains_key("story"));
+    assert!(!s.priorities(wall - 1, t).contains_key("story"));
 }

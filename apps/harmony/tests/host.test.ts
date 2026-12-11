@@ -10,7 +10,7 @@ class EngineStub implements Bridge {
   async call(h:string,p:string){return this.exec(false,h,p);} async callNative(h:string,p:string){return this.exec(true,h,p);}
   exec(n:boolean,h:string,raw:string){expect(h).toBe('opaque'); const r=JSON.parse(raw);this.requests.push(r);this.log.push((n?'native:':'ui:')+r.op);
     let row=this.rows.get(r.serverId), data:unknown=null; const fail=(error:string)=>JSON.stringify({ok:false,error});
-    if (n !== (r.op.startsWith('device.') || r.op==='cleaned')) return fail('wrongEntry');
+    if (n !== (r.op.startsWith('device.') || r.op==='cleaned' || r.op==='service.streaming')) return fail('wrongEntry');
     switch(r.op){case 'list': data=[...this.rows.values()];break;
       case 'add': row=[...this.rows.values()].find(x=>x.url===r.url);if(!row){const second=this.rows.size>0;row=record(second?B:A,second?Q:P,r.url);this.rows.set(row.id,row);}data=row;break;
       case 'rename':row!.name=r.name;data=row;break;
@@ -160,20 +160,96 @@ describe('native connection settings; no browser transport or live reconnect',()
   });
 });
 
+test('legacy socket consent needs an explicit live action and the current verified NF epoch',async()=>{
+  const {c,e}=await create();
+  const row={...record(),selected:true,userId:'subject'};
+  e.rows.set(A,row); e.requests=[]; e.log=[];
+  e.replies.set('service.status',{verified:false,authEpoch:1,legacySocketConsent:false});
+  expect(await c.legacyConsent(row)).toBeNull();
+  await expect(c.setLegacyConsent(row,true,()=>true)).rejects.toThrow('STALE_SCOPE');
+  e.replies.set('service.status',{verified:true,authEpoch:2,legacySocketConsent:false});
+  await expect(c.setLegacyConsent(row,true,()=>true)).rejects.toThrow('STALE_SCOPE');
+  e.replies.set('service.status',{verified:true,authEpoch:1,legacySocketConsent:false});
+  expect(await c.legacyConsent(row)).toBe(false);
+  let checks=0;
+  await expect(c.setLegacyConsent(row,true,()=>++checks===1)).rejects.toThrow('STALE_SCOPE');
+  expect(e.log).not.toContain('native:service.streaming');
+  for(const allow of [true,false]){
+    e.replies.set('service.streaming',{allowed:allow});
+    await c.setLegacyConsent(row,allow,()=>true);
+  }
+  expect(e.requests.filter(r=>r.op==='service.streaming')).toEqual([
+    {op:'service.streaming',serverId:A,authEpoch:1,allow:true},{op:'service.streaming',serverId:A,authEpoch:1,allow:false}
+  ]);
+  expect(e.log.filter(op=>op==='native:service.streaming')).toHaveLength(2);
+});
+
 describe('native-only text projection',()=>{
   const example:ReaderPage={status:'offline',confirmedAt:1730000000,expiresAt:1730003600,rows:[{id:'object',stream:'main',role:'assistant',seq:4,time:null,blocks:[{kind:'text',text:'<b>plain text</b>'},{kind:'tool',text:'secret output'},{kind:'new',text:'not projected'}]}],beforeSeq:3,anchorLost:false};
-  test('a visible projection cannot outlive its last confirmed read or grow its lease across app restarts',()=>{
-    const now=example.confirmedAt!*1000;
-    expect(displayLeaseMs(example,2,now+1000)).toBe(119000);expect(displayLeaseMs(example,1,now+60001)).toBe(0);
-    expect(displayLeaseMs(example,9000,now)).toBe(15*60000);expect(displayLeaseMs(example,undefined,now)).toBe(0);
-    expect(displayLeaseMs(example,2,now-1000)).toBe(0);expect(displayLeaseMs({...example,status:'online'},undefined,now)).toBe(60000);
-    expect(displayLeaseMs({...example,expiresAt:example.confirmedAt!+5},15,now)).toBe(5000);
-    expect(displayLeaseMs({...example,expiresAt:undefined},15,now)).toBe(0);
+  test('a projection obeys its own returned display deadline, without conflating an online snapshot with cache',()=>{
+    const now=example.confirmedAt!*1000, expiresAt=example.confirmedAt!+5;
+    expect(displayLeaseMs({...example,expiresAt},now)).toBe(5000);
+    expect(displayLeaseMs({...example,expiresAt},now+5000)).toBe(0);
+    expect(displayLeaseMs({...example,expiresAt},now-1000)).toBe(0);
+    expect(displayLeaseMs({...example,expiresAt:undefined},now)).toBe(0);
+    expect(displayLeaseMs({...example,status:'online',expiresAt:undefined},now)).toBe(60000);
+    const snapshot:ReaderPage={...example,expiresAt,status:'syncing',source:'online'};
+    expect(displayPage(snapshot).source).toBe('online');
+    expect(displayLeaseMs(snapshot,now)).toBe(5000);
   });
   test('unknown, denied, missing freshness and oversize results cannot disclose rows',()=>{for(const status of ['locked','lostAccess','unavailable','firstSync','future'])expect(displayPage({...example,status}).rows).toEqual([]);
     expect(displayPage({...example,confirmedAt:null}).rows).toEqual([]);expect(displayPage({...example,rows:Array(101).fill(example.rows[0])})).toEqual(lockedPage());});
-  test('only plain text survives; unknown/tool have no raw body, historical paging is scoped and releases interest',async()=>{const {c,e}=await create();e.replies.set('reader.page',example); const p=await c.read(A,'n',4); expect(p.rows[0].blocks).toEqual([{kind:'text',text:'<b>plain text</b>'},{kind:'tool'},{kind:'unknown'}]);
-    await c.releaseRead(A,'n');expect(e.requests).toContainEqual({op:'reader.page',serverId:A,narratorId:'n',beforeSeq:4});expect(e.requests).toContainEqual({op:'reader.release',serverId:A,narratorId:'n'});});
+  test('only a deliberate open carries manual intent; preview, page and release are handle-scoped',async()=>{
+    const {c,e}=await create(); e.requests=[];
+    e.replies.set('reader.open',{paneHandle:17,preview:example});
+    e.replies.set('reader.preview',example);e.replies.set('reader.page',example);e.replies.set('reader.view',example);
+    const opened=await c.openRead(A,'n',false); const pane=opened.pane!;
+    expect(opened.preview.rows[0].blocks).toEqual([{kind:'text',text:'<b>plain text</b>'},{kind:'tool'},{kind:'unknown'}]);
+    await c.previewRead(pane);await c.previewRead(pane,4);await c.read(pane,4);await c.read(pane);await c.releaseRead(pane);
+    e.replies.set('reader.open',{paneHandle:18,preview:example});
+    await c.openRead(A,'n',true);
+    const bound={serverId:A,narratorId:'n',paneHandle:17};
+    expect(e.requests).toEqual([
+      {op:'reader.open',serverId:A,narratorId:'n',manual:false},
+      {op:'reader.preview',...bound},{op:'reader.preview',...bound,beforeSeq:4},
+      {op:'reader.page',...bound,beforeSeq:4},{op:'reader.view',...bound},
+      {op:'reader.release',...bound},{op:'reader.open',serverId:A,narratorId:'n',manual:true}
+    ]);
+  });
+  test('a late open releases only its captured handle even when a new pane has the same narrator',async()=>{
+    const {c,e}=await create(); e.requests=[];
+    let live=true, finish=()=>{};
+    const delay=new Promise<void>(resolve=>{finish=resolve;});
+    const original=e.call.bind(e);
+    e.call=async (h,body)=>{const reply=await original(h,body); if(JSON.parse(body).manual===true) await delay; return reply;};
+    e.replies.set('reader.open',{paneHandle:9,preview:example});
+    const old=c.openRead(A,'n',true,()=>live);
+    live=false;
+    e.replies.set('reader.open',{paneHandle:10,preview:example});
+    const current=(await c.openRead(A,'n',false)).pane!;
+    finish(); expect(await old).toEqual({pane:null,preview:lockedPage()});
+    expect(e.requests.filter(r=>r.op==='reader.release')).toEqual([{op:'reader.release',serverId:A,narratorId:'n',paneHandle:9}]);
+    await c.releaseRead(current);
+    expect(e.requests.at(-1)).toEqual({op:'reader.release',serverId:A,narratorId:'n',paneHandle:10});
+  });
+  test('invalid pane handles, cursors and narrator IDs never cross the bridge',async()=>{
+    const {c,e}=await create(); e.requests=[];
+    for(const paneHandle of [null,0,-1,17.5,Number.MAX_SAFE_INTEGER+1,'17'])
+      await expect(c.previewRead({serverId:A,narratorId:'n',paneHandle} as never)).rejects.toThrow('INVALID_READER_SCOPE');
+    const pane={serverId:A,narratorId:'n',paneHandle:17};
+    for(const edge of [0,-1,4.5,NaN]) await expect(c.read(pane,edge)).rejects.toThrow('INVALID_READER_SCOPE');
+    expect(await c.openRead(A,'https://example.invalid',true)).toEqual({pane:null,preview:lockedPage()});
+    expect(await c.openRead(A,'n',true,()=>false)).toEqual({pane:null,preview:lockedPage()});
+    expect(e.requests).toEqual([]);
+  });
+  test('recent metadata and forgetting do not open a pane or create new manual tracking',async()=>{
+    const {c,e}=await create(); e.requests=[];
+    const recent={narratorId:'story',lastViewedAt:1730000000,trackingUntil:1730000900};
+    e.replies.set('reader.recent',{items:[recent,{...recent,lastViewedAt:1},{...recent,narratorId:'https://x.invalid'},{...recent,narratorId:'future',trackingUntil:'bad'}]});
+    expect(await c.recentRead(A)).toEqual([recent]);
+    await c.forgetRead(A,'story');await c.forgetRead(A);
+    expect(e.requests).toEqual([{op:'reader.recent',serverId:A},{op:'reader.forget',serverId:A,narratorId:'story'},{op:'reader.forget',serverId:A}]);
+  });
   test('locked inbox ignores stray rows; action lookup is not a command/URL',async()=>{const {c,e}=await create();e.replies.set('inbox.list',{locked:true,items:[{actionId:A}]});expect(await c.inbox(A)).toEqual({locked:true,items:[]});expect(validId('A'.repeat(32))).toBe(false);});
 });
 

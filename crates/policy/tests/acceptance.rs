@@ -69,6 +69,36 @@ fn ev(p: &mut PolicyStore, e: &str, fields: Value) -> Value {
     native(p, "work.event", r)
 }
 #[test]
+fn narrator_follow_defaults_on_without_granting_background_execution() {
+    let (_dir, mut p) = rig();
+    n(
+        &mut p,
+        json!({"op":"device.update","foreground":true,"locked":false,"online":true}),
+    );
+    scope(&mut p, A, U, 7, 0);
+    assert!(p.foreground_narrator_work(A));
+    assert!(!p.allowed(A, "messages"));
+    n(&mut p, json!({"op":"device.update","powerSaving":true}));
+    assert!(!p.foreground_narrator_work(A));
+    n(&mut p, json!({"op":"device.update","powerSaving":false}));
+    assert!(p.foreground_narrator_work(A));
+    let defaults = get(&mut p, A);
+    assert_eq!(defaults["settings"]["autoFollowActive"]["value"], true);
+    set(&mut p, A, json!({"autoFollowActive":false}));
+    assert_eq!(
+        get(&mut p, A)["settings"]["autoFollowActive"]["value"],
+        false
+    );
+    assert_eq!(
+        get(&mut p, B)["settings"]["autoFollowActive"]["value"],
+        true
+    );
+    set(&mut p, "", json!({"pauseAll":true}));
+    assert!(!p.foreground_narrator_work(A));
+    assert!(!p.allowed(A, "messages"));
+}
+
+#[test]
 fn desktop_lifetime_and_server_preferences_have_independent_scopes() {
     let (_dir, mut p) = rig();
     let settings = &get(&mut p, "")["settings"];
