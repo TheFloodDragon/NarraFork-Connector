@@ -48,15 +48,49 @@ test('labelled form submits a proxy, then shows saved and active routes separate
 });
 test('direct mode discards stale manual fields and saves only the direct DTO',async()=>{
   const h=fixture([status(http),status(direct,http)]);await renderNetwork(h.ctx);
+  const username=byId(h,'network-username'),password=byId(h,'network-password');
+  username.value='fixture';password.value='fixture-secret';
   byId(h,'network-host').value='invalid --flag';byId(h,'network-port').value='0';const mode=byId(h,'network-mode');mode.value='direct';await mode.fire('change');await submit(h);
   assert.deepEqual(h.calls[1],['network.set',{proxy:direct}]);assert.equal(byId(h,'network-host').disabled,true);
+  assert.equal(username.value,'');assert.equal(password.value,'');
   assert.match(byId(h,'network-status').textContent,/Restart the app/);
+});
+test('credentials stay blank on load and can be kept, replaced, or removed',async()=>{
+  const configured={...http,hasCredentials:true};
+  const unchanged=status(configured),staged={...unchanged,restartRequired:true};
+  const h=fixture([unchanged,unchanged,staged,status(http,configured)]);
+  await renderNetwork(h.ctx);
+  for(const id of ['network-username','network-password','network-remove-credentials'])assert.ok(all(h.root).some(n=>n.tagName==='LABEL'&&n.htmlFor===id));
+  assert.match(h.root.textContent,/Credentials configured/);
+  assert.equal(byId(h,'network-password').type,'password');
+  assert.equal(byId(h,'network-username').value,'');assert.equal(byId(h,'network-password').value,'');
+  await submit(h);
+  assert.deepEqual(h.calls[1],['network.set',{proxy:http}]);
+  const credentials={username:'fixture-user',password:'fixture-password'};
+  byId(h,'network-username').value=credentials.username;
+  byId(h,'network-password').value=credentials.password;
+  await submit(h);
+  assert.deepEqual(h.calls[2],['network.set',{proxy:http,credentials}]);
+  assert.match(byId(h,'network-status').textContent,/Restart the app/);
+  assert.doesNotMatch(h.root.textContent,/fixture-user|fixture-password/);
+  assert.equal(byId(h,'network-username').value,'');assert.equal(byId(h,'network-password').value,'');
+  const remove=byId(h,'network-remove-credentials');
+  remove.checked=true;await remove.fire('change');
+  assert.equal(byId(h,'network-password').disabled,true);
+  await submit(h);
+  assert.deepEqual(h.calls[3],['network.set',{proxy:http,credentials:null}]);
+  assert.equal(h.root.querySelector('#network-remove-credentials'),null);
 });
 test('malformed proxy inputs are rejected before host IPC and keep the form editable',async()=>{
   const h=fixture([status()]);await renderNetwork(h.ctx);const mode=byId(h,'network-mode');mode.value='http';await mode.fire('change');
   for(const [host,port] of [['proxy','0'],['proxy','65536'],['proxy','1e3'],['proxy;direct://','80'],['user@proxy','80']]){
     byId(h,'network-host').value=host;byId(h,'network-port').value=port;await submit(h);
     assert.equal(h.calls.length,1);assert.equal(byId(h,'network-save').disabled,false);assert.match(h.root.textContent,/Check the proxy mode/);
+  }
+  byId(h,'network-host').value='proxy';byId(h,'network-port').value='80';
+  for(const [username,password] of [['user',''],['','password'],['user:realm','password'],['user','界'.repeat(86)]]){
+    byId(h,'network-username').value=username;byId(h,'network-password').value=password;await submit(h);
+    assert.equal(h.calls.length,1);assert.match(h.root.textContent,/Enter a username and password/);
   }
 });
 test('save failures retain the active state and edited values without a success notice',async()=>{

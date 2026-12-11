@@ -14,7 +14,11 @@ public final class JniHost {
     public static void main(String[] args) {
         System.load(args[0]);
         CoreBindings core = CoreBindings.INSTANCE;
-        long h = core.open(text("/private/nf")); check(h == 41);
+        long plain = core.open(text("/private/nf"), null); check(plain == 41);
+        core.close(plain);
+        check(core.open(text("/private/nf"), new byte[31]) == 0);
+        byte[] key = new byte[32]; key[31] = (byte)255;
+        long h = core.open(text("/private/nf"), key); check(h == 41);
         try {
             byte[] sample = text("{\"name\":\"\u4e2d\ud83d\ude42\"}");
             for (int i=0; i<32; i++) check(Arrays.equals(sample,core.request(h,sample)));
@@ -28,9 +32,11 @@ public final class JniHost {
             check(core.mfa(h,id,7,2,new byte[]{42},true)==0);
             check(core.mfa(h,id,7,258,new byte[]{42},true)<0);
             check(core.restore(h,id,7,new byte[]{42},true)==0);
-            byte[] key = new byte[32]; key[31]=(byte)255; check(core.cacheKey(h,id,7,key,true)==0);
+            check(core.cacheKey(h,id,7,key,true)==0);
             check(Arrays.equals(core.copySession(h,id,7,true),new byte[]{0,(byte)255}));
             check(core.copySession(h,id,7,false)==null); check(core.copySession(h,id,-1,true)==null);
+            check(Arrays.equals(core.copyProxyCredentials(h),new byte[]{1,117,112}));
+            check(core.copyProxyCredentials(-1)==null);
         } finally { core.close(h); }
         System.out.println("host JNI bridge contract passed (fixture, not Android)");
     }

@@ -61,6 +61,42 @@ fn proxy_settings_are_tagged_closed_and_default_to_direct() {
 }
 
 #[test]
+fn proxy_credentials_use_wire_byte_limits_and_remain_private_in_debug_output() {
+    let max = "界".repeat(85);
+    let credentials = ProxyCredentials::new(max.clone(), "fixture-secret".into()).unwrap();
+    assert_eq!(credentials.username().len(), 255);
+    assert!(!format!("{credentials:?}").contains("fixture-secret"));
+    for invalid in ["".into(), max + "界", "user\r".into(), "user\u{85}".into()] {
+        assert_eq!(
+            ProxyCredentials::new(invalid.clone(), "valid".into()).unwrap_err(),
+            NetError::InvalidInput
+        );
+        assert_eq!(
+            ProxyCredentials::new("valid".into(), invalid).unwrap_err(),
+            NetError::InvalidInput
+        );
+    }
+    let credentials = ProxyCredentials::new("user:name".into(), "password".into()).unwrap();
+    assert_eq!(
+        credentials.validate_for(&ProxyConfig::Http {
+            host: "proxy.example".into(),
+            port: 8080
+        }),
+        Err(NetError::InvalidInput)
+    );
+    assert!(credentials
+        .validate_for(&ProxyConfig::Socks5 {
+            host: "proxy.example".into(),
+            port: 1080
+        })
+        .is_ok());
+    assert_eq!(
+        credentials.validate_for(&ProxyConfig::default()),
+        Err(NetError::InvalidInput)
+    );
+}
+
+#[test]
 fn proxy_host_validation_rejects_urls_credentials_and_ambiguous_addresses() {
     for host in [
         "",
@@ -198,6 +234,53 @@ async fn socks5_sends_domain_to_proxy_without_local_resolution() {
 }
 
 #[tokio::test]
+async fn authenticated_socks5_sends_rfc1929_credentials_before_connecting() {
+    let proxy = listener().await;
+    let username = "界".repeat(85);
+    let password = "密码 :+";
+    let creds = ProxyCredentials::new(username.clone(), password.into()).unwrap();
+    let platform = Platform::with_credentials(config(&proxy, true), Some(creds)).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = proxy.accept().await.unwrap();
+        let mut greeting = [0; 3];
+        stream.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 1, 2]);
+        stream.write_all(&[5, 2]).await.unwrap();
+
+        let mut auth = vec![0; 3 + username.len() + password.len()];
+        stream.read_exact(&mut auth).await.unwrap();
+        assert_eq!(auth[..2], [1, 255]);
+        assert_eq!(&auth[2..257], username.as_bytes());
+        assert_eq!(usize::from(auth[257]), password.len());
+        assert_eq!(&auth[258..], password.as_bytes());
+        stream.write_all(&[1, 0]).await.unwrap();
+
+        let mut request = [0; 21];
+        stream.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request[..5], &[5, 1, 0, 3, 14]);
+        assert_eq!(&request[5..19], b"origin.invalid");
+        assert_eq!(&request[19..], &8080_u16.to_be_bytes());
+        stream
+            .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+            .await
+            .unwrap();
+        stream.write_all(b"connected").await.unwrap();
+    });
+    let endpoint = Endpoint::parse("http://origin.invalid:8080/").unwrap();
+    let mut stream = timeout(WAIT, platform.dial(&endpoint))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut payload = [0; 9];
+    timeout(WAIT, stream.read_exact(&mut payload))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&payload, b"connected");
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn socks5_sends_ipv4_and_ipv6_as_ip_address_types() {
     socks_case(
         "http://203.0.113.7:8080/",
@@ -293,7 +376,7 @@ async fn connect_response(response: Vec<u8>) -> Result<Stream, NetError> {
         );
         peer.write_all(&response).await.unwrap();
     });
-    let result = timeout(WAIT, http_connect(Box::new(client), &target))
+    let result = timeout(WAIT, http_connect(Box::new(client), &target, None))
         .await
         .unwrap();
     server.await.unwrap();
@@ -373,7 +456,7 @@ async fn socks_response(selection: Vec<u8>, response: Option<Vec<u8>>) -> NetErr
             peer.write_all(&response).await.unwrap();
         }
     });
-    let error = timeout(WAIT, socks5_connect(Box::new(client), &target))
+    let error = timeout(WAIT, socks5_connect(Box::new(client), &target, None))
         .await
         .unwrap()
         .err()
@@ -383,7 +466,7 @@ async fn socks_response(selection: Vec<u8>, response: Option<Vec<u8>>) -> NetErr
 }
 
 #[tokio::test]
-async fn socks5_rejects_authentication_and_invalid_handshakes() {
+async fn unauthenticated_socks5_rejects_authentication_and_invalid_handshakes() {
     for (selection, error) in [
         (vec![5, 2], NetError::ProxyAuth),
         (vec![5, 255], NetError::ProxyAuth),
@@ -406,6 +489,77 @@ async fn socks5_rejects_authentication_and_invalid_handshakes() {
     ] {
         assert_eq!(socks_response(vec![5, 0], Some(response)).await, error);
     }
+}
+
+#[tokio::test]
+async fn authenticated_socks5_stops_after_downgrade_or_rejected_credentials() {
+    let origin = listener().await;
+    let endpoint = Endpoint::parse(&format!("http://{}/", origin.local_addr().unwrap())).unwrap();
+    for (selection, auth_reply, expected) in [
+        ([5, 0], None, NetError::ProxyAuth),
+        ([5, 255], None, NetError::ProxyAuth),
+        ([5, 2], Some([1, 1]), NetError::ProxyAuth),
+        ([5, 2], Some([2, 0]), NetError::Protocol),
+    ] {
+        let proxy = listener().await;
+        let creds = ProxyCredentials::new("user".into(), "pass".into()).unwrap();
+        let platform = Platform::with_credentials(config(&proxy, true), Some(creds)).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 2]);
+            stream.write_all(&selection).await.unwrap();
+            if let Some(reply) = auth_reply {
+                let mut auth = [0; 11];
+                stream.read_exact(&mut auth).await.unwrap();
+                assert_eq!(&auth, b"\x01\x04user\x04pass");
+                stream.write_all(&reply).await.unwrap();
+            }
+            let mut unexpected = [0; 1];
+            assert_eq!(
+                timeout(WAIT, stream.read(&mut unexpected))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        });
+        assert_eq!(
+            timeout(WAIT, platform.dial_socket(&endpoint))
+                .await
+                .unwrap()
+                .err(),
+            Some(expected)
+        );
+        server.await.unwrap();
+    }
+    assert!(timeout(Duration::from_millis(50), origin.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn unavailable_proxy_credentials_block_http_and_socket_dials() {
+    let origin = listener().await;
+    let endpoint = Endpoint::parse(&format!("http://{}/", origin.local_addr().unwrap())).unwrap();
+    let network = crate::Network::with_unavailable_proxy_credentials();
+    let server = network.select(endpoint, None).unwrap();
+    assert_eq!(server.probe().await.err(), Some(NetError::ProxyAuth));
+    let token = crate::SessionToken::new("nfs_fixture".into()).unwrap();
+    server
+        .publish("user".into(), std::sync::Arc::new(token))
+        .unwrap();
+    assert_eq!(
+        server
+            .open_socket(crate::LegacyWsPolicy::AllowQueryToken)
+            .await
+            .err(),
+        Some(NetError::ProxyAuth)
+    );
+    assert!(timeout(Duration::from_millis(50), origin.accept())
+        .await
+        .is_err());
 }
 
 #[tokio::test]

@@ -52,6 +52,7 @@ internal object EmbeddedBrowserHost {
                 val request = Intent(activity, EmbeddedBrowserControlReceiver::class.java)
                     .setAction(activity.packageName + ".embedded.STAGE")
                     .putExtra(EmbeddedLaunch.TOKEN, token).putExtra(EmbeddedLaunch.EXTRA, launch.encode())
+                EmbeddedProxySource.attach(activity, request, launch.proxy)
                 activity.sendBroadcast(request, activity.packageName + ".permission.ENGINE_CONTROL")
             } catch (error: Exception) {
                 EmbeddedProfiles.cancelPending(activity, server.profile, token)
@@ -109,11 +110,13 @@ internal object EmbeddedBrowserHost {
         require(!EmbeddedProfiles.inBrowserProcess(context))
         val ui = (context as? MainActivity)?.ui
         val launch = EmbeddedLaunch.create(server, servers, proxy, ui?.theme, ui?.language)
-        EmbeddedProfiles.reserve(context, launch)
-        return Intent(context, EmbeddedBrowserActivity::class.java)
+        val intent = Intent(context, EmbeddedBrowserActivity::class.java)
             .setAction(context.packageName + ".embedded.OPEN")
             .putExtra(EmbeddedLaunch.EXTRA, launch.encode())
             .apply { if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+        EmbeddedProxySource.attach(context, intent, launch.proxy)
+        EmbeddedProfiles.reserve(context, launch)
+        return intent
     }
 
     fun clear(context: Context, profile: String, done: (Boolean) -> Unit) {
@@ -233,7 +236,8 @@ class EmbeddedBrowserControlReceiver : BroadcastReceiver() {
                     EmbeddedProfiles.retireIdle(app, launch.nonce)
                     return
                 }
-                if (!EmbeddedPageOwner.stage(app, launch) && EmbeddedBrowserProcess.owner?.token != launch.nonce) {
+                val source = intent.extras?.getBinder(EmbeddedProxySource.EXTRA)
+                if (!EmbeddedPageOwner.stage(app, launch, source) && EmbeddedBrowserProcess.owner?.token != launch.nonce) {
                     WebTaskService.end(app, launch.nonce)
                 }
             }
@@ -363,16 +367,21 @@ internal data class EmbeddedLaunch(
         }
 
         fun fromIntent(context: Context, intent: Intent): EmbeddedLaunch {
-            envelope(context, intent, EmbeddedBrowserActivity::class.java, "OPEN", setOf(EXTRA))
-            return decode(requireNotNull(intent.getStringExtra(EXTRA)))
+            val launch = decode(requireNotNull(intent.getStringExtra(EXTRA)))
+            envelope(context, intent, EmbeddedBrowserActivity::class.java, "OPEN", launch.extraKeys())
+            return launch
         }
 
         fun fromStage(context: Context, intent: Intent): EmbeddedLaunch {
-            envelope(context, intent, EmbeddedBrowserControlReceiver::class.java, "STAGE", setOf(TOKEN, EXTRA))
+            val launch = decode(requireNotNull(intent.getStringExtra(EXTRA)))
+            envelope(context, intent, EmbeddedBrowserControlReceiver::class.java, "STAGE", launch.extraKeys() + TOKEN)
             val token = requireNotNull(intent.getStringExtra(TOKEN))
             require(opaqueId.matches(token))
-            return decode(requireNotNull(intent.getStringExtra(EXTRA))).also { require(it.nonce == token) }
+            return launch.also { require(it.nonce == token) }
         }
+
+        private fun EmbeddedLaunch.extraKeys() =
+            if (proxy.hasCredentials) setOf(EXTRA, EmbeddedProxySource.EXTRA) else setOf(EXTRA)
 
         fun presentation(context: Context, intent: Intent): String? = runCatching {
             envelope(context, intent, EmbeddedBrowserActivity::class.java, "PRESENT", setOf(TOKEN))

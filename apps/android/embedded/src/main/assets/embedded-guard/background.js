@@ -21,12 +21,14 @@ const CONFIG_KEYS = ["type", "version", "nonce", "mount", "neighbours"];
 const AMBIGUOUS_ESCAPE = /%(?:2f|5c|2e|25|00|3b|3f|23)/i;
 const RAW_UNSAFE = /[\u0000-\u0020\u007f-\u009f\\]/;
 const PATH_UNSAFE = /[\u0000-\u001f\u007f-\u009f\\;]/;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const NON_TOP_TYPES = new Set([
   "sub_frame", "stylesheet", "script", "image", "object", "object_subrequest",
   "xmlhttprequest", "xslt", "ping", "beacon", "xml_dtd", "font", "media",
   "websocket", "csp_report", "imageset", "web_manifest",
 ]);
 const NETWORK_TYPES = new Set(["main_frame", "other", "speculative", ...NON_TOP_TYPES]);
+const REQUEST_FILTER = { urls: ["<all_urls>"] };
 
 try {
   // Exact packaged bootstrap resources only; never exempt a scheme or tabId.
@@ -137,16 +139,8 @@ function parseMount(value) {
 }
 
 function parseConfiguration(message) {
-  if (message === null || typeof message !== "object" || Array.isArray(message) ||
-      ![Object.prototype, null].includes(Object.getPrototypeOf(message))) {
-    throw new Error("Invalid configuration object");
-  }
-  const keys = Reflect.ownKeys(message);
-  if (keys.length !== CONFIG_KEYS.length || keys.some((key) => !CONFIG_KEYS.includes(key)) ||
-      CONFIG_KEYS.some((key) => {
-        const descriptor = Object.getOwnPropertyDescriptor(message, key);
-        return !descriptor?.enumerable || !Object.prototype.hasOwnProperty.call(descriptor, "value");
-      })) throw new Error("Invalid configuration keys");
+  const hasProxy = message != null && Object.hasOwn(message, "proxy");
+  requireFields(message, hasProxy ? [...CONFIG_KEYS, "proxy"] : CONFIG_KEYS);
   if (message.type !== "configure" || message.version !== 1 ||
       typeof message.nonce !== "string" || message.nonce.length !== 32 ||
       !/^[a-f0-9]{32}$/i.test(message.nonce) ||
@@ -156,7 +150,77 @@ function parseConfiguration(message) {
   const mount = parseMount(message.mount);
   // Array.from validates sparse entries as well as every supplied neighbour.
   const neighbours = Object.freeze(Array.from(message.neighbours, parseMount));
-  return Object.freeze({ nonce: message.nonce, mount, neighbours });
+  const proxy = hasProxy ? parseProxy(message.proxy) : null;
+  return Object.freeze({ nonce: message.nonce, mount, neighbours, proxy });
+}
+
+function requireFields(value, keys) {
+  if (value === null || typeof value !== "object" || Array.isArray(value) ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(value)) ||
+      Reflect.ownKeys(value).length !== keys.length || keys.some((key) => {
+        const descriptor = Object.getOwnPropertyDescriptor(value, key);
+        return !descriptor?.enumerable || !Object.hasOwn(descriptor, "value");
+      })) throw new Error("Invalid configuration fields");
+}
+
+function proxyHostname(host) {
+  if (typeof host !== "string" || host.length === 0 || host.length > 254 ||
+      !/^[0-9a-z.:[\]-]+$/i.test(host)) throw new Error("Invalid proxy host");
+  const authority = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const canonical = new URL(`http://${authority}/`).hostname;
+  return canonical.startsWith("[") ? canonical.slice(1, -1) : canonical;
+}
+
+function parseProxy(value) {
+  requireFields(value, ["mode", "host", "port", "username", "password"]);
+  const { mode, host, port, username, password } = value;
+  const validCredential = (field) => typeof field === "string" && field.length > 0 &&
+    !CONTROL.test(field) && new TextEncoder().encode(field).length <= 255;
+  if (!["http", "socks5"].includes(mode) || proxyHostname(host) !== host ||
+      !Number.isInteger(port) || port < 1 || port > 65535 ||
+      !validCredential(username) || !validCredential(password) ||
+      (mode === "http" && username.includes(":"))) throw new Error("Invalid proxy credentials");
+  return Object.freeze({ mode, host, port, username, password });
+}
+
+function requestProxy(details) {
+  try {
+    if (config === null || activePort === null || stopped || config.proxy?.mode !== "socks5" ||
+        !allowsRequest(details, config)) return undefined;
+    const { host, port, username, password } = config.proxy;
+    return { type: "socks", host, port, username, password, proxyDNS: true };
+  } catch {
+    return undefined;
+  }
+}
+
+function installProxyHandlers(mode) {
+  if (mode === undefined) return;
+  if (mode === "socks5") {
+    browser.proxy.onRequest.addListener(requestProxy, REQUEST_FILTER);
+    browser.proxy.onError.addListener(failClosed);
+    return;
+  }
+  const pending = new Set();
+  const release = ({ requestId }) => pending.delete(requestId);
+  browser.webRequest.onCompleted.addListener(release, REQUEST_FILTER);
+  browser.webRequest.onErrorOccurred.addListener(release, REQUEST_FILTER);
+  browser.webRequest.onAuthRequired.addListener((details) => {
+    if (details.isProxy !== true) return undefined;
+    try {
+      const proxy = config?.proxy;
+      if (activePort === null || stopped || proxy?.mode !== "http" ||
+          details.scheme?.toLowerCase() !== "basic" ||
+          proxyHostname(details.challenger?.host) !== proxy.host ||
+          details.challenger?.port !== proxy.port || !allowsRequest(details, config) ||
+          typeof details.requestId !== "string" || pending.size >= 256 ||
+          pending.has(details.requestId)) return { cancel: true };
+      pending.add(details.requestId);
+      return { authCredentials: { username: proxy.username, password: proxy.password } };
+    } catch {
+      return { cancel: true };
+    }
+  }, REQUEST_FILTER, ["blocking"]);
 }
 
 function connectNative() {
@@ -172,6 +236,7 @@ function connectNative() {
         // A port gets one configuration; reconfiguration requires a new process.
         if (config !== null) throw new Error("Duplicate configuration");
         const next = parseConfiguration(message);
+        installProxyHandlers(next.proxy?.mode);
         config = next;
         port.postMessage({ type: "ready", version: 1, nonce: next.nonce });
         retryDelay = 250;

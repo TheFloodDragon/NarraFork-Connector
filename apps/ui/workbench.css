@@ -6,7 +6,6 @@
   @media (prefers-color-scheme:dark) {:root[data-theme=system] {color-scheme:dark; --paper:#171d29; --surface:#202838; --rail:#1a2230; --inset:#2b3548; --line:#3b485d; --ink:#eff3fa; --muted:#bfcae0; --dim:#aebad2; --teal:#adc2ff; --teal-soft:#243a68; --violet:#d1b4eb; --violet-soft:#393143; --warn:#ffd1a0; --warn-soft:#45342b; --selected:#a4dfc6; --selected-soft:#26423d; --icon:invert(93%); --focus:#afc4ff}}
 *, *::before, *::after {box-sizing:border-box}
 [hidden] {display:none !important}
-:root[data-check-focus] :is(.shell,.announcement,#crumbs) {visibility:hidden}
 html, body {margin:0; height:100%; background:var(--paper); color:var(--ink)}
 body {display:grid; grid-template-rows:3.7rem minmax(0,1fr) 1.9rem; height:100dvh; min-width:15rem; padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
 button, select, input {font:inherit; color:inherit}

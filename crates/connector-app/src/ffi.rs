@@ -1,4 +1,4 @@
-//! C callers own their input memory. No native pointer or secret is serialized into UI JSON.
+//! C callers own their input memory. UI replies contain no native pointers or secrets.
 use crate::{fail, Engine, MAX_REQUEST};
 use std::{
     collections::HashMap,
@@ -39,13 +39,27 @@ fn alloc(s: String) -> *mut c_char {
 
 #[no_mangle]
 pub unsafe extern "C" fn nf_open(dir: *const c_char) -> u64 {
+    unsafe { nf_open_with_proxy_key(dir, ptr::null(), 0) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nf_open_with_proxy_key(
+    dir: *const c_char,
+    key: *const u8,
+    key_len: usize,
+) -> u64 {
     catch_unwind(AssertUnwindSafe(|| {
         let raw = unsafe { bounded(dir, 4096) }?;
         let path = Path::new(raw);
         if !path.is_absolute() {
             return None;
         }
-        let engine = Arc::new(Engine::open(path).ok()?);
+        let key = match (key.is_null(), key_len) {
+            (true, 0) => None,
+            (false, 32) => Some(unsafe { &*key.cast::<[u8; 32]>() }),
+            _ => return None,
+        };
+        let engine = Arc::new(Engine::open_with_proxy_key(path, key).ok()?);
         let mut set = handles().lock().ok()?;
         if set.len() >= 32 {
             return None;
@@ -59,6 +73,24 @@ pub unsafe extern "C" fn nf_open(dir: *const c_char) -> u64 {
     .ok()
     .flatten()
     .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nf_proxy_credentials(id: u64, out: *mut u8, capacity: usize) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let engine = lookup(id).ok_or(())?;
+        let Some(credentials) = engine.active_proxy_credentials().map_err(|_| ())? else {
+            return Ok(0);
+        };
+        let bytes = crate::proxy_settings::pack_credentials(credentials);
+        if out.is_null() || capacity < bytes.len() {
+            return Err(());
+        }
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+        Ok(bytes.len() as i32)
+    }))
+    .unwrap_or(Err(()))
+    .unwrap_or(-1)
 }
 unsafe fn invoke(id: u64, p: *const c_char, native: bool) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {

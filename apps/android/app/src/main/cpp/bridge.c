@@ -48,10 +48,14 @@ static jbyteArray to_java(JNIEnv *env, const void *p, size_t len) {
     return (*env)->ExceptionCheck(env) ? NULL : out;
 }
 
-JNIEXPORT jlong JNICALL JNI_NAME(open)(JNIEnv *env, jobject self, jbyteArray directory) {
+JNIEXPORT jlong JNICALL JNI_NAME(open)(JNIEnv *env, jobject self, jbyteArray directory, jbyteArray proxy_key) {
     (void)self;
-    Buffer b = {0}; uint64_t handle = 0;
-    if (take(env, directory, 4096, 1, &b)) handle = nf_open((const char *)b.ptr);
+    Buffer b = {0}, key = {0}; uint64_t handle = 0;
+    if (take(env, directory, 4096, 1, &b) &&
+        (!proxy_key || (take(env, proxy_key, 32, 0, &key) && key.len == 32))) {
+        handle = nf_open_with_proxy_key((const char *)b.ptr, key.ptr, key.len);
+    }
+    drop(&key);
     drop(&b);
     return (jlong)handle;
 }
@@ -83,6 +87,15 @@ JNIEXPORT jbyteArray JNICALL JNI_NAME(nativeRequest)(JNIEnv *env, jobject self, 
 
 JNIEXPORT void JNICALL JNI_NAME(close)(JNIEnv *env, jobject self, jlong h) {
     (void)env; (void)self; nf_close((uint64_t)h);
+}
+
+JNIEXPORT jbyteArray JNICALL JNI_NAME(copyProxyCredentials)(JNIEnv *env, jobject self, jlong h) {
+    (void)self;
+    uint8_t bytes[511] = {0};
+    int32_t len = nf_proxy_credentials((uint64_t)h, bytes, sizeof bytes);
+    jbyteArray out = len > 0 && (size_t)len <= sizeof bytes ? to_java(env, bytes, (size_t)len) : NULL;
+    wipe(bytes, sizeof bytes);
+    return out;
 }
 
 JNIEXPORT jint JNICALL JNI_NAME(authenticate)(JNIEnv *env, jobject self, jlong h, jbyteArray server,

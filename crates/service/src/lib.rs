@@ -13,8 +13,8 @@ mod tests;
 pub use connector_net::download;
 #[cfg(target_os = "android")]
 pub use connector_net::init_android_verifier;
-pub use connector_net::ProxyConfig;
 use connector_net::{Endpoint, MfaChallenge, NetError, Network, Server};
+pub use connector_net::{ProxyConfig, ProxyCredentials};
 use connector_policy::PolicyStore;
 use driver::Driver;
 use feed::Feed;
@@ -249,8 +249,23 @@ impl Services {
         policy: Arc<Mutex<PolicyStore>>,
         proxy: ProxyConfig,
     ) -> Result<Self> {
-        let net = Network::with_proxy(proxy).map_err(|_| "invalidProxy".to_owned())?;
+        Self::open_with_proxy_credentials(root, policy, proxy, None)
+    }
+    pub fn open_with_proxy_credentials(
+        root: &Path,
+        policy: Arc<Mutex<PolicyStore>>,
+        proxy: ProxyConfig,
+        credentials: Option<ProxyCredentials>,
+    ) -> Result<Self> {
+        let net = Network::with_proxy_credentials(proxy, credentials)
+            .map_err(|_| "invalidProxy".to_owned())?;
         Self::new(root, policy, net)
+    }
+    pub fn open_with_unavailable_proxy_credentials(
+        root: &Path,
+        policy: Arc<Mutex<PolicyStore>>,
+    ) -> Result<Self> {
+        Self::new(root, policy, Network::with_unavailable_proxy_credentials())
     }
     fn new(root: &Path, policy: Arc<Mutex<PolicyStore>>, net: Network) -> Result<Self> {
         let driver = Driver::new()?;

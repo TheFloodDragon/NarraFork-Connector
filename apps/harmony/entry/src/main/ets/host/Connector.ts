@@ -7,7 +7,9 @@ export type Scalar = boolean | string | number;
 export interface Setting { value: Scalar; source: string; override: Scalar | null; parentValue?: Scalar; active?: boolean; blockedReasons?: string[]; }
 export interface Policy { revision: number; scope: string; settings: Record<string, Setting>; blockedReasons: string[]; }
 export interface ProxyConfig { mode: 'direct' | 'http' | 'socks5'; host?: string; port?: number; }
-export interface NetworkSettings { proxy: ProxyConfig; activeProxy: ProxyConfig; restartRequired: boolean; }
+export interface ProxyStatus extends ProxyConfig { hasCredentials?: boolean; }
+export interface ProxyCredentials { username: string; password: string; }
+export interface NetworkSettings { proxy: ProxyStatus; activeProxy: ProxyStatus; restartRequired: boolean; }
 export interface Assets { serverId: string; items: number; bytes: number; pins: number; coverage: string; }
 export interface InboxItem { actionId: string; kind: string; read: boolean; resolved: boolean; }
 export interface Inbox { locked: boolean; items: InboxItem[]; }
@@ -38,23 +40,45 @@ export interface Isolation {
   forgetProof(id: string, profile: string): Promise<void>;
   clearSecrets(id: string, profile: string): Promise<void>; clearAlerts(id: string, profile: string): Promise<void>;
 }
-interface Command { op: string; proxy?: ProxyConfig; serverId?: string; name?: string; url?: string; profile?: string; authEpoch?: number; scope?: string; expectedRevision?: number; patch?: Record<string, Scalar | null>; actionId?: string; narratorId?: string; beforeSeq?: number; selected?: boolean; visiblePanes?: number; verified?: boolean; foreground?: boolean; locked?: boolean; eligible?: boolean; online?: boolean; metered?: boolean; notificationPermission?: boolean; minuteOfDay?: number; }
+interface Command { op: string; proxy?: ProxyConfig; credentials?: ProxyCredentials | null; serverId?: string; name?: string; url?: string; profile?: string; authEpoch?: number; scope?: string; expectedRevision?: number; patch?: Record<string, Scalar | null>; actionId?: string; narratorId?: string; beforeSeq?: number; selected?: boolean; visiblePanes?: number; verified?: boolean; foreground?: boolean; locked?: boolean; eligible?: boolean; online?: boolean; metered?: boolean; notificationPermission?: boolean; minuteOfDay?: number; }
 interface Reply<T> { ok: boolean; data?: T; error?: string; }
 export function validId(id: string): boolean { return typeof id === 'string' && id.length === 32 && /^[a-f0-9]{32}$/.test(id); }
 // Presentation only: the core remains responsible for validating and canonicalizing service URLs.
 export function isPlainHttp(url: string): boolean { return /^http:/i.test(url.trim()); }
-function validProxy(proxy: ProxyConfig): boolean {
+function validProxy(proxy: ProxyStatus, status: boolean = false): boolean {
   if (!proxy || typeof proxy !== 'object' || Array.isArray(proxy)) return false;
   const keys = Object.keys(proxy);
   if (proxy.mode === 'direct') return keys.length === 1 && keys[0] === 'mode';
-  return (proxy.mode === 'http' || proxy.mode === 'socks5') && keys.length === 3 &&
-    keys.every((key: string): boolean => ['mode','host','port'].includes(key)) &&
+  const authenticated = status && proxy.hasCredentials === true;
+  return (proxy.mode === 'http' || proxy.mode === 'socks5') && keys.length === (authenticated ? 4 : 3) &&
+    keys.every((key: string): boolean => ['mode','host','port'].includes(key) || (authenticated && key === 'hasCredentials')) &&
     typeof proxy.host === 'string' && proxy.host.length > 0 && proxy.host.length <= 1024 &&
     !/[\s\u0000-\u001f\u007f-\u009f/\\@?#%\[\]]/.test(proxy.host) &&
     typeof proxy.port === 'number' && Number.isSafeInteger(proxy.port) && proxy.port >= 1 && proxy.port <= 65535;
 }
 function copyProxy(proxy: ProxyConfig): ProxyConfig {
   return proxy.mode === 'direct' ? { mode: 'direct' } : { mode: proxy.mode, host: proxy.host, port: proxy.port };
+}
+function copyProxyStatus(proxy: ProxyStatus): ProxyStatus {
+  const copy: ProxyStatus = copyProxy(proxy);
+  if (proxy.hasCredentials === true) copy.hasCredentials = true;
+  return copy;
+}
+function validCredentialText(value: string): boolean {
+  if (typeof value !== 'string' || !value.length || value.length > 255 || /[\u0000-\u001f\u007f-\u009f]/.test(value)) return false;
+  let bytes = 0;
+  for (const character of value) {
+    const unit = character.charCodeAt(0);
+    if (character.length === 2) bytes += 4;
+    else if (unit >= 0xd800 && unit <= 0xdfff) return false;
+    else bytes += unit < 0x80 ? 1 : (unit < 0x800 ? 2 : 3);
+  }
+  return bytes <= 255;
+}
+export function proxyCredentialInput(mode: string, username: string, password: string): ProxyCredentials {
+  if ((mode !== 'http' && mode !== 'socks5') || !validCredentialText(username) || !validCredentialText(password) ||
+      (mode === 'http' && username.includes(':'))) throw new Error('INVALID_PROXY_CREDENTIALS');
+  return { username, password };
 }
 export function proxyInput(mode: string, address: string, port: string): ProxyConfig {
   if (mode === 'direct') return { mode: 'direct' };
@@ -67,11 +91,13 @@ export function proxyInput(mode: string, address: string, port: string): ProxyCo
 }
 function checkedNetwork(value: NetworkSettings): NetworkSettings {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 3 ||
-      !validProxy(value.proxy) || !validProxy(value.activeProxy) || typeof value.restartRequired !== 'boolean') throw new Error('BAD_NETWORK_SETTINGS');
+      !validProxy(value.proxy, true) || !validProxy(value.activeProxy, true) || typeof value.restartRequired !== 'boolean') throw new Error('BAD_NETWORK_SETTINGS');
   const same = value.proxy.mode === value.activeProxy.mode && (value.proxy.mode === 'direct' ||
-    (value.proxy.host === value.activeProxy.host && value.proxy.port === value.activeProxy.port));
-  if (value.restartRequired !== !same) throw new Error('BAD_NETWORK_SETTINGS');
-  return { proxy: copyProxy(value.proxy), activeProxy: copyProxy(value.activeProxy), restartRequired: value.restartRequired };
+    (value.proxy.host === value.activeProxy.host && value.proxy.port === value.activeProxy.port &&
+      value.proxy.hasCredentials === value.activeProxy.hasCredentials));
+  // A replacement may keep the same public fields and take effect only after restart.
+  if ((!same && !value.restartRequired) || (same && value.proxy.hasCredentials !== true && value.restartRequired)) throw new Error('BAD_NETWORK_SETTINGS');
+  return { proxy: copyProxyStatus(value.proxy), activeProxy: copyProxyStatus(value.activeProxy), restartRequired: value.restartRequired };
 }
 function validServer(s: Server): boolean {
   return !!s && validId(s.id) && validId(s.profile) && typeof s.name === 'string' && typeof s.url === 'string' &&
@@ -240,9 +266,16 @@ export class Connector {
     }
   }
   async network(): Promise<NetworkSettings> { return checkedNetwork(await this.ask<NetworkSettings>({ op: 'network.get' })); }
-  async setNetwork(proxy: ProxyConfig): Promise<NetworkSettings> {
+  async setNetwork(proxy: ProxyConfig, credentials?: ProxyCredentials | null): Promise<NetworkSettings> {
     if (!validProxy(proxy)) throw new Error('INVALID_PROXY');
-    return checkedNetwork(await this.ask<NetworkSettings>({ op: 'network.set', proxy: copyProxy(proxy) }));
+    const update: Command = { op: 'network.set', proxy: copyProxy(proxy) };
+    if (credentials === null) update.credentials = null;
+    else if (credentials !== undefined) {
+      if (typeof credentials !== 'object' || Array.isArray(credentials) ||
+        Object.keys(credentials).length !== 2) throw new Error('INVALID_PROXY_CREDENTIALS');
+      update.credentials = proxyCredentialInput(proxy.mode, credentials.username, credentials.password);
+    }
+    return checkedNetwork(await this.ask<NetworkSettings>(update));
   }
   policy(id: string = ''): Promise<Policy> { return this.ask({ op: 'policy.get', scope: id ? 'server' : 'global', serverId: id || undefined }); }
   async setting(id: string, rev: number, key: string, value: Scalar | null): Promise<void> {

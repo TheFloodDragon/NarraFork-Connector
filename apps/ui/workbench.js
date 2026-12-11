@@ -6,7 +6,7 @@
   const previewKey='nf.connector.preview.appearance.v1';
   let prefs=M.appearance({}), language='en';
   if (!native) { try { prefs=M.appearance(JSON.parse(localStorage.getItem(previewKey) || '{}')); } catch { /* File previews may reject storage. */ } }
-  const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], query:'', masked:false, known:false, panesKnown:false, loadError:null, paneError:null, ratio:50, focus:null, view:0, load:0, disposers:[], settingsView:{}};
+const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], query:'', known:false, panesKnown:false, loadError:null, paneError:null, ratio:50, focus:null, view:0, load:0, disposers:[], settingsView:{}};
   let announcement, redrawQueued=false, actionBusy=false, dialogResolve=null, dialogOrigin=null, modalEpoch=0;
   const t=(zh,en)=>language === 'zh-CN' ? zh : en;
   function applyPrefs(v) {
@@ -24,7 +24,10 @@
     preview:['请在桌面连接器中完成此操作。','Open the desktop connector to do this.'],
     invalidMount:['请输入完整的 HTTP 或 HTTPS 挂载地址，不含凭据、查询、片段或路径跳转。','Enter a full HTTP or HTTPS mount without credentials, a query, fragment or path traversal.'],
     invalidEndpoint:['核心未接受此挂载地址。请检查 HTTP/HTTPS、主机和挂载路径。','The connector rejected this mount. Check the HTTP/HTTPS scheme, host and path.'],
-    invalidProxy:['代理配置无效。请检查方式、主机和端口。','Invalid proxy configuration. Check the mode, host and port.'],
+    invalidProxy:['代理配置无效。请检查方式、主机、端口和凭据。','Invalid proxy configuration. Check the mode, host, port and credentials.'],
+    proxyCredentialsUnavailable:['无法使用系统存储中的代理凭据。请检查系统凭据存储后重试。','The system credential store could not provide the proxy credentials. Check the credential store and try again.'],
+    browserProxyCredentialsUnsupported:['原站窗格的代理认证需要使用 HTTP 代理。','Proxy sign-in for original-site panes requires an HTTP proxy.'],
+    proxyOriginConflict:['站点与认证代理使用同一来源。请在网络设置中填写独立的代理地址。','The site and authenticated proxy share an origin. Use a separate proxy address in network settings.'],
     invalidName:['显示名称须为 1 到 96 个字符，且不能包含控制字符。','Use a name of 1 to 96 characters without control characters.'],
     shortcutConflict:['此组合键已被另一项操作使用。请先解除冲突的绑定。','This shortcut is already used. Change the conflicting binding first.'],
     paneLimit:['已达本机活窗上限。请先关闭不需要的窗格。','The live-pane limit has been reached. Close an unused pane first.'],
@@ -34,7 +37,7 @@
     unsupportedLayoutShape:['此宿主不能还原这类分割布局，原布局已保留。','This host cannot restore that split layout. The saved layout was kept.'],
     unsupportedLayoutRoute:['此宿主不能还原该路由，原布局已保留。','This host cannot restore that route. The saved layout was kept.'],
     paneNotReady:['等待所有窗格就绪，或关闭加载失败的窗格后再保存。','Wait for all panes to be ready or close failed panes before saving.'],
-    deviceLocked:['设备已锁定，私有内容已隐藏。','This device is locked. Private content is hidden.'],
+    deviceLocked:['设备已锁定。解锁后重试。','This device is locked. Unlock it and try again.'],
     notSelected:['请先选择连接此服务器。','Select this server for connection first.'],
     unknownServer:['该服务器已移除，请刷新列表。','That server has been removed. Refresh the list.'],
     unverified_layout_context:['需要重新验证每台服务器的当前账号才能保存布局。','Verify the current account on each server before saving its layout.'],
@@ -62,15 +65,15 @@
   function dispose() {for (const f of state.disposers.splice(0)) { try { f(); } catch { /* disposed */ } } ++state.view;}
   function context(root, server) {
     const ticket=state.view, side=server?.id, epoch=server?.authEpoch;
-    const current=()=>ticket===state.view && !state.masked && (!side || state.servers.some(s=>s.id===side && s.authEpoch===epoch && !s.cleanup));
-    return {root,server,native, registryKnown:state.known,servers:state.servers,panes:state.panes,ratio:state.ratio,maxPanes:prefs.maxPanes,restoreEnabled:prefs.restoreLayout,
+    const current=()=>ticket===state.view && (!side || state.servers.some(s=>s.id===side && s.authEpoch===epoch && !s.cleanup));
+    return {root,server,native,registryKnown:state.known,servers:state.servers,panes:state.panes,ratio:state.ratio,maxPanes:prefs.maxPanes,restoreEnabled:prefs.restoreLayout,
       focusedPane:state.focus,focusPaneId:id=>{state.focus=id;},setRatio:r=>{state.ratio=r;},goLayout:()=>navigate('layout'),
       t,notify,error,confirm:ask,model:M,refresh:()=>refresh(),openOriginal:()=>openOriginal(server),
-      call:(op,args)=>call(op,args),onDispose:f=>{if(typeof f==='function' && state.view===ticket)state.disposers.push(f);},current,
-      settingsView:state.settingsView,openSettingsScope:id=>{if(current() && state.screen==='settings')navigate('settings',id);},
+      call:(op,args)=>call(op,args),onDispose:f=>{if(typeof f==='function'&&state.view===ticket)state.disposers.push(f);},current,
+      settingsView:state.settingsView,openSettingsScope:id=>{if(current()&&state.screen==='settings')navigate('settings',id);},
       openDiagnostics:()=>{if(current())return diagnosticsDialog();},
-      renderPreviewAppearance:container=>{if(!native && current())drawAppearance(container);},
-      onAppearance:v=>{applyPrefs(v);queueDraw();}, onSettings:s=>{if(!server)applyBindings(s);}
+      renderPreviewAppearance:container=>{if(!native&&current())drawAppearance(container);},
+      onAppearance:v=>{applyPrefs(v);queueDraw();},onSettings:s=>{if(!server)applyBindings(s);}
     };
   }
   function queueDraw(){if(redrawQueued)return;redrawQueued=true;queueMicrotask(()=>{redrawQueued=false;draw();});}
@@ -93,7 +96,7 @@
     if (!native || document.hidden) { if(!native)draw(); return; }
     const ticket=++state.load;
     const [ss,pp,pref,geometry]=await Promise.allSettled([call('list').then(M.servers),call('panes').then(M.panes),appearance?call('policy.get',{scope:'global'}):Promise.resolve(null),call('paneGeometry')]);
-    if (ticket!==state.load || document.hidden || state.masked) return;
+    if (ticket!==state.load || document.hidden) return;
     // Release interests under their original identity, before replacing the authoritative records.
     dispose();
     if(pref.status==='fulfilled' && pref.value){applyPrefs(M.policyAppearance(pref.value));applyBindings(pref.value.settings);}
@@ -115,64 +118,57 @@
   }
   let takingNotice=false, rerunNotice=false;
   async function consumeNotice(){
-    if(!native || !state.known || state.masked || document.hidden || $('dialog').open)return;
+    if(!native || !state.known || document.hidden || $('dialog').open)return;
     if(takingNotice){rerunNotice=true;return;}takingNotice=true;
     const ticket=state.view, load=state.load;
     try{
       const notice=await call('takeNotice');
-      if(ticket!==state.view || load!==state.load || state.masked || document.hidden || $('dialog').open)return;
+      if(ticket!==state.view || load!==state.load || document.hidden || $('dialog').open)return;
       const id=M.noticeInbox(notice,state.servers);if(id)navigate('server',id,'inbox');
     }catch{ /* Older hosts have no notification activation queue. */ }
     finally{takingNotice=false;if(rerunNotice){rerunNotice=false;queueMicrotask(consumeNotice);}}
   }
-  function maskPrivate(){
-    if(!native || state.masked)return;
-    dispose();state.masked=true;++state.load;state.servers=[];state.panes=[];state.known=false;state.panesKnown=false;
-    state.loadError=null;state.paneError=null;state.query='';state.settingsView={};$('announcer').replaceChildren();
-    if($('dialog').open)closeDialog(false);draw();
+function stateTag(s){return tag(status(s),s.cleanup?'pending':s.selected?'selected':'');}
+function railList(){
+  const list=$('server-list');list.replaceChildren();
+  if(!state.servers.length){
+    list.append(el('p','rail-empty',!native?t('预览不读取本机清单。','Local records are unavailable in preview.'):state.loadError?t('无法读取服务器清单。','Server directory unavailable.'):!state.known?t('读取中…','Reading…'):t('添加服务器后会显示在这里。','Saved servers appear here.')));
+    return;
   }
-  function regain(){if(!native || document.hidden || !document.hasFocus())return;state.masked=false;refresh({appearance:true});}
-  function stateTag(s){return tag(status(s),s.cleanup?'pending':s.selected?'selected':'');}
-  function railList(){
-    const list=$('server-list');list.replaceChildren();
-    if(!state.servers.length){
-      list.append(el('p','rail-empty',state.masked?t('内容已隐藏','Content hidden'):!native?t('预览不读取本机清单。','Local records are unavailable in preview.'):state.loadError?t('无法读取服务器清单。','Server directory unavailable.'):!state.known?t('读取中…','Reading…'):t('添加服务器后会显示在这里。','Saved servers appear here.')));
-      return;
-    }
-    const visible=state.servers.slice(0,6), active=selected();
-    if(active && !visible.includes(active))visible[visible.length-1]=active;
-    for(const s of visible){
-      const b=el('button','rail-server');b.type='button';b.title=`${s.name} · ${status(s)}`;
-      b.setAttribute('aria-label',b.title);if(s.id===state.selected)b.setAttribute('aria-current','true');
-      const words=el('span','identity');words.append(el('strong',null,s.name));
-      const dot=el('span',`connection-dot${s.cleanup?' pending':s.selected?' selected':''}`);dot.setAttribute('aria-hidden','true');
-      b.append(dot,words);b.onclick=()=>navigate('server',s.id);list.append(b);
-    }
-    if(state.servers.length>visible.length)list.append(button(t('查看所有服务器','View all servers'),'chevron-right',()=>navigate('servers'),'rail-link'));
+  const visible=state.servers.slice(0,6), active=selected();
+  if(active && !visible.includes(active))visible[visible.length-1]=active;
+  for(const s of visible){
+    const b=el('button','rail-server');b.type='button';b.title=`${s.name} · ${status(s)}`;
+    b.setAttribute('aria-label',b.title);if(s.id===state.selected)b.setAttribute('aria-current','true');
+    const words=el('span','identity');words.append(el('strong',null,s.name));
+    const dot=el('span',`connection-dot${s.cleanup?' pending':s.selected?' selected':''}`);dot.setAttribute('aria-hidden','true');
+    b.append(dot,words);b.onclick=()=>navigate('server',s.id);list.append(b);
   }
-  function drawNavigation(nav, compact){
-    nav.replaceChildren();nav.setAttribute('aria-label',t('本机工作台','Local workspace'));
-    const active=state.screen==='server'?(state.tab==='inbox'?'inbox':'servers'):state.screen;
-    for(const [key,image,label] of navigation){
-      if(compact && (key==='layout'||key==='downloads'))continue;
-      const b=button(nameOf(label||pages[key]),image,()=>navigate(key),'rail-link');b.id=`${compact?'mobile':'nav'}-${key}`;
-      if(active===key)b.setAttribute('aria-current','page');nav.append(b);
-    }
+  if(state.servers.length>visible.length)list.append(button(t('查看所有服务器','View all servers'),'chevron-right',()=>navigate('servers'),'rail-link'));
+}
+function drawNavigation(nav,compact){
+  nav.replaceChildren();nav.setAttribute('aria-label',t('本机工作台','Local workspace'));
+  const active=state.screen==='server'?(state.tab==='inbox'?'inbox':'servers'):state.screen;
+  for(const [key,image,label] of navigation){
+    if(compact && (key==='layout'||key==='downloads'))continue;
+    const b=button(nameOf(label||pages[key]),image,()=>navigate(key),'rail-link');b.id=`${compact?'mobile':'nav'}-${key}`;
+    if(active===key)b.setAttribute('aria-current','page');nav.append(b);
   }
-  function chrome(){
-    globalThis.NFDesktopTabs?.render({root:$('desktop-tabs'),t,native,panes:state.panes,servers:state.servers,masked:state.masked,call,refresh,onError:warn});
+}
+function chrome(){
+  globalThis.NFDesktopTabs?.render({root:$('desktop-tabs'),t,native,panes:state.panes,servers:state.servers,call,refresh,onError:warn});
     document.documentElement.dataset.screen=state.screen;
     $('skip').textContent=t('跳至工作区','Skip to workspace');$('skip').onclick=()=>$('workspace').focus();
     $('brand-home').onclick=()=>navigate('home');
     $('brand-home').setAttribute('aria-label',t('NarraFork Connector 工作台','NarraFork Connector workbench'));
     $('host-label').replaceChildren(icon(native?'monitor':'globe'),document.createTextNode(native?t('本机管理','Local manager'):preview()));
     fillButton($('downloads-top'),nameOf(pages.downloads),'archive-restore',openDownloads,true);
-    $('rail-heading').textContent=t('本机工作台','Local workspace');
-    $('rail-title').textContent=t('已保存的服务器','Saved servers');$('rail').setAttribute('aria-label',t('本机工作台','Local workspace'));
-    $('server-list').setAttribute('aria-label',t('已保存的服务器','Saved servers'));$('crumbs').setAttribute('aria-label',t('位置','Location'));
-    $('rail-footer').replaceChildren(icon('shield-check'),el('span',null,t('网站账号按服务器隔离','Site accounts are isolated per server')));
-    railList();drawNavigation($('rail-nav'),false);drawNavigation($('mobile-nav'),true);
-    $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!native?preview():state.masked?t('私有内容已隐藏','Private content hidden'):t('本机工作台','Local workspace')));
+$('rail-heading').textContent=t('本机工作台','Local workspace');
+$('rail-title').textContent=t('已保存的服务器','Saved servers');$('rail').setAttribute('aria-label',t('本机工作台','Local workspace'));
+$('server-list').setAttribute('aria-label',t('已保存的服务器','Saved servers'));$('crumbs').setAttribute('aria-label',t('位置','Location'));
+$('rail-footer').replaceChildren(icon('shield-check'),el('span',null,t('网站账号按服务器隔离','Site accounts are isolated per server')));
+railList();drawNavigation($('rail-nav'),false);drawNavigation($('mobile-nav'),true);
+$('status-local').replaceChildren(icon('monitor'),document.createTextNode(!native?preview():t('本机工作台','Local workspace')));
     $('status-count').textContent=!native?t('未接入宿主','No native host'):!state.panesKnown?t('状态未读取','Status unavailable'):state.known?t(`${state.servers.length} 台服务器 · ${state.panes.length} 个活窗格`,`${state.servers.length} servers · ${state.panes.length} live panes`):t(`清单不可用 · ${state.panes.length} 个活窗格`,`Directory unavailable · ${state.panes.length} live panes`);
   }
   function setPageNote(text){const subtitle=$('page-note');subtitle.textContent=text;subtitle.hidden=!text;}
@@ -187,9 +183,8 @@
       crumbs.append(button(nameOf(pages[parent]),null,()=>navigate(parent),'crumb-link'),icon('chevron-right'));
     }
     const here=el('span','crumb-current',label);here.setAttribute('aria-current','page');crumbs.append(here);
-    if(native && !state.masked)$('page-tools').append(button(t('刷新状态','Refresh status'),'refresh-cw',()=>refresh({appearance:true}),'icon-btn',true));
+    if(native)$('page-tools').append(button(t('刷新状态','Refresh status'),'refresh-cw',()=>refresh({appearance:true}),'icon-btn',true));
     $('page-title').textContent=label;
-    if(state.masked){root.append(note(t('私有内容已隐藏。返回后重新读取宿主状态。','Private content is hidden. Returning will reload the host state.')));return;}
     if(screen==='home'||screen==='servers'){
       drawDirectory(root,screen==='home');
     }else if(screen==='layout'){
@@ -209,7 +204,7 @@
       }
       if(s)$('head-actions').append(button(t('返回服务器','Back to server'),'arrow-left',()=>navigate('server',s.id)));
       delegate(globalThis.NFPolicy?.renderSettings,root,s);
-    }else if(screen==='server' && s){
+    }else if(screen==='server'&&s){
       setPageNote(`${s.url} · ${account(s)}`);const controls=$('tabs');controls.hidden=false;controls.setAttribute('aria-label',t('服务器工作区','Server workspace'));
       for(const [k,pair] of Object.entries(tabs)){
         const b=button(nameOf(pair),null,()=>navigate('server',s.id,k),'tab');if(k===state.tab)b.setAttribute('aria-current','page');controls.append(b);
@@ -348,11 +343,11 @@
   async function serverAction(op,s,extra={}) {
     const now=selected();if(!native || !s || !now || now.id!==s.id || now.authEpoch!==s.authEpoch || now.cleanup)return;
     if(actionBusy){warn(M.fail('busy'));return;}actionBusy=true;
-    try {await call(op,{serverId:s.id,...extra});}catch(e){if(!document.hidden)warn(e);}finally{actionBusy=false;if(!state.masked)await refresh();}
+    try {await call(op,{serverId:s.id,...extra});}catch(e){if(!document.hidden)warn(e);}finally{actionBusy=false;await refresh();}
   }
   async function openOriginal(s,mode){if(!s?.selected||s.cleanup)return;return serverAction('open',s,mode==='left'||mode==='right'?{slot:mode}:mode?{mode}:{});}
   async function openDownloads(){
-    if(native){try{await call('focusManager');}catch(e){warn(e);return;}if(document.hidden)return;state.masked=false;}
+    if(native){try{await call('focusManager');}catch(e){warn(e);return;}if(document.hidden)return;}
     navigate('downloads');
   }
   function applyBindings(settings){
@@ -361,14 +356,14 @@
   }
   async function authAction(op,s,method) {
     if(actionBusy||!s.selected||s.cleanup||selected()?.id!==s.id)return;actionBusy=true;
-    let outcome;try{const data=await call(op,{serverId:s.id,...(method?{method}:{})});outcome=data?.status;}catch(e){warn(e);}finally{actionBusy=false;if(!state.masked)await refresh();}
-    if(state.masked||selected()?.id!==s.id||selected()?.authEpoch!==s.authEpoch)return;
+    let outcome;try{const data=await call(op,{serverId:s.id,...(method?{method}:{})});outcome=data?.status;}catch(e){warn(e);}finally{actionBusy=false;await refresh();}
+    if(document.hidden||selected()?.id!==s.id||selected()?.authEpoch!==s.authEpoch)return;
     if(outcome==='mfa')mfaDialog(s);else if(outcome==='originalSite')notify('请在原页完成登录。','Complete sign-in on the original site.');else if(outcome==='verified')notify('宿主已验证身份。','The native host verified the identity.');else if(outcome==='cancelled')notify('登录已取消。','Sign-in cancelled.');
   }
   async function diagnosticsDialog(){
-    if(state.screen!=='settings' || state.selected!==null || state.masked)return;
+if(state.screen!=='settings'||state.selected!==null)return;
     const inner=modal(t('诊断摘要','Diagnostic summary')),instance=modalEpoch;
-    const live=()=>instance===modalEpoch && $('dialog').open && !document.hidden && !state.masked;
+    const live=()=>instance===modalEpoch && $('dialog').open;
     const panel=el('div','diagnostic-summary'),message=el('p','diagnostic-message');message.setAttribute('role','status');
     const actions=el('div','dialog-actions'),dismiss=button(t('关闭','Close'),null,()=>closeDialog(false));dismiss.id='diagnostics-close';
     actions.append(dismiss);inner.append(panel,message,actions);
@@ -414,7 +409,7 @@
       try{let canonical;const label=name.value.trim();if(label && !M.cleanText(label,96) || s&&!label)throw M.fail('invalidName');if(!s)canonical=M.mount(url.value.trim());
         if(!native){err.className='status-note';err.textContent=t('地址格式有效。预览未保存或连接此服务器。','Valid address format. This preview did not save or connect to the server.');err.hidden=false;return;}
         submit.disabled=true;if(s && (!selected()||selected().id!==s.id||selected().authEpoch!==s.authEpoch))throw M.fail('unknownServer');
-        const raw=s?await call('rename',{serverId:s.id,name:label}):await call('add',{url:canonical,...(label?{name:label}:{})});const saved=M.serverView(raw);if(instance!==modalEpoch || state.masked)return;
+        const raw=s?await call('rename',{serverId:s.id,name:label}):await call('add',{url:canonical,...(label?{name:label}:{})});const saved=M.serverView(raw);if(instance!==modalEpoch)return;
         closeDialog(true);await refresh();if(state.servers.some(a=>a.id===saved.id))navigate('server',saved.id);
       }catch(e){if(instance===modalEpoch){err.className='error';err.textContent=error(e);err.hidden=false;}}finally{submit.disabled=false;}});
   }
@@ -440,11 +435,10 @@
   }
   $('dialog').addEventListener('cancel',e=>{e.preventDefault();closeDialog(false);});
   document.addEventListener('keydown',e=>{
-    if($('dialog').open || state.masked)return;
-    if(prefs.shortcutMode!=='disabled' && e.isTrusted && !e.isComposing && e.keyCode!==229 && !e.defaultPrevented && !e.getModifierState?.('AltGraph') && !e.target?.closest?.('textarea,[contenteditable],select,[data-shortcut-editor]') && (e.ctrlKey||e.metaKey) && !e.altKey && !e.shiftKey && e.code==='KeyK'){
-      const search=$(state.screen==='settings'?'settings-search':'filter');
-      if(search){e.preventDefault();search.focus();return;}
-    }
+if($('dialog').open)return;
+if(prefs.shortcutMode!=='disabled'&&e.isTrusted&&!e.isComposing&&e.keyCode!==229&&!e.defaultPrevented&&!e.getModifierState?.('AltGraph')&&!e.target?.closest?.('textarea,[contenteditable],select,[data-shortcut-editor]')&&(e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.code==='KeyK'){
+  const search=$(state.screen==='settings'?'settings-search':'filter');if(search){e.preventDefault();search.focus();return;}
+}
     const cmd=globalThis.NFShortcuts?.match(e,keyBindings,prefs.shortcutMode);
     if(cmd==='keyDownloads'){e.preventDefault();openDownloads();return;}
     if(native && (cmd==='keyNextTab'||cmd==='keyPrevTab') && state.panes.some(p=>p.mainTab)){
@@ -456,27 +450,19 @@
     const action=M.shellShortcut(e,prefs.shortcutMode);if(!action)return;e.preventDefault();if(action==='add')serverDialog(null);else navigate(action);
   });
   window.addEventListener('connector:open-downloads',openDownloads);
-  window.addEventListener('connector:download-started',()=>{if(state.masked||document.hidden)return;const b=$('downloads-top');b.classList.remove('download-arrival');void b.offsetWidth;b.classList.add('download-arrival');});
+  window.addEventListener('connector:download-started',()=>{if(document.hidden)return;const b=$('downloads-top');b.classList.remove('download-arrival');void b.offsetWidth;b.classList.add('download-arrival');});
   window.addEventListener('connector:shortcut-unavailable',()=>notify('此页面未提供该操作。','This page does not expose that action.'));
-  let focusCheck=0, focusTimer;
-  function stopFocusCheck(){++focusCheck;clearTimeout(focusTimer);delete document.documentElement.dataset.checkFocus;}
-  async function checkFocus(){
-    if(!native)return;
-    clearTimeout(focusTimer);const ticket=++focusCheck;
-    if(document.hidden || !state.panes.some(p=>p.mainTab && p.active)){maskPrivate();return;}
-    if(document.hasFocus()){stopFocusCheck();return;}
-    document.documentElement.dataset.checkFocus='true';
-    let own=false;try{own=(await call('managerForeground'))===true;}catch{}
-    if(ticket!==focusCheck)return;
-    delete document.documentElement.dataset.checkFocus;
-    if(!own || document.hidden){maskPrivate();return;}
-    // A native child controller owns keyboard focus. Keep the tab strip available, but
-    // do not infer the next top-level focus change from this Web document's blur alone.
-    focusTimer=setTimeout(checkFocus,500);
+  // Focus can move to a native child view without the manager window leaving the screen.
+  // A return to visibility re-reads host state; ordinary focus changes do not rebuild the page.
+  if(native){
+    const refreshVisible=()=>{if(!document.hidden)refresh({appearance:true});};
+    window.addEventListener('focus',()=>{
+      if(!state.known || !state.panesKnown)refreshVisible();
+      else consumeNotice();
+    });
+    document.addEventListener('visibilitychange',refreshVisible);
+    window.addEventListener('pageshow',e=>{if(e.persisted)refreshVisible();});
   }
-  window.addEventListener('blur',checkFocus);window.addEventListener('focus',()=>{stopFocusCheck();regain();});
-  document.addEventListener('visibilitychange',()=>document.hidden?maskPrivate():regain());
-  window.addEventListener('pagehide',maskPrivate);window.addEventListener('pageshow',e=>{if(e.persisted)regain();});
   window.addEventListener('languagechange',()=>{applyPrefs(prefs);draw();});
   draw();if(native)refresh({appearance:true});
 })();

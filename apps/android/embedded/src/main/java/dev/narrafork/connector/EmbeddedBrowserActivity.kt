@@ -72,7 +72,7 @@ class EmbeddedBrowserActivity : Activity() {
                 launch == null -> null
                 current != null -> current.takeIf { !it.managed && it.launch == launch && !it.closing }
                 savedInstanceState != null -> null
-                else -> EmbeddedPageOwner.legacy(this, launch)
+                else -> EmbeddedPageOwner.legacy(this, launch, intent.extras?.getBinder(EmbeddedProxySource.EXTRA))
             }
             token = owner?.token
         }

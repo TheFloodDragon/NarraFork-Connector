@@ -25,7 +25,7 @@ pub use connector_profile_scope::Endpoint;
 pub use http::ReadReply;
 pub use lifecycle::{LegacyWsPolicy, Network, Server};
 use lifecycle::{Lifetime, SocketSlot};
-pub use proxy::ProxyConfig;
+pub use proxy::{ProxyConfig, ProxyCredentials};
 pub use routes::*;
 #[cfg(target_os = "android")]
 pub use tls::init_android_verifier;

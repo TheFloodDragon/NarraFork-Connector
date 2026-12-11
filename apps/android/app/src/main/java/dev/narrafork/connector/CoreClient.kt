@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit
 // Resolved by name in the two shared libraries; never bound to a WebView.
 internal object CoreBindings {
     external fun initVerifier(application: Context): Boolean
-    external fun open(directory: ByteArray): Long
+    external fun open(directory: ByteArray, proxyKey: ByteArray? = null): Long
     external fun request(handle: Long, json: ByteArray): ByteArray
     external fun nativeRequest(handle: Long, json: ByteArray): ByteArray
     external fun close(handle: Long)
@@ -29,6 +29,7 @@ internal object CoreBindings {
     external fun restore(h: Long, id: ByteArray, epoch: Long, token: ByteArray, consent: Boolean): Int
     external fun cacheKey(h: Long, id: ByteArray, epoch: Long, key: ByteArray, consent: Boolean): Int
     external fun copySession(h: Long, id: ByteArray, epoch: Long, consent: Boolean): ByteArray?
+    external fun copyProxyCredentials(h: Long): ByteArray?
 }
 
 internal object CoreUtf8 {
@@ -148,7 +149,7 @@ internal class CoreQueue(private val serial: Executor, private val main: Executo
 internal class CoreClient(context: Context) : Closeable {
     private val app = context.applicationContext
     private val queue = CoreQueue(worker, main, io)
-    private var handle = 0L // Used only on the shared serial worker.
+    @Volatile private var handle = 0L // Writes are serialized by the core worker.
 
     private companion object {
         val worker: Executor = Executors.newSingleThreadExecutor { r -> Thread(r, "connector-core").apply { isDaemon = true } }
@@ -173,10 +174,25 @@ internal class CoreClient(context: Context) : Closeable {
         if (!tlsInitialized) tlsInitialized = CoreBindings.initVerifier(app)
         val dir = File(app.noBackupFilesDir, "connector")
         check(dir.isDirectory || dir.mkdirs() || dir.isDirectory)
-        return CoreBindings.open(CoreUtf8.encode(dir.absolutePath)).also { check(it != 0L); handle = it }
+        val key = PlatformSecrets(app).proxySettingsKey()
+        try {
+            return CoreBindings.open(CoreUtf8.encode(dir.absolutePath), key).also { check(it != 0L); handle = it }
+        } finally {
+            key?.fill(0)
+        }
     }
 
     private fun failure(code: String) = JSONObject().put("ok", false).put("error", code)
+
+    // A trusted native adapter may copy the immutable startup credentials from a Binder thread.
+    // The Rust handle lookup keeps any concurrent close from invalidating an admitted copy.
+    internal fun copyActiveProxyCredentials(): ByteArray? {
+        val active = handle
+        if (active == 0L) return null
+        return try { CoreBindings.copyProxyCredentials(active) }
+        catch (_: Exception) { null }
+        catch (_: LinkageError) { null }
+    }
 
     fun request(json: JSONObject, callback: (JSONObject) -> Unit) = jsonCall(json, false, callback)
     fun nativeRequest(json: JSONObject, callback: (JSONObject) -> Unit = {}) = jsonCall(json, true, callback)
@@ -194,8 +210,12 @@ internal class CoreClient(context: Context) : Closeable {
         } }
         fun invoke(h: Long): JSONObject {
             val bytes = CoreUtf8.encode(snapshot)
-            val result = if (trusted) CoreBindings.nativeRequest(h, bytes) else CoreBindings.request(h, bytes)
-            return JSONObject(CoreUtf8.decode(result))
+            try {
+                val result = if (trusted) CoreBindings.nativeRequest(h, bytes) else CoreBindings.request(h, bytes)
+                return JSONObject(CoreUtf8.decode(result))
+            } finally {
+                bytes.fill(0)
+            }
         }
         fun error(e: Throwable) = failure(when (e) {
             is LinkageError -> "coreLibraryUnavailable"

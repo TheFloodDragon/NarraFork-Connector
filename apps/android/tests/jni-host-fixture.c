@@ -14,13 +14,26 @@ static char *copy(const char *p) {
     assert(!outstanding); outstanding = malloc(n); assert(outstanding);
     return memcpy(outstanding, p, n);
 }
-uint64_t nf_open(const char *p) { assert(!live && *p); return live = 41; }
+uint64_t nf_open_with_proxy_key(const char *p, const uint8_t *key, size_t size) {
+    assert(!live && *p);
+    if (key) assert(size == 32 && key[31] == 255);
+    else assert(size == 0);
+    return live = 41;
+}
 char *nf_call(uint64_t h, const char *p) {
     assert(live && h == live); if (!strcmp(p, "NULL")) return NULL; return copy(p);
 }
 char *nf_call_native(uint64_t h, const char *p) { assert(h == live && *p); return copy("trusted"); }
 void nf_free(char *p) { assert(p && outstanding == p); free(p); outstanding = NULL; }
 void nf_close(uint64_t h) { assert(live == h && !outstanding); live = 0; }
+int32_t nf_proxy_credentials(uint64_t h, uint8_t *out, size_t cap) {
+    assert(out && cap == 511);
+    if (h != live) return -1;
+    out[0] = 1;
+    out[1] = 'u';
+    out[2] = 'p';
+    return 3;
+}
 static int valid(uint64_t h, const uint8_t *id, size_t n, uint64_t epoch, uint8_t consent) {
     return h == live && n == NF_SERVER_ID_BYTES && id[0] == 97 && epoch == 7 && consent == 1;
 }

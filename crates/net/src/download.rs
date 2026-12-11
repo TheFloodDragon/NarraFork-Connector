@@ -1,6 +1,6 @@
 //! One verified ticket, one fresh wire and one request. No cookies, redirects, retries or Range.
 pub use crate::NetError as TicketError;
-use crate::{http::Dialer, proxy::Platform, Endpoint, ProxyConfig};
+use crate::{http::Dialer, proxy::Platform, Endpoint, ProxyConfig, ProxyCredentials};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::{client::conn::http1, header, HeaderMap, Request};
@@ -50,6 +50,14 @@ impl Ticket {
     }
 
     pub fn start(self, proxy: ProxyConfig) -> Result<TicketReader, NetError> {
+        self.start_with_credentials(proxy, None)
+    }
+
+    pub fn start_with_credentials(
+        self,
+        proxy: ProxyConfig,
+        credentials: Option<ProxyCredentials>,
+    ) -> Result<TicketReader, NetError> {
         let (events, receiver) = mpsc::channel();
         let (cancel, mut stopped) = watch::channel(false);
         let received = Arc::new(AtomicU64::new(0));
@@ -60,7 +68,7 @@ impl Ticket {
                 rt.block_on(async {
                     tokio::select! { biased;
                         _ = stopped.changed() => Err(NetError::Cancelled),
-                        r = tokio::time::timeout(Duration::from_secs(30*60), self.transfer(proxy, &events, &counter)) => r.map_err(|_| NetError::Timeout)?,
+                        r = tokio::time::timeout(Duration::from_secs(30*60), self.transfer(proxy, credentials, &events, &counter)) => r.map_err(|_| NetError::Timeout)?,
                     }
                 })
             };
@@ -77,13 +85,15 @@ impl Ticket {
     async fn transfer(
         self,
         proxy: ProxyConfig,
+        credentials: Option<ProxyCredentials>,
         events: &mpsc::Sender<TicketEvent>,
         counter: &AtomicU64,
     ) -> Result<(), NetError> {
-        let dialer = Platform::new(proxy)?;
+        let dialer = Platform::with_credentials(proxy, credentials)?;
         let ep = &self.endpoint;
         let base = Url::parse(ep.canonical()).map_err(|_| NetError::InvalidInput)?;
-        let prefix = if dialer.absolute_form(ep) {
+        let absolute = dialer.absolute_form(ep);
+        let prefix = if absolute {
             base.as_str()
         } else {
             &base[Position::BeforePath..]
@@ -94,14 +104,21 @@ impl Ticket {
             self.route,
             self.token.as_str()
         ));
-        let request = Request::get(target.as_str())
+        let mut request = Request::get(target.as_str())
             .header(
                 header::HOST,
                 &base[Position::BeforeHost..Position::AfterPort],
             )
             .header(header::ACCEPT_ENCODING, "identity")
             .header(header::CACHE_CONTROL, "no-store")
-            .header(header::CONNECTION, "close")
+            .header(header::CONNECTION, "close");
+        // CONNECT authentication is handled by the dialer; never forward its header through the tunnel.
+        if absolute {
+            if let Some(value) = dialer.proxy_authorization() {
+                request = request.header(header::PROXY_AUTHORIZATION, value.clone());
+            }
+        }
+        let request = request
             .body(Empty::<Bytes>::new())
             .map_err(|_| NetError::InvalidInput)?;
         let wire = dialer.dial(ep).await?;
@@ -329,8 +346,26 @@ mod tests {
     }
 
     fn run(response: String, cancel: bool) -> (Option<Option<u64>>, Vec<u8>, Result<(), NetError>) {
+        run_route(response, cancel, false)
+    }
+
+    fn run_route(
+        response: String,
+        cancel: bool,
+        via_proxy: bool,
+    ) -> (Option<Option<u64>>, Vec<u8>, Result<(), NetError>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mount = format!("http://{}/nf/", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let mount = if via_proxy {
+            "http://127.0.0.1:1/nf/".to_owned()
+        } else {
+            format!("http://{addr}/nf/")
+        };
+        let target = if via_proxy {
+            mount.clone()
+        } else {
+            "/nf/".to_owned()
+        };
         let peer = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -341,8 +376,9 @@ mod tests {
             rd.read_line(&mut line).unwrap();
             assert_eq!(
                 line,
-                format!("GET /nf/api/fs/download?ticket={TOKEN} HTTP/1.1\r\n")
+                format!("GET {target}api/fs/download?ticket={TOKEN} HTTP/1.1\r\n")
             );
+            let mut authenticated = false;
             loop {
                 line.clear();
                 assert!(rd.read_line(&mut line).unwrap() > 0);
@@ -353,16 +389,34 @@ mod tests {
                 assert!(!["cookie:", "authorization:", "referer:", "range:"]
                     .iter()
                     .any(|v| h.starts_with(v)));
+                if h.starts_with("proxy-authorization:") {
+                    assert!(via_proxy && !authenticated);
+                    assert_eq!(
+                        line.trim_end().split_once(": ").unwrap().1,
+                        "Basic Zml4dHVyZTpmaXh0dXJl"
+                    );
+                    authenticated = true;
+                }
             }
+            assert_eq!(authenticated, via_proxy);
             drop(rd);
             stream.write_all(response.as_bytes()).unwrap();
             drop(stream);
             listener
         });
-        let reader = Ticket::parse(&mount, &format!("{mount}api/fs/download?ticket={TOKEN}"))
-            .unwrap()
-            .start(ProxyConfig::default())
-            .unwrap();
+        let ticket =
+            Ticket::parse(&mount, &format!("{mount}api/fs/download?ticket={TOKEN}")).unwrap();
+        let reader = if via_proxy {
+            let route = ProxyConfig::Http {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+            };
+            let credentials = ProxyCredentials::new("fixture".into(), "fixture".into()).unwrap();
+            ticket.start_with_credentials(route, Some(credentials))
+        } else {
+            ticket.start(ProxyConfig::default())
+        }
+        .unwrap();
         let mut seen = None;
         let sink = Output::default();
         let result = loop {
@@ -395,6 +449,17 @@ mod tests {
         (seen, bytes, result)
     }
 
+    #[test]
+    fn one_ticket_request_uses_the_active_http_proxy_credentials() {
+        let (total, bytes, result) = run_route(
+            format!("HTTP/1.1 200 OK\r\n{HEAD}Content-Length: 3\r\n\r\nabc"),
+            false,
+            true,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(total, Some(Some(3)));
+        assert_eq!(bytes, b"abc");
+    }
     #[test]
     fn one_request_streams_chunked_known_and_empty_bodies() {
         for (framing, body, expected) in [

@@ -36,6 +36,9 @@ FIXTURE = """(() => {
           scope:inherited.has(k)?'both':'globalOnly',value:override??parentValue,parentValue,override,source:override===null?'builtin':'server',active:override??(parentValue!==false),blockedReasons:[]}];
       }))};
   }
+  let tabs=null;
+  const changedTabs=()=>window.dispatchEvent(new Event('connector:tabs-changed'));
+  window.showMainTabs=longName=>{records[1].name=longName;tabs=Array.from({length:6},(_,i)=>({...panes[i===5?1:0],paneId:String(i+1).repeat(32),mainTab:true,active:false}));changedTabs();};
   window.fixtureCalls=[];
   window.__TAURI__={core:{invoke:async(command,{request:q})=>{
     if(command!=='connector') throw Error('unexpected command');
@@ -43,8 +46,10 @@ FIXTURE = """(() => {
     const ok=data=>({ok:true,data});
     switch(q.op){
       case 'list':return window.directoryUnavailable ? {ok:false,error:'registryUnavailable'} : ok(window.fixtureMismatch ? records.map(s=>s.id===B ? {...s,authEpoch:8} : s) : records);
-      case 'panes':return ok(panes);
-      case 'focusManager':return ok(null);
+      case 'panes':return ok(tabs??panes);
+      case 'focusManager':if(tabs){tabs.forEach(p=>p.active=false);changedTabs();}return ok(null);
+      case 'focusPane':if(!tabs?.some(p=>p.paneId===q.paneId))return {ok:false,error:'paneClosed'};window.dispatchEvent(new Event('blur'));tabs.forEach(p=>p.active=p.paneId===q.paneId);changedTabs();return ok(null);
+      case 'closePane':{const i=tabs?.findIndex(p=>p.paneId===q.paneId)??-1;if(i<0)return {ok:false,error:'paneClosed'};const [removed]=tabs.splice(i,1);if(removed.active&&tabs.length)tabs[Math.min(i,tabs.length-1)].active=true;changedTabs();return ok(null);}
       case 'managerForeground':return ok(true);
       case 'downloads.list':return ok({items:window.fakeDownload?[window.fakeDownload]:[]});
       case 'downloads.cancel':if(q.id!==window.fakeDownload?.id)throw Error('wrong task');window.fakeDownload.status='canceled';return ok(null);
@@ -241,6 +246,55 @@ def settings_fixture(page, output):
     check_width(page)
 
 
+def desktop_tabs_fixture(page, output):
+    long_name = 'Studio B: ' + 'Server environment ' * 3 + 'final'
+    page.set_viewport_size({'width': 480, 'height': 620})
+    page.evaluate('name=>window.showMainTabs(name)', long_name)
+    strip = page.locator('#desktop-tabs')
+    tabs = strip.get_by_role('tab')
+    manager = strip.get_by_role('tab', name='Manager', exact=True)
+    server = strip.get_by_role('tab', name=long_name, exact=True)
+    scroller = strip.locator('.desktop-tab-scroll')
+    expect(tabs).to_have_count(7)
+    expect(manager).to_have_attribute('aria-selected', 'true')
+    assert strip.bounding_box()['height'] == 44
+    assert scroller.evaluate('e=>e.scrollWidth>e.clientWidth')
+    left = manager.bounding_box()['x']
+    manager.press('End')
+    expect(server).to_be_focused()
+    expect(manager).to_have_attribute('aria-selected', 'true')
+    assert scroller.evaluate('e=>e.scrollLeft>0')
+    assert manager.bounding_box()['x'] == left
+    assert server.locator('.desktop-tab-name').evaluate('e=>e.scrollWidth>e.clientWidth')
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    capture(page, output, 'synthetic-tabs-narrow')
+    server.press('Enter')
+    expect(server).to_have_attribute('aria-selected', 'true')
+    expect(page.locator('.shell')).not_to_be_visible()
+    expect(manager).to_be_visible()
+    # Simulate minimizing/restoring the document without changing the native selection.
+    page.evaluate("""() => {
+      Object.defineProperty(document,'hidden',{configurable:true,value:true});
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));
+    }""")
+    expect(tabs).to_have_count(7)
+    expect(server).to_have_attribute('aria-selected', 'true')
+    reads = page.evaluate("fixtureCalls.filter(op=>op==='panes').length")
+    page.evaluate("delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))")
+    page.wait_for_function("before=>fixtureCalls.filter(op=>op==='panes').length>before", arg=reads)
+    expect(server).to_have_attribute('aria-selected', 'true')
+    manager.click()
+    expect(manager).to_have_attribute('aria-selected', 'true')
+    expect(page.locator('#page-title')).to_have_text('Studio A')
+    first = strip.get_by_role('tab', name='Studio A', exact=True)
+    first.click()
+    expect(first).to_have_attribute('aria-selected', 'true')
+    strip.get_by_role('button', name='Close current tab').click()
+    expect(tabs).to_have_count(6)
+    expect(strip.locator('[data-tab-key="' + '2' * 32 + '"]')).to_have_attribute('aria-selected', 'true')
+
+
 def management_fixture(browser, output):
     context = browser.new_context(locale='en-US', viewport={'width': 1180, 'height': 780})
     context.add_init_script(FIXTURE)
@@ -298,15 +352,17 @@ def management_fixture(browser, output):
     page.get_by_label('Narrator ID').fill('demo')
     page.get_by_role('button',name='Read latest page').click()
     expect(page.locator('.reader-list')).to_contain_text('Fixture note for Studio A')
-    # Deterministic document-lifecycle event, not a physical lock/unlock claim.
+    # Focus can move into a native child without concealing or rebuilding the manager.
     page.evaluate("window.dispatchEvent(new Event('blur'))")
-    expect(page.locator('body')).not_to_contain_text('Fixture note for Studio A')
-    assert page.evaluate("fixtureCalls.includes('reader.release')")
-    page.evaluate("window.dispatchEvent(new Event('focus'))")
     expect(page.locator('.rail-server')).to_have_count(2)
+    expect(page.locator('.reader-list')).to_contain_text('Fixture note for Studio A')
+    assert not page.evaluate("fixtureCalls.includes('reader.release')")
+    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    expect(page.get_by_label('Narrator ID')).to_have_value('demo')
     page.locator('.rail-server').filter(has_text='Studio B').click()
     expect(page.locator('#page-title')).to_have_text('Studio B')
     expect(page.locator('body')).not_to_contain_text('Fixture note for Studio A')
+    assert page.evaluate("fixtureCalls.includes('reader.release')")
     # An opaque activation can only reveal the matching local inbox, not navigate its target.
     page.evaluate("window.fixtureNotice={serverId:'a'.repeat(32),authEpoch:9,status:'inbox'}")
     page.get_by_role('button', name='Refresh status').click()
@@ -322,6 +378,7 @@ def management_fixture(browser, output):
     expect(page.locator('main')).to_be_visible()
     check_width(page)
     assert not set(page.evaluate('fixtureCalls')).intersection({'open', 'logout', 'remove', 'cleaned', 'connect', 'nativeLogin'})
+    desktop_tabs_fixture(page, output)
     assert not bad, bad
     context.close()
 

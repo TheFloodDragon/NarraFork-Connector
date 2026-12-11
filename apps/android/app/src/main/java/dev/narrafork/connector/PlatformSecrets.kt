@@ -102,6 +102,24 @@ class PlatformSecrets(context: Context) {
         }
     }
 
+    /** Protects the shared core's proxy credentials independently of any server login. */
+    internal fun proxySettingsKey(): ByteArray? = safely(null) {
+        check(app.getSystemService(UserManager::class.java)?.isUserUnlocked == true)
+        val prefs = app.getSharedPreferences("nf.host.proxy", Context.MODE_PRIVATE)
+        val stored = prefs.getString(PROXY_KEY, null)
+        if (stored != null) {
+            val key = keys().getKey(PROXY_KEY, null) as? SecretKey ?: return@safely null
+            val bytes = SecretScope.open(key, PROXY_KEY, stored, 32)
+            if (bytes.size == 32) bytes else { bytes.fill(0); null }
+        } else {
+            val bytes = ByteArray(32).also(random::nextBytes)
+            try {
+                check(write(prefs, PROXY_KEY, bytes))
+                bytes.copyOf()
+            } finally { bytes.fill(0) }
+        }
+    }
+
     /** Called on explicit logout/removal after the core persists its cleanup marker.
      * Idempotent after process death; never erases a later epoch or a different server. */
     fun clear(serverId: String, retiredEpoch: Long): Boolean = safely(false) {
@@ -171,6 +189,7 @@ class PlatformSecrets(context: Context) {
         const val KEYSTORE = "AndroidKeyStore"
         const val RETIRED = "retired-through"
         const val FORGOT = "password-forgotten-through"
+        const val PROXY_KEY = "nf.host.proxy.v1.settings-key"
         val LOCK = Any()
     }
 }

@@ -3,22 +3,52 @@ impl Engine {
     pub(crate) fn network_settings(&self, request: &Value) -> Result<Value> {
         let op = text(request, "op")?;
         let fields = request.as_object().ok_or("invalidRequest")?;
-        let expected = if op == "network.set" { 2 } else { 1 };
-        if fields.len() != expected || (op == "network.set" && !fields.contains_key("proxy")) {
+        let set = op == "network.set";
+        if (set
+            && (!fields.contains_key("proxy")
+                || fields
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "op" | "proxy" | "credentials"))))
+            || (!set && fields.len() != 1)
+        {
             return Err("invalidRequestFields".into());
         }
         let mut registry = lock(&self.registry)?;
-        if op == "network.set" {
-            let proxy: connector_service::ProxyConfig =
-                serde_json::from_value(request["proxy"].clone())
-                    .map_err(|_| "invalidProxy".to_owned())?;
-            registry.set_proxy(&proxy)?;
-        }
-        let saved = registry.proxy()?;
+        let saved = if set {
+            let (route, credentials) = crate::proxy_settings::parse_proxy_update(request)?;
+            registry.update_proxy(|old| {
+                let mut new = ProxySetting {
+                    route,
+                    sealed: None,
+                };
+                if let Some(Some(pair)) = &credentials {
+                    if new.route == self.active_proxy.route
+                        && self
+                            .active_proxy_credentials()
+                            .is_ok_and(|active| active == Some(pair))
+                    {
+                        new.sealed = self.active_proxy.sealed.clone();
+                    } else if new.route == old.route
+                        && old
+                            .credentials(self.proxy_key.as_ref())
+                            .is_ok_and(|saved| saved.as_ref() == Some(pair))
+                    {
+                        new.sealed = old.sealed.clone();
+                    } else {
+                        new.seal(self.proxy_key.as_ref(), pair)?;
+                    }
+                } else if credentials.is_none() && new.route == old.route {
+                    new.sealed = old.sealed.clone();
+                }
+                Ok(new)
+            })?
+        } else {
+            registry.proxy()?
+        };
         Ok(json!({
             "restartRequired": saved != self.active_proxy,
-            "proxy": saved,
-            "activeProxy": self.active_proxy,
+            "proxy": saved.public(),
+            "activeProxy": self.active_proxy.public(),
         }))
     }
     /// Fixed local schema. Never report endpoints, names, subjects, profile IDs or page content.
@@ -42,7 +72,7 @@ impl Engine {
     }
 }
 
-use crate::{lock, number, text, Engine, Result, Server};
+use crate::{lock, number, text, Engine, ProxySetting, Result, Server};
 use connector_assets::AssetStore;
 use connector_layout::{LayoutError, LayoutRequest, LayoutStore, VerifiedServer};
 use serde_json::{json, Value};

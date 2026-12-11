@@ -62,7 +62,7 @@ test('mount inputs preserve subpath and do not normalize away secret or unsafe s
   assert.equal(m.serverView({...server(),url:'http://fixture.invalid/a/'}).url,'http://fixture.invalid/a/');
   for(const u of ['http://e.invalid:0/','https://e.invalid:0/','ftp://e.invalid/mount/','https://e.invalid/?t=1','https://e.invalid/#auth','https://a:b@e.invalid/a','https://e.invalid/a/../b','https://e.invalid/%2e/','https://e.invalid/a//b','https://e.invalid/a\\b','https://e.invalid:/','file:///a','https://e.invalid/a\tb'])assert.throws(()=>m.mount(u));
 });
-test('proxy DTO accepts only explicit direct or unauthenticated HTTP/SOCKS5 routes',async()=>{
+test('proxy DTO accepts only explicit direct or HTTP/SOCKS5 routes with separate credentials',async()=>{
   assert.deepEqual(m.proxy({mode:'direct'}),{mode:'direct'});
   assert.deepEqual(m.proxy({mode:'http',host:'Proxy.EXAMPLE.org',port:8080}),{mode:'http',host:'proxy.example.org',port:8080});
   assert.deepEqual(m.proxy({mode:'socks5',host:'[::1]',port:1080}),{mode:'socks5',host:'::1',port:1080});
@@ -76,10 +76,37 @@ test('proxy DTO accepts only explicit direct or unauthenticated HTTP/SOCKS5 rout
   await client('network.get');await client('network.set',{proxy:{mode:'socks5',host:'[::1]',port:1080}});
   assert.deepEqual(calls,[{op:'network.get'},{op:'network.set',proxy:{mode:'socks5',host:'::1',port:1080}}]);
 });
+test('proxy credential writes validate each field and never mix with the route',async()=>{
+  const calls=[],client=m.client(async(_,body)=>{calls.push(body.request);return {ok:true,data:{}};});
+  const proxy={mode:'http',host:'proxy',port:8080};
+  const credentials={username:'账号',password:'𠀀'.repeat(63)+'abc'};
+  await client('network.set',{proxy,credentials});
+  await client('network.set',{proxy,credentials:null});
+  const socks={...proxy,mode:'socks5'},socksCredentials={username:'user:realm',password:'fixture'};
+  await client('network.set',{proxy:socks,credentials:socksCredentials});
+  for(const invalid of [undefined,{}, {...credentials,extra:true}, {...credentials,username:'abc:def'}, {...credentials,password:''}, {...credentials,password:credentials.password+'x'}, {...credentials,password:'\u0085'}, {...credentials,username:'\ud800'}]){
+    await assert.rejects(client('network.set',{proxy,credentials:invalid}),{code:'invalidProxy'});
+  }
+  await assert.rejects(client('network.set',{proxy:{mode:'direct'},credentials}),{code:'invalidProxy'});
+  await assert.rejects(client('network.set',{proxy:{...proxy,hasCredentials:true},credentials:null}),{code:'invalidProxy'});
+  assert.deepEqual(calls,[
+    {op:'network.set',proxy,credentials},
+    {op:'network.set',proxy,credentials:null},
+    {op:'network.set',proxy:socks,credentials:socksCredentials},
+  ]);
+});
 test('network state distinguishes active and saved routing and rejects contradictory replies',()=>{
   const direct={mode:'direct'},manual={mode:'http',host:'proxy',port:8080};
   const staged={proxy:manual,activeProxy:direct,restartRequired:true};assert.deepEqual(m.network(staged),staged);
   assert.deepEqual(m.network({proxy:direct,activeProxy:direct,restartRequired:false}),{proxy:direct,activeProxy:direct,restartRequired:false});
+  const credentialed={...manual,hasCredentials:true};
+  for(const restartRequired of [false,true]){
+    const state={proxy:credentialed,activeProxy:credentialed,restartRequired};
+    assert.deepEqual(m.network(state),state);
+  }
+  for(const proxy of [{...credentialed,username:'fixture'},{...credentialed,password:'fixture'},{...manual,hasCredentials:false},{...direct,hasCredentials:true}]){
+    assert.throws(()=>m.network({...staged,proxy}),{code:'invalidCoreReply'});
+  }
   for(const reply of [null,{}, {...staged,restartRequired:false}, {...staged,restartRequired:'true'}, {...staged,activeProxy:manual}, {...staged,secret:'hidden'}, {...staged,proxy:{mode:'direct',password:'secret'}}])assert.throws(()=>m.network(reply),{code:'invalidCoreReply'});
 });
 test('projection never carries non-UI fields; mounted instances and bound identities remain distinct',()=>{

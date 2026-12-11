@@ -178,7 +178,7 @@ fn begin(t: &Rc<State>, raw: &str) {
     let Some(ticket) = Ticket::parse(t.mount.entry(), raw) else {
         return;
     };
-    let Some((server, proxy)) = t
+    let Some((server, route)) = t
         .download_scope
         .borrow()
         .as_ref()
@@ -194,6 +194,10 @@ fn begin(t: &Rc<State>, raw: &str) {
     };
     let owner = Rc::downgrade(t);
     let fail = |code| finish(&owner, &item, Status::Failed, Some(code));
+    let Ok((proxy, credentials)) = route else {
+        fail("DOWNLOAD_INTERRUPTED");
+        return;
+    };
     if !protection::allowed() {
         fail("DOWNLOAD_POLICY_BLOCKED");
         return;
@@ -207,7 +211,7 @@ fn begin(t: &Rc<State>, raw: &str) {
         fail("DOWNLOAD_SAVE_FAILED");
         return;
     }
-    let Ok(reader) = ticket.start(proxy) else {
+    let Ok(reader) = ticket.start_with_credentials(proxy, credentials) else {
         unsafe {
             let _ = KillTimer(None, timer);
         }

@@ -265,6 +265,11 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     internal fun networkErrorText() =
         when (proxyError) {
+            "browserProxyCredentialsUnsupported" ->
+                t(
+                    "此网页引擎不支持需要账号密码的代理，无法加载原页。",
+                    "This browser engine cannot load sites through a proxy that requires credentials.",
+                )
             "proxyOverrideUnavailable" ->
                 t(
                     "当前 WebView 不支持统一网络设置，已阻止原页加载。请更新 Android System WebView。",
@@ -426,9 +431,6 @@ internal class MainActivity : Activity(), SitePane.Events {
             panes.toList().filter { !it.canKeepInBackground || !pageTasks.contains(it) && !pickerShield }.forEach(::discard)
             if (pickerShield) allOrdinaryPanes().forEach { it.pickerPause(true) } else files.cancel()
             auth.abort(); verified.clear(); attempted.clear(); pages.invalidate(); generation++
-            if (screen != "reader" && !(screen == "web" && panes.isNotEmpty())) {
-                screen = "home"; current = null; narrator = null; settingsCategoryKey = null
-            }
             render(); scopes()
         }
         super.onPause()

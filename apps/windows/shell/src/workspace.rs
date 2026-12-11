@@ -156,7 +156,6 @@ pub fn make_window(app: &AppHandle, label: &str) -> R<Window> {
         .title("NarraFork Connector | Workspace")
         .inner_size(1040., 720.)
         .min_inner_size(320., 200.)
-        .content_protected(true)
         .visible(false)
         .center()
         .build()
