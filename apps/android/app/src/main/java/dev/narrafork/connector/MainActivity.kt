@@ -431,9 +431,6 @@ internal class MainActivity : Activity(), SitePane.Events {
             panes.toList().filter { !it.canKeepInBackground || !pageTasks.contains(it) && !pickerShield }.forEach(::discard)
             if (pickerShield) allOrdinaryPanes().forEach { it.pickerPause(true) } else files.cancel()
             auth.abort(); verified.clear(); attempted.clear(); pages.invalidate(); generation++
-            if (screen != "reader" && !(screen == "web" && panes.isNotEmpty())) {
-                screen = "home"; current = null; narrator = null; settingsCategoryKey = null
-            }
             render(); scopes()
         }
         super.onPause()
