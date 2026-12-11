@@ -9,7 +9,7 @@
   const fields = Object.freeze({
     list: [], panes: [], paneGeometry: [], takeNotice: [], 'diagnostics.export': [], add: ['url','name'], rename: ['serverId','name'], connect: ['serverId'], disconnect: ['serverId'],
     logout: ['serverId'], remove: ['serverId'], open: ['serverId','slot','mode'], closePane: ['paneId'], focusPane: ['paneId'],
-    focusManager: [], managerForeground: [], attachTab:['paneId'], 'downloads.list':[], 'downloads.clear':[], 'downloads.cancel':['id'], 'downloads.reveal':['id'],
+    focusManager: [], attachTab:['paneId'], 'downloads.list':[], 'downloads.clear':[], 'downloads.cancel':['id'], 'downloads.reveal':['id'],
     'sound.preview':['kind','serverId'],
     back: ['paneId'], tile: ['ratio'], movePane: ['paneId','slot'], detachPane: ['paneId'], nativeLogin: ['serverId'],
     nativeRestore: ['serverId'], nativeMfa: ['serverId','method'], 'layout.get': [], 'layout.save': ['revision','layout'],

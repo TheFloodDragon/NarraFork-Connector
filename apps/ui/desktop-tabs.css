@@ -1,9 +1,10 @@
 /* Keep this fixed CSS track and the native manager inset in workspace.rs in step. */
 body:has(> #desktop-tabs:not([hidden])) { grid-template-rows:44px 3.7rem minmax(0,1fr) 1.9rem }
 #desktop-tabs { display:flex; align-items:stretch; min-width:0; height:44px; padding:4px 6px 0; gap:6px; background:var(--rail); color:var(--ink); border-bottom:1px solid var(--line) }
-.desktop-tab-list { display:flex; align-items:stretch; flex:1; gap:2px; min-width:0; overflow-x:auto; overflow-y:hidden; scrollbar-width:thin }
-.desktop-tab { display:flex; align-items:center; gap:7px; flex:0 1 auto; min-width:5rem; max-width:14rem; padding:0 12px; white-space:nowrap; font-size:.88rem; font-weight:550; line-height:1.25; border-bottom:3px solid transparent; color:var(--muted) }
-.desktop-tab:first-child {flex:none}
+.desktop-tab-list { display:flex; align-items:stretch; flex:1; gap:4px; min-width:0 }
+.desktop-tab-scroll { display:flex; align-items:stretch; flex:1; gap:2px; min-width:0; overflow-x:auto; overflow-y:hidden; scrollbar-width:thin; border-inline-start:1px solid var(--line); padding-inline-start:4px }
+.desktop-tab-scroll:empty { border:0; padding:0 }
+.desktop-tab { display:flex; align-items:center; gap:7px; flex:0 0 auto; min-width:5rem; max-width:14rem; padding:0 12px; white-space:nowrap; font-size:.88rem; font-weight:550; line-height:1.25; border-bottom:3px solid transparent; color:var(--muted) }
 .desktop-tab-name { overflow:hidden; text-overflow:ellipsis; min-width:0 }
 .desktop-tab[aria-selected=true] { background:var(--surface); color:var(--ink); border-bottom-color:var(--teal) }
 .desktop-tab:hover:not([aria-selected=true]),.desktop-tab-action:hover:not(:disabled) { background:var(--inset) }

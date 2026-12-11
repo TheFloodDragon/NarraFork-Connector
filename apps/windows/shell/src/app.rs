@@ -128,8 +128,8 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
     let op = q["op"].as_str().ok_or("invalidRequest")?;
     let fields: &[&str] = match op {
         "list" | "panes" | "paneGeometry" | "notificationFacts" | "takeNotice" | "layout.get"
-        | "diagnostics.export" | "network.get" | "focusManager" | "managerForeground"
-        | "downloads.list" | "downloads.clear" => &[],
+        | "diagnostics.export" | "network.get" | "focusManager" | "downloads.list"
+        | "downloads.clear" => &[],
         "downloads.cancel" | "downloads.reveal" => &["id"],
         "sound.preview" => &["kind", "serverId"],
         "network.set" => &["proxy", "credentials"],
@@ -461,20 +461,6 @@ impl Worker {
         let pane = q["paneId"].as_str().unwrap_or("").to_owned();
         match op {
             "panes" => Ok(json!(ui(&self.app, workspace::list)?)),
-            "managerForeground" => {
-                let app = self.app.clone();
-                let gate = self.host.clone();
-                Ok(json!(ui(&self.app, move || gate
-                    .unlocked
-                    .load(Ordering::Acquire)
-                    && app
-                        .get_window("manager")
-                        .and_then(|w| w.hwnd().ok())
-                        .is_some_and(|h| unsafe {
-                            windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
-                                == h.0
-                        }))?))
-            }
             "downloads.list" | "downloads.clear" | "downloads.cancel" | "downloads.reveal" => {
                 let host = self.host.clone();
                 let generation = host.generation.load(Ordering::Acquire);
@@ -1443,7 +1429,6 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Stri
         .inner_size(1120., 760.)
         .min_inner_size(480., 360.)
         .visible(false)
-        .content_protected(true)
         .data_directory(dir.clone())
         .use_https_scheme(true)
         .additional_browser_args(network.arguments())
