@@ -1,11 +1,15 @@
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import ci_android_build
 import distribution_matrix as matrix
@@ -260,6 +264,227 @@ class RawWorkflowTests(unittest.TestCase):
         self.assertNotIn("path: dist/", workflow)
         self.assertNotIn("name: ci-unsigned-shell-", workflow)
         self.assertIn("if: steps.artifacts.outputs.companion_path != ''", workflow)
+
+
+class AndroidBuildTests(unittest.TestCase):
+    @staticmethod
+    def summary(code=429, url="https://repo.maven.apache.org/maven2/example/dependency.pom", method="GET"):
+        return ("A problem occurred configuring project ':app'.\n"
+                "> Could not resolve all artifacts for configuration 'classpath'.\n"
+                "   > Could not resolve example:dependency:1.0.\n"
+                f"      > Could not {method} '{url}'. Received status code {code} from server: transient error\n")
+
+    def run_with_output(self, output, status=1):
+        with patch.object(ci_android_build.subprocess, "Popen") as launch, redirect_stdout(io.StringIO()) as shown:
+            process = launch.return_value.__enter__.return_value
+            process.stdout = io.StringIO(output)
+            process.wait.return_value = status
+            result = ci_android_build.run_gradle(["bash", "gradlew"])
+            return result, shown.getvalue(), launch
+
+    def test_all_six_rows_preserve_the_original_gradle_command(self):
+        abis = {"armv7": "armeabi-v7a", "arm64": "arm64-v8a", "x86_64": "x86_64"}
+        for arch, abi in abis.items():
+            for variant in ("standard", "baseline"):
+                with self.subTest(arch=arch, variant=variant):
+                    expected = ["bash", "gradlew", "--no-daemon", "--console=plain", "--stacktrace",
+                                "--max-workers=2", f"-PnfAbis={abi}"]
+                    module = "app"
+                    if variant == "baseline":
+                        expected.append("-PnfEmbedded=true")
+                        module = "embedded"
+                    expected.extend(f":{module}:{task}" for task in
+                                    ("lintDebug", "testDebugUnitTest", "assembleDebug", "assembleDebugAndroidTest"))
+                    if arch == "arm64" and variant == "standard":
+                        expected.append(":probe:assembleDebug")
+                    self.assertEqual(ci_android_build.gradle_command(f"android-{arch}", variant), expected)
+
+    def test_non_android_or_unimplemented_rows_do_not_launch_a_build(self):
+        with patch.object(ci_android_build, "run_gradle") as run:
+            for target, variant in (("windows-x64", "standard"), ("harmony-arm64", "standard"),
+                                    ("android-armv7", "standalone"), ("android-x86", "standard")):
+                with self.subTest(target=target, variant=variant), self.assertRaises(ValueError):
+                    ci_android_build.build(target, variant)
+            run.assert_not_called()
+
+    def test_only_known_https_repository_transient_codes_are_retryable(self):
+        for host in ("repo.maven.apache.org/maven2", "repo1.maven.org/maven2",
+                     "dl.google.com/dl/android/maven2", "plugins.gradle.org/m2", "maven.mozilla.org/maven2"):
+            for code in (429, 502, 503, 504):
+                for method in ("GET", "HEAD"):
+                    with self.subTest(host=host, code=code, method=method):
+                        self.assertTrue(ci_android_build.transient_dependency_failure(
+                            [self.summary(code, f"https://{host}/example/dependency.pom", method)]))
+        for code in (400, 401, 403, 404, 500):
+            with self.subTest(code=code):
+                self.assertFalse(ci_android_build.transient_dependency_failure([self.summary(code)]))
+        for url in ("http://repo.maven.apache.org/maven2/example.pom", "https://mirror.invalid/example.pom",
+                    "https://repo.maven.apache.org.evil.invalid/maven2/example.pom"):
+            with self.subTest(url=url):
+                self.assertFalse(ci_android_build.transient_dependency_failure([self.summary(url=url)]))
+
+    def test_only_exact_final_top_level_identical_cause_folding_is_recognized(self):
+        folded = self.summary() + "> There are 45 more failures with identical causes.\n"
+        self.assertTrue(ci_android_build.transient_dependency_failure([folded]))
+        for marker in ("There are 45 more failures with different causes.",
+                       "There are 0 more failures with identical causes.",
+                       "There are 45 more failures."):
+            with self.subTest(marker=marker):
+                self.assertFalse(ci_android_build.transient_dependency_failure([self.summary() + f"> {marker}\n"]))
+        self.assertFalse(ci_android_build.transient_dependency_failure(
+            [self.summary() + "   > There are 45 more failures with identical causes.\n"]))
+        self.assertFalse(ci_android_build.transient_dependency_failure(
+            [folded + "> Compilation error.\n"]))
+        self.assertFalse(ci_android_build.transient_dependency_failure(
+            ["Could not resolve all artifacts for configuration 'classpath'.\n"
+             "> There are 45 more failures with identical causes.\n"]))
+
+    def test_nested_pom_download_failure_is_retryable_but_invalid_pom_is_not(self):
+        summary = self.summary().replace("   > Could not resolve example:dependency:1.0.\n",
+                                       "   > Could not parse POM https://dl.google.com/dl/android/maven2/example.pom\n"
+                                       "     Required by:\n       buildscript of project ':app'\n")
+        self.assertTrue(ci_android_build.transient_dependency_failure([summary]))
+        invalid_pom = summary + "   > Could not parse POM: invalid XML.\n"
+        self.assertFalse(ci_android_build.transient_dependency_failure([invalid_pom]))
+
+    def test_every_failure_leaf_and_every_summary_must_be_retryable(self):
+        for permanent in ("Compilation error. See log for more details.", "There were failing tests.",
+                          "Lint found errors in the project.", "Permission denied", "PKIX path building failed",
+                          "Could not find example:missing:1.0.", "APK signature mismatch"):
+            with self.subTest(permanent=permanent):
+                mixed = self.summary() + f"   > {permanent}\n"
+                self.assertFalse(ci_android_build.transient_dependency_failure([mixed]))
+                self.assertFalse(ci_android_build.transient_dependency_failure([self.summary(), permanent]))
+        self.assertFalse(ci_android_build.transient_dependency_failure([]))
+        self.assertFalse(ci_android_build.transient_dependency_failure([""]))
+        self.assertFalse(ci_android_build.transient_dependency_failure([self.summary().splitlines()[-1]]))
+
+    def test_success_never_retries_even_if_earlier_output_mentioned_429(self):
+        with patch.object(ci_android_build, "run_gradle", return_value=(0, [self.summary()])) as run, \
+                patch.object(ci_android_build.time, "sleep") as sleep:
+            self.assertEqual(ci_android_build.build("android-armv7", "standard"), 0)
+            run.assert_called_once_with(ci_android_build.gradle_command("android-armv7", "standard"))
+            sleep.assert_not_called()
+
+    def test_transient_failure_recovers_without_changing_the_command(self):
+        with patch.object(ci_android_build, "run_gradle", side_effect=[(1, [self.summary()]), (0, [])]) as run, \
+                patch.object(ci_android_build.time, "sleep") as sleep, redirect_stderr(io.StringIO()) as shown:
+            self.assertEqual(ci_android_build.build("android-armv7", "baseline"), 0)
+            command = ci_android_build.gradle_command("android-armv7", "baseline")
+            self.assertEqual(run.call_args_list, [call(command), call(command)])
+            sleep.assert_called_once_with(2)
+            self.assertIn("attempt 2/3", shown.getvalue())
+
+    def test_persistent_transient_failure_is_bounded_and_keeps_the_final_exit_code(self):
+        failures = [(7, [self.summary()]), (23, [self.summary(503)]), (37, [self.summary(504)])]
+        with patch.object(ci_android_build, "run_gradle", side_effect=failures) as run, \
+                patch.object(ci_android_build.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
+            self.assertEqual(ci_android_build.build("android-arm64", "standard"), 37)
+            self.assertEqual(run.call_count, 3)
+            self.assertEqual(sleep.call_args_list, [call(2), call(5)])
+
+    def test_compilation_test_and_missing_summary_failures_never_retry(self):
+        for summaries in ([], ["Compilation error; Received status code 429 from server"],
+                          [self.summary(404)], [self.summary(), "There were failing tests."]):
+            with self.subTest(summaries=summaries), \
+                    patch.object(ci_android_build, "run_gradle", return_value=(23, summaries)) as run, \
+                    patch.object(ci_android_build.time, "sleep") as sleep:
+                self.assertEqual(ci_android_build.build("android-armv7", "standard"), 23)
+                self.assertEqual(run.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_signalled_build_preserves_shell_signal_status_without_retry(self):
+        for status in (-9, -15, 130, 137, 143):
+            with self.subTest(status=status), \
+                    patch.object(ci_android_build, "run_gradle", return_value=(status, [self.summary()])) as run, \
+                    patch.object(ci_android_build.time, "sleep") as sleep:
+                self.assertEqual(ci_android_build.build("android-armv7", "standard"),
+                                 128 - status if status < 0 else status)
+                self.assertEqual(run.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_failure_summary_is_complete_and_all_original_output_is_streamed(self):
+        summary = self.summary()
+        output = "> Task :app:configure\n* What went wrong:\n" + summary + "\n* Try:\nstack trace mentions 429\n"
+        result, shown, launch = self.run_with_output(output, 23)
+        self.assertEqual(result, (23, [summary + "\n"]))
+        self.assertEqual(shown, output)
+        launch.assert_called_once_with(["bash", "gradlew"], cwd=ci_android_build.ANDROID,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True, encoding="utf-8", errors="replace", bufsize=1)
+
+    def test_missing_nested_and_oversized_summaries_fail_closed(self):
+        summary = self.summary()
+        for output in (summary, "* What went wrong:\n" + summary,
+                       "* What went wrong:\n" + summary + "* What went wrong:\n" + summary + "* Try:\n"):
+            with self.subTest(output=output):
+                result, shown, _ = self.run_with_output(output)
+                self.assertEqual(result, (1, []))
+                self.assertEqual(shown, output)
+        with patch.object(ci_android_build, "MAX_FAILURE_SUMMARY", 8):
+            result, _, _ = self.run_with_output("* What went wrong:\n" + summary + "* Try:\n")
+            self.assertEqual(result, (1, []))
+        with patch.object(ci_android_build, "MAX_FAILURE_SUMMARY", 4):
+            result, _, _ = self.run_with_output("* What went wrong:\n汉字\n* Try:\n")
+            self.assertEqual(result, (1, []))
+        output = "* What went wrong:\n* Try:\n" * (ci_android_build.MAX_FAILURE_SUMMARIES + 1)
+        result, _, _ = self.run_with_output(output)
+        self.assertEqual(result, (1, []))
+
+    def test_multiple_gradle_failures_are_all_checked(self):
+        output = "FAILURE: Build completed with 2 failures.\n"
+        summaries = [self.summary(), self.summary(403)]
+        for summary in summaries:
+            output += "* What went wrong:\n" + summary + "* Try:\n* Exception is:\n"
+        result, shown, _ = self.run_with_output(output)
+        self.assertEqual(result, (1, summaries))
+        self.assertEqual(shown, output)
+        self.assertFalse(ci_android_build.transient_dependency_failure(result[1]))
+
+    def test_streaming_works_with_a_real_child_without_java_or_sdk(self):
+        output = "* What went wrong:\n" + self.summary() + "* Try:\n"
+        command = [sys.executable, "-B", "-c", f"import sys; sys.stdout.write({output!r}); sys.exit(23)"]
+        with redirect_stdout(io.StringIO()) as shown:
+            result = ci_android_build.run_gradle(command)
+        self.assertEqual(result, (23, [self.summary()]))
+        self.assertEqual(shown.getvalue(), output)
+
+    def test_cli_build_and_original_stage_modes_remain_separate(self):
+        base = ["ci_android_build.py", "--target", "android-armv7", "--variant", "standard"]
+        with patch.object(sys, "argv", base + ["--build"]), \
+                patch.object(ci_android_build, "build", return_value=23) as build, \
+                patch.object(ci_android_build, "stage") as stage:
+            self.assertEqual(ci_android_build.main(), 23)
+            build.assert_called_once_with("android-armv7", "standard")
+            stage.assert_not_called()
+        with patch.object(sys, "argv", base + ["--out", "dist"]), \
+                patch.object(ci_android_build, "build") as build, patch.object(ci_android_build, "stage") as stage:
+            self.assertEqual(ci_android_build.main(), 0)
+            stage.assert_called_once_with("android-armv7", "standard", Path("dist"))
+            build.assert_not_called()
+        for args in (base, base + ["--build", "--out", "dist"]):
+            with patch.object(sys, "argv", args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit:
+                ci_android_build.main()
+            self.assertEqual(exit.exception.code, 2)
+
+    def test_workflow_cache_is_scoped_and_all_build_gates_remain(self):
+        workflow = (matrix.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        blocks = re.split(r"(?m)^      - ", workflow)
+        cache = next(block for block in blocks if "name: Cache Android Gradle dependencies" in block)
+        self.assertIn("gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c", cache)
+        self.assertIn("if: startsWith(matrix.target, 'android-')", cache)
+        self.assertIn("cache-provider: basic", cache)
+        self.assertIn("github.event_name != 'push'", cache)
+        self.assertIn("github.event.repository.default_branch", cache)
+        self.assertIn("build-scan-publish: false", cache)
+        self.assertIn("dependency-graph: disabled", cache)
+        build = next(block for block in blocks if "name: Build the Android APK and instrumentation companion" in block)
+        self.assertIn("ci_android_build.py --build --target", build)
+        self.assertIn("CARGO_BUILD_JOBS: '2'", build)
+        self.assertIn("working-directory: apps/android", build)
+        self.assertNotIn("continue-on-error", build)
+        self.assertIn('test -f "$ANDROID_HOME/licenses/android-sdk-license"', workflow)
+        self.assertIn('ci_android_build.py --target "$BUILD_TARGET" --variant "$BUILD_VARIANT" --out dist', workflow)
 
 
 class DevelopmentApkAuditTests(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""Stage development APKs only after verifying the exact app and test APK bytes."""
+"""Build CI APKs with bounded download retries, then audit their exact app and test bytes."""
 import argparse
 import importlib.util
 import json
@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 from distribution_matrix import ROOT, artifact_manifest_name, artifact_name, build_row, validate_matrix
@@ -17,6 +18,14 @@ from release_policy import SOURCE, digest, dump, must
 ANDROID = ROOT / "apps/android"
 EMBEDDED = ANDROID / "embedded"
 ABI_ELF = {"armeabi-v7a": (1, 40), "arm64-v8a": (2, 183), "x86_64": (2, 62)}
+BUILD_RETRY_DELAYS = (2, 5)
+MAX_FAILURE_SUMMARY = 65536
+MAX_FAILURE_SUMMARIES = 16
+TRANSIENT_DOWNLOAD = re.compile(
+    r"Could not (?:GET|HEAD) 'https://(?:repo\.maven\.apache\.org/maven2|repo1\.maven\.org/maven2|"
+    r"dl\.google\.com/dl/android/maven2|plugins\.gradle\.org/m2|maven\.mozilla\.org/maven2)"
+    r"/[^'\r\n]+'\. Received status code (?:429|502|503|504) from server: [^\r\n]+"
+)
 
 
 def load_package_audit():
@@ -36,6 +45,92 @@ def signer_digest(text):
     signers = re.findall(r"^Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$", text, re.MULTILINE)
     must(len(signers) == 1, "expected exactly one verified APK signer")
     return signers[0].lower()
+
+
+def gradle_command(target, variant):
+    row = build_row(validate_matrix(), target, variant)
+    must(row["platform"] == "android", "expected an Android build row")
+    command = ["bash", "gradlew", "--no-daemon", "--console=plain", "--stacktrace",
+               "--max-workers=2", f"-PnfAbis={row['arch']}"]
+    module = "app"
+    if variant == "baseline":
+        command.append("-PnfEmbedded=true")
+        module = "embedded"
+    command.extend(f":{module}:{task}" for task in
+                   ("lintDebug", "testDebugUnitTest", "assembleDebug", "assembleDebugAndroidTest"))
+    if target == "android-arm64" and variant == "standard":
+        command.append(":probe:assembleDebug")
+    return command
+
+
+def transient_dependency_failure(summaries):
+    """Retry only when every complete dependency-resolution failure has HTTP-only leaves."""
+    if not summaries:
+        return False
+    for summary in summaries:
+        if not re.search(r"Could not resolve all (?:artifacts|files|dependencies) for configuration", summary):
+            return False
+        causes = []
+        for line in summary.splitlines():
+            text = line.lstrip()
+            if text.startswith("> "):
+                causes.append((len(line) - len(text), text[2:]))
+        # Gradle folds repeated identical causes after the last displayed top-level failure.
+        if causes and causes[-1][0] == 0 and re.fullmatch(
+                r"There are [1-9]\d* more failures with identical causes\.", causes[-1][1]):
+            causes.pop()
+        leaves = [message for index, (indent, message) in enumerate(causes)
+                  if index + 1 == len(causes) or causes[index + 1][0] <= indent]
+        if not leaves or not all(TRANSIENT_DOWNLOAD.fullmatch(leaf) for leaf in leaves):
+            return False
+    return True
+
+
+def run_gradle(command):
+    """Stream the original output, retaining only bounded, complete failure summaries."""
+    summaries, active, size, complete = [], None, 0, True
+    with subprocess.Popen(command, cwd=ANDROID, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, encoding="utf-8", errors="replace", bufsize=1) as process:
+        try:
+            for line in process.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                marker = line.strip()
+                if marker == "* What went wrong:":
+                    if active is not None:
+                        complete = False
+                    active = []
+                elif marker in ("* Try:", "* Exception is:") and active is not None:
+                    complete = complete and len(summaries) < MAX_FAILURE_SUMMARIES
+                    if complete:
+                        summaries.append("".join(active))
+                    active = None
+                elif active is not None and complete:
+                    size += len(line.encode("utf-8"))
+                    if size > MAX_FAILURE_SUMMARY:
+                        complete = False
+                        active = []
+                    else:
+                        active.append(line)
+            status = process.wait()
+        except BaseException:
+            process.terminate()
+            raise
+    return status, summaries if complete and active is None else []
+
+
+def build(target, variant):
+    command = gradle_command(target, variant)
+    for attempt in range(len(BUILD_RETRY_DELAYS) + 1):
+        status, summaries = run_gradle(command)
+        if status <= 0:
+            return 128 - status if status < 0 else 0
+        if status >= 128 or attempt == len(BUILD_RETRY_DELAYS) or not transient_dependency_failure(summaries):
+            return status
+        delay = BUILD_RETRY_DELAYS[attempt]
+        print(f"::warning::Android dependency download failed transiently; retrying in {delay}s "
+              f"(attempt {attempt + 2}/{len(BUILD_RETRY_DELAYS) + 1}).", file=sys.stderr, flush=True)
+        time.sleep(delay)
 
 
 def standard_payload(audit, apk, abi):
@@ -120,12 +215,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True)
     parser.add_argument("--variant", choices=("standard", "baseline"), required=True)
-    parser.add_argument("--out", required=True, type=Path)
+    operation = parser.add_mutually_exclusive_group(required=True)
+    operation.add_argument("--build", action="store_true", help="Build APKs; retry only transient dependency downloads")
+    operation.add_argument("--out", type=Path, help="Audit and stage already built APKs")
     args = parser.parse_args()
     try:
+        if args.build:
+            return build(args.target, args.variant)
         stage(args.target, args.variant, args.out)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
-        print(f"Android package audit failed: {error}", file=sys.stderr)
+        operation_name = "build" if args.build else "package audit"
+        print(f"Android {operation_name} failed: {error}", file=sys.stderr)
         return 1
     return 0
 
