@@ -4,8 +4,10 @@ export interface Server {
   authEpoch: number; userId: string | null; cleanup: 'logout' | 'remove' | null;
 }
 export type Scalar = boolean | string | number;
-export interface Setting { value: Scalar; source: string; override: Scalar | null; parentValue?: Scalar; active?: boolean; blockedReasons?: string[]; }
-export interface Policy { revision: number; scope: string; settings: Record<string, Setting>; blockedReasons: string[]; }
+export interface Setting { value: Scalar; source: string; override: Scalar | null; parentValue?: Scalar; active?: boolean; blockedReasons?: string[];
+  type?: string; scope?: string; editable?: boolean; readOnly?: boolean; }
+export interface Policy { revision: number; scope: string; serverId?: string | null; settings: Record<string, Setting>; blockedReasons: string[];
+  editable?: boolean; readOnly?: boolean; }
 export interface ProxyConfig { mode: 'direct' | 'http' | 'socks5'; host?: string; port?: number; }
 export interface ProxyStatus extends ProxyConfig { hasCredentials?: boolean; }
 export interface ProxyCredentials { username: string; password: string; }
@@ -142,6 +144,7 @@ export function displayPage(page: ReaderPage): ReaderPage {
 export class Connector {
   private handle = '';
   private stopped = false;
+  private appearanceRevision = -1;
   private tail: Promise<void> = Promise.resolve();
   constructor(private bridge: Bridge, private isolation: Isolation, private binary?: SecretBridge) {}
   private exclusive<T>(run: () => Promise<T>): Promise<T> {
@@ -169,6 +172,13 @@ export class Connector {
   stop(): Promise<void> {
     this.stopped = true;
     return this.exclusive(async () => { const handle = this.handle; this.handle = ''; if (handle) await this.bridge.close(handle); });
+  }
+  acceptGlobalAppearance(policy: Policy): boolean {
+    if (!this.handle || this.stopped || !policy || policy.scope !== 'global' || policy.serverId !== null ||
+        !Number.isSafeInteger(policy.revision) || policy.revision < 0 || policy.revision < this.appearanceRevision ||
+        !policy.settings || typeof policy.settings !== 'object' || Array.isArray(policy.settings)) return false;
+    this.appearanceRevision = policy.revision;
+    return true;
   }
   async list(): Promise<Server[]> {
     const items = await this.ask<Server[]>({ op: 'list' });
@@ -290,6 +300,15 @@ export class Connector {
   async setting(id: string, rev: number, key: string, value: Scalar | null): Promise<void> {
     const patch: Record<string, Scalar | null> = {}; patch[key] = value;
     await this.ask({ op: 'policy.set', scope: id ? 'server' : 'global', serverId: id || undefined, expectedRevision: rev, patch });
+  }
+  async patchSettings(id: string, rev: number, patch: Record<string, Scalar | null>): Promise<void> {
+    await this.ask({ op: 'policy.set', scope: id ? 'server' : 'global', serverId: id || undefined, expectedRevision: rev, patch });
+  }
+  saveSettings(id: string, rev: number, patch: Record<string, Scalar | null>): Promise<Policy> {
+    const handle=this.handle;
+    return this.ask<Policy>({ op: 'policy.set', scope: id ? 'server' : 'global', serverId: id || undefined, expectedRevision: rev, patch }).then(reply=>{
+      if(this.stopped||this.handle!==handle)throw new Error('HOST_CLOSED');return reply;
+    });
   }
   async reset(id: string, rev: number): Promise<void> { await this.ask({ op: 'policy.reset', scope: id ? 'server' : 'global', serverId: id || undefined, expectedRevision: rev }); }
   usage(id: string): Promise<Assets> { return this.ask({ op: 'assets.usage', serverId: id }); }

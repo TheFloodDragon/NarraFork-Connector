@@ -434,7 +434,7 @@ fn foreground_reverification_after_permitted_background_keeps_same_bound_reader(
             .dispatch(&json!({"op":"policy.get","scope":"global"}))
             .unwrap()["revision"]
             .clone();
-        let change = json!({"op":"policy.set","scope":"global","expectedRevision":revision,"patch":{"background":true,"status":false,"prefetch":true}});
+        let change = json!({"op":"policy.set","scope":"global","expectedRevision":revision,"patch":{"background":true,"status":false,"messages":true}});
         policy.dispatch(&change).unwrap();
         change
     };
@@ -460,4 +460,72 @@ fn foreground_reverification_after_permitted_background_keeps_same_bound_reader(
         &reader,
         &lock(&scope.state).private.as_ref().unwrap().reader
     ));
+}
+
+#[test]
+fn compatibility_only_domains_do_not_keep_background_connections_alive() {
+    let (_d, s) = fixture(vec![]);
+    let set = |patch: Value| {
+        let mut p = lock(&s.core.policy);
+        let revision = p
+            .dispatch(&json!({"op":"policy.get","scope":"global"}))
+            .unwrap()["revision"]
+            .clone();
+        p.dispatch(
+            &json!({"op":"policy.set","scope":"global","expectedRevision":revision,"patch":patch}),
+        )
+        .unwrap();
+    };
+    set(
+        json!({"background":true,"status":false,"messages":false,"chat":false,"review":false,
+        "git":true,"tasks":true,"prefetch":true}),
+    );
+    {
+        let mut p = lock(&s.core.policy);
+        p.dispatch_native(
+            &json!({"op":"device.update","foreground":false,"online":true,
+            "locked":false,"eligible":true,"powerSaving":false}),
+        )
+        .unwrap();
+        p.dispatch_native(&json!({"op":"device.scope","serverId":ID,"selected":true,
+            "verified":true,"userId":"subject","authEpoch":7,"visiblePanes":0}))
+            .unwrap();
+        for domain in ["git", "tasks", "prefetch"] {
+            // Existing values remain readable by the shared policy API, but have no service executor.
+            assert!(p.allowed(ID, domain));
+        }
+    }
+    let facts = s.core.facts(ID).unwrap();
+    assert!(!facts.background);
+    assert!(!facts.messages);
+    for domain in ["status", "messages", "chat", "review"] {
+        let mut patch = json!({"status":false,"messages":false,"chat":false,"review":false});
+        patch[domain] = json!(true);
+        set(patch);
+        let facts = s.core.facts(ID).unwrap();
+        assert!(
+            facts.background,
+            "supported domain {domain} must still retain its connection"
+        );
+        assert_eq!(facts.messages, domain == "messages");
+    }
+    set(json!({"status":false,"messages":false,"chat":false,"review":false}));
+    {
+        let mut p = lock(&s.core.policy);
+        p.dispatch_native(&json!({"op":"device.update","foreground":true}))
+            .unwrap();
+        assert!(
+            !p.foreground_narrator_work(ID),
+            "returning to the foreground still requires revalidation"
+        );
+        p.dispatch_native(&json!({"op":"device.scope","serverId":ID,"selected":true,
+            "verified":true,"userId":"subject","authEpoch":7,"visiblePanes":0}))
+            .unwrap();
+    }
+    let facts = s.core.facts(ID).unwrap();
+    assert!(!facts.background);
+    assert!(
+        facts.reader_foreground,
+        "foreground automatic tracking remains independently eligible after revalidation"
+    );
 }

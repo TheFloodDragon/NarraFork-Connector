@@ -58,7 +58,7 @@
   const groups = [
     ['desktop', '窗口与托盘', 'Windows and tray', [
       ['keepRunningOnClose', '关闭窗口后仍在后台运行', 'Keep running after closing the last window'],
-      ['askOnClose', '关闭最后一个窗口前询问', 'Ask before closing the last window'],
+      ['askOnClose', '关闭最后一个窗口时', 'When closing the last window'],
       ['openMode', '默认打开方式', 'Default opening mode']
     ]],
     ['webLoading', '网页加载', 'Web page loading', [
@@ -73,15 +73,14 @@
     ['appearance', '外观与窗口', 'Appearance and windows', [
       ['language', '界面语言', 'Interface language'], ['theme', '主题', 'Theme'],
       ['reduceMotion', '减弱动效', 'Reduce motion'], ['shortcutMode', '键盘快捷键', 'Keyboard shortcuts'],
-      ['restoreLayout', '恢复窗口布局', 'Restore window layout'], ['maxPanes', '活窗总数上限', 'Live pane limit'],
+      ['maxPanes', '活窗总数上限', 'Live pane limit'],
       ['restoreSelected', '启动时恢复已选择的 NF', 'Restore selected servers on startup']
     ]],
     ['sync', '后台同步', 'Background sync', [
       ['background', '允许后台同步', 'Allow background sync'], ['status', '状态与提醒', 'Status and alerts'],
       ['autoFollowActive', '自动跟踪活跃叙述者', 'Automatically follow active narrators'],
       ['messages', '叙述者消息正文', 'Narrator messages'], ['chat', '聊天室', 'Chat rooms'],
-      ['git', 'Git 摘要', 'Git summaries'], ['tasks', '计划任务', 'Scheduled tasks'],
-      ['review', '知识审核', 'Knowledge reviews'], ['prefetch', '预取公共资源', 'Prefetch public assets']
+      ['review', '知识审核摘要', 'Knowledge review summaries']
     ]],
     ['device', '设备限制', 'Device restrictions', [
       ['pauseAll', '暂停所有 NF 的后台同步', 'Pause background sync for all servers'],
@@ -90,15 +89,12 @@
       ['respectPowerSaving', '省电时暂停同步', 'Pause sync in power saving mode']
     ]],
     ['notifications', '通知与勿扰', 'Notifications and quiet hours', [
-      ['notifyDone', '完成提醒', 'Completion alerts'], ['notifyWaiting', '等待提醒', 'Waiting alerts'],
-      ['notifyChat', '聊天提醒', 'Chat alerts'], ['notifyReview', '审核提醒', 'Review alerts'],
+      ['notifyWaiting', '等待提醒', 'Waiting alerts'], ['notifyChat', '聊天提醒', 'Chat alerts'],
       ['sound', '通知声音', 'Notification sound'], ['quietEnabled', '启用勿扰时段', 'Enable quiet hours'],
-      ['quietStart', '勿扰开始时间', 'Quiet hours start'], ['quietEnd', '勿扰结束时间', 'Quiet hours end'],
-      ['allowApprove', '允许原生批准确认', 'Allow native approval confirmation']
+      ['quietStart', '勿扰开始时间', 'Quiet hours start'], ['quietEnd', '勿扰结束时间', 'Quiet hours end']
     ]],
     ['cache', '缓存与隐私', 'Cache and privacy', [
-      ['accelerate', '公共资源加速', 'Accelerate public assets'], ['cacheMessages', '缓存消息正文', 'Cache message bodies'],
-      ['publicBudgetMiB', '全机公共资源上限（MiB）', 'Device public asset limit (MiB)'],
+      ['cacheMessages', '缓存消息正文', 'Cache message bodies'],
       ['privateBudgetMiB', '全机私有缓存上限（MiB）', 'Device private cache limit (MiB)'],
       ['messageBudgetMiB', '每个 NF 的消息上限（MiB）', 'Message limit per server (MiB)'],
       ['retentionDays', '消息保留天数', 'Message retention (days)'],
@@ -106,19 +102,25 @@
     ]],
     ['sounds', '提醒音效', 'Alert sounds', [
       ['soundMasterMuted','全部提醒静音','Mute all alerts'], ['soundMasterVolume','主音量','Master volume'],
-      ...[['Done','任务完成','Completion'],['Waiting','叙述者等待','Waiting'],['Chat','聊天','Chat'],['Review','审核','Review'],['Error','错误','Error'],['Download','下载完成','Download']].flatMap(([id, zh, en]) => [
+      ...[['Waiting','叙述者等待','Waiting'],['Chat','聊天','Chat'],['Error','错误','Error'],['Download','下载完成','Download']].flatMap(([id, zh, en]) => [
         ['soundVolume'+id, zh+'音量', en+' volume'], ['soundTone'+id, zh+'音色', en+' tone']
       ])
     ]],
-    ['limits', '同步数量与间隔', 'Sync limits and intervals', [
-      ['hotLimit', '正文会话数上限', 'Message session limit'], ['activityLimit', '状态会话数上限', 'Status session limit'],
-      ['gitLimit', 'Git 工作区数上限', 'Git workspace limit'], ['gitIntervalSeconds', 'Git 摘要间隔（秒）', 'Git summary interval (seconds)'],
-      ['taskIntervalSeconds', '任务摘要间隔（秒）', 'Task summary interval (seconds)']
+    ['limits', '同步数量', 'Sync limits', [
+      ['hotLimit', '正文会话数上限', 'Message session limit'], ['activityLimit', '状态会话数上限', 'Status session limit']
     ]]
   ];
+  // Retired entries remain on the native wire so existing databases keep loading.
+  // They have no executable UI path and must not be erased by a visible-settings reset.
+  const retiredKeys = new Set([
+    'git', 'tasks', 'prefetch', 'gitLimit', 'gitIntervalSeconds', 'taskIntervalSeconds',
+    'accelerate', 'publicBudgetMiB', 'notifyDone', 'notifyReview', 'allowApprove',
+    'soundVolumeDone', 'soundToneDone', 'soundVolumeReview', 'soundToneReview', 'restoreLayout'
+  ]);
   const labels = new Map(groups.flatMap(group => group[3].map(([key, zh, en]) => [key, [zh, en]])));
   const webLoadingKeys = new Set(groups.find(group => group[0] === 'webLoading')[3].map(row => row[0]));
-  const appearance = ['language', 'theme', 'reduceMotion', 'shortcutMode', 'restoreLayout', 'maxPanes'];
+  const appearance = ['language', 'theme', 'reduceMotion', 'shortcutMode', 'maxPanes'];
+  const closeKeys = ['askOnClose', 'keepRunningOnClose'];
   const sync = new Set(groups.find(group => group[0] === 'sync')[3].map(row => row[0]));
   const volumeKey = key => key === 'soundMasterVolume' || key.startsWith('soundVolume');
   const timeKey = key => key === 'quietStart' || key === 'quietEnd';
@@ -126,6 +128,7 @@
     system: ['跟随系统', 'System'], light: ['浅色', 'Light'], dark: ['深色', 'Dark'],
     'zh-CN': ['简体中文', 'Simplified Chinese'], en: ['英语', 'English'],
     standard: ['标准', 'Standard'], disabled: ['停用', 'Disabled'], tab:['主窗口标签','Main window tab'], window:['独立窗口','Separate window'],
+    ask: ['每次询问', 'Ask every time'], exit: ['退出应用', 'Exit app'], tray: ['留在托盘', 'Keep in tray'],
     off: ['关闭', 'Off'], current: ['仅当前查看页面', 'Current page only'], all: ['所有已打开页面', 'All open pages'],
     chime:['和弦','Chime'], bell:['铃声','Bell'], pulse:['短音','Pulse']
   };
@@ -174,6 +177,7 @@
     const rows = new Map();
     let unknown = false;
     for (const [key, r] of Object.entries(data.settings)) {
+      if (retiredKeys.has(key)) continue;
       if (!labels.has(key)) { unknown = true; continue; }
       if (!record(r) || !['globalOnly', 'both'].includes(r.scope)) throw invalidReply();
       if (webLoadingKeys.has(key) && r.scope !== 'globalOnly') throw invalidReply();
@@ -185,6 +189,7 @@
           (r.override !== null && !validValue(rule, r.override)) ||
           (r.override !== null) !== (r.source === scope.scope) || (scope.scope === 'global' && r.source === 'server')) throw invalidReply();
       rows.set(key, { value: r.value, parentValue: r.parentValue, override: r.override, source: r.source, scope:r.scope,
+        editable:[data,r].every(v=>(!own(v,'editable')||v.editable===true)&&(!own(v,'readOnly')||v.readOnly===false)),
         active: r.active, blockedReasons: r.blockedReasons, rule });
     }
     if (!rows.size) throw invalidReply();
@@ -199,7 +204,7 @@
     return timeKey(key) ? clock(v) : String(v);
   }
 
-  function editor(p, key, row, server, save, cancel) {
+  function editor(p, key, row, server, save, cancel, _rows, initial=undefined) {
     const { node, t, button } = p;
     const label = t(...labels.get(key));
     const box = node('div', 'field-row');
@@ -218,13 +223,13 @@
       number.min = isTime ? clock(rule.min) : String(rule.min);
       number.max = isTime ? clock(rule.max) : String(rule.max);
       number.step = isTime ? '60' : '1';
-      const value = row.override ?? row.value;
+      const value = initial??row.override??row.value;
       number.value = isTime ? clock(value) : String(value);
       number.setAttribute('aria-label', t(`${label}：自定义值`, `${label}: custom value`));
     } else {
       for (const v of (rule.type === 'boolean' ? [true, false] : rule.opts)) option(String(v), display(t, key, v));
     }
-    mode.value = row.override === null ? '' : number ? 'custom' : String(row.override);
+    mode.value = initial===undefined?(row.override===null?'':number?'custom':String(row.override)):initial===null?'':number?'custom':String(initial);
     const hint = node('span', 'subtle');
     const range = number ? `${number.min}–${number.max}` : '';
     function read() {
@@ -269,20 +274,61 @@
     return { box, mode };
   }
 
+  // Common controls commit only their own explicit override; inherit is a null patch.
+  function instantControl(p,key,row,server,save,blocked) {
+    const {node,t,button,current,body}=p, label=t(...labels.get(key));
+    const box=node('div','settings-instant'), disabled=blocked||!row.editable;
+    const live=control=>!control.disabled&&current()&&body.contains(control);
+    let control;
+    if (row.rule.type==='boolean'&&!server) {
+      const toggle=node('label','settings-toggle');control=node('input','settings-switch');control.type='checkbox';
+      control.setAttribute('role','switch');control.setAttribute('aria-label',label);control.checked=row.value;control.disabled=disabled;
+      toggle.append(control,node('span','subtle',display(t,key,row.value)));box.append(toggle);
+      control.addEventListener('change',()=>{if(live(control)&&control.checked!==row.value)return save(control.checked);});
+      if(row.override!==null) {
+        const reset=button(t('恢复内置默认：'+labels.get(key)[0],'Restore built-in default: '+labels.get(key)[1]),()=>save(null),'rotate-ccw',false,true);
+        reset.disabled=disabled;box.append(reset);
+      }
+    } else {
+      control=node('select','settings-inline-select');control.setAttribute('aria-label',label);control.disabled=disabled;
+      const add=(value,caption)=>{const option=node('option','',caption);option.value=value;control.append(option);};
+      const parent=display(t,key,row.parentValue);
+      add('',server?t(`继承全局值：${parent}`,`Inherit device value: ${parent}`):t(`使用内置值：${parent}`,`Use built-in value: ${parent}`));
+      for(const value of row.rule.type==='boolean'?[true,false]:row.rule.opts)add(String(value),display(t,key,value));
+      control.value=row.override===null?'':String(row.override);box.append(control);
+      control.addEventListener('change',()=>{
+        if(!live(control))return;
+        const raw=control.value, value=raw===''?null:row.rule.type==='boolean'?raw==='true'?true:raw==='false'?false:undefined:row.rule.opts.includes(raw)?raw:undefined;
+        if(value!==undefined&&value!==row.override)return save(value);
+      });
+    }
+    control.setAttribute('data-setting-instant','true');
+    return {box,control};
+  }
+  // These are the desktop reader's runtime caps, not new editable policy limits.
+  function trackingHint(t, rows) {
+    const limit=t('桌面运行上限：正文 12 个会话，总跟踪 48 个会话。状态总量至少包含正文预算。','Desktop runtime caps: 12 message sessions and 48 total tracked sessions. The total includes the message budget.');
+    const hot=rows.get('hotLimit'), total=rows.get('activityLimit');
+    if (hot?.rule.type!=='integer'||total?.rule.type!=='integer'||!uint(hot.value)||!uint(total.value)) return limit;
+    const messages=Math.min(hot.value,12), tracking=Math.min(Math.max(total.value,hot.value),48);
+    return limit+' '+t(`当前运行预算：正文 ${messages} 个，总跟踪 ${tracking} 个。`,`Current runtime budget: ${messages} message sessions and ${tracking} total tracked sessions.`);
+  }
   const keysFor = group => groups.find(row => row[0] === group)[3].map(row => row[0]);
   // Policy keys stay on the native wire. This catalog controls presentation only.
   const categories = [
-    {id:'appearance', icon:'palette', name:['通用与外观','General and appearance'], hint:['主题、语言、减少动效','Theme, language and reduced motion'], terms:'theme language dark light 深色 浅色', keys:['theme','language','reduceMotion'], device:true},
+    {id:'appearance', icon:'palette', name:['外观','Appearance'], hint:['主题、语言、减少动效','Theme, language and reduced motion'], terms:'theme language dark light 深色 浅色', keys:['theme','language','reduceMotion'], device:true},
     {id:'network', icon:'network', name:['连接与代理','Connections and proxy'], hint:['直连、代理与启动时恢复','Direct connection, proxy and startup'], terms:'http socks5 proxy 全局 端口 直连 网络 重启', keys:['restoreSelected'], device:true},
-    {id:'workspace', icon:'keyboard', name:['工作区与快捷键','Workspace and shortcuts'], hint:['窗口、托盘、布局与按键','Windows, tray, layouts and keys'], terms:'layout windows keyboard shortcuts 窗口 快捷键 托盘', keys:[...keysFor('desktop'),'restoreLayout','maxPanes','shortcutMode',...keysFor('keys')]},
-    {id:'webLoading', icon:'monitor', name:['网页加载','Web page loading'], hint:['预加载与后台渲染','Preloading and background rendering'], terms:'preload webview renderer 页面 预加载 后台 渲染', keys:keysFor('webLoading'), device:true},
-    {id:'sync', icon:'refresh-cw', name:['后台同步','Background sync'], hint:['同步内容、设备限制和频率','Content, device conditions and frequency'], terms:'sync background 后台 暂停 间隔', keys:[...keysFor('sync'),...keysFor('device'),...keysFor('limits')]},
-    {id:'notifications', icon:'radio-tower', name:['通知与声音','Notifications and sound'], hint:['事件提醒、勿扰、音量与音色','Alerts, quiet hours, volume and tones'], terms:'notification sound quiet hours 通知 勿扰 提醒 静音 音效', keys:[...keysFor('notifications').filter(key => key!=='allowApprove'),...keysFor('sounds')]},
-    {id:'storage', icon:'hard-drive', name:['存储与缓存','Storage and cache'], hint:['公共资源、消息缓存、保留时间','Public assets, message cache and retention'], terms:'cache storage privacy retention 数据 隐私 用量 离线', keys:keysFor('cache')},
-    {id:'account', icon:'shield-check', name:['账号与权限','Account and permissions'], hint:['在本机确认审批的权限边界','Boundaries for on-device approval'], terms:'account approval permissions 账号 授权；权限', keys:['allowApprove']},
-    {id:'about', icon:'info', name:['诊断与关于','Diagnostics and about'], hint:['本机诊断摘要与数据说明','Local summary and data handling'], terms:'diagnostics about export 诊断 导出 版本', keys:[], device:true}
+    {id:'workspace', icon:'monitor', name:['窗口与网页','Windows and web pages'], hint:['窗口、网页加载与快捷键','Windows, web page loading and shortcuts'], terms:'layout windows keyboard shortcuts preload webview rendering 窗口 快捷键 托盘 询问 退出 页面 预加载 后台渲染 tray exit', keys:[...keysFor('desktop'),'maxPanes','shortcutMode',...keysFor('keys'),...keysFor('webLoading')]},
+    {id:'sync', icon:'refresh-cw', name:['同步与跟踪','Sync and tracking'], hint:['自动发现、同步内容与运行条件','Automatic discovery, synced content and run conditions'], terms:'sync background tracking capacity limit 后台 跟踪 暂停 数量 上限', keys:[...keysFor('sync'),...keysFor('device'),...keysFor('limits')]},
+    {id:'notifications', icon:'radio-tower', name:['通知与声音','Notifications and sound'], hint:['事件提醒、勿扰、音量与音色','Alerts, quiet hours, volume and tones'], terms:'notification sound quiet hours 通知 勿扰 提醒 静音 音效', keys:[...keysFor('notifications'),...keysFor('sounds')]},
+    {id:'storage', icon:'hard-drive', name:['隐私与存储','Privacy and storage'], hint:['缓存正文、离线时限与数据配额','Cached messages, offline time limits and data quotas'], terms:'cache storage privacy retention quota budget 数据 隐私 用量 离线 缓存 配额 清理', keys:keysFor('cache')},
+    {id:'about', icon:'info', name:['关于与维护','About and maintenance'], hint:['本机诊断摘要与数据说明','Local diagnostic summary and data handling'], terms:'diagnostics about export 诊断 导出 版本', keys:[], device:true}
   ];
-  const advanced = new Set([...keysFor('device'), ...keysFor('limits'), ...keysFor('sounds').filter(key => !key.startsWith('soundMaster'))]);
+  const advanced = new Set([
+    ...keysFor('device'), ...keysFor('limits'), ...keysFor('keys'),
+    ...keysFor('sounds').filter(key => !key.startsWith('soundMaster')),
+    'maxPanes','privateBudgetMiB','messageBudgetMiB','retentionDays','quietStart','quietEnd'
+  ]);
   const categoryOf = key => categories.find(category => category.keys.includes(key));
   const matches = (value, query) => value.toLocaleLowerCase().includes(query);
   function scopeInfo(p, server) {
@@ -306,9 +352,19 @@
     if (!p) return;
     const { t, body, node, button, message, current } = p, server = ctx.server;
     const scope = server ? { scope:'server', serverId:server.id } : { scope:'global' };
+    // Presentation-only route aliases keep existing settings links useful.
     const view = ctx.settingsView ?? {};
-    let model = null, editing = null, draft = null, busy = false, failure = null;
-    let network = null, advancedOpen = false;
+    if (view.group==='webLoading') view.group='workspace';
+    if (view.group==='account') view.group='storage';
+    let model=null, editing=null, busy=false, failure=null;
+    let network=null, advancedOpen=Boolean(view.advancedOpen), footer=null, scopeStatus=null, restrictionNote=null, feedback=null, feedbackNote=null;
+    const rendered=new Map(), owner=JSON.stringify([scope.scope,scope.serverId??null,server?.profile??null,server?.authEpoch??null,server?.userId??null,server?.selected??null,server?.url??null]);
+    if(view.owner!==undefined&&view.owner!==owner)for(const key of ['group','query','advancedOpen','onlyOverrides','mobileDetail','returnKey','directoryTop','scrollTop','focusId','focusCategory'])delete view[key];
+    view.owner=owner;
+    advancedOpen=Boolean(view.advancedOpen);
+    if(view.draftOwner!==owner){delete view.drafts;view.draftOwner=owner;}
+    const drafts=new Map(record(view.drafts)?Object.entries(view.drafts).filter(([key,p])=>labels.has(key)&&record(p)&&record(p.patch)):[]);
+    const syncDrafts=()=>{view.drafts=Object.fromEntries(drafts);};
     const toolbar = node('div','settings-toolbar'), range = node('div','settings-range'), layout = node('div','settings-layout');
     const directory = node('nav','settings-directory'), detail = node('section','settings-detail');
     layout.setAttribute('data-mobile-detail',String(Boolean(view.mobileDetail)));
@@ -349,12 +405,50 @@
       }
       parent.push(network.panel);
     }
+    const motionTargets=new Map();let confirmation=0,animatedConfirmation=-1;
+    function settingsMotion(target,kind) {
+      const doc=body.ownerDocument;
+      if(!current()||!target||!body.contains(target)||doc.hidden||model?.rows.get('reduceMotion')?.value===true||
+        doc.documentElement?.getAttribute('data-reduce')==='true'||doc.defaultView?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)return;
+      if(motionTargets.has(target)&&target.getAttribute('data-setting-motion')===kind)return;
+      motionTargets.get(target)?.();
+      target.setAttribute('data-setting-motion',kind);
+      const clear=event=>{
+        if(event&&event.target!==target||motionTargets.get(target)!==clear)return;
+        target.setAttribute('data-setting-motion','');motionTargets.delete(target);
+        target.removeEventListener?.('animationend',clear);target.removeEventListener?.('animationcancel',clear);
+      };
+      motionTargets.set(target,clear);
+      target.addEventListener('animationend',clear);target.addEventListener('animationcancel',clear);
+    }
+    const clearMotion=()=>{for(const clear of [...motionTargets.values()])clear();};
+    const motionDoc=body.ownerDocument,motionMedia=motionDoc.defaultView?.matchMedia?.('(prefers-reduced-motion: reduce)');
+    const changedMotion=()=>{if(motionMedia?.matches||motionDoc.documentElement?.getAttribute('data-reduce')==='true')clearMotion();};
+    motionMedia?.addEventListener?.('change',changedMotion);
+    const Observer=motionDoc.defaultView?.MutationObserver,motionObserver=Observer&&motionDoc.documentElement?new Observer(changedMotion):null;
+    motionObserver?.observe(motionDoc.documentElement,{attributes:true,attributeFilter:['data-reduce']});
+    ctx.onDispose?.(()=>{clearMotion();motionObserver?.disconnect();motionMedia?.removeEventListener?.('change',changedMotion);});
     function selectCategory(category, focus=true) {
       if (!current() || busy) return;
-      view.group=category.id;view.mobileDetail=true;advancedOpen=false;editing=null;
-      draw();
+      view.group=category.id;view.mobileDetail=true;advancedOpen=false;view.advancedOpen=false;editing=null;
+      draw();settingsMotion(detail,'navigation');
       if (focus) detail.querySelector?.('h2')?.focus({preventScroll:true});
       if (detail.ownerDocument.defaultView?.matchMedia('(max-width:47rem)').matches) detail.closest?.('main')?.scrollTo({top:0});
+    }
+    function focusResult(category,key) {
+      if(!current()||busy||!model||!visibleKeys(category,queryText()).includes(key))return;
+      view.directoryTop=directory.scrollTop??0;view.returnKey=key;view.group=category.id;view.mobileDetail=true;
+      if(advanced.has(key))view.advancedOpen=advancedOpen=true;
+      editing=null;draw(key);settingsMotion(detail,'navigation');rendered.get(key)?.scrollIntoView?.({block:'nearest',behavior:'auto'});
+    }
+    function returnToDirectory() {
+      if(!current()||busy)return;
+      view.mobileDetail=false;draw();settingsMotion(directory,'navigation');directory.scrollTop=view.directoryTop??0;
+      const result=view.returnKey&&directory.querySelector?.(`[data-setting-result="${view.returnKey}"]`);
+      (result||directory.querySelector?.('[aria-current=page]')||search).focus?.({preventScroll:true});
+    }
+    function resultEntries(options,query) {
+      return model&&query?options.flatMap(category=>visibleKeys(category,query).map(key=>({category,key}))):[];
     }
     function available(category) {
       if (server && category.device) return false;
@@ -363,12 +457,29 @@
     }
     const categoryText = category => [...category.name,...category.hint,category.terms].join(' ');
     const queryText = () => String(view.query ?? '').trim().toLocaleLowerCase();
+    function closeRow(data=model) {
+      if (server) return null;
+      const ask=data?.rows.get('askOnClose'), keep=data?.rows.get('keepRunningOnClose');
+      if (!ask || !keep || ask.rule.type!=='boolean' || keep.rule.type!=='boolean' ||
+          ask.scope!=='globalOnly' || keep.scope!=='globalOnly') return null;
+      const behavior=(a,k)=>a?'ask':k?'tray':'exit';
+      const value=behavior(ask.value,keep.value), parentValue=behavior(ask.parentValue,keep.parentValue);
+      const inherited=ask.override===null && keep.override===null;
+      const blockedReasons=[...new Set([...ask.blockedReasons,...keep.blockedReasons])];
+      return {value,parentValue,override:inherited?null:value,source:inherited?'builtin':'global',scope:'globalOnly',
+        editable:ask.editable && keep.editable,active:!blockedReasons.length,blockedReasons,
+        rule:{type:'choice',opts:['ask','exit','tray']}};
+    }
+    const rowFor=(key,data=model)=>key==='askOnClose'?closeRow(data):data?.rows.get(key);
     function visibleKeys(category, query) {
       const whole = !query || matches(categoryText(category),query);
       return category.keys.filter(key => {
-        if (model && !model.rows.has(key)) return false;
-        if (view.onlyOverrides && model?.rows.get(key)?.override === null) return false;
-        return whole || matches([key,...labels.get(key)].join(' '),query);
+        if (key==='keepRunningOnClose') return false;
+        const row=rowFor(key);
+        if (model && !row) return false;
+        if (view.onlyOverrides && row?.override === null) return false;
+        const aliases=key==='askOnClose'?closeKeys.join(' '):'';
+        return whole || matches([key,...labels.get(key),aliases].join(' '),query);
       });
     }
     function navigation(availableCategories, selected, query) {
@@ -379,28 +490,133 @@
         const choose=button(t(...category.name),()=>selectCategory(category),category.icon);
         choose.setAttribute('class','settings-category');choose.setAttribute('data-setting-category',category.id);
         if (selected?.id===category.id) choose.setAttribute('aria-current','page');
-        choose.append(node('small','settings-category-chevron','›'));
-        entries.push(choose);
+        choose.append(node('small','settings-category-chevron','›'));entries.push(choose);
+      }
+      const hits=resultEntries(availableCategories,query),categoryCount=entries.length;
+      if(query&&model) {
+        const summary=hits.length?t(`找到 ${hits.length} 项可用设置。`,`Found ${hits.length} available settings.`):
+          categoryCount?t('没有匹配的设置项目，可查看上方分类。','No settings match; inspect the categories above.'):
+          view.onlyOverrides?t('没有匹配的已自定义设置。','No modified settings match.'):
+          t('当前范围没有匹配的可用设置。','No available settings match in this scope.');
+        entries.push(message(summary+(view.onlyOverrides?t(' 当前仅显示已自定义项。',' Only modified settings are shown.') : '')));
+        for(const {category,key}of hits) {
+          const caption=t(...labels.get(key)), hint=t(...category.name)+(advanced.has(key)?t(' · 高级',' · Advanced'):'');
+          const result=button(`${caption} · ${hint}`,()=>focusResult(category,key),'search');
+          result.setAttribute('class','settings-result');result.setAttribute('data-setting-result',key);
+          result.setAttribute('data-setting-result-category',category.id);
+          if(view.returnKey===key)result.setAttribute('aria-current','location');
+          entries.push(result);
+        }
       }
       directory.replaceChildren(node('h2','settings-directory-title',t('设置分类','Settings categories')),...entries);
       if (!entries.length) directory.append(message(t('没有匹配的设置分类。','No settings categories match.')));
     }
     function resetControl() {
-      const overrides=[...model.rows].filter(([,r])=>r.override!==null).map(([key])=>labels.get(key));
-      const reset=button(server?t('重置此 NF 的覆盖','Reset server overrides'):t('重置全局覆盖','Reset device overrides'), () => {
-        const zh=overrides.map(x=>x[0]).join('、'), en=overrides.map(x=>x[1]).join(', ');
-        return change(null,[
-          (server ? `清除“${server.name}”的以下覆盖，恢复继承全局值？` : '清除以下全局覆盖，恢复内置默认值？继承这些值的 NF 也将随之更改。')+`\n\n${zh}\n\n保留凭证、网站数据、缓存以及会话固定和静音设置。`,
-          (server ? `Remove these overrides for ${server.name} and inherit device values?` : 'Restore these device defaults to built-in values? Servers inheriting them will also change.')+`\n\n${en}\n\nCredentials, site data, caches, pins and muted sessions are kept.`]);
+      const overrides=[...model.rows].filter(([key,r])=>r.override!==null && r.editable && (!closeKeys.includes(key)||closeRow()?.editable));
+      const affected=[...new Set(overrides.map(([key])=>closeKeys.includes(key)?'askOnClose':key))];
+      const reset=button(server?t('重置此 NF 的可用覆盖','Reset available server overrides'):t('重置本机可用覆盖','Reset available device overrides'), () => {
+        const zh=affected.map(key=>labels.get(key)[0]).join('、'), en=affected.map(key=>labels.get(key)[1]).join(', ');
+        const patch=Object.fromEntries(overrides.map(([key])=>[key,null]));
+        return change(patch,[
+          (server ? `清除“${server.name}”的以下可用覆盖，恢复继承全局值？` : '清除以下本机可用覆盖，恢复内置默认值？继承这些值的 NF 也将随之更改。')+`\n\n${zh}\n\n未列出的、已停用和只读设置保持不变。不会清理凭证、网站数据、缓存、会话固定或静音设置；新缓存配额和期限仍正常生效。`,
+          (server ? `Remove these available overrides for ${server.name} and inherit device values?` : 'Restore these available device settings to built-in values? Servers inheriting them will also change.')+`\n\n${en}\n\nUnlisted, retired and read-only settings are unchanged. Credentials, site data, caches, pins and muted sessions are not cleared. Updated cache quotas and expiry rules still apply.`]);
       },'rotate-ccw');
-      reset.disabled=!overrides.length || model.unknown || editing!==null || busy;
+      reset.disabled=!overrides.length || editing!==null || busy;
       const footer=node('div','settings-footer');
-      if (model.unknown) footer.append(message(t('存在此版本无法识别的设置。为保留这些值，不能重置整个范围。','Some settings are not recognized. Reset is unavailable to preserve them.')));
+      if (model.unknown) footer.append(message(t('未识别的设置保持不变；仅重置确认清单中可用的覆盖。','Unrecognized settings are kept. Only available overrides listed in the confirmation are reset.')));
+      if(failure||feedback&&['conflict','failed','unavailable','uncertain'].includes(feedback.code))footer.append(button(t('重新读取设置','Reload settings'),load,'refresh-cw'));
       footer.append(reset);return footer;
     }
+    function saveRow(key,value) {
+      const row=rowFor(key);
+      if(!row?.editable||value===row.override||(value!==null&&!validValue(row.rule,value)))return;
+      if(key!=='askOnClose')return change({[key]:value});
+      const patch=value===null?{askOnClose:null,keepRunningOnClose:null}:
+        {askOnClose:value==='ask',keepRunningOnClose:value==='tray'};
+      return change(patch,null,key);
+    }
+    const patchMatches=(data,patch)=>Object.entries(patch).every(([key,value])=>data.rows.get(key)?.override===value);
+    function validPatch(data,patch) {
+      return record(patch)&&Object.keys(patch).length>0&&Object.entries(patch).every(([key,value])=>{
+        const row=data?.rows.get(key);return row?.editable&&(value===null||validValue(row.rule,value)&&
+          (row.rule.type!=='integer'||value>=row.rule.min&&value<=row.rule.max));
+      });
+    }
+    function rememberPatch(patch) {
+      const closing=Object.fromEntries(Object.entries(patch).filter(([key])=>closeKeys.includes(key)));
+      for(const [key,value]of Object.entries(patch))if(!closeKeys.includes(key))drafts.set(key,{value,patch:{[key]:value}});
+      if(Object.keys(closing).length)drafts.set('askOnClose',{value:Object.values(closing).every(v=>v===null)?null:closing.askOnClose?'ask':closing.keepRunningOnClose?'tray':'exit',patch:closing});
+      syncDrafts();
+    }
+    function clearConfirmed(patch) {
+      for(const [key,packet]of drafts)if(Object.keys(packet.patch).every(k=>Object.hasOwn(patch,k))&&patchMatches(model,packet.patch))drafts.delete(key);
+      syncDrafts();
+    }
+    function draftControl(key,wrap) {
+      const packet=drafts.get(key);if(!packet)return;
+      const pending=node('div','actions settings-draft'), attempted=packet.value;
+      pending.append(node('span','subtle',t('未保存：','Unsaved: ')+(attempted===null?t('恢复继承','Inherit'):display(t,key,attempted))));
+      const apply=button(t('应用此草稿','Apply this draft'),()=>{
+        if(patchMatches(model,packet.patch)){drafts.delete(key);syncDrafts();feedback={key,code:'already'};refreshRows(model,[key],key);}
+        else return change(packet.patch,null,key);
+      },'save');apply.disabled=busy||Boolean(failure)||!validPatch(model,packet.patch);
+      const discard=button(t('丢弃草稿','Discard draft'),()=>{drafts.delete(key);syncDrafts();feedback=null;refreshRows(model,[key],key);},'x');discard.disabled=busy;
+      pending.append(apply,discard);wrap.append(pending);
+    }
+    function feedbackText() {
+      if(!feedback)return '';
+      const messages={saving:['正在保存设置…','Saving settings…'],reading:['正在重新读取设置…','Reloading settings…'],saved:['设置已确认保存。','Settings saved and confirmed.'],
+        conflict:['设置已在别处更改。已重新读取，核对当前值后再应用草稿。','Settings changed elsewhere. Values were reloaded; review them before applying the draft.'],
+        failed:['修改未保存，已核对当前值；草稿保留，可更正或主动重试。','The change was not saved. Current values were checked; the draft is kept for review or retry.'],
+        uncertain:['当前值包含所选修改，但本次应用结果未确认；没有重试。','Current values contain the chosen change, but application was not confirmed. No retry was made.'],
+        unavailable:['无法确认保存结果或当前状态，显示上次读取值；草稿保留，请重新读取。','Save results and current state could not be confirmed. Last-read values and the draft are kept; reload to review.'],
+        already:['草稿已与当前值一致，未重复写入。','The draft already matches the current value; no duplicate write was made.']};
+      return t(...messages[feedback.code]);
+    }
+    function showFeedback() {
+      if(feedbackNote){feedbackNote.remove();feedbackNote=null;}
+      const error=feedback&&['failed','unavailable','conflict'].includes(feedback.code);
+      if(scopeStatus){scopeStatus.textContent=feedback?.key?'':feedbackText();scopeStatus.hidden=!scopeStatus.textContent;scopeStatus.setAttribute('role',error?'alert':'status');}
+      const entry=feedback?.key&&rendered.get(feedback.key);
+      if(entry){feedbackNote=message(feedbackText(),error);feedbackNote.setAttribute('data-setting-feedback','true');entry.append(feedbackNote);}
+      if(feedback?.code==='saved'&&confirmation!==animatedConfirmation){animatedConfirmation=confirmation;settingsMotion(entry?feedbackNote:scopeStatus,'confirmed');}
+    }
+    function disableControls() {
+      const held=[];const walk=host=>{if(network?.panel===host)return;for(const child of Array.from(host.children)){
+        if(['BUTTON','INPUT','SELECT'].includes(child.tagName)){held.push([child,child.disabled]);child.disabled=true;}walk(child);
+      }};walk(body);detail.setAttribute('aria-busy','true');
+      return ()=>{for(const [control,disabled]of held)if(body.contains(control))control.disabled=disabled;detail.setAttribute('aria-busy','false');};
+    }
+    function managedControls(host, action) {
+      for(const child of Array.from(host.children)) {
+        if(['BUTTON','INPUT','SELECT'].includes(child.tagName))action(child);
+        managedControls(child,action);
+      }
+    }
+    function refreshManagedControls() {
+      for(const [key,wrap]of rendered) {
+        const disabled=busy||editing!==null||Boolean(failure)||!rowFor(key)?.editable;
+        managedControls(wrap,control=>{if(control.getAttribute('data-setting-managed')==='true')control.disabled=disabled;});
+      }
+    }
+    const rowSignature=row=>JSON.stringify(row);
+    function refreshRows(previous, changed, focusKey, force=false) {
+      if(!current())return;
+      const dependencies=changed.some(key=>['background','sound','soundMasterMuted','soundMasterVolume','cacheMessages','privateBudgetMiB','quietEnabled','quietStart','quietEnd'].includes(key));
+      const targets=new Set(changed.map(key=>closeKeys.includes(key)?'askOnClose':key));if(feedback?.key)targets.add(feedback.key);
+      const category=categories.find(c=>c.id===view.group), visible=new Set(category?visibleKeys(category,queryText()):[]);let focus=null;
+      for(const [key,old]of rendered){const row=rowFor(key);if(!row||!visible.has(key)){old.remove();rendered.delete(key);continue;}
+        if(force||dependencies||targets.has(key)||rowSignature(rowFor(key,previous))!==rowSignature(row)){
+          const next=rowControl(key,focusKey);old.replaceWith(next.wrap);rendered.set(key,next.wrap);focus=next.focus||focus;
+        }
+      }
+      if(footer){const next=resetControl();footer.replaceWith(next);footer=next;}
+      if(restrictionNote){restrictionNote.textContent=model.blockedReasons.length?t('当前后台限制：','Current background restrictions: ')+reasonText(t,model.blockedReasons):'';restrictionNote.hidden=!restrictionNote.textContent;}
+      refreshManagedControls();showFeedback();focus?.focus({preventScroll:true});
+    }
     function rowControl(key, focusKey) {
-      const r=model.rows.get(key), [zhLabel,enLabel]=labels.get(key), value=display(t,key,r.value);
-      const wrap=node('div','settings-entry');wrap.setAttribute('data-setting-key',key);
+      const r=rowFor(key), [zhLabel,enLabel]=labels.get(key), value=display(t,key,r.value);
+      const wrap=node('div','settings-entry');wrap.setAttribute('data-setting-key',key);wrap.tabIndex=-1;
       const item=node('div','setting-row'), info=node('div','setting-info'), values=node('div','settings-values');
       const source=server&&r.override===null?t('继承本机','Device default (inherited)'):t(...sources[r.source]);
       values.append(node('span','',t(`当前值：${value}`,`Effective value: ${value}`)),node('span',server&&r.override!==null?'tag selected':'tag',source));
@@ -414,9 +630,15 @@
       } else if (r.blockedReasons.length || (!r.active && r.value!==false)) {
         info.append(node('p','subtle',t('当前受限','Restricted')+(r.blockedReasons.length?': '+reasonText(t,r.blockedReasons):'')));
       }
+      if (key==='hotLimit'||key==='activityLimit') info.append(node('p','subtle',trackingHint(t,model.rows)));
+      if (key==='privateBudgetMiB'||key==='messageBudgetMiB') info.append(node('p','subtle',t('配额是上限，不会预分配空间；单服缓存也受本机私有缓存总上限约束。','Quotas are ceilings, not preallocated space. Per-server caches also obey the device private-cache limit.')));
+      if (key==='retentionDays') info.append(node('p','subtle',t('缓存保留期不等于离线授权；离线阅读时限单独控制。','Cache retention is not offline authorization. The offline reading time limit is separate.')));
+      if (key==='askOnClose') info.append(node('p','subtle',t('仅控制最后一个窗口。留在托盘不关闭网页；网页运行与同步仍受各自设置限制。','Applies to the last window only. Keeping the app in the tray does not close pages; rendering and sync keep their own restrictions.')));
+      if(['status','messages','chat','review'].includes(key)&&model.rows.get('background')?.value===false) info.append(node('p','subtle',t('后台总开关已关闭；保留此偏好，不会自动开启后台或改写其他项目。','Background sync is off. This preference is kept; it will not enable background sync or change other settings.')));
+      if((key.startsWith('soundTone')||key.startsWith('soundVolume'))&&(model.rows.get('sound')?.value===false||model.rows.get('soundMasterMuted')?.value===true||model.rows.get('soundMasterVolume')?.value===0)) info.append(node('p','subtle',t('当前提醒已静音，音色和音量配置保留，不会自动取消静音。','Alerts are currently muted. Tone and volume preferences are kept; editing them does not unmute alerts.')));
+      if(['messageBudgetMiB','retentionDays','offlineLeaseMinutes'].includes(key)&&model.rows.get('cacheMessages')?.value===false) info.append(node('p','subtle',t('正文缓存已关闭；这些配置保留，缓存仍按当前策略管理，不会自动开启缓存。','Message caching is off. These preferences are kept and caching follows the current policy; editing them does not enable caching.')));
       if (key==='background') info.append(node('p','subtle',t('允许不表示已经在同步；还需要连接、有效授权和本机运行条件。','Permission does not mean syncing has started. A connection, valid access and device conditions are still required.')));
       if (key==='autoFollowActive') info.append(node('p','subtle',t('只控制是否自动发现活跃叙述者，不会开启后台同步或正文同步，也不影响手动查看。','Controls automatic discovery of active narrators. It does not enable background sync or message sync, or affect manual viewing.')));
-      if (key==='allowApprove') info.append(node('p','subtle',t('不授予审批权限。批准仍须在线核权和原生确认。','Does not grant approval rights. Approval still requires online authorization and native confirmation.')));
       const actions=node('div','actions');item.append(info,actions);wrap.append(item);
       if (key.startsWith('soundTone')) {
         const kind=key.slice('soundTone'.length).toLowerCase();
@@ -435,29 +657,33 @@
         actions.append(preview);
       }
       let focus=null;
-      if (editing===key && !busy) {
+      if(r.rule.type==='boolean'||r.rule.type==='choice') {
+        const instant=instantControl(p,key,r,server,v=>saveRow(key,v),busy||editing!==null||Boolean(failure));
+        managedControls(instant.box,control=>control.setAttribute('data-setting-managed','true'));actions.append(instant.box);
+        if(focusKey===key)focus=instant.control.disabled?wrap:instant.control;
+        draftControl(key,wrap);
+        return {wrap,focus};
+      }
+      if (editing===key&&!busy&&r.editable&&!failure) {
         const editField=r.rule.type==='shortcut'?globalThis.NFShortcuts.editor:editor;
-        const ed=editField(p,key,r,server,v=>change({[key]:v}),()=>{editing=null;draft=null;draw(key);},model.rows);
+        const ed=editField(p,key,r,server,v=>saveRow(key,v),()=>{editing=null;drafts.delete(key);syncDrafts();draw(key);},model.rows,
+          r.rule.type==='integer'?drafts.get(key)?.value:undefined);
         wrap.append(ed.box);focus=ed.mode;
-        if (draft?.key===key) {
-          const attempted=draft.value, pending=node('div','actions settings-draft');
-          pending.append(node('span','subtle',t('未保存：','Unsaved: ')+(attempted===null?t('恢复继承','Inherit'):display(t,key,attempted))),
-            button(t('应用此草稿','Apply this draft'),()=>change({[key]:attempted}),'save'));
-          wrap.append(pending);
-        }
       } else {
         const edit=button(t(`编辑${zhLabel}`,`Edit ${enLabel}`),()=>{if(!busy){editing=key;draw();}},'pencil',false,true);
-        edit.disabled=busy||editing!==null;actions.append(edit);
+        edit.setAttribute('data-setting-managed','true');edit.disabled=busy||editing!==null||!r.editable||Boolean(failure);actions.append(edit);
         if (server&&r.override!==null) {
           const inherit=button(t('恢复继承：'+zhLabel,'Restore inheritance: '+enLabel),()=>change({[key]:null}),'rotate-ccw',false,true);
-          inherit.disabled=edit.disabled;actions.append(inherit);
+          inherit.setAttribute('data-setting-managed','true');inherit.disabled=edit.disabled;actions.append(inherit);
         }
-        if (focusKey===key) focus=edit;
+        if (focusKey===key) focus=edit.disabled?wrap:edit;
       }
+      draftControl(key,wrap);
       return {wrap,focus};
     }
     function draw(focusKey) {
       if (!current()) return;
+      rendered.clear();footer=null;scopeStatus=null;restrictionNote=null;
       const query=queryText(), options=categories.filter(available);
       let selected=options.find(c=>c.id===view.group);
       if (!selected) selected=options.find(c=>c.id===(server?'sync':'appearance')) || options.find(c=>c.keys.some(k=>model?.rows.has(k))) || options[0];
@@ -467,9 +693,7 @@
       onlyOverrides.hidden=!model;onlyOverrides.disabled=busy;onlyOverrides.setAttribute('aria-pressed',String(Boolean(view.onlyOverrides)));
       navigation(options,found?null:selected,query);
       if (selected?.id!=='network' || found) stopNetwork();
-      const back=button(t('返回分类','Back to categories'),()=>{
-        view.mobileDetail=false;draw();directory.querySelector?.('[aria-current=page]')?.focus({preventScroll:true});
-      },'arrow-left');back.id='settings-back';back.setAttribute('class','btn settings-back');
+      const back=button(t('返回分类','Back to categories'),returnToDirectory,'arrow-left');back.id='settings-back';back.setAttribute('class','btn settings-back');
       const heading=node('h2','settings-detail-title',selected&&!found?t(...selected.name):t('搜索设置','Search settings'));
       heading.tabIndex=-1;
       const info=scopeInfo(p,server);info.setAttribute('class','settings-scope-card');
@@ -481,7 +705,7 @@
         exportButton.id='diagnostics-export';
         content.push(node('p','subtle',t('摘要仅在主动导出时读取，不含服务器地址、账号或消息，也不会自动上传。','The summary is read only on request. It has no server addresses, accounts or messages, and is not uploaded.')),exportButton);
       } else {
-        if (selected.id==='webLoading') content.push(node('p','subtle',t(
+        if (selected.id==='workspace'&&!server) content.push(node('p','subtle',t(
           '连接后可预加载已有网页登录授权、尚未打开的原页，不开启通知或音效。关闭后台渲染不会关闭已打开的网页。',
           'Preload unopened pages for connected servers with website sign-in, without enabling notifications or audio. Turning off background rendering does not close open pages.')));
         if (selected.id==='network'&&!server) showNetwork(content);
@@ -489,21 +713,30 @@
           if (selected.id==='appearance') {
             const preview=node('div','settings-preview');ctx.renderPreviewAppearance?.(preview);content.push(preview);
           }
+          if (selected.id==='workspace'&&!server) {
+            const preview=node('div','settings-preview');ctx.renderPreviewWorkspace?.(preview);content.push(preview);
+          }
           content.push(message(t('未连接原生宿主，无法读取或保存本机策略。','Native host unavailable. Device policies cannot be read or saved.')));
-        } else if (failure) {
-          const reason=failure.code==='revisionConflict'?t('设置已在别处更改。重新读取后核对，再决定是否保存。','Settings changed elsewhere. Reload and review them before saving again.'):ctx.error(failure);
-          content.push(message(reason,true),button(t('重新读取设置','Reload settings'),load,'refresh-cw'));
-        } else if (!model || busy) {
-          content.push(message(model?t('正在保存本机设置…','Saving device settings…'):t('正在读取本机设置…','Reading device settings…')));
+        } else if (!model) {
+          if(failure)content.push(message(ctx.error(failure),true),button(t('重新读取设置','Reload settings'),load,'refresh-cw'));
+          else content.push(message(t('正在读取本机设置…','Reading device settings…')));
         } else {
-          if (selected.id==='sync' && model.blockedReasons.length) content.push(message(t('当前后台限制：','Current background restrictions: ')+reasonText(t,model.blockedReasons)));
+          scopeStatus=message(feedbackText(),Boolean(failure));scopeStatus.hidden=!scopeStatus.textContent;content.push(scopeStatus);
+          if(failure)content.push(button(t('重新读取设置','Reload settings'),load,'refresh-cw'));
+          if(selected.id==='sync'){restrictionNote=message(model.blockedReasons.length?t('当前后台限制：','Current background restrictions: ')+reasonText(t,model.blockedReasons):'');restrictionNote.hidden=!restrictionNote.textContent;content.push(restrictionNote);}
           const fields=visibleKeys(selected,query), primary=node('div','settings-section'), more=node('details','settings-advanced');
-          more.append(node('summary','',t('更多设置','More settings')));
+          const summary=node('summary','',t('高级设置','Advanced settings'));more.append(summary);let explicitToggle=false;
           if (advanced.has(editing)||advanced.has(focusKey)||query) advancedOpen=true;
-          more.open=advancedOpen;more.addEventListener('toggle',()=>{if(current()&&body.contains(more))advancedOpen=more.open;});
+          summary.addEventListener('click',()=>{if(current()&&!busy)explicitToggle=true;});
+          summary.addEventListener('keydown',e=>{if(current()&&!busy&&['Enter',' '].includes(e.key))explicitToggle=true;});
+          more.open=advancedOpen;more.addEventListener('toggle',()=>{if(current()&&body.contains(more)){
+            advancedOpen=more.open;view.advancedOpen=advancedOpen;
+            if(explicitToggle&&more.open)settingsMotion(more,'expand');explicitToggle=false;
+          }});
           let focus=null, primaryCount=0, advancedCount=0;
           for (const key of fields) {
             const row=rowControl(key,focusKey);
+            rendered.set(key,row.wrap);
             if (advanced.has(key)) {more.append(row.wrap);advancedCount++;}
             else {primary.append(row.wrap);primaryCount++;}
             focus=row.focus||focus;
@@ -511,65 +744,83 @@
           if (primaryCount) content.push(primary);
           if (advancedCount) content.push(more);
           if (!fields.length && selected.id!=='network') content.push(message(view.onlyOverrides?t('这里没有已自定义的设置。','No modified settings here.'):t('本类没有匹配的项目。','No settings in this category match.')));
-          content.push(resetControl());
-          detail.replaceChildren(...content);focus?.focus({preventScroll:true});return;
+          if (selected.id==='storage'&&server&&ctx.native&&typeof ctx.openAssets==='function') {
+            content.push(button(t('公共资源用量与清理','Inspect and clear public assets'),()=>ctx.openAssets(),'hard-drive'));
+          }
+          footer=resetControl();content.push(footer);
+          detail.replaceChildren(...content);showFeedback();focus?.focus({preventScroll:true});return;
         }
       }
       detail.replaceChildren(...content);
     }
-    async function load() {
-      if (!current()||busy) return;
-      busy=true;model=null;failure=null;draw();
-      try {
-        const data=await ctx.call('policy.get',scope);
-        if (!current()) return;
-        model=snapshot(data,scope);
-        if (draft) {
-          const row=model.rows.get(draft.key), value=draft.value;
-          const inRange=row?.rule.type!=='integer'||(value>=row.rule.min&&value<=row.rule.max);
-          if (row && (value===null || validValue(row.rule,value)&&inRange)) {
-            editing=draft.key;view.group=categoryOf(editing).id;view.onlyOverrides=false;view.query='';search.value='';
-          } else draft=null;
-        }
-      } catch(e) { if(current())failure=e; }
-      finally {
-        busy=false;
-        if (current()) {const focus=view.focusKey;delete view.focusKey;draw(focus);}
+    function publish(reply,focusKey,data=model) {
+      const live=current();if(live)view.focusKey=focusKey;
+      if(!server&&ctx.onConfirmedPolicy)ctx.onConfirmedPolicy(reply);
+      else {
+        if(live)ctx.onSettings?.(reply.settings);
+        if(!server&&appearance.every(key=>data.rows.has(key)))
+          ctx.onAppearance?.(Object.fromEntries(appearance.map(key=>[key,data.rows.get(key).value])));
       }
     }
-    async function change(patch, confirmText) {
-      if (!current()||busy||!model||failure) return;
-      if (!patch&&model.unknown) return;
-      const expectedRevision=model.revision, changedKey=patch&&Object.keys(patch)[0];
-      if (patch && !model.rows.has(changedKey)) return;
-      busy=true;
+    async function load() {
+      if(!current()||busy)return;
+      const previous=model;busy=true;failure=null;feedback={key:null,code:'reading'};
+      const release=previous?disableControls():()=>{};if(previous)showFeedback();else draw();
       try {
-        if (confirmText && (!await ctx.confirm(...confirmText)||!current())) return;
-        draw();
-        const args={...scope,expectedRevision};if(patch)args.patch=patch;
-        const reply=await ctx.call(patch?'policy.set':'policy.reset',args);
-        if (!current()) return;
+        const reply=await ctx.call('policy.get',scope);if(!current())return;
+        const next=snapshot(reply,scope);if(previous&&next.revision<previous.revision)throw invalidReply();
+        model=next;feedback=null;
+        if(previous)publish(reply,null);
+      } catch(e) {if(current()){failure=e;feedback={key:null,code:'unavailable'};}}
+      finally {
+        busy=false;release();
+        if(current()){const focus=view.focusKey;delete view.focusKey;draw(focus);}
+      }
+    }
+    async function change(patch,confirmText,focusKey=null) {
+      if(!current()||busy||!model||failure||!validPatch(model,patch))return;
+      const changedKeys=Object.keys(patch), expectedRevision=model.revision, previous=model;
+      const target=focusKey||(changedKeys.length===1?(closeKeys.includes(changedKeys[0])?'askOnClose':changedKeys[0]):null);
+      busy=true;const release=disableControls();let sent=false;
+      try {
+        if(confirmText&&(!await ctx.confirm(...confirmText)||!current()))return;
+        sent=true;rememberPatch(patch);feedback={key:target,code:'saving'};showFeedback();
+        const reply=await ctx.call('policy.set',{...scope,expectedRevision,patch});
         const saved=snapshot(reply,scope);
-        if (saved.revision<=expectedRevision) throw invalidReply();
-        model=saved;draft=null;editing=null;
-        ctx.onSettings?.(reply.settings);
-        if (!server && (!patch||appearance.includes(changedKey)) && appearance.every(key=>saved.rows.has(key))) {
-          view.focusKey=changedKey;ctx.onAppearance?.(Object.fromEntries(appearance.map(key=>[key,saved.rows.get(key).value])));
+        if(saved.revision<=expectedRevision||!patchMatches(saved,patch))throw invalidReply();
+        if(!current()){if(!server)publish(reply,null,saved);return;}
+        model=saved;failure=null;editing=null;clearConfirmed(patch);feedback={key:target,code:'saved'};confirmation++;
+        publish(reply,target);if(current())ctx.notify('本机设置已保存。','Device settings saved.');
+      } catch(error) {
+        if(current()&&sent) {
+          editing=null;
+          try {
+            const reply=await ctx.call('policy.get',scope);
+            const read=snapshot(reply,scope);if(read.revision<expectedRevision)throw invalidReply();
+            if(!current()){if(!server)publish(reply,null,read);return;}
+            model=read;failure=null;
+            if(error?.code==='revisionConflict')feedback={key:target,code:'conflict'};
+            else if(read.revision>expectedRevision&&patchMatches(read,patch)){clearConfirmed(patch);feedback={key:target,code:'uncertain'};}
+            else feedback={key:target,code:'failed'};
+            publish(reply,target);
+          } catch(readError) {if(current()){failure=readError;feedback={key:target,code:'unavailable'};}}
         }
-        if (current()) ctx.notify('本机设置已保存。','Device settings saved.');
-      } catch(e) {
-        if (current()) {
-          if (e?.code==='revisionConflict'&&changedKey) draft={key:changedKey,value:patch[changedKey]};
-          editing=null;failure=e;
-        }
-      } finally {busy=false;if(current()) draw(changedKey);}
+      } finally {
+        busy=false;release();
+        if(current()&&sent)refreshRows(previous,changedKeys,target,Boolean(failure));
+      }
     }
     search.addEventListener('input',()=>{
-      if(!current()||busy)return;
+      if(!current()||busy&&model)return;
       view.query=search.value;view.mobileDetail=false;editing=null;draw();
     });
     search.addEventListener('keydown',e=>{
-      if(e.key==='Escape'&&search.value&&!busy){e.preventDefault();view.query=search.value='';draw();}
+      if(!current()||busy)return;
+      if(e.key==='Escape'&&search.value){e.preventDefault();view.query=search.value='';delete view.returnKey;draw();}
+      if(e.key==='Enter') {
+        const hit=resultEntries(categories.filter(available),queryText())[0];
+        if(hit){e.preventDefault();focusResult(hit.category,hit.key);}
+      }
     });
     if (ctx.native) await load();else draw();
   }

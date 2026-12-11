@@ -49,7 +49,7 @@ struct Index {
       const core = await host.open(this.ctx()); const list = await core.list();
       if (gen !== this.gen) return;
       this.servers = list; this.phase = 'ready'; this.noticeArrived(); this.refreshDelivery();
-      try { const p = await core.policy(); if (gen === this.gen) applyAppearance(p,this.ctx()); } catch {}
+      try { const p = await core.policy(); if (gen === this.gen) applyAppearance(p,this.ctx(),core); } catch {}
     } catch { if (gen === this.gen) this.phase = 'failed'; }
   }
   private changeVisibility(): void { if (!this.reveal) { this.hideWeb(); this.narrator = ''; this.pendingReaderIntent = null; this.setPresented(''); } else { this.syncPresented(); this.noticeArrived(); } }
@@ -275,7 +275,12 @@ struct Index {
             Scroll() { Column() { this.serverList() }.padding(18).width('100%') }.width('36%').height('100%').align(Alignment.Top)
             Divider().vertical(true).color($r('app.color.rule')).height('100%')
           }
-          Scroll() { Column() { this.content() }.padding(20).width('100%').alignItems(HorizontalAlign.Start) }.layoutWeight(1).height('100%').align(Alignment.Top)
+          if (this.screen === 'global' || this.screen === 'policy') {
+            // PreferencePanel owns its Scroll so category round trips can restore a verified row and offset.
+            Column() { this.content() }.layoutWeight(1).height('100%').alignItems(HorizontalAlign.Start)
+          } else {
+            Scroll() { Column() { this.content() }.padding(20).width('100%').alignItems(HorizontalAlign.Start) }.layoutWeight(1).height('100%').align(Alignment.Top)
+          }
         }.layoutWeight(1).width('100%')
       }
     }.width('100%').height('100%').backgroundColor($r('app.color.startup')).onAreaChange((_old:Area,next:Area) => { this.widthVp = Number(next.width); })

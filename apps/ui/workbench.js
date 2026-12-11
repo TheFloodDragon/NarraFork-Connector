@@ -65,21 +65,70 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
   function status(s) {return s.cleanup ? t('待清理','Cleanup pending') : s.selected ? t('已选连接','Selected') : t('未选连接','Not selected');}
   const account = s=>s.userId || t('未登录','Not signed in');
   function dispose() {for (const f of state.disposers.splice(0)) { try { f(); } catch { /* disposed */ } } ++state.view;}
+  function settingsScope(server) {
+    return JSON.stringify(server?[server.id,server.profile??null,server.authEpoch??null,server.userId??null,server.selected??null,server.url??null]:[null]);
+  }
+  function settingsViewFor(server) {
+    const owner=settingsScope(server);
+    if(state.settingsOwner!==owner){state.settingsOwner=owner;state.settingsView={};}
+    return state.settingsView;
+  }
+  function forgetSettingsPresentation(){state.settingsView={};state.settingsOwner=null;}
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)forgetSettingsPresentation();});
+  window.addEventListener('pagehide',forgetSettingsPresentation);
+  function rememberSettingsPresentation(root,view) {
+    if(document.hidden){forgetSettingsPresentation();return;}
+    view.scrollTop=$('workspace').scrollTop;
+    const active=document.activeElement;if(!root.contains(active))return;
+    if(active.id==='settings-search')view.focusId=active.id;else delete view.focusId;
+    const row=active.closest?.('[data-setting-key]');if(row)view.returnKey=row.getAttribute('data-setting-key');
+    const result=active.getAttribute?.('data-setting-result');if(result)view.returnKey=result;
+    const category=active.getAttribute?.('data-setting-category');if(category)view.focusCategory=category;
+  }
+  function restoreSettingsPresentation(root,view) {
+    const main=$('workspace');if(Number.isFinite(view.scrollTop)&&view.scrollTop>=0)main.scrollTop=view.scrollTop;
+    let target=view.focusId==='settings-search'?root.querySelector('#settings-search'):null;
+    const narrow=window.matchMedia('(max-width:47rem)').matches;
+    if(!target&&view.returnKey){
+      if(narrow&&!view.mobileDetail)target=root.querySelector(`[data-setting-result="${view.returnKey}"]`);
+      else {
+        const row=root.querySelector(`[data-setting-key="${view.returnKey}"]`),control=row?.querySelector('[data-setting-instant]')||row?.querySelector('button');
+        target=control&&!control.disabled?control:row;
+      }
+    }
+    if(!target&&view.focusCategory)target=root.querySelector(`[data-setting-category="${view.focusCategory}"]`);
+    if(target&&!target.disabled)target.focus({preventScroll:true});
+  }
   function context(root, server) {
-    const ticket=state.view;
-    const current=()=>ticket===state.view && (!server || state.servers.some(s=>s.id===server.id &&
-      s.authEpoch===server.authEpoch && s.userId===server.userId && s.selected===server.selected && !s.cleanup));
-    return {root,server,native,registryKnown:state.known,servers:state.servers,panes:state.panes,ratio:state.ratio,maxPanes:prefs.maxPanes,restoreEnabled:prefs.restoreLayout,
+    const ticket=state.view,settingsView=state.screen==='settings'?settingsViewFor(server):state.settingsView;
+    const current=()=>ticket===state.view && !document.hidden && (!server || state.servers.some(s=>s.id===server.id &&
+      s.authEpoch===server.authEpoch && s.userId===server.userId && s.selected===server.selected && s.profile===server.profile && s.url===server.url && !s.cleanup));
+    if(state.screen==='settings') {
+      const rememberFocus=()=>{if(current())rememberSettingsPresentation(root,settingsView);};
+      root.addEventListener('focusin',rememberFocus);
+      state.disposers.push(()=>{root.removeEventListener('focusin',rememberFocus);rememberSettingsPresentation(root,settingsView);});
+    }
+    return {root,server,native,registryKnown:state.known,servers:state.servers,panes:state.panes,ratio:state.ratio,maxPanes:prefs.maxPanes,
       focusedPane:state.focus,focusPaneId:id=>{state.focus=id;},setRatio:r=>{state.ratio=r;},goLayout:()=>navigate('layout'),
       t,notify,error,confirm:ask,model:M,refresh:()=>refresh(),openOriginal:()=>openOriginal(server),
       call:(op,args)=>call(op,args),onDispose:f=>{if(typeof f==='function'&&state.view===ticket)state.disposers.push(f);},current,
-      settingsView:state.settingsView,openSettingsScope:id=>{if(current()&&state.screen==='settings')navigate('settings',id);},
+      settingsView,openSettingsScope:id=>{if(current()&&state.screen==='settings')navigate('settings',id);},
       openDiagnostics:()=>{if(current())return diagnosticsDialog();},
+      openAssets:()=>{if(current()&&server)navigate('server',server.id,'assets');},
       renderPreviewAppearance:container=>{if(!native&&current())drawAppearance(container);},
-      onAppearance:v=>{applyPrefs(v);queueDraw();},onSettings:s=>{if(!server)applyBindings(s);}
+      renderPreviewWorkspace:container=>{if(!native&&current())drawPreviewWorkspace(container);},
+      onConfirmedPolicy:v=>{if(!server)acceptGlobalPolicy(v);},
+      onAppearance:v=>{const previous=language;applyPrefs(v);if(language!==previous)queueDraw();},onSettings:s=>{if(!server)applyBindings(s);}
     };
   }
-  function queueDraw(){if(redrawQueued)return;redrawQueued=true;queueMicrotask(()=>{redrawQueued=false;draw();});}
+  function queueDraw(){if(redrawQueued)return;redrawQueued=true;const scope=state.selected,screen=state.screen,top=$('workspace').scrollTop;queueMicrotask(()=>{redrawQueued=false;const preserve=screen==='settings'&&state.screen===screen&&state.selected===scope;draw();if(preserve)$('workspace').scrollTop=top;});}
+  let appliedPolicyRevision=-1;
+  function acceptGlobalPolicy(reply) {
+    if(!native||reply?.scope!=='global'||reply.serverId!==null||!Number.isSafeInteger(reply.revision)||reply.revision<0||reply.revision<appliedPolicyRevision)return;
+    const next=M.policyAppearance(reply),previous=language;
+    appliedPolicyRevision=reply.revision;applyPrefs(next);applyBindings(reply.settings);
+    if(language!==previous&&!document.hidden)queueDraw();
+  }
   function section(title) {const s=el('section','section'),h=el('div','section-head');h.append(el('h2','section-title',title));s.append(h);return s;}
   function note(text,other='') {return el('p','status-note '+other,text);}
   function offlineStrip() {const strip=el('div','preview-strip');strip.append(icon('info'),el('p',null,t('浏览器预览：未连接本机宿主，无法读取服务器或打开原页。','Browser preview: no native host is attached. Server records and original pages are unavailable.')));return strip;}
@@ -89,7 +138,6 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
     if ((screen==='server' || screen==='settings' && id!==null) && !state.servers.some(s=>s.id===id)) return;
     if ($('dialog').open) closeDialog(false);
     const from=state.screen;
-    if(screen==='settings' && from!=='settings') state.settingsView={};
     state.screen=screen;state.tab=Object.hasOwn(tabs,tab)?tab:'details';state.selected=screen==='server'||screen==='settings'?id:null;
     draw(noticeNarrator);const main=$('workspace');main.scrollTop=0;
     if(from==='server'||screen==='server'){main.classList.remove('changing');void main.offsetWidth;main.classList.add('changing');}
@@ -102,7 +150,7 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
     if (ticket!==state.load || document.hidden) return;
     // Release interests under their original identity, before replacing the authoritative records.
     dispose();
-    if(pref.status==='fulfilled' && pref.value){applyPrefs(M.policyAppearance(pref.value));applyBindings(pref.value.settings);}
+    if(pref.status==='fulfilled' && pref.value)acceptGlobalPolicy(pref.value);
     state.loadError=ss.status==='rejected'?ss.reason:null;state.known=ss.status==='fulfilled';state.servers=state.known?ss.value:[];
     // Native panes and registry are separate snapshots. Never drop a live pane to make them agree.
     state.paneError=pp.status==='rejected'?pp.reason:null;state.panesKnown=pp.status==='fulfilled';
@@ -224,7 +272,7 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
   function delegate(fn,root,s,extra) {
     const ctx={...context(root,s),...extra};const failed=e=>{if(ctx.current())root.replaceChildren(note(error(e),'error'));};
     if(!fn){failed(M.fail('operationNotAllowed'));return;}
-    try{Promise.resolve(fn(ctx)).catch(failed);}catch(e){failed(e);}
+    try{Promise.resolve(fn(ctx)).then(()=>{if(ctx.current()&&fn===globalThis.NFPolicy?.renderSettings)restoreSettingsPresentation(root,ctx.settingsView);}).catch(failed);}catch(e){failed(e);}
   }
   function emptyDirectory({title,hint,image='server',action}){
     const empty=el('div','empty-directory'),mark=el('span','empty-symbol');mark.append(icon(image));
@@ -430,7 +478,14 @@ if(state.screen!=='settings'||state.selected!==null)return;
       radio.onchange=()=>{if(radio.checked)saveAppearance('theme',value,radio);};const swatch=el('i','swatch-'+value);swatch.setAttribute('aria-hidden','true');face.append(swatch,document.createTextNode(label));choice.append(radio,face);options.append(choice);
     }themes.append(caption,options);group.append(themes);
     const row=el('div','field-row switch-row'),lab=el('label'),check=el('input');check.id='pref-reduceMotion';check.type='checkbox';check.checked=prefs.reduceMotion;check.onchange=()=>saveAppearance('reduceMotion',check.checked,check);lab.append(check,document.createTextNode(t('总是减弱动效','Always reduce motion')));row.append(lab);group.append(row);
-    addChoice(t('壳快捷键','Shell shortcuts'),'shortcutMode',[['standard',t('启用','Enabled')],['disabled',t('关闭','Disabled')]]);
+  }
+  function drawPreviewWorkspace(root){
+    root.append(note(t('这些快捷键设置仅用于此浏览器预览。','Shortcut preferences here apply only to this browser preview.')));
+    const group=section(t('连接器快捷键','Connector shortcuts'));group.classList.add('group-form');root.append(group);
+    const row=el('div','field-row'),label=el('label',null,t('壳快捷键','Shell shortcuts')),select=el('select');
+    select.id='pref-shortcutMode';label.htmlFor=select.id;
+    for(const [value,caption] of [['standard',t('启用','Enabled')],['disabled',t('关闭','Disabled')]]){const option=el('option',null,caption);option.value=value;select.append(option);}
+    select.value=prefs.shortcutMode;select.onchange=()=>saveAppearance('shortcutMode',select.value,select);row.append(label,select);group.append(row);
   }
   function saveAppearance(key,value){
     if(native)return;
@@ -466,7 +521,7 @@ if(prefs.shortcutMode!=='disabled'&&e.isTrusted&&!e.isComposing&&e.keyCode!==229
       if(readerHidden || !state.known || !state.panesKnown)refreshVisible();
       else consumeNotice();
     });
-    function hideReader(){if(state.screen==='server'&&state.tab==='reader'){readerHidden=true;dispose();}}
+    function hideReader(){if(state.screen==='server'&&state.tab==='reader'){readerHidden=true;dispose();}else if(state.screen==='settings'){dispose();}}
     document.addEventListener('visibilitychange',()=>{if(document.hidden)hideReader();else refreshVisible();});
     window.addEventListener('pagehide',hideReader);
     window.addEventListener('connector:reader-inactive',hideReader);

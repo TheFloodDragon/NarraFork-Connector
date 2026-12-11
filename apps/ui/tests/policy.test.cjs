@@ -34,14 +34,20 @@ class Element {
     if (this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
     this.parentNode = null;
   }
+  replaceWith(...nodes) {
+    const parent=this.parentNode;if(!parent)return;const index=parent.children.indexOf(this);
+    for(const node of nodes)node.remove();this.remove();for(const node of nodes)node.parentNode=parent;
+    parent.children.splice(index,0,...nodes);
+  }
   contains(el) { return this === el || this.children.some(c => c.contains(el)); }
   setAttribute(k, v) { this.attributes.set(k, String(v)); }
   getAttribute(k) { return this.attributes.get(k); }
   addEventListener(type, fn) { this.listeners.set(type, [...(this.listeners.get(type) || []), fn]); }
+  removeEventListener(type, fn) { this.listeners.set(type, (this.listeners.get(type) || []).filter(f=>f!==fn)); }
   focus() { this.ownerDocument.activeElement = this; }
-  async fire(type) {
+  async fire(type, props = {}) {
     if (type === "click" && this.disabled) return;
-    await Promise.all((this.listeners.get(type) || []).map(fn => fn({ target: this })));
+    await Promise.all((this.listeners.get(type) || []).map(fn => fn({ target: this, ...props })));
   }
 }
 const all = root => [root, ...root.children.flatMap(all)];
@@ -50,28 +56,27 @@ function element(root, tag, label) {
   assert.ok(result, `missing ${tag} ${label ?? ""}`);
   return result;
 }
+const instant=(h,label)=>all(h.root).find(n=>n.getAttribute('data-setting-instant')==='true'&&n.getAttribute('aria-label')===label);
 async function edit(h, label) {
-  let b=btns(h.root).find(node=>node.getAttribute('aria-label')===`Edit ${label}`);
-  if (!b) {
-    for (const category of btns(h.root).filter(node=>node.getAttribute('data-setting-category'))) {
-      await btns(h.root).find(node=>node.getAttribute('data-setting-category')===category.getAttribute('data-setting-category')).fire('click');
-      b=btns(h.root).find(node=>node.getAttribute('aria-label')===`Edit ${label}`);
-      if (b) break;
-    }
+  let direct=instant(h,label), b=btns(h.root).find(n=>n.getAttribute('aria-label')===`Edit ${label}`);
+  if(!direct&&!b) for(const category of btns(h.root).filter(n=>n.getAttribute('data-setting-category'))) {
+    await categoryButton(h,category.getAttribute('data-setting-category')).fire('click');
+    direct=instant(h,label);b=btns(h.root).find(n=>n.getAttribute('aria-label')===`Edit ${label}`);if(direct||b)break;
   }
-  assert.ok(b,`missing setting ${label}`);
-  let parent=b.parentNode;
-  while (parent&&parent.tagName!=="DETAILS") parent=parent.parentNode;
-  if (parent) parent.open=true;
-  await b.fire("click");
-  return element(h.root,"SELECT",label);
+  assert.ok(direct||b,`missing setting ${label}`);
+  let parent=(direct||b).parentNode;while(parent&&parent.tagName!=='DETAILS')parent=parent.parentNode;if(parent)parent.open=true;
+  h.instant=!!direct;if(direct)return direct;
+  await b.fire('click');return element(h.root,'SELECT',label);
 }
-async function option(h, label, value) {
-  const select = await edit(h, label);
-  select.value = value;
-  await select.fire("change");
+async function option(h,label,value) {
+  const control=await edit(h,label);
+  if(control.type==='checkbox') {
+    if(value==='')return element(h.root,'BUTTON','Restore built-in default: '+label).fire('click');
+    control.checked=value==='true';return control.fire('change');
+  }
+  control.value=value;return control.fire('change');
 }
-async function save(h) { await element(h.root, "BUTTON", "Save").fire("click"); }
+async function save(h) {if(h.instant)return;await element(h.root,'BUTTON','Save').fire('click');}
 const btns = root => all(root).filter(el => el.tagName === "BUTTON");
 const pending = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { resolve, promise }; };
 const a = { id: "a".repeat(32), name: "Work NF", url: "https://host.invalid/office/", userId: "owner", authEpoch: 4 };
@@ -120,22 +125,191 @@ test("classic script exports only the views; no native host means no IPC or inve
   assert.deepEqual(h.calls, []);
 });
 
-test('the desktop catalogue places every current native policy key in exactly one category', async () => {
+test('the desktop catalogue explicitly separates available and retired native policy keys', async () => {
   const {readFileSync}=require('node:fs'), path=require('node:path');
   const rust=readFileSync(path.resolve(__dirname,'../../../crates/policy/src/settings.rs'),'utf8');
   const defs=rust.match(/const DEFS: &\[Def\] = &\[([\s\S]+?)\];/)[1];
   const keys=[...defs.matchAll(/\b(global|both|cap)\(\s*"([A-Za-z]+)"/g)];
+  assert.equal(keys.length,66,'Every shared policy stays classified when the catalogue changes');
+  const retired=new Set(['git','tasks','prefetch','gitLimit','gitIntervalSeconds','taskIntervalSeconds',
+    'accelerate','publicBudgetMiB','notifyDone','notifyReview','allowApprove',
+    'soundVolumeDone','soundToneDone','soundVolumeReview','soundToneReview','restoreLayout']);
   const rows=Object.fromEntries(keys.map(([,scope,key])=>[key,row(false,{scope:scope==='global'?'globalOnly':'both'})]));
+  assert.ok([...retired].every(key=>Object.hasOwn(rows,key)), 'Retired keys stay readable on the native wire');
   const h=fixture([model(null,1,rows)],{server:null});
   await renderSettings(h.ctx);
   const categories=btns(h.root).map(n=>n.getAttribute('data-setting-category')).filter(Boolean);
-  assert.deepEqual(categories,['appearance','network','workspace','webLoading','sync','notifications','storage','account','about']);
+  assert.deepEqual(categories,['appearance','network','workspace','sync','notifications','storage','about']);
+  assert.deepEqual(btns(h.root).filter(n=>n.getAttribute('data-setting-category')).map(n=>n.getAttribute('aria-label')),
+    ['Appearance','Connections and proxy','Windows and web pages','Sync and tracking','Notifications and sound','Privacy and storage','About and maintenance']);
   const placed=[];
   for(const category of categories) {
     await btns(h.root).find(n=>n.getAttribute('data-setting-category')===category).fire('click');
     placed.push(...all(h.root).map(n=>n.getAttribute('data-setting-key')).filter(Boolean));
   }
-  assert.deepEqual(placed.sort(),Object.keys(rows).sort());
+  const nativePlaced=placed.flatMap(key=>key==='askOnClose'?['askOnClose','keepRunningOnClose']:[key]);
+  assert.deepEqual(nativePlaced.sort(),Object.keys(rows).filter(key=>!retired.has(key)).sort());
+  assert.equal(placed.filter(key=>key==='askOnClose').length,1);
+  assert.ok(!placed.includes('keepRunningOnClose'));
+  assert.ok(placed.every(key=>!retired.has(key)));
+});
+
+const closeRows=(ask,keep,explicit=true,rest={})=>({
+  askOnClose:deviceRow(ask,{parentValue:true,override:explicit?ask:null,source:explicit?'global':'builtin',...rest.ask}),
+  keepRunningOnClose:deviceRow(keep,{parentValue:false,override:explicit?keep:null,source:explicit?'global':'builtin',...rest.keep})
+});
+
+const settingNode=(h,key)=>all(h.root).find(n=>n.getAttribute('data-setting-key')===key);
+const isAdvanced=node=>{for(let p=node?.parentNode;p;p=p.parentNode)if(p.tagName==='DETAILS')return true;return false;};
+const categoryButton=(h,id)=>btns(h.root).find(n=>n.getAttribute('data-setting-category')===id);
+
+test('legacy page-loading and account category links resolve to current categories without writes',async()=>{
+  for(const [alias,group,title,rows] of [
+    ['webLoading','workspace','Windows and web pages',{preloadWebPage:deviceRow(false)}],
+    ['account','storage','Privacy and storage',{cacheMessages:row(true)}]
+  ]) {
+    const view={group:alias},h=fixture([model(null,1,rows)],{server:null,settingsView:view});
+    await renderSettings(h.ctx);assert.equal(view.group,group);assert.ok(element(h.root,'H2',title));
+    assert.ok(!categoryButton(h,alias));assert.deepEqual(h.calls,[['policy.get',globalScope]]);
+  }
+});
+
+test('frequent controls stay primary while technical preferences are in their category advanced section',async()=>{
+  const rows={...deviceRows(),...closeRows(true,false,false),
+    openMode:choice('tab',['tab','window'],{scope:'both'}),preloadWebPage:deviceRow(false),backgroundWebRendering:choice('off',['off','current','all']),
+    keySave:row(false),background:row(false),autoFollowActive:row(true),pauseAll:deviceRow(false),hotLimit:integer(12,1,50,{scope:'both'}),activityLimit:integer(48,0,99,{scope:'both'}),
+    notifyWaiting:row(true),sound:row(true),soundMasterMuted:deviceRow(false),soundMasterVolume:integer(80,0,100),
+    quietStart:integer(1320,0,1439),soundToneWaiting:choice('bell',['chime','bell','pulse'],{scope:'both'}),
+    cacheMessages:row(true),privateBudgetMiB:integer(500,0,500),messageBudgetMiB:integer(128,0,128,{scope:'both'}),retentionDays:integer(30,0,30,{scope:'both'}),offlineLeaseMinutes:integer(15,0,15,{scope:'both'})};
+  const h=fixture([model(null,1,rows)],{server:null});await renderSettings(h.ctx);
+  const checks=[['workspace',['askOnClose','openMode','preloadWebPage','backgroundWebRendering','shortcutMode'],['maxPanes','keySave']],
+    ['sync',['background','autoFollowActive'],['pauseAll','hotLimit','activityLimit']],
+    ['notifications',['notifyWaiting','sound','soundMasterMuted','soundMasterVolume'],['quietStart','soundToneWaiting']],
+    ['storage',['cacheMessages','offlineLeaseMinutes'],['privateBudgetMiB','messageBudgetMiB','retentionDays']]];
+  for(const [group,primary,advancedKeys] of checks) {
+    await categoryButton(h,group).fire('click');
+    for(const key of primary){assert.ok(settingNode(h,key));assert.equal(isAdvanced(settingNode(h,key)),false,key);}
+    for(const key of advancedKeys){assert.ok(settingNode(h,key));assert.equal(isAdvanced(settingNode(h,key)),true,key);}
+    assert.equal(element(h.root,'SUMMARY','Advanced settings').parentNode.open,false);
+  }
+  assert.match(h.root.textContent,/Quotas are ceilings, not preallocated space/);
+});
+
+test('search finds a closed advanced item and expands only the matching available settings',async()=>{
+  const h=fixture([model(null,1,{cacheMessages:row(true),messageBudgetMiB:integer(128,0,128,{scope:'both'}),offlineLeaseMinutes:integer(15,0,15,{scope:'both'})})],
+    {server:null,settingsView:{group:'storage'}});await renderSettings(h.ctx);
+  assert.equal(element(h.root,'SUMMARY','Advanced settings').parentNode.open,false);
+  const search=all(h.root).find(n=>n.type==='search');search.value='messageBudgetMiB';await search.fire('input');
+  assert.equal(element(h.root,'SUMMARY','Advanced settings').parentNode.open,true);
+  assert.ok(settingNode(h,'messageBudgetMiB'));assert.equal(settingNode(h,'cacheMessages'),undefined);assert.equal(settingNode(h,'offlineLeaseMinutes'),undefined);
+  assert.deepEqual(h.calls,[['policy.get',globalScope]]);
+});
+
+test('tracking hints show actual desktop runtime caps and include the message budget in the total',async()=>{
+  for(const [hot,total,messages,tracking] of [[50,0,12,48],[3,0,3,3],[2,99,2,48],[1,1,1,1]]) {
+    const h=fixture([model(a,1,{hotLimit:integer(hot,1,50,{scope:'both',source:'global'}),activityLimit:integer(total,0,99,{scope:'both',source:'global'})})]);
+    await renderSettings(h.ctx);
+    assert.match(h.root.textContent,/12 message sessions and 48 total tracked sessions/);
+    assert.match(h.root.textContent,/The total includes the message budget/);
+    assert.ok(h.root.textContent.includes(`Current runtime budget: ${messages} message sessions and ${tracking} total tracked sessions.`));
+    assert.deepEqual(h.calls,[['policy.get',sid(a)]]);
+  }
+});
+
+test('incomplete or noninteger tracking rows never invent a current runtime budget',async()=>{
+  for(const rows of [{hotLimit:integer(50,1,50,{scope:'both'})},{activityLimit:integer(0,0,99,{scope:'both'})},
+    {hotLimit:integer(50,1,50,{scope:'both'}),activityLimit:row(false)}]) {
+    const h=fixture([model(a,1,rows)]);await renderSettings(h.ctx);
+    assert.match(h.root.textContent,/Desktop runtime caps/);assert.doesNotMatch(h.root.textContent,/Current runtime budget/);
+  }
+});
+
+test('privacy keeps the existing public-assets action lazy, scoped and invalidated with its view',async()=>{
+  let opened=0;const h=fixture([model(a,1,{cacheMessages:row(true)})],{settingsView:{group:'storage'},openAssets:()=>{opened++;}});
+  await renderSettings(h.ctx);const open=element(h.root,'BUTTON','Inspect and clear public assets');
+  assert.equal(opened,0);assert.deepEqual(h.calls,[['policy.get',sid(a)]]);
+  await open.fire('click');assert.equal(opened,1);assert.equal(h.calls.length,1);
+  await renderInbox({...h.ctx,server:null});await open.fire('click');assert.equal(opened,1);
+  const global=fixture([model(null,1,{cacheMessages:row(true)})],{server:null,settingsView:{group:'storage'},openAssets:()=>{opened++;}});
+  await renderSettings(global.ctx);assert.ok(!btns(global.root).some(n=>n.getAttribute('aria-label')==='Inspect and clear public assets'));
+});
+
+test('a visible-settings reset includes editable advanced overrides but preserves retired and unknown fields',async()=>{
+  const rows={cacheMessages:row(false,{override:false,source:'server',parentValue:true}),
+    messageBudgetMiB:integer(16,0,128,{scope:'both',override:16,source:'server',parentValue:128}),
+    git:row(true,{override:true,source:'server'}),unknown:'ignored-private-marker'};
+  const next={...rows,cacheMessages:row(true),messageBudgetMiB:integer(128,0,128,{scope:'both'})};
+  const h=fixture([model(a,4,rows),model(a,5,next)],{settingsView:{group:'storage'}});await renderSettings(h.ctx);
+  assert.equal(element(h.root,'SUMMARY','Advanced settings').parentNode.open,false);
+  await element(h.root,'BUTTON','Reset available server overrides').fire('click');
+  assert.deepEqual(h.calls[1],['policy.set',{...sid(a),expectedRevision:4,patch:{cacheMessages:null,messageBudgetMiB:null}}]);
+  assert.match(h.confirmations[0][1],/Message limit per server/);assert.doesNotMatch(h.root.textContent,/ignored-private-marker/);
+});
+
+test('one close behavior projects all legacy combinations without changing remembered preferences',async()=>{
+  for(const [ask,keep,label] of [[true,false,'Ask every time'],[true,true,'Ask every time'],[false,false,'Exit app'],[false,true,'Keep in tray']]) {
+    const h=fixture([model(null,5,closeRows(ask,keep))],{server:null});await renderSettings(h.ctx);
+    assert.match(h.root.textContent,new RegExp(`Effective value: ${label}`));
+    assert.equal(all(h.root).filter(n=>n.getAttribute('data-setting-key')==='askOnClose').length,1);
+    assert.ok(!all(h.root).some(n=>n.getAttribute('data-setting-key')==='keepRunningOnClose'));
+    assert.doesNotMatch(h.root.textContent,/Restricted/);
+    await edit(h,'When closing the last window');await save(h);
+    assert.deepEqual(h.calls,[['policy.get',globalScope]]);
+  }
+});
+
+test('all close choices write both original boolean settings once under the same revision',async()=>{
+  for(const [mode,ask,keep] of [['ask',true,false],['exit',false,false],['tray',false,true]]) {
+    const before=mode==='exit'?closeRows(true,false):closeRows(false,false);
+    const h=fixture([model(null,8,before),model(null,9,closeRows(ask,keep))],{server:null});
+    await renderSettings(h.ctx);await option(h,'When closing the last window',mode);await save(h);
+    assert.deepEqual(h.calls,[['policy.get',globalScope],['policy.set',{scope:'global',expectedRevision:8,patch:{askOnClose:ask,keepRunningOnClose:keep}}]]);
+    assert.equal(h.root.ownerDocument.activeElement.getAttribute('aria-label'),'When closing the last window');
+  }
+});
+
+test('restoring close defaults clears both original overrides and the reset names the merged setting once',async()=>{
+  for(const reset of [false,true]) {
+    const h=fixture([model(null,2,closeRows(false,true)),model(null,3,closeRows(true,false,false))],{server:null});
+    await renderSettings(h.ctx);
+    if(reset) await element(h.root,'BUTTON','Reset available device overrides').fire('click');
+    else {await option(h,'When closing the last window','');await save(h);}
+    assert.deepEqual(h.calls[1],['policy.set',{scope:'global',expectedRevision:2,patch:{askOnClose:null,keepRunningOnClose:null}}]);
+    assert.match(h.root.textContent,/Effective value: Ask every time/);
+    if(reset) assert.equal((h.confirmations[0][1].match(/When closing the last window/g)||[]).length,1);
+  }
+});
+
+test('an incomplete or read-only close pair cannot be edited or selectively reset',async()=>{
+  const pair=closeRows(false,true);
+  for(const rows of [
+    {askOnClose:pair.askOnClose}, {keepRunningOnClose:pair.keepRunningOnClose},
+    closeRows(false,true,true,{ask:{readOnly:true}}),closeRows(false,true,true,{keep:{editable:false}}),
+    closeRows(false,true,true,{keep:{scope:'both'}})
+  ]) {
+    const h=fixture([model(null,1,rows)],{server:null});await renderSettings(h.ctx);
+    const editButton=instant(h,'When closing the last window');
+    assert.ok(!editButton||editButton.disabled);
+    assert.equal(element(h.root,'BUTTON','Reset available device overrides').disabled,true);
+    assert.deepEqual(h.calls,[['policy.get',globalScope]]);
+  }
+  const h=fixture([model(a,1,{...pair,messages:row(false)})]);await renderSettings(h.ctx);
+  assert.ok(!all(h.root).some(n=>['askOnClose','keepRunningOnClose'].includes(n.getAttribute('data-setting-key'))));
+});
+
+test('a late close choice cannot update another scope and revision conflicts are never replayed',async()=>{
+  const late=pending();let live=true;
+  const h=fixture([model(null,4,closeRows(false,false)),late.promise],{server:null,current:()=>live});
+  await renderSettings(h.ctx);const write=option(h,'When closing the last window','tray');
+  await Promise.resolve();assert.equal(h.calls.at(-1)[0],'policy.set');
+  live=false;late.resolve(model(null,5,closeRows(false,true)));await write;
+  assert.deepEqual(h.notifications,[]);assert.deepEqual(h.appearance,[]);
+  const conflict=Object.assign(new Error(),{code:'revisionConflict'});
+  const g=fixture([model(null,1,closeRows(false,false)),conflict,model(null,2,closeRows(true,true))],{server:null});
+  await renderSettings(g.ctx);await option(g,'When closing the last window','tray');await save(g);
+  assert.deepEqual(g.calls.map(([op])=>op),['policy.get','policy.set','policy.get']);
+  assert.match(g.root.textContent,/Values were reloaded/);assert.ok(element(g.root,'BUTTON','Apply this draft'));
+  assert.match(g.root.textContent,/Effective value: Ask every time/);
 });
 
 test('search stays in the selected scope and proxy is read only on entering its category', async () => {
@@ -216,17 +390,154 @@ test("scope quotas distinguish the saved and effective limits and send zero as a
   assert.deepEqual(h.calls[1], ["policy.set", { ...sid(a), expectedRevision: 0, patch: { messageBudgetMiB: 0 } }]);
 });
 
-test("global success delivers the actual six appearance values, omitting serverId and defaults on write", async () => {
+test("global success delivers the actual five appearance values, omitting serverId and defaults on write", async () => {
   const next = { ...deviceRows(), theme: choice("dark", themes, { override: "dark", source: "global", parentValue: "system" }) };
   const h = fixture([model(null, 0, deviceRows()), model(null, 1, next)], { server: null });
   await renderSettings(h.ctx);
   assert.deepEqual(h.appearance, []);
   await option(h, "Theme", "dark");
-  assert.deepEqual(h.appearance, []);
-  await save(h);
+  assert.equal(instant(h,'Theme').value,'dark');
+  assert.ok(!btns(h.root).some(n=>n.getAttribute('aria-label')==='Save'));
   assert.deepEqual(h.calls, [["policy.get", globalScope], ["policy.set", { scope: "global", expectedRevision: 0, patch: { theme: "dark" } }]]);
-  assert.deepEqual(h.appearance, [{ theme: "dark", language: "system", reduceMotion: false, restoreLayout: true, maxPanes: 6, shortcutMode: "standard" }]);
+  assert.deepEqual(h.appearance, [{ theme: "dark", language: "system", reduceMotion: false, maxPanes: 6, shortcutMode: "standard" }]);
   assert.equal(h.notifications.length, 1);
+});
+
+test('global switches commit once on change and restore defaults with a separate null action',async()=>{
+  const initial={cacheMessages:row(true)},changed={cacheMessages:row(false,{parentValue:true,override:false,source:'global'})};
+  const h=fixture([model(null,1,initial),model(null,2,changed),model(null,3,initial)],{server:null,settingsView:{group:'storage'}});
+  await renderSettings(h.ctx);const toggle=instant(h,'Cache message bodies');assert.equal(toggle.type,'checkbox');assert.equal(toggle.getAttribute('role'),'switch');
+  assert.equal(toggle.checked,true);assert.ok(!btns(h.root).some(n=>n.getAttribute('aria-label')==='Edit Cache message bodies'||n.getAttribute('aria-label')==='Save'));
+  toggle.checked=false;await toggle.fire('change');assert.deepEqual(h.calls[1],['policy.set',{scope:'global',expectedRevision:1,patch:{cacheMessages:false}}]);
+  await toggle.fire('change');assert.equal(h.calls.length,2);assert.equal(instant(h,'Cache message bodies').checked,false);
+  await element(h.root,'BUTTON','Restore built-in default: Cache message bodies').fire('click');
+  assert.deepEqual(h.calls[2],['policy.set',{scope:'global',expectedRevision:2,patch:{cacheMessages:null}}]);assert.equal(instant(h,'Cache message bodies').checked,true);
+});
+
+test('enum selection commits immediately and explicit same-value choices differ from inheritance',async()=>{
+  const base={theme:choice('system',themes)},explicit={theme:choice('system',themes,{override:'system',source:'global'})};
+  const h=fixture([model(null,1,base),model(null,2,explicit),model(null,3,base)],{server:null});await renderSettings(h.ctx);
+  const select=instant(h,'Theme');assert.equal(select.value,'');await select.fire('change');assert.equal(h.calls.length,1);
+  select.value='system';await select.fire('change');assert.deepEqual(h.calls[1],['policy.set',{scope:'global',expectedRevision:1,patch:{theme:'system'}}]);
+  const saved=instant(h,'Theme');await saved.fire('change');assert.equal(h.calls.length,2);saved.value='';await saved.fire('change');
+  assert.deepEqual(h.calls[2],['policy.set',{scope:'global',expectedRevision:2,patch:{theme:null}}]);
+});
+
+test('server tri-state controls ignore initialization and invalid values but preserve explicit false',async()=>{
+  const inherited=row(false,{source:'global'}),explicit=row(false,{parentValue:false,override:false,source:'server'});
+  const h=fixture([model(a,4,{messages:inherited}),model(a,5,{messages:explicit}),model(a,6,{messages:inherited})]);await renderSettings(h.ctx);
+  const initial=instant(h,'Narrator messages');assert.deepEqual(initial.children.map(n=>n.value),['','true','false']);
+  await initial.fire('change');initial.value='invalid';await initial.fire('change');assert.equal(h.calls.length,1);
+  initial.value='false';await initial.fire('change');assert.deepEqual(h.calls[1],['policy.set',{...sid(a),expectedRevision:4,patch:{messages:false}}]);
+  const current=instant(h,'Narrator messages');await current.fire('change');assert.equal(h.calls.length,2);current.value='';await current.fire('change');
+  assert.deepEqual(h.calls[2],['policy.set',{...sid(a),expectedRevision:5,patch:{messages:null}}]);
+});
+
+test('changing a dependent preference does not auto-enable background, cached messages or sound',async()=>{
+  const rows={background:row(false),messages:row(true,{active:false,blockedReasons:['backgroundOff']}),chat:row(true),sound:row(false),
+    soundToneWaiting:choice('bell',['bell','chime','pulse'],{scope:'both'})};
+  const h=fixture([model(a,1,rows),model(a,2,{...rows,soundToneWaiting:choice('chime',['bell','chime','pulse'],{scope:'both',override:'chime',source:'server',parentValue:'bell'})})]);
+  await renderSettings(h.ctx);assert.match(h.root.textContent,/will not enable background sync or change other settings/);
+  await categoryButton(h,'notifications').fire('click');assert.match(h.root.textContent,/editing them does not unmute alerts/);
+  const tone=instant(h,'Waiting tone');tone.value='chime';await tone.fire('change');
+  assert.deepEqual(h.calls[1],['policy.set',{...sid(a),expectedRevision:1,patch:{soundToneWaiting:'chime'}}]);
+});
+
+test('integer settings still wait for explicit valid save and cannot enable disabled cache as a side effect',async()=>{
+  const rows={cacheMessages:row(false),messageBudgetMiB:integer(16,0,128,{scope:'both'})};
+  const next={...rows,messageBudgetMiB:integer(0,0,128,{scope:'both',parentValue:16,override:0,source:'server'})};
+  const h=fixture([model(a,2,rows),model(a,3,next)],{settingsView:{group:'storage'}});await renderSettings(h.ctx);
+  await option(h,'Message limit per server (MiB)','custom');const value=all(h.root).find(n=>n.type==='number');assert.ok(value);value.value='0';await value.fire('input');
+  assert.equal(h.calls.length,1);assert.match(h.root.textContent,/editing them does not enable caching/);await save(h);
+  assert.deepEqual(h.calls[1],['policy.set',{...sid(a),expectedRevision:2,patch:{messageBudgetMiB:0}}]);
+});
+
+test('an active integer draft disables instant controls until the explicit edit is cancelled',async()=>{
+  const rows={cacheMessages:row(true),messageBudgetMiB:integer(16,0,128,{scope:'both'})},changed={...rows,cacheMessages:row(false,{parentValue:true,override:false,source:'server'})};
+  const h=fixture([model(a,1,rows),model(a,2,changed)],{settingsView:{group:'storage'}});await renderSettings(h.ctx);
+  await edit(h,'Message limit per server (MiB)');const blocked=instant(h,'Cache message bodies');assert.equal(blocked.disabled,true);
+  blocked.value='false';await blocked.fire('change');assert.equal(h.calls.length,1);await element(h.root,'BUTTON','Cancel').fire('click');
+  const enabled=instant(h,'Cache message bodies');assert.equal(enabled.disabled,false);enabled.value='false';await enabled.fire('change');
+  assert.deepEqual(h.calls[1],['policy.set',{...sid(a),expectedRevision:1,patch:{cacheMessages:false}}]);
+});
+
+test('pending writes keep the current detail, query, expanded section and effective values mounted',async()=>{
+  const rows={...closeRows(false,false),maxPanes:integer(6,1,6)},late=pending();
+  const h=fixture([model(null,1,rows),late.promise],{server:null,settingsView:{group:'workspace'}});await renderSettings(h.ctx);
+  const heading=element(h.root,'H2','Windows and web pages'),search=all(h.root).find(n=>n.type==='search'),more=element(h.root,'SUMMARY','Advanced settings').parentNode,max=settingNode(h,'maxPanes');
+  more.open=true;await more.fire('toggle');const write=option(h,'When closing the last window','tray');await Promise.resolve();
+  assert.equal(h.calls.at(-1)[0],'policy.set');assert.equal(instant(h,'When closing the last window').disabled,true);
+  assert.ok(h.root.contains(heading)&&h.root.contains(search)&&h.root.contains(more)&&h.root.contains(max));
+  assert.match(h.root.textContent,/Effective value: Exit app/);assert.match(h.root.textContent,/Saving settings/);
+  late.resolve(model(null,2,{...closeRows(false,true),maxPanes:rows.maxPanes}));await write;
+  assert.equal(element(h.root,'H2','Windows and web pages'),heading);assert.equal(all(h.root).find(n=>n.type==='search'),search);
+  assert.equal(element(h.root,'SUMMARY','Advanced settings').parentNode,more);assert.equal(more.open,true);assert.equal(settingNode(h,'maxPanes'),max);
+  assert.equal(instant(h,'When closing the last window').disabled,false);assert.match(h.root.textContent,/Settings saved and confirmed/);
+});
+
+test('ordinary failure reads actual values, retains a draft across same-scope remount and never replays it',async()=>{
+  const rows={messages:row(false)},failure=Object.assign(new Error(),{code:'hostUnavailable'}),view={group:'sync'};
+  const h=fixture([model(a,1,rows),failure,model(a,1,rows),model(a,1,rows),model(b,1,rows)],{settingsView:view});await renderSettings(h.ctx);
+  await option(h,'Narrator messages','true');assert.deepEqual(h.calls.map(([op])=>op),['policy.get','policy.set','policy.get']);
+  assert.match(h.root.textContent,/Current values were checked/);assert.match(h.root.textContent,/Unsaved: On/);assert.equal(instant(h,'Narrator messages').value,'');
+  await renderSettings(h.ctx);assert.match(h.root.textContent,/Unsaved: On/);assert.equal(h.calls.filter(([op])=>op==='policy.set').length,1);
+  await renderSettings({...h.ctx,server:b});assert.doesNotMatch(h.root.textContent,/Unsaved: On/);assert.equal(h.calls.filter(([op])=>op==='policy.set').length,1);
+});
+
+test('postcommit errors read matching persisted values without claiming application success or replaying',async()=>{
+  const initial={cacheMessages:row(true)},saved={cacheMessages:row(false,{override:false,source:'global',parentValue:true})};
+  const h=fixture([model(null,1,initial),Object.assign(new Error(),{code:'serviceUnavailable'}),model(null,2,saved)],{server:null,settingsView:{group:'storage'}});
+  await renderSettings(h.ctx);await option(h,'Cache message bodies','false');
+  assert.deepEqual(h.calls.map(([op])=>op),['policy.get','policy.set','policy.get']);assert.equal(instant(h,'Cache message bodies').checked,false);
+  assert.match(h.root.textContent,/application was not confirmed/);assert.doesNotMatch(h.root.textContent,/Unsaved:|Settings saved and confirmed/);assert.equal(h.notifications.length,0);
+});
+
+test('unavailable readback preserves last-read values and disables writes until explicit reload',async()=>{
+  const rows={messages:row(false)},error=Object.assign(new Error(),{code:'hostUnavailable'});
+  const h=fixture([model(a,1,rows),error,error,model(a,2,rows)]);await renderSettings(h.ctx);await option(h,'Narrator messages','true');
+  assert.match(h.root.textContent,/Last-read values and the draft are kept/);assert.equal(instant(h,'Narrator messages').disabled,true);
+  assert.equal(element(h.root,'BUTTON','Apply this draft').disabled,true);assert.match(h.root.textContent,/Unsaved: On/);
+  await element(h.root,'BUTTON','Reload settings').fire('click');assert.equal(instant(h,'Narrator messages').disabled,false);
+  assert.match(h.root.textContent,/Unsaved: On/);assert.equal(h.calls.filter(([op])=>op==='policy.set').length,1);
+});
+
+test('wrong-scope or stale readback cannot replace the current confirmed values',async()=>{
+  for(const data of [model(b,3,{messages:row(true)}),model(a,0,{messages:row(true)})]) {
+    const h=fixture([model(a,1,{messages:row(false)}),new Error(),data]);await renderSettings(h.ctx);await option(h,'Narrator messages','true');
+    assert.match(h.root.textContent,/Work NF/);assert.doesNotMatch(h.root.textContent,/Home NF|Effective value: On/);
+    assert.equal(instant(h,'Narrator messages').disabled,true);assert.match(h.root.textContent,/Unsaved: On/);
+  }
+});
+
+test('multiple failed preferences keep independent drafts, and discarding one does not write or erase the other',async()=>{
+  const rows={background:row(false),autoFollowActive:row(true)},error=new Error(),view={group:'sync'};
+  const h=fixture([model(a,1,rows),error,model(a,1,rows),error,model(a,1,rows)],{settingsView:view});await renderSettings(h.ctx);
+  await option(h,'Allow background sync','true');await option(h,'Automatically follow active narrators','false');
+  assert.deepEqual(Object.keys(view.drafts).sort(),['autoFollowActive','background']);assert.equal(h.calls.filter(([op])=>op==='policy.set').length,2);
+  await element(settingNode(h,'autoFollowActive'),'BUTTON','Discard draft').fire('click');
+  assert.deepEqual(Object.keys(view.drafts),['background']);assert.equal(h.calls.filter(([op])=>op==='policy.set').length,2);
+});
+
+test('a draft that exceeds refreshed numeric limits stays visible and cannot be replayed',async()=>{
+  const initial={messageBudgetMiB:integer(16,0,128,{scope:'both'})},read={messageBudgetMiB:integer(16,0,32,{scope:'both',override:16,source:'server',parentValue:32})};
+  const h=fixture([model(a,1,initial),new Error(),model(a,2,read)],{settingsView:{group:'storage'}});await renderSettings(h.ctx);
+  await option(h,'Message limit per server (MiB)','custom');let value=all(h.root).find(n=>n.type==='number');value.value='64';await value.fire('input');await save(h);
+  assert.match(h.root.textContent,/Unsaved: 64/);assert.equal(element(h.root,'BUTTON','Apply this draft').disabled,true);
+  await edit(h,'Message limit per server (MiB)');value=all(h.root).find(n=>n.type==='number');assert.equal(value.value,'64');assert.equal(value.max,'32');
+  assert.equal(element(h.root,'BUTTON','Save').disabled,true);assert.equal(h.calls.filter(([op])=>op==='policy.set').length,1);
+});
+
+test("available device reset preserves retired overrides and applies appearance even after a nonappearance key", async () => {
+  const git=row(true,{override:true,source:'global'});
+  const rows={messages:row(true,{override:true,source:'global',parentValue:false}),...deviceRows(),
+    theme:choice('dark',themes,{override:'dark',source:'global',parentValue:'system'}),git};
+  const h=fixture([model(null,2,rows),model(null,3,{...deviceRows(),messages:row(false),git})],{server:null});
+  await renderSettings(h.ctx);
+  await element(h.root,'BUTTON','Reset available device overrides').fire('click');
+  assert.deepEqual(h.calls[1],['policy.set',{scope:'global',expectedRevision:2,patch:{messages:null,theme:null}}]);
+  assert.deepEqual(h.appearance,[{theme:'system',language:'system',reduceMotion:false,maxPanes:6,shortcutMode:'standard'}]);
+  assert.doesNotMatch(h.confirmations[0][1],/Git/);
+  assert.equal(element(h.root,'BUTTON','Reset available device overrides').disabled,true);
 });
 
 test("web page loading edits and defaults are device-only and independent of alerts", async () => {
@@ -236,10 +547,10 @@ test("web page loading edits and defaults are device-only and independent of ale
   const rendering = { ...preloaded, backgroundWebRendering: choice("current", modes, { override: "current", source: "global", parentValue: "off" }) };
   const h = fixture([model(null, 0, rows), model(null, 1, preloaded), model(null, 2, rendering)], { server: null });
   await renderSettings(h.ctx);
-  const category = btns(h.root).find(el => el.getAttribute("data-setting-category") === "webLoading");
+  const category = btns(h.root).find(el => el.getAttribute("data-setting-category") === "workspace");
   assert.ok(category);
   await category.fire("click");
-  const group = element(h.root, "H2", "Web page loading").parentNode;
+  const group = element(h.root, "H2", "Windows and web pages").parentNode;
   assert.match(group.textContent, /without enabling notifications or audio/);
   assert.equal(all(group).filter(el => el.textContent === "Effective value: Off").length, 2);
   await option(h, "Preload web pages", "true");
@@ -280,17 +591,15 @@ test("platform pane cap and quiet-hours minute conversion follow the native valu
 
 test("stale revision blocks all further writes; reload is an explicit read only", async () => {
   const conflict = Object.assign(new Error("untrusted wording"), { code: "revisionConflict" });
-  const h = fixture([model(a, 3, { background: row(false) }), conflict, model(a, 12, { background: row(true, { source: "global" }) })]);
+  const h = fixture([model(a,3,{background:row(false)}),conflict,model(a,12,{background:row(true,{source:'global'})}),model(a,13,{background:row(true,{source:'global'})})]);
   await renderSettings(h.ctx);
-  await option(h, "Allow background sync", "true");
-  const oldSave = element(h.root, "BUTTON", "Save");
-  await oldSave.fire("click");
-  await oldSave.fire("click");
+  const oldControl = await edit(h, 'Allow background sync');oldControl.value='true';
+  await oldControl.fire('change');await oldControl.fire('change');await oldControl.fire('change');
   assert.match(h.root.textContent, /Settings changed elsewhere/);
   assert.doesNotMatch(h.root.textContent, /untrusted wording/);
-  assert.deepEqual(h.calls.map(x => x[0]), ["policy.get", "policy.set"]);
-  await element(h.root, "BUTTON", "Reload settings").fire("click");
-  assert.deepEqual(h.calls.map(x => x[0]), ["policy.get", "policy.set", "policy.get"]);
+  assert.deepEqual(h.calls.map(x=>x[0]),['policy.get','policy.set','policy.get']);
+  await element(h.root,'BUTTON','Reload settings').fire('click');
+  assert.deepEqual(h.calls.map(x=>x[0]),['policy.get','policy.set','policy.get','policy.get']);
   assert.match(h.root.textContent, /Device default/);
   assert.match(h.root.textContent, /Unsaved: On/);
   assert.ok(element(h.root,'BUTTON','Apply this draft'));
@@ -301,7 +610,7 @@ test("reset names just this scope and its affected overrides; cancel never write
   const rows = { messages: row(false, { override: false, source: "server" }), git: row(false) };
   const h = fixture([model(a, 9, rows), model(a, 10, { ...rows, messages: row(false) })]);
   await renderSettings(h.ctx);
-  const reset = element(h.root, "BUTTON", "Reset server overrides");
+  const reset = element(h.root, "BUTTON", "Reset available server overrides");
   h.ctx.confirm = async (...args) => { h.confirmations.push(args); return false; };
   await reset.fire("click");
   assert.equal(h.calls.length, 1);
@@ -309,12 +618,44 @@ test("reset names just this scope and its affected overrides; cancel never write
   assert.match(h.confirmations[0][1], /Narrator messages/);
   assert.match(h.confirmations[0][1], /Credentials, site data, caches/);
   assert.doesNotMatch(h.confirmations[0][1], /Git summaries|Home NF/);
-  h.ctx.confirm = async () => true;
-  await reset.fire("click"); // A replaced control cannot dispatch a settings write.
-  assert.equal(h.calls.length, 1);
-  await element(h.root, "BUTTON", "Reset server overrides").fire("click");
-  assert.deepEqual(h.calls[1], ["policy.reset", { ...sid(a), expectedRevision: 9 }]);
-  assert.equal(element(h.root, "BUTTON", "Reset server overrides").disabled, true);
+  await reset.fire('click');assert.equal(h.calls.length,1); // Cancellation keeps the same visible control and never writes.
+  h.ctx.confirm=async()=>true;await reset.fire('click');
+  assert.deepEqual(h.calls[1],['policy.set',{...sid(a),expectedRevision:9,patch:{messages:null}}]);
+  await reset.fire('click');assert.equal(h.calls.length,2); // The replaced old control is now invalid.
+  assert.equal(element(h.root, "BUTTON", "Reset available server overrides").disabled, true);
+});
+
+test("retired and read-only overrides remain untouched by a single available-settings patch", async () => {
+  const rows = {
+    messages: row(false, { override: false, source: "server" }),
+    chat: row(true, { override: true, source: "server" }),
+    status: row(true, { override: true, source: "server", readOnly: true }),
+    git: row(true, { override: true, source: "server" }),
+    allowApprove: row(true, { override: true, source: "server" })
+  };
+  const h = fixture([model(a, 8, rows), model(a, 9, { ...rows, messages: row(false), chat: row(true) })]);
+  await renderSettings(h.ctx);
+  assert.equal(instant(h, 'Status and alerts').disabled, true);
+  assert.ok(!all(h.root).some(n=>['git','allowApprove'].includes(n.getAttribute('data-setting-key'))));
+  await element(h.root, "BUTTON", "Reset available server overrides").fire("click");
+  assert.deepEqual(h.calls[1], ["policy.set", { ...sid(a), expectedRevision: 8, patch: { messages: null, chat: null } }]);
+  assert.doesNotMatch(h.confirmations[0][1], /Git summaries|approval|Status and alerts/);
+  assert.equal(element(h.root, "BUTTON", "Reset available server overrides").disabled, true);
+});
+
+test("read-only policy replies and retired-only overrides cannot trigger a reset", async () => {
+  for (const flags of [{ readOnly: true }, { editable: false }, { editable: 'unexpected' }, { readOnly: null }]) {
+    const data = { ...model(a, 1, { messages: row(true, { override: true, source: "server" }) }), ...flags };
+    const h = fixture([data]);
+    await renderSettings(h.ctx);
+    assert.equal(instant(h, 'Narrator messages').disabled, true);
+    assert.equal(element(h.root, "BUTTON", "Reset available server overrides").disabled, true);
+    await element(h.root, "BUTTON", "Reset available server overrides").fire("click");
+    assert.equal(h.calls.length, 1);
+  }
+  const h = fixture([model(a, 1, { messages: row(false), git: row(true, { override: true, source: "server" }) })]);
+  await renderSettings(h.ctx);
+  assert.equal(element(h.root, "BUTTON", "Reset available server overrides").disabled, true);
 });
 
 test("a late read from A cannot replace B; a stale reset dialog cannot write", async () => {
@@ -328,28 +669,24 @@ test("a late read from A cannot replace B; a stale reset dialog cannot write", a
   await first;
   assert.match(h.root.textContent, /Home NF/);
   assert.doesNotMatch(h.root.textContent, /Work NF/);
-  const waiting = element(h.root, "BUTTON", "Reset server overrides").fire("click");
+  const waiting = element(h.root, "BUTTON", "Reset available server overrides").fire("click");
   await renderInbox({ ...cb, server: null });
   dialog.resolve(true);
   await waiting;
   assert.deepEqual(h.calls, [["policy.get", sid(a)], ["policy.get", sid(b)]]);
 });
 
-test("a global write that completes after navigation cannot announce or change appearance", async () => {
-  const late = pending();
-  let current = true;
+test("a confirmed global write after navigation applies preferences but never changes the old details or announces", async () => {
+  const late = pending();let current = true;
   const h = fixture([model(null, 5, deviceRows()), late.promise], { server: null, current: () => current });
-  await renderSettings(h.ctx);
-  await option(h, "Theme", "dark");
-  const write = save(h);
-  current = false;
-  late.resolve(model(null, 6, deviceRows()));
-  await write;
-  assert.deepEqual(h.appearance, []);
+  await renderSettings(h.ctx);const write = option(h, "Theme", "dark");await Promise.resolve();assert.equal(h.calls.at(-1)[0],'policy.set');
+  const oldText=h.root.textContent;current = false;
+  late.resolve(model(null, 6, {...deviceRows(),theme:choice('dark',themes,{override:'dark',source:'global'})}));await write;
+  assert.equal(h.appearance.length,1);assert.equal(h.appearance[0].theme,'dark');assert.equal(h.root.textContent,oldText);assert.equal(h.ctx.settingsView?.focusKey,undefined);
   assert.deepEqual(h.notifications, []);
 });
 
-test("mismatched and malformed snapshots cannot be edited; unrecognized fields cannot be reset", async () => {
+test("mismatched and malformed snapshots cannot be edited; unknown fields survive available resets", async () => {
   for (const invalid of [model(b, 2, { messages: row(true) }), model(a, 1.5, { messages: row(true) }), model(a, 2, { messages: row("secret-marker") })]) {
     const h = fixture([invalid]);
     await renderSettings(h.ctx);
@@ -357,10 +694,15 @@ test("mismatched and malformed snapshots cannot be edited; unrecognized fields c
     assert.doesNotMatch(h.root.textContent, /secret-marker/);
     assert.equal(btns(h.root).some(n => n.textContent === "Edit"), false);
   }
-  const h = fixture([model(a, 2, { mystery: "sensitive-ignored", messages: row(false, { override: false, source: "server" }) })]);
+  const rows = { mystery: "sensitive-ignored", messages: row(false, { override: false, source: "server" }) };
+  const h = fixture([model(a, 2, rows), model(a, 3, { ...rows, messages: row(false) })]);
   await renderSettings(h.ctx);
   assert.doesNotMatch(h.root.textContent, /sensitive-ignored/);
-  assert.equal(element(h.root, "BUTTON", "Reset server overrides").disabled, true);
+  assert.equal(element(h.root, "BUTTON", "Reset available server overrides").disabled, false);
+  await element(h.root, "BUTTON", "Reset available server overrides").fire("click");
+  assert.deepEqual(h.calls[1], ["policy.set", { ...sid(a), expectedRevision: 2, patch: { messages: null } }]);
+  assert.doesNotMatch(h.confirmations[0][1], /mystery|sensitive-ignored/);
+  assert.match(h.confirmations[0][1], /Unlisted, retired and read-only settings are unchanged/);
 });
 
 const aid = "1".repeat(32), other = "2".repeat(32);
@@ -459,4 +801,145 @@ test("only the mapper is used for host errors; old rows do not survive a failed 
   assert.match(h.root.textContent, /Host unavailable/);
   assert.doesNotMatch(h.root.textContent, /raw-private-host-message|Waiting alert|Unread/);
   assert.equal(h.calls.length, 2);
+});
+
+test('late global acknowledgements must still match scope, revision and exact requested overrides',async()=>{
+  for(const reply of [model(a,6,deviceRows()),model(null,5,deviceRows()),model(null,6,deviceRows())]) {
+    const wait=pending();let current=true;const h=fixture([model(null,5,deviceRows()),wait.promise],{server:null,current:()=>current});await renderSettings(h.ctx);
+    const write=option(h,'Theme','dark');await Promise.resolve();current=false;wait.resolve(reply);await write;
+    assert.equal(h.appearance.length,0);assert.equal(h.notifications.length,0);assert.deepEqual(h.calls.map(([op])=>op),['policy.get','policy.set']);
+  }
+});
+test('the independent global commit callback receives the verified native snapshot without old-view focus or notification',async()=>{
+  const wait=pending(),received=[];let current=true;const h=fixture([model(null,5,deviceRows()),wait.promise],{server:null,current:()=>current,onConfirmedPolicy:v=>received.push(v),settingsView:{}});await renderSettings(h.ctx);
+  const write=option(h,'Theme','dark');await Promise.resolve();current=false;const saved=model(null,6,{...deviceRows(),theme:choice('dark',themes,{override:'dark',source:'global'})});wait.resolve(saved);await write;
+  assert.deepEqual(received,[saved]);assert.equal(h.appearance.length,0);assert.equal(h.notifications.length,0);assert.equal(h.ctx.settingsView.focusKey,undefined);
+});
+test('the actual desktop global application gate refuses stale and wrong-scope snapshots before applying preferences or bindings',()=>{
+  const nativeModel=require('../model.js'),source=require('node:fs').readFileSync(require.resolve('../workbench.js'),'utf8');
+  const start=source.indexOf('  function acceptGlobalPolicy(reply) {'),end=source.indexOf('\n  function section(',start);assert.ok(start>=0&&end>start);
+  const accepted=[],bindings=[],draws=[];const accept=new Function('M','accepted','bindings','draws',`const native=true,document={hidden:false};let language='en',appliedPolicyRevision=-1;function applyPrefs(v){accepted.push(v);language=v.language;}function applyBindings(v){bindings.push(v);}function queueDraw(){draws.push(true);}${source.slice(start,end)}return acceptGlobalPolicy;`)(nativeModel,accepted,bindings,draws);
+  for(const reply of [model(a,10,deviceRows()),{...model(null,10,deviceRows()),serverId:undefined},model(null,-1,deviceRows()),model(null,1.5,deviceRows())])accept(reply);
+  assert.equal(accepted.length,0);const saved=model(null,12,{...deviceRows(),theme:choice('dark',themes,{override:'dark',source:'global'}),language:choice('zh-CN',['system','zh-CN','en'],{override:'zh-CN',source:'global'})});accept(saved);
+  assert.equal(accepted.length,1);assert.equal(accepted[0].theme,'dark');assert.equal(accepted[0].language,'zh-CN');assert.deepEqual(bindings,[saved.settings]);assert.equal(draws.length,1);
+  accept(model(null,11,deviceRows()));assert.equal(accepted.length,1);assert.equal(bindings.length,1);assert.equal(draws.length,1);
+});
+
+test('integer confirmation preserves unrelated row controls and recalculates their editable state for the next change',async()=>{
+  const before=model(null,10,deviceRows()),after=model(null,11,{...deviceRows(),maxPanes:integer(4,1,6,{override:4,source:'global'})});
+  const next=model(null,12,{...after.settings,shortcutMode:choice('disabled',['standard','disabled'],{override:'disabled',source:'global'})});
+  const h=fixture([before,after,next],{server:null,settingsView:{group:'workspace'}});await renderSettings(h.ctx);
+  const mode=await edit(h,'Live pane limit');mode.value='custom';await mode.fire('change');const input=all(h.root).find(n=>n.tagName==='INPUT'&&n.type==='number');assert.ok(input);input.value='4';await input.fire('input');
+  const other=instant(h,'Keyboard shortcuts'),wrap=all(h.root).find(n=>n.getAttribute('data-setting-key')==='shortcutMode');assert.ok(other&&wrap);assert.equal(other.disabled,true);
+  await save(h);assert.equal(instant(h,'Keyboard shortcuts'),other);assert.equal(all(h.root).find(n=>n.getAttribute('data-setting-key')==='shortcutMode'),wrap);assert.equal(other.disabled,false);
+  other.value='disabled';await other.fire('change');assert.deepEqual(h.calls.at(-1),['policy.set',{scope:'global',expectedRevision:11,patch:{shortcutMode:'disabled'}}]);
+});
+
+test('a scoped reset conflict keeps exactly its named null drafts, reads once and never replays or includes hidden fields',async()=>{
+  const before=model(a,21,{cacheMessages:row(false,{override:false,source:'server'}),retentionDays:integer(1,0,30,{scope:'both',override:1,source:'server'}),status:row(true,{override:true,source:'server',readOnly:true}),git:row(true,{override:true,source:'server'}),futureHidden:{opaque:true}});
+  const conflict=Object.assign(new Error(),{code:'revisionConflict'}),h=fixture([before,conflict,{...before,revision:22}],{settingsView:{group:'storage',query:'cache',advancedOpen:false}});await renderSettings(h.ctx);
+  await element(h.root,'BUTTON','Reset available server overrides').fire('click');assert.deepEqual(h.calls,[['policy.get',sid(a)],['policy.set',{...sid(a),expectedRevision:21,patch:{cacheMessages:null,retentionDays:null}}],['policy.get',sid(a)]]);
+  assert.match(h.confirmations[0][1],/Cache message bodies/);assert.match(h.confirmations[0][1],/Message retention/);assert.doesNotMatch(h.confirmations[0][1],/Status and alerts|Git summaries/);
+  assert.deepEqual(Object.keys(h.ctx.settingsView.drafts).sort(),['cacheMessages','retentionDays']);assert.deepEqual(Object.values(h.ctx.settingsView.drafts).map(p=>p.value),[null,null]);assert.equal(h.notifications.length,0);
+});
+test('device reset with only retired, readonly or inherited rows is disabled and cannot request any mutation',async()=>{
+  const h=fixture([model(null,9,{theme:choice('system',themes),language:choice('en',['system','zh-CN','en'],{override:'en',source:'global',readOnly:true}),git:row(true,{override:true,source:'global'}),futureHidden:{raw:true}})],{server:null});await renderSettings(h.ctx);
+  const reset=element(h.root,'BUTTON','Reset available device overrides');assert.equal(reset.disabled,true);await reset.fire('click');assert.deepEqual(h.calls,[['policy.get',globalScope]]);assert.equal(h.confirmations.length,0);
+});
+
+test('scope-wide search results locate a specific advanced row without editing or writing, and back preserves the query',async()=>{
+  const rows={autoFollowActive:row(true),cacheMessages:row(true),messageBudgetMiB:integer(64,0,128,{scope:'both'})};
+  const h=fixture([model(a,1,rows)],{settingsView:{group:'sync'}});await renderSettings(h.ctx);
+  const search=all(h.root).find(n=>n.type==='search');search.value='messageBudgetMiB';await search.fire('input');
+  const results=btns(h.root).filter(n=>n.getAttribute('data-setting-result'));assert.equal(results.length,1);assert.equal(results[0].getAttribute('data-setting-result'),'messageBudgetMiB');
+  await results[0].fire('click');assert.equal(h.ctx.settingsView.group,'storage');assert.equal(h.ctx.settingsView.mobileDetail,true);assert.equal(h.ctx.settingsView.returnKey,'messageBudgetMiB');
+  assert.ok(settingNode(h,'messageBudgetMiB'));assert.equal(element(h.root,'SUMMARY','Advanced settings').parentNode.open,true);assert.equal(all(h.root).some(n=>n.type==='number'),false);
+  await element(h.root,'BUTTON','Back to categories').fire('click');assert.equal(h.ctx.settingsView.mobileDetail,false);assert.equal(h.ctx.settingsView.query,'messageBudgetMiB');assert.equal(search.value,'messageBudgetMiB');assert.deepEqual(h.calls,[['policy.get',sid(a)]]);
+});
+test('search Enter focuses the first readonly result without granting an editor or submitting a patch',async()=>{
+  const h=fixture([model(a,1,{cacheMessages:row(true,{readOnly:true})})],{settingsView:{group:'storage'}});await renderSettings(h.ctx);
+  const search=all(h.root).find(n=>n.type==='search');search.value='cacheMessages';await search.fire('input');let prevented=0;await search.fire('keydown',{key:'Enter',preventDefault:()=>prevented++});
+  assert.equal(prevented,1);assert.equal(h.root.ownerDocument.activeElement,settingNode(h,'cacheMessages'));assert.equal(h.ctx.settingsView.returnKey,'cacheMessages');assert.equal(instant(h,'Cache message bodies').disabled,true);assert.deepEqual(h.calls,[['policy.get',sid(a)]]);
+});
+test('search excludes inherited rows in modified-only mode and reports empty matches without hidden keys or IPC',async()=>{
+  const h=fixture([model(a,1,{cacheMessages:row(true),git:row(true,{override:true,source:'server'}),futureHidden:{secret:'not displayed'}})],{settingsView:{group:'storage',onlyOverrides:true}});await renderSettings(h.ctx);
+  const search=all(h.root).find(n=>n.type==='search');search.value='cacheMessages';await search.fire('input');assert.equal(btns(h.root).some(n=>n.getAttribute('data-setting-result')),false);assert.match(h.root.textContent,/Only modified settings are shown/);
+  search.value='futureHidden';await search.fire('input');assert.match(h.root.textContent,/No modified settings match/);assert.doesNotMatch(h.root.textContent,/not displayed/);assert.deepEqual(h.calls,[['policy.get',sid(a)]]);
+});
+test('a different identity or scope cannot reuse a previous search, group, focus or draft',async()=>{
+  for(const next of [b,{...a,profile:'new-profile'},{...a,authEpoch:a.authEpoch+1},{...a,userId:'another'},{...a,selected:true}]) {
+    const view={group:'storage',query:'cacheMessages',advancedOpen:true,onlyOverrides:true,returnKey:'cacheMessages',scrollTop:99};
+    const rows={cacheMessages:row(true),autoFollowActive:row(true)},h=fixture([model(a,1,rows),model(next,1,rows)],{settingsView:view});await renderSettings(h.ctx);view.drafts={cacheMessages:{value:false,patch:{cacheMessages:false}}};
+    await renderSettings({...h.ctx,server:next});assert.equal(view.query,undefined);assert.equal(view.returnKey,undefined);assert.equal(view.scrollTop,undefined);assert.equal(view.onlyOverrides,undefined);assert.deepEqual(view.drafts??{},{});assert.doesNotMatch(h.root.textContent,/Unsaved:/);
+  }
+});
+test('the actual workbench presentation binding retains only the same scope identity and clears hidden-page state',()=>{
+  const source=require('node:fs').readFileSync(require.resolve('../workbench.js'),'utf8'),start=source.indexOf('  function settingsScope(server) {'),end=source.indexOf('\n  function context(',start);assert.ok(start>=0&&end>start);
+  const state={settingsView:{}},document={hidden:false,activeElement:{id:'settings-search'},addEventListener:()=>{}},workspace={scrollTop:42},focused=[];
+  const root={contains:()=>true,querySelector:selector=>({disabled:false,focus:options=>focused.push([selector,options])})},window={matchMedia:()=>({matches:true}),addEventListener:()=>{}};
+  const helpers=new Function('state','document','$','window',`${source.slice(start,end)}return {settingsScope,settingsViewFor,rememberSettingsPresentation,restoreSettingsPresentation};`)(state,document,()=>workspace,window);
+  const view=helpers.settingsViewFor(a);view.query='cacheMessages';view.mobileDetail=false;assert.equal(helpers.settingsViewFor({...a,name:'renamed'}),view);
+  helpers.rememberSettingsPresentation(root,view);assert.equal(view.scrollTop,42);assert.equal(view.focusId,'settings-search');workspace.scrollTop=0;helpers.restoreSettingsPresentation(root,view);assert.equal(workspace.scrollTop,42);assert.equal(focused[0][0],'#settings-search');assert.equal(focused[0][1].preventScroll,true);
+  assert.notEqual(helpers.settingsViewFor({...a,authEpoch:5}),view);assert.equal(state.settingsView.query,undefined);assert.notEqual(helpers.settingsViewFor(null),view);
+  state.settingsView.query='old';document.hidden=true;helpers.rememberSettingsPresentation(root,state.settingsView);assert.deepEqual(state.settingsView,{});assert.equal(state.settingsOwner,null);
+});
+
+test('typing during the initial pending policy read is retained and used by results when the snapshot arrives',async()=>{
+  const wait=pending(),h=fixture([wait.promise],{settingsView:{group:'sync'}});const load=renderSettings(h.ctx);
+  const search=all(h.root).find(n=>n.type==='search');assert.ok(search);search.value='messageBudgetMiB';await search.fire('input');assert.equal(h.ctx.settingsView.query,'messageBudgetMiB');
+  wait.resolve(model(a,1,{autoFollowActive:row(true),messageBudgetMiB:integer(64,0,128,{scope:'both'})}));await load;
+  const results=btns(h.root).filter(n=>n.getAttribute('data-setting-result'));assert.deepEqual(results.map(n=>n.getAttribute('data-setting-result')),['messageBudgetMiB']);assert.equal(search.value,'messageBudgetMiB');assert.deepEqual(h.calls,[['policy.get',sid(a)]]);
+});
+test('the actual workbench clears cached settings outside the settings page and restores readonly rows rather than disabled controls',()=>{
+  const source=require('node:fs').readFileSync(require.resolve('../workbench.js'),'utf8'),start=source.indexOf('  function settingsScope(server) {'),end=source.indexOf('\n  function context(',start);
+  const state={screen:'home',settingsView:{query:'old',drafts:{cacheMessages:{value:false}}},settingsOwner:'old'},events={},document={hidden:false,activeElement:{},addEventListener:(name,fn)=>events['doc:'+name]=fn},window={addEventListener:(name,fn)=>events['win:'+name]=fn,matchMedia:()=>({matches:false})};
+  const main={scrollTop:0},focused=[],readonly={disabled:true,focus:()=>assert.fail('disabled control cannot receive restored focus')},row={disabled:false,querySelector:()=>readonly,focus:options=>focused.push(options)},root={querySelector:()=>row};
+  const h=new Function('state','document','window','$',`${source.slice(start,end)}return {restoreSettingsPresentation};`)(state,document,window,()=>main);
+  document.hidden=true;events['doc:visibilitychange']();assert.deepEqual(state.settingsView,{});assert.equal(state.settingsOwner,null);
+  document.hidden=false;state.settingsView={query:'again'};state.settingsOwner='same';events['win:pagehide']();assert.deepEqual(state.settingsView,{});assert.equal(state.settingsOwner,null);
+  h.restoreSettingsPresentation(root,{returnKey:'cacheMessages',scrollTop:12,mobileDetail:true});assert.equal(main.scrollTop,12);assert.deepEqual(focused,[{preventScroll:true}]);
+});
+
+test('settings motion is triggered by explicit navigation and advanced expansion, never initial read or search refresh',async()=>{
+  const h=fixture([model(a,1,{autoFollowActive:row(true),cacheMessages:row(true),messageBudgetMiB:integer(64,0,128,{scope:'both'})})],{settingsView:{group:'sync'}});await renderSettings(h.ctx);
+  const detail=all(h.root).find(n=>n.className==='settings-detail');assert.equal(detail.getAttribute('data-setting-motion'),undefined);
+  await categoryButton(h,'storage').fire('click');assert.equal(detail.getAttribute('data-setting-motion'),'navigation');await detail.fire('animationend');assert.equal(detail.getAttribute('data-setting-motion'),'');
+  const summary=element(h.root,'SUMMARY','Advanced settings'),more=summary.parentNode;more.open=true;await more.fire('toggle');assert.equal(more.getAttribute('data-setting-motion'),undefined);
+  more.open=false;await more.fire('toggle');await summary.fire('click');more.open=true;await more.fire('toggle');assert.equal(more.getAttribute('data-setting-motion'),'expand');await more.fire('animationcancel');assert.equal(more.getAttribute('data-setting-motion'),'');
+  const search=all(h.root).find(n=>n.type==='search');search.value='cacheMessages';await search.fire('input');assert.equal(detail.getAttribute('data-setting-motion'),'');assert.deepEqual(h.calls,[['policy.get',sid(a)]]);
+});
+test('confirmed status animates only once, while failures and rereads do not animate confirmation',async()=>{
+  const before=model(a,1,{cacheMessages:row(true)}),after=model(a,2,{cacheMessages:row(false,{override:false,source:'server'})});
+  const h=fixture([before,after],{settingsView:{group:'storage'}});await renderSettings(h.ctx);await option(h,'Cache message bodies','false');
+  const note=all(h.root).find(n=>n.getAttribute('data-setting-feedback')==='true');assert.equal(note.getAttribute('data-setting-motion'),'confirmed');await note.fire('animationend');
+  await categoryButton(h,'storage').fire('click');const redrawn=all(h.root).find(n=>n.getAttribute('data-setting-feedback')==='true');assert.equal(redrawn.getAttribute('data-setting-motion'),undefined);
+  const failed=fixture([before,new Error(),before],{settingsView:{group:'storage'}});await renderSettings(failed.ctx);await option(failed,'Cache message bodies','false');assert.ok(!all(failed.root).some(n=>n.getAttribute('data-setting-motion')==='confirmed'));
+});
+test('device preference, system reduced motion and hidden documents complete settings feedback without animation markers',async()=>{
+  for(const kind of ['device','system','hidden','policy']) {
+    const rows={autoFollowActive:row(true),cacheMessages:row(true),...(kind==='policy'?{reduceMotion:deviceRow(true)}:{})};
+    const h=fixture([model(null,1,rows)],{server:null,settingsView:{group:'sync'}}),doc=h.root.ownerDocument;
+    doc.documentElement=new Element(doc,'html');if(kind==='device')doc.documentElement.setAttribute('data-reduce','true');if(kind==='system')doc.defaultView={matchMedia:()=>({matches:true})};if(kind==='hidden')doc.hidden=true;
+    await renderSettings(h.ctx);await categoryButton(h,'storage').fire('click');assert.ok(!all(h.root).some(n=>n.getAttribute('data-setting-motion')));assert.equal(h.ctx.settingsView.group,'storage');
+  }
+  const css=require('node:fs').readFileSync(require.resolve('../settings.css'),'utf8');assert.match(css,/prefers-reduced-motion:no-preference/);assert.match(css,/:root\[data-reduce=true\] \[data-setting-motion\] \{animation:none!important\}/);assert.match(css,/navigation\] \{animation:nf-settings-enter \.15s/);
+});
+
+test('rapid repeated settings navigation does not cancel and restart its current animation or leak paired listeners',async()=>{
+  const h=fixture([model(a,1,{autoFollowActive:row(true),cacheMessages:row(true)})],{settingsView:{group:'sync'}});await renderSettings(h.ctx);const detail=all(h.root).find(n=>n.className==='settings-detail');
+  await categoryButton(h,'storage').fire('click');const firstEnd=detail.listeners.get('animationend')[0];assert.equal(detail.getAttribute('data-setting-motion'),'navigation');
+  await categoryButton(h,'sync').fire('click');assert.equal(detail.listeners.get('animationend')[0],firstEnd);assert.equal(detail.listeners.get('animationend').length,1);assert.equal(detail.listeners.get('animationcancel').length,1);
+  await detail.fire('animationcancel',{target:all(h.root).find(n=>n.tagName==='H2')});assert.equal(detail.getAttribute('data-setting-motion'),'navigation');
+  await detail.fire('animationend');assert.equal(detail.getAttribute('data-setting-motion'),'');assert.equal(detail.listeners.get('animationend').length,0);assert.equal(detail.listeners.get('animationcancel').length,0);
+  await categoryButton(h,'storage').fire('click');firstEnd({target:detail});assert.equal(detail.getAttribute('data-setting-motion'),'navigation');await detail.fire('animationcancel');assert.equal(detail.getAttribute('data-setting-motion'),'');
+});
+
+test('changing the device or system motion preference clears current markers immediately and disposes preference observers',async()=>{
+  const disposers=[],media={matches:false,addEventListener:(_name,fn)=>{media.changed=fn;},removeEventListener:()=>{media.removed=true;}},observer={};
+  class Observer {constructor(fn){observer.changed=fn;}observe(){observer.observed=true;}disconnect(){observer.disconnected=true;}}
+  const h=fixture([model(a,1,{autoFollowActive:row(true),cacheMessages:row(true)})],{settingsView:{group:'sync'},onDispose:fn=>disposers.push(fn)}),doc=h.root.ownerDocument;
+  doc.documentElement=new Element(doc,'html');doc.defaultView={matchMedia:()=>media,MutationObserver:Observer};await renderSettings(h.ctx);const detail=all(h.root).find(n=>n.className==='settings-detail');
+  await categoryButton(h,'storage').fire('click');assert.equal(detail.getAttribute('data-setting-motion'),'navigation');doc.documentElement.setAttribute('data-reduce','true');observer.changed();assert.equal(detail.getAttribute('data-setting-motion'),'');
+  doc.documentElement.setAttribute('data-reduce','false');observer.changed();assert.equal(detail.getAttribute('data-setting-motion'),'');await categoryButton(h,'sync').fire('click');assert.equal(detail.getAttribute('data-setting-motion'),'navigation');
+  media.matches=true;media.changed();assert.equal(detail.getAttribute('data-setting-motion'),'');for(const dispose of disposers)dispose();assert.equal(media.removed,true);assert.equal(observer.disconnected,true);
 });
