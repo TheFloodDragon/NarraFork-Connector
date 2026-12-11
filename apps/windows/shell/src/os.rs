@@ -15,8 +15,8 @@ mod prompts;
 pub(crate) mod tray;
 
 pub use credentials::{
-    cache_key, cleanup, forget_login, forget_session, read_login, read_session, write_login,
-    write_session,
+    cache_key, cleanup, forget_login, forget_session, proxy_settings_key, read_login, read_session,
+    write_login, write_session,
 };
 pub use desktop::{DesktopEvent, DesktopReason, DesktopState, OsMonitor};
 pub use device::device_facts;

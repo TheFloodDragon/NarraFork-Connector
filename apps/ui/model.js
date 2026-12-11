@@ -14,7 +14,7 @@
     back: ['paneId'], tile: ['ratio'], movePane: ['paneId','slot'], detachPane: ['paneId'], nativeLogin: ['serverId'],
     nativeRestore: ['serverId'], nativeMfa: ['serverId','method'], 'layout.get': [], 'layout.save': ['revision','layout'],
     'layout.reset': ['revision'], 'layout.savePreset':['revision','slot'], 'layout.restorePreset':['revision','slot'], 'layout.removePreset':['revision','slot'],
-    restoreLayout: ['revision'], 'network.get': [], 'network.set': ['proxy'], 'policy.get': ['scope','serverId'],
+    restoreLayout: ['revision'], 'network.get': [], 'network.set': ['proxy','credentials'], 'policy.get': ['scope','serverId'],
     'policy.set': ['scope','serverId','expectedRevision','patch'], 'policy.reset': ['scope','serverId','expectedRevision'],
     'inbox.list': ['serverId'], 'inbox.view': ['actionId'], 'assets.usage': ['serverId'], 'assets.clear': ['serverId'],
     'assets.gc': ['serverId'], 'assets.rebuild': ['serverId'], 'reader.view': ['serverId','narratorId'],
@@ -41,7 +41,10 @@
       if (Object.hasOwn(args,'ratio') && !(Number.isInteger(args.ratio) && args.ratio >= 20 && args.ratio <= 80)) throw fail('invalidRequest');
       if (Object.hasOwn(args,'method') && !['totp','backup'].includes(args.method)) throw fail('invalidRequest');
       if ((Object.hasOwn(args,'revision') && !number(args.revision)) || (Object.hasOwn(args,'expectedRevision') && !number(args.expectedRevision))) throw fail('invalidRequest');
-      if (op === 'network.set') args = {proxy:proxy(args.proxy)};
+      if (op === 'network.set') {
+        const route = proxy(args.proxy);
+        args = Object.hasOwn(args,'credentials') ? {proxy:route,credentials:proxyCredentials(route.mode,args.credentials)} : {proxy:route};
+      }
       if (!invoke) throw fail('preview');
       let out;
       try { out = await invoke('connector', {request:{op, ...args}}); } catch { throw fail('hostUnavailable'); }
@@ -97,11 +100,27 @@
     }
     return {mode:raw.mode,host,port:raw.port};
   }
+  function proxyCredentials(mode, raw) {
+    if (raw === null) return null;
+    const valid = value => typeof value === 'string' && value.length > 0 && value.length <= 255 &&
+      !/[\u0000-\u001f\u007f-\u009f\uD800-\uDFFF]/u.test(value) && new TextEncoder().encode(value).length <= 255;
+    if (!['http','socks5'].includes(mode) || !plain(raw) || Object.keys(raw).length !== 2 ||
+        !Object.hasOwn(raw,'username') || !Object.hasOwn(raw,'password') || !valid(raw.username) || !valid(raw.password) ||
+        (mode === 'http' && raw.username.includes(':'))) throw fail('invalidProxy');
+    return {username:raw.username,password:raw.password};
+  }
+  function proxyStatus(raw) {
+    if (!plain(raw) || !Object.hasOwn(raw,'hasCredentials')) return proxy(raw);
+    const {hasCredentials,...route} = raw;
+    if (route.mode === 'direct' || hasCredentials !== true) throw fail('invalidCoreReply');
+    return {...proxy(route),hasCredentials};
+  }
   function network(data) {
     try {
       if (!plain(data) || Object.keys(data).length !== 3 || typeof data.restartRequired !== 'boolean') throw fail('invalidCoreReply');
-      const saved = proxy(data.proxy), active = proxy(data.activeProxy);
-      if (data.restartRequired !== (JSON.stringify(saved) !== JSON.stringify(active))) throw fail('invalidCoreReply');
+      const saved = proxyStatus(data.proxy), active = proxyStatus(data.activeProxy);
+      const different = JSON.stringify(saved) !== JSON.stringify(active);
+      if ((different && !data.restartRequired) || (!different && data.restartRequired && !saved.hasCredentials)) throw fail('invalidCoreReply');
       return {proxy:saved,activeProxy:active,restartRequired:data.restartRequired};
     } catch { throw fail('invalidCoreReply'); }
   }
@@ -188,7 +207,7 @@
     if (e.target?.closest?.('input,textarea,select,[contenteditable=true],dialog')) return null;
     return {KeyN:'add', KeyL:'layout', KeyS:'servers'}[e.code] || null;
   }
-  const api={id, number, cleanText, fail, trustedInvoke, client, mount, proxy, network, serverView, servers, panes, paneMatchesServer, noticeInbox, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
+  const api={id, number, cleanText, fail, trustedInvoke, client, mount, proxy, proxyCredentials, network, serverView, servers, panes, paneMatchesServer, noticeInbox, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
   if (typeof module === 'object' && module.exports) module.exports = Object.freeze(api);
   else globalThis.NFModel = Object.freeze(api);
 })();

@@ -393,7 +393,13 @@ impl NativePane {
         if request.claimed.replace(true) {
             return Err("POPUP_REQUEST_CLAIMED");
         }
-        let state = State::new(parent, expected, self.0.mount.clone(), on_event);
+        let state = State::new(
+            parent,
+            expected,
+            self.0.mount.clone(),
+            self.0.proxy_auth.clone(),
+            on_event,
+        );
         request.child.replace(Rc::downgrade(&state));
         state.popup.replace(Some(request));
         // From here the lease stays until the shared browser's proved exit, even if

@@ -1,76 +1,110 @@
 //! One validated Engine routing snapshot per app start, shared by all browser environments.
-use connector_app::ProxyConfig;
-use serde::Deserialize;
-use serde_json::Value;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Snapshot {
-    proxy: ProxyConfig,
-    active_proxy: ProxyConfig,
-    restart_required: bool,
-}
+use connector_app::{Engine, ProxyConfig, ProxyCredentials};
+use std::sync::Arc;
+use url::Url;
 
 #[derive(Clone)]
 pub(crate) struct BrowserProxy {
     arguments: String,
     route: ProxyConfig,
+    auth: Result<Option<Arc<HttpProxyAuth>>, &'static str>,
+}
+
+pub(crate) struct HttpProxyAuth {
+    origin: url::Origin,
+    pub(crate) credentials: ProxyCredentials,
+}
+
+impl HttpProxyAuth {
+    pub(crate) fn matches_origin(&self, url: &Url) -> bool {
+        url.origin() == self.origin
+    }
+
+    pub(crate) fn accepts_challenge(&self, uri: &str, challenge: &str) -> bool {
+        challenge
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("basic"))
+            && Url::parse(uri).is_ok_and(|url| {
+                self.matches_origin(&url)
+                    && url.path() == "/"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+    }
 }
 
 impl BrowserProxy {
-    pub(crate) fn from_status(value: Value) -> Result<Self, &'static str> {
-        let snapshot: Snapshot =
-            serde_json::from_value(value).map_err(|_| "invalidNetworkConfig")?;
-        snapshot
-            .proxy
-            .validate()
-            .map_err(|_| "invalidNetworkConfig")?;
-        snapshot
-            .active_proxy
-            .validate()
-            .map_err(|_| "invalidNetworkConfig")?;
-        if snapshot.restart_required != (snapshot.proxy != snapshot.active_proxy) {
-            return Err("invalidNetworkConfig");
-        }
-        Self::new(&snapshot.active_proxy)
+    pub(crate) fn from_engine(engine: &Engine) -> Result<Self, &'static str> {
+        Self::new(
+            engine.active_proxy(),
+            engine
+                .active_proxy_credentials()
+                .map_err(|_| "proxyCredentialsUnavailable"),
+        )
     }
 
-    fn new(proxy: &ProxyConfig) -> Result<Self, &'static str> {
-        // Reuse the transport validator before constructing any Chromium arguments. No shell,
-        // URL credentials, PAC, bypass lists, or unvalidated option text crosses this boundary.
-        let proxy = proxy.canonicalized().map_err(|_| "invalidNetworkConfig")?;
-        let arguments = match &proxy {
-            ProxyConfig::Direct {} => "--no-proxy-server".to_owned(),
-            ProxyConfig::Http { host, port } => Self::manual("http", host, *port),
-            ProxyConfig::Socks5 { host, port } => Self::manual("socks5", host, *port),
+    fn new(
+        proxy: &ProxyConfig,
+        credentials: Result<Option<&ProxyCredentials>, &'static str>,
+    ) -> Result<Self, &'static str> {
+        let route = proxy.canonicalized().map_err(|_| "invalidNetworkConfig")?;
+        let (scheme, host, port) = match &route {
+            ProxyConfig::Direct {} => {
+                return Ok(Self {
+                    arguments: "--no-proxy-server".to_owned(),
+                    route,
+                    auth: Ok(None),
+                });
+            }
+            ProxyConfig::Http { host, port } => ("http", host, *port),
+            ProxyConfig::Socks5 { host, port } => ("socks5", host, *port),
         };
-        Ok(Self {
-            arguments,
-            route: proxy,
-        })
-    }
-
-    fn manual(scheme: &str, host: &str, port: u16) -> String {
         let host = if host.contains(':') {
             format!("[{host}]")
         } else {
             host.to_owned()
         };
-        // Chromium's implicit localhost/link-local bypass must not leak traffic around the
-        // selected proxy. A single proxy URI deliberately has no direct:// fallback entry.
-        format!("--proxy-server={scheme}://{host}:{port} --proxy-bypass-list=<-loopback>")
+        let uri = format!("{scheme}://{host}:{port}");
+        let auth = credentials.and_then(|value| match value {
+            Some(credentials) if scheme == "http" => Ok(Some(Arc::new(HttpProxyAuth {
+                origin: Url::parse(&uri)
+                    .map_err(|_| "invalidNetworkConfig")?
+                    .origin(),
+                credentials: credentials.clone(),
+            }))),
+            Some(_) => Err("browserProxyCredentialsUnsupported"),
+            None => Ok(None),
+        });
+        // Disable Chromium's implicit localhost/link-local bypass.
+        let arguments = format!("--proxy-server={uri} --proxy-bypass-list=<-loopback>");
+        Ok(Self {
+            arguments,
+            route,
+            auth,
+        })
     }
 
     pub(crate) fn arguments(&self) -> &str {
         &self.arguments
     }
-    pub(crate) fn download_route(&self) -> ProxyConfig {
-        self.route.clone()
+
+    pub(crate) fn credentials(&self) -> Result<Option<Arc<HttpProxyAuth>>, &'static str> {
+        self.auth.clone()
+    }
+
+    pub(crate) fn download_route(
+        &self,
+    ) -> Result<(ProxyConfig, Option<ProxyCredentials>), &'static str> {
+        let credentials = self.credentials()?.map(|auth| auth.credentials.clone());
+        Ok((self.route.clone(), credentials))
     }
 
     #[cfg(test)]
     pub(crate) fn direct() -> Self {
-        Self::new(&ProxyConfig::default()).unwrap()
+        Self::new(&ProxyConfig::default(), Ok(None)).unwrap()
     }
 }
 
@@ -78,10 +112,6 @@ impl BrowserProxy {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    fn status(proxy: Value) -> Value {
-        json!({"proxy":proxy,"activeProxy":proxy,"restartRequired":false})
-    }
 
     #[test]
     fn routing_is_explicit_and_manual_modes_disable_implicit_bypass() {
@@ -91,8 +121,9 @@ mod tests {
             ("socks5", "127.0.0.1", "socks5://127.0.0.1:8080"),
             ("http", "::1", "http://[::1]:8080"),
         ] {
-            let p = BrowserProxy::from_status(status(json!({"mode":mode,"host":host,"port":8080})))
-                .unwrap();
+            let route =
+                serde_json::from_value(json!({"mode":mode,"host":host,"port":8080})).unwrap();
+            let p = BrowserProxy::new(&route, Ok(None)).unwrap();
             assert_eq!(
                 p.arguments(),
                 format!("--proxy-server={expected} --proxy-bypass-list=<-loopback>")
@@ -103,15 +134,22 @@ mod tests {
 
     #[test]
     fn saved_changes_do_not_change_existing_environment_options() {
-        let active = json!({"mode":"socks5","host":"localhost","port":1080});
-        let initial = BrowserProxy::from_status(status(active.clone())).unwrap();
-        let staged = BrowserProxy::from_status(
-            json!({"proxy":{"mode":"direct"},"activeProxy":active,"restartRequired":true}),
-        )
-        .unwrap();
-        assert_eq!(initial.arguments(), staged.arguments());
-        assert_eq!(initial.download_route(), staged.download_route());
-        assert_eq!(initial.clone().arguments(), initial.arguments());
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+        let first = BrowserProxy::from_engine(&engine).unwrap();
+        let request =
+            json!({"op":"network.set","proxy":{"mode":"socks5","host":"localhost","port":1080}});
+        let reply: serde_json::Value =
+            serde_json::from_str(&engine.call(&request.to_string())).unwrap();
+        assert_eq!(reply["data"]["restartRequired"], true);
+        let staged = BrowserProxy::from_engine(&engine).unwrap();
+        assert_eq!(staged.arguments(), first.arguments());
+        assert_eq!(
+            staged.download_route().unwrap().0,
+            first.download_route().unwrap().0
+        );
+        assert!(staged.download_route().unwrap().1.is_none());
+        assert_eq!(first.clone().arguments(), first.arguments());
     }
 
     #[test]
@@ -128,15 +166,43 @@ mod tests {
             json!({"mode":"http","host":"proxy","port":"80"}),
             json!({"mode":"http","host":"proxy","port":80,"password":"secret"}),
         ] {
-            assert!(BrowserProxy::from_status(status(proxy)).is_err());
+            let result = serde_json::from_value::<ProxyConfig>(proxy);
+            assert!(result.is_err() || BrowserProxy::new(&result.unwrap(), Ok(None)).is_err());
         }
-        assert!(BrowserProxy::from_status(json!({"proxy":{"mode":"direct"},"activeProxy":{"mode":"direct"},"restartRequired":true})).is_err());
-        assert!(
-            BrowserProxy::from_status(
-                json!({"proxy":{"mode":"direct"},"activeProxy":{"mode":"direct"}})
-            )
-            .is_err()
+    }
+
+    #[test]
+    fn basic_auth_matches_only_the_configured_proxy_uri() {
+        let route = ProxyConfig::Http {
+            host: "::1".to_owned(),
+            port: 8080,
+        };
+        let pair = ProxyCredentials::new("fixture-user".into(), "fixture-password".into()).unwrap();
+        let proxy = BrowserProxy::new(&route, Ok(Some(&pair))).unwrap();
+        let auth = proxy.credentials().unwrap().unwrap();
+        let (download_route, download_credentials) = proxy.download_route().unwrap();
+        assert_eq!(download_route, route);
+        assert!(download_credentials.is_some());
+        assert!(auth.accepts_challenge("http://[::1]:8080", "Basic realm=\"fixture\""));
+        for uri in [
+            "http://nf.example:8080/",
+            "https://[::1]:8080/",
+            "http://[::1]:8081/",
+            "http://[::1]:8080/work/",
+            "http://[::1]:8080/?field=other",
+        ] {
+            assert!(!auth.accepts_challenge(uri, "Basic realm=\"fixture\""));
+        }
+        assert!(!auth.accepts_challenge("http://[::1]:8080", "Digest realm=\"fixture\""));
+        assert!(!proxy.arguments().contains("fixture"));
+        let socks = ProxyConfig::Socks5 {
+            host: "::1".to_owned(),
+            port: 8080,
+        };
+        let socks = BrowserProxy::new(&socks, Ok(Some(&pair))).unwrap();
+        assert_eq!(
+            socks.credentials().err(),
+            Some("browserProxyCredentialsUnsupported")
         );
-        assert!(BrowserProxy::from_status(json!({"proxy":{"mode":"direct"},"activeProxy":{"mode":"direct"},"restartRequired":false,"arguments":"--no-proxy-server"})).is_err());
     }
 }

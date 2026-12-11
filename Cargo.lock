@@ -173,11 +173,13 @@ dependencies = [
 name = "connector-app"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
  "connector-assets",
  "connector-layout",
  "connector-policy",
  "connector-profile-scope",
  "connector-service",
+ "getrandom 0.2.17",
  "jni",
  "rusqlite",
  "serde",
@@ -216,6 +218,7 @@ dependencies = [
 name = "connector-net"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bytes",
  "connector-profile-scope",
  "futures-util",

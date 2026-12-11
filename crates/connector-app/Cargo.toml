@@ -14,6 +14,8 @@ connector-assets = { path = "../assets" }
 connector-policy = { path = "../policy" }
 connector-layout = { path = "../layout" }
 connector-service = { path = "../service" }
+chacha20poly1305 = "0.10.1"
+getrandom = "0.2.16"
 zeroize = "1.9"
 rusqlite.workspace = true
 serde.workspace = true

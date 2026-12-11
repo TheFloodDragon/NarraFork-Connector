@@ -10,6 +10,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
@@ -66,6 +67,7 @@ internal class EmbeddedPageOwner private constructor(
     private val app: Context,
     val launch: EmbeddedLaunch,
     val managed: Boolean,
+    private var proxySource: IBinder?,
 ) {
     val token get() = launch.nonce
     private val main = Handler(Looper.getMainLooper())
@@ -337,9 +339,16 @@ internal class EmbeddedPageOwner private constructor(
                 }
             })
             try {
-                connected.postMessage(JSONObject().put("type", "configure").put("version", 1)
+                val configuration = JSONObject().put("type", "configure").put("version", 1)
                     .put("nonce", token).put("mount", launch.server.url)
-                    .put("neighbours", JSONArray(launch.mounts)))
+                    .put("neighbours", JSONArray(launch.mounts))
+                if (launch.proxy.hasCredentials) {
+                    if (!enforceAdmission()) return
+                    val source = requireNotNull(proxySource)
+                    proxySource = null
+                    configuration.put("proxy", EmbeddedProxySource.copy(source, launch.proxy))
+                }
+                connected.postMessage(configuration)
             } catch (_: Exception) {
                 fail(EmbeddedFailure.GUARD_CONFIG_SEND, "请求过滤器无法配置。", "Request guard configuration failed.")
             }
@@ -717,20 +726,21 @@ internal class EmbeddedPageOwner private constructor(
                 context.getSystemService(PowerManager::class.java)?.isInteractive == true
         }.getOrDefault(false)
 
-        fun stage(context: Context, launch: EmbeddedLaunch): Boolean =
-            WebTaskService.isLive(launch.nonce) && obtain(context, launch, managed = true) != null
+        fun stage(context: Context, launch: EmbeddedLaunch, source: IBinder?): Boolean =
+            WebTaskService.isLive(launch.nonce) && obtain(context, launch, managed = true, source) != null
 
-        fun legacy(context: Context, launch: EmbeddedLaunch): EmbeddedPageOwner? =
-            obtain(context, launch, managed = false)
+        fun legacy(context: Context, launch: EmbeddedLaunch, source: IBinder?): EmbeddedPageOwner? =
+            obtain(context, launch, managed = false, source)
 
-        private fun obtain(context: Context, launch: EmbeddedLaunch, managed: Boolean): EmbeddedPageOwner? {
+        private fun obtain(context: Context, launch: EmbeddedLaunch, managed: Boolean, source: IBinder?): EmbeddedPageOwner? {
             check(Looper.myLooper() == Looper.getMainLooper())
             if (!EmbeddedProfiles.inBrowserProcess(context) || !unlocked(context)) return null
             val previous = EmbeddedBrowserProcess.owner
             if (previous != null) return previous.takeIf { !it.closing && it.managed == managed && it.launch == launch }
             if (EmbeddedBrowserProcess.claimed || (!managed && (WebTaskService.hasLiveTask() ||
                     !runCatching { EmbeddedProfiles.isReserved(context, launch) }.getOrDefault(false)))) return null
-            val owner = EmbeddedPageOwner(context.applicationContext, launch, managed)
+            if (launch.proxy.hasCredentials != (source != null)) return null
+            val owner = EmbeddedPageOwner(context.applicationContext, launch, managed, source)
             EmbeddedBrowserProcess.owner = owner
             owner.start()
             return owner.takeUnless { it.closing }

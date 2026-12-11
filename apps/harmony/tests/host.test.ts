@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { Connector, displayLeaseMs, displayPage, isPlainHttp, lockedPage, proxyInput, validId } from '../entry/src/main/ets/host/Connector';
-import type { Bridge, Isolation, NetworkSettings, ProxyConfig, ReaderPage, Server } from '../entry/src/main/ets/host/Connector';
+import { Connector, displayLeaseMs, displayPage, isPlainHttp, lockedPage, proxyCredentialInput, proxyInput, validId } from '../entry/src/main/ets/host/Connector';
+import type { Bridge, Isolation, NetworkSettings, ProxyConfig, ProxyStatus, ReaderPage, Server } from '../entry/src/main/ets/host/Connector';
 const A='a'.repeat(32), B='b'.repeat(32), P='1'.repeat(32), Q='2'.repeat(32), NEXT='3'.repeat(32);
 const record=(id=A,p=P,url='https://same.invalid/a/'):Server=>({id,profile:p,name:'NF',url,selected:false,authEpoch:1,userId:null,cleanup:null});
 class EngineStub implements Bridge {
@@ -70,7 +70,7 @@ describe('native connection settings; no browser transport or live reconnect',()
   const direct:ProxyConfig={mode:'direct'};
   const http:ProxyConfig={mode:'http',host:'proxy.example',port:8080};
   const socks:ProxyConfig={mode:'socks5',host:'::1',port:1080};
-  const state=(proxy:ProxyConfig,activeProxy:ProxyConfig,restartRequired:boolean):NetworkSettings=>({proxy,activeProxy,restartRequired});
+  const state=(proxy:ProxyStatus,activeProxy:ProxyStatus,restartRequired:boolean):NetworkSettings=>({proxy,activeProxy,restartRequired});
   test('get and set use only the approved fields, retaining the active proxy until restart',async()=>{
     const {c,e,s}=await create();e.requests=[];e.log=[];
     e.replies.set('network.get',state(direct,direct,false));expect(await c.network()).toEqual(state(direct,direct,false));
@@ -91,7 +91,34 @@ describe('native connection settings; no browser transport or live reconnect',()
     expect(()=>proxyInput('system','localhost','80')).toThrow('INVALID_PROXY');
     expect(proxyInput('http','127.0.0.1','1').port).toBe(1);expect(proxyInput('socks5','localhost','65535').port).toBe(65535);
   });
-  test('credentials, PAC, wrong shapes and invalid port values never cross the host boundary',async()=>{
+  test('credentials can be replaced or explicitly cleared without seeing the saved values', async () => {
+    const { c,e } = await create(); e.requests = [];
+    const redacted: ProxyStatus = { ...http, hasCredentials: true };
+    const credentials = proxyCredentialInput('http','sample','密码');
+    const restarted = state(redacted,redacted,false);
+    e.replies.set('network.get',restarted);
+    expect(await c.network()).toEqual(restarted);
+    const replacement = state(redacted,redacted,true);
+    e.replies.set('network.set',replacement);
+    expect(await c.setNetwork(http,credentials)).toEqual(replacement);
+    const removed = state(http,redacted,true);
+    e.replies.set('network.set',removed);
+    expect(await c.setNetwork(http,null)).toEqual(removed);
+    expect(e.requests).toEqual([{op:'network.get'},{op:'network.set',proxy:http,credentials},
+      {op:'network.set',proxy:http,credentials:null}]);
+  });
+  test('invalid credential pairs never cross the host boundary', async () => {
+    const { c,e } = await create(); e.requests = [];
+    for (const credentials of [
+      { username: '', password: 'pass' }, { username: 'name', password: '' }, { username: 'name:', password: 'pass' },
+      { username: 'name', password: 'bad\u0085' }, { username: 'name', password: '密码'.repeat(43) },
+      { username: 'name', password: '\ud800' }, { username: 'name', password: 'pass', spare: 1 }
+    ]) await expect(c.setNetwork(http,credentials)).rejects.toThrow('INVALID_PROXY_CREDENTIALS');
+    await expect(c.setNetwork(direct,{username:'name',password:'pass'})).rejects.toThrow('INVALID_PROXY_CREDENTIALS');
+    expect(e.requests).toEqual([]);
+    expect(proxyCredentialInput('socks5','name:scope','😂'.repeat(63)+'abc').password).toBe('😂'.repeat(63)+'abc');
+  });
+  test('routing payload rejects embedded credentials, PAC, wrong shapes and invalid ports',async()=>{
     const {c,e}=await create();e.requests=[];
     for(const proxy of [null,[],{},'direct',{mode:'system'},{mode:'direct',host:'discard-me'},
       {...http,username:'name'},{...http,password:'secret'},{...http,pac:'https://proxy.invalid/pac'},
@@ -108,6 +135,8 @@ describe('native connection settings; no browser transport or live reconnect',()
       {...state(direct,direct,false),restartRequired:'false'},state(direct,direct,true),state(http,direct,false),
       {...state(direct,direct,false),password:'secret'},state({mode:'direct',host:'unexpected'},direct,false),
       {proxy:{...http,password:'secret'},activeProxy:direct,restartRequired:true},
+      state({...direct,hasCredentials:true},direct,true),state({...http,hasCredentials:false},direct,true),
+      state({...http,hasCredentials:true},http,false),
       {proxy:direct,activeProxy:{...http,pac:'https://proxy.invalid/pac'},restartRequired:true},
       {proxy:direct,activeProxy:[],restartRequired:true},
       {proxy:{...http,port:65536},activeProxy:direct,restartRequired:true},

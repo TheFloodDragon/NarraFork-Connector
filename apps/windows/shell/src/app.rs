@@ -132,7 +132,7 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
         | "downloads.list" | "downloads.clear" => &[],
         "downloads.cancel" | "downloads.reveal" => &["id"],
         "sound.preview" => &["kind", "serverId"],
-        "network.set" => &["proxy"],
+        "network.set" => &["proxy", "credentials"],
         "layout.reset" | "restoreLayout" => &["revision"],
         "layout.save" => &["revision", "layout"],
         "layout.savePreset" | "layout.restorePreset" | "layout.removePreset" => {
@@ -198,9 +198,7 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
         return Err("invalidSlot");
     }
     if op == "network.set" {
-        let proxy: connector_app::ProxyConfig =
-            serde_json::from_value(q["proxy"].clone()).map_err(|_| "invalidProxy")?;
-        proxy.validate().map_err(|_| "invalidProxy")?;
+        connector_app::validate_proxy_request(q).map_err(|_| "invalidProxy")?;
     }
     if q.to_string().len() > 32 * 1024 {
         return Err("requestTooLarge");
@@ -528,6 +526,7 @@ impl Worker {
                 if !self.host.active(epoch) {
                     return Err("deviceLocked".into());
                 }
+                self.network.credentials()?;
                 let resp = core(&self.engine, json!({"op":"open","serverId":id}), false)?;
                 let s: Server =
                     serde_json::from_value(resp.clone()).map_err(|_| "invalidCoreReply")?;
@@ -1380,14 +1379,17 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Stri
             let _ = tray_host.tx.send(Job::Tray(action, generation));
         })
     })?;
-    let engine = Arc::new(Engine::open(&root.join("core"))?);
+    let engine = {
+        let key = os::proxy_settings_key().ok();
+        Arc::new(Engine::open_with_proxy_key(
+            &root.join("core"),
+            key.as_ref()
+                .and_then(|bytes| bytes.as_slice().try_into().ok()),
+        )?)
+    };
     // WebView2 caches environment options per user-data folder. Capture active routing before
     // creating even the manager environment; network.set only changes the next app start.
-    let network = crate::network::BrowserProxy::from_status(core(
-        &engine,
-        json!({"op":"network.get"}),
-        false,
-    )?)?;
+    let network = crate::network::BrowserProxy::from_engine(&engine)?;
     let h = host.clone();
     let a = app.clone();
     let e = engine.clone();
@@ -1633,11 +1635,20 @@ mod tests {
             ),
             Ok("network.set")
         );
+        assert_eq!(
+            validate(&json!({
+                "op":"network.set","proxy":{"mode":"http","host":"proxy","port":80},
+                "credentials":{"username":"fixture","password":"fixture"}
+            })),
+            Ok("network.set")
+        );
         for q in [
             json!({"op":"network.set"}),
             json!({"op":"network.get","proxy":{"mode":"direct"}}),
             json!({"op":"network.set","proxy":{"mode":"direct"},"activeProxy":{"mode":"direct"}}),
             json!({"op":"network.set","proxy":{"mode":"direct","password":"hidden"}}),
+            json!({"op":"network.set","proxy":{"mode":"direct"},"credentials":{"username":"fixture","password":"fixture"}}),
+            json!({"op":"network.set","proxy":{"mode":"http","host":"proxy","port":80},"credentials":{"username":"fixture:name","password":"fixture"}}),
             json!({"op":"network.set","proxy":{"mode":"http","host":"proxy --no-proxy-server","port":80}}),
         ] {
             assert!(validate(&q).is_err());

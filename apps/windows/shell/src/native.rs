@@ -66,6 +66,7 @@ struct State {
     notify: Box<dyn Fn(NativeEvent) -> bool>,
     mount: Mount,
     sound: sound_owner::Lease,
+    proxy_auth: Option<std::sync::Arc<crate::network::HttpProxyAuth>>,
     expected: PathBuf,
     parent: Cell<HWND>,
     bounds: Cell<RECT>,
@@ -128,13 +129,21 @@ impl NativePane {
         if !runtime_allowed() {
             return Err("WEBVIEW_RUNTIME_OVERRIDE");
         }
+        let proxy_auth = proxy.credentials()?;
+        // WebView2 also reports a URI for origin auth. Keep document and proxy origins distinct.
+        if proxy_auth
+            .as_ref()
+            .is_some_and(|auth| auth.matches_origin(endpoint))
+        {
+            return Err("proxyOriginConflict");
+        }
         let mount = Mount::new(endpoint).ok_or("INVALID_REMOTE_MOUNT")?;
         let expected = platform::folder(data_path)?;
         let data: Vec<u16> = data_path.as_os_str().encode_wide().chain(Some(0)).collect();
         if data[..data.len() - 1].contains(&0) {
             return Err("PROFILE_DIRECTORY_UNSAFE");
         }
-        let state = State::new(parent, expected, mount, on_event);
+        let state = State::new(parent, expected, mount, proxy_auth, on_event);
         let pending = state.clone();
         let done =
             CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |status, env| {
@@ -181,12 +190,14 @@ impl State {
         parent: HWND,
         expected: PathBuf,
         mount: Mount,
+        proxy_auth: Option<std::sync::Arc<crate::network::HttpProxyAuth>>,
         on_event: impl Fn(NativeEvent) -> bool + 'static,
     ) -> Rc<Self> {
         Rc::new(Self {
             notify: Box::new(on_event),
             mount,
             sound: sound_owner::Lease::new(&expected),
+            proxy_auth,
             expected,
             parent: Cell::new(parent),
             bounds: Cell::default(),

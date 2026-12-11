@@ -1,7 +1,9 @@
 package dev.narrafork.connector
 
 import android.text.InputType
+import android.text.method.PasswordTransformationMethod
 import android.view.View
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -87,8 +89,8 @@ internal class NativePages(private val a: MainActivity) {
         box.addView(
             ui.text(
                 t(
-                    "应用于全部服务器和原网页。保存后，关闭并重新打开应用生效。",
-                    "Applies to every server and original site. Close and reopen the app after saving.",
+                    "应用于全部服务器。保存后，关闭并重新打开应用生效。",
+                    "Applies to every server. Close and reopen the app after saving.",
                 ),
                 14,
                 false,
@@ -114,12 +116,14 @@ internal class NativePages(private val a: MainActivity) {
                 )
                 return@request
             }
-            fun describe(proxy: HostProxy) =
-                when (proxy.mode) {
+            fun describe(proxy: HostProxy): String {
+                val route = when (proxy.mode) {
                     "direct" -> t("直连（忽略系统代理）", "Direct (ignores system proxy)")
                     "http" -> "HTTP · ${proxy.authority}"
                     else -> "SOCKS5 · ${proxy.authority}"
                 }
+                return if (proxy.hasCredentials) route + t(" · 已配置凭证", " · Credentials set") else route
+            }
             val saved = ui.text("", 14, false, true)
             val active = ui.text("", 14, true)
             fun show(value: HostNetworkState) {
@@ -191,18 +195,57 @@ internal class NativePages(private val a: MainActivity) {
                     5,
                 )
             fields.addView(port)
+            val username = ui.field(
+                t("无认证时留空", "Leave blank for no authentication"),
+                type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+                max = 255,
+            ).apply { id = View.generateViewId() }
+            val password = ui.field(
+                t("无认证时留空", "Leave blank for no authentication"),
+                type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                max = 255,
+            ).apply {
+                id = View.generateViewId()
+                transformationMethod = PasswordTransformationMethod.getInstance()
+            }
+            fields.addView(ui.text(t("代理账号", "Proxy username"), 15, true).apply { labelFor = username.id })
+            fields.addView(username)
+            fields.addView(ui.text(t("代理密码", "Proxy password"), 15, true).apply { labelFor = password.id })
+            fields.addView(password)
+            val remove = CheckBox(ui.controlContext).apply {
+                text = t("移除已保存的凭证", "Remove saved credentials")
+                setTextColor(ui.ink)
+                minHeight = ui.dp(48)
+                isSaveEnabled = false
+                visibility = if (state.proxy.hasCredentials) View.VISIBLE else View.GONE
+            }
+            fields.addView(remove)
+            fun clearCredentialInputs() {
+                username.text.clear()
+                password.text.clear()
+            }
+            remove.setOnCheckedChangeListener { _, checked ->
+                if (checked) clearCredentialInputs()
+                username.isEnabled = !checked
+                password.isEnabled = !checked
+            }
             fields.visibility =
                 if (state.proxy.mode == "direct") android.view.View.GONE
                 else android.view.View.VISIBLE
             box.addView(fields)
             selector.setOnCheckedChangeListener { _, checked ->
-                fields.visibility = if (checked == buttons.getValue("direct")) View.GONE else View.VISIBLE
+                val direct = checked == buttons.getValue("direct")
+                if (direct) {
+                    clearCredentialInputs()
+                    remove.isChecked = false
+                }
+                fields.visibility = if (direct) View.GONE else View.VISIBLE
             }
             box.addView(
                 ui.text(
                     t(
-                        "仅支持无认证 HTTP / SOCKS5 代理，不支持密码或 PAC。代理失败时不会改为直连。",
-                        "Only unauthenticated HTTP / SOCKS5 proxies are supported; no passwords or PAC. Proxy failures never fall back to direct.",
+                        "HTTP 和 SOCKS5 均支持账号密码。地址和连接方式未改动时，留空会保留已保存的凭证。",
+                        "HTTP and SOCKS5 accept proxy credentials. Leave both fields blank to keep saved credentials for the same route.",
                     ),
                     14,
                     false,
@@ -238,8 +281,26 @@ internal class NativePages(private val a: MainActivity) {
                         )
                     return@setOnClickListener
                 }
+                val request = cmd("network.set", "proxy" to selected.routeJson())
+                if (selected.mode != "direct") {
+                    try {
+                        val user = username.text.toString()
+                        val pass = password.text.toString()
+                        when {
+                            remove.isChecked -> request.put("credentials", JSONObject.NULL)
+                            user.isNotEmpty() || pass.isNotEmpty() ->
+                                request.put("credentials", selected.credentialInput(user, pass))
+                        }
+                    } catch (_: Exception) {
+                        feedback.text = t(
+                            "请同时填写账号和密码，每项最多 255 个 UTF-8 字节。HTTP 代理账号不能包含冒号。",
+                            "Enter both a username and password, up to 255 UTF-8 bytes each. HTTP proxy usernames cannot contain a colon.",
+                        )
+                        return@setOnClickListener
+                    }
+                }
                 save.isEnabled = false
-                a.core.request(cmd("network.set", "proxy" to selected.json())) saveReply@{ result ->
+                a.core.request(request) saveReply@{ result ->
                     if (token != stamp || !a.ready) return@saveReply
                     save.isEnabled = true
                     val value = runCatching {
@@ -247,13 +308,22 @@ internal class NativePages(private val a: MainActivity) {
                         HostNetworkState.parse(result.getJSONObject("data"))
                     }
                         .getOrNull()
-                    if (value == null)
-                        feedback.text =
+                    if (value == null) {
+                        feedback.text = if (result.optString("error") == "proxyCredentialsUnavailable") {
                             t(
+                                "Android 凭证存储不可用，代理凭证未保存。",
+                                "Android credential storage is unavailable. Proxy credentials could not be saved.",
+                            )
+                        } else t(
                                 "未能保存网络设置，请检查输入后重试。",
                                 "Network settings were not saved. Check the input and retry.",
                             )
-                    else show(value)
+                    } else {
+                        clearCredentialInputs()
+                        remove.isChecked = false
+                        remove.visibility = if (value.proxy.hasCredentials) View.VISIBLE else View.GONE
+                        show(value)
+                    }
                 }
             }
             box.addView(save)

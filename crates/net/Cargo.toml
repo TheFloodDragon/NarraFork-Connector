@@ -9,6 +9,7 @@ publish = false
 test-fixtures = []
 
 [dependencies]
+base64 = "0.22.1"
 connector-profile-scope = { path = "../profile-scope" }
 bytes = "1.12"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }

@@ -13,7 +13,8 @@ async function test() {
     parentPort.postMessage('ready');
     return;
   }
-  for (const args of [[], [null], [0], [''], ['relative'], ['/x\0hidden'], ['/x', 1]]) {
+  for (const args of [[], [null], [0], [''], ['relative'], ['/x\0hidden'], ['/x', 1], ['/x', new Uint8Array(31)],
+    ['/x', new Uint8Array(33)], ['/x', new Int8Array(32)], ['/x', new Uint8Array(32), null]]) {
     const p = host.open(...args); assert.ok(p instanceof Promise); await assert.rejects(p);
   }
   await assert.rejects(host.open('/invalid'));
@@ -21,6 +22,13 @@ async function test() {
   assert.equal(typeof h, 'string');
   assert.equal(await host.call(h, 'a'), 'call:a');
   assert.equal(await host.callNative(h, 'a'), 'native:a');
+  const backing = Uint8Array.from({length: 34}, (_, i) => 0x9f + i);
+  const key = backing.subarray(1, 33);
+  const pending = host.call(h, 'slow');
+  const keyed = host.open('/key-fixture', key);
+  key.fill(0);
+  await pending;
+  await host.close(await keyed);
   for (const key of [0, '', 'nf-0', 'nf-01', 'nf-18446744073709551616', 'nf--1']) await assert.rejects(host.call(key, 'a'));
   for (const input of ['null', 'large', 'a\0b', 'x'.repeat(32769), {}, 0, '']) await assert.rejects(host.call(h, input));
   assert.equal(await host.call(h, 'stats'), '1:0');

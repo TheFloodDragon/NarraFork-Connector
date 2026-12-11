@@ -297,6 +297,169 @@ fn proxy_settings_are_durable_but_do_not_change_the_running_route() {
 }
 
 #[test]
+fn proxy_credentials_are_sealed_and_replacements_are_staged_even_at_the_same_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = [23; 32];
+    let direct = json!({"mode":"direct"});
+    let route = json!({"mode":"http","host":"proxy.example","port":8080});
+    let redacted = json!({"mode":"http","host":"proxy.example","port":8080,"hasCredentials":true});
+    let write = |password: &str| {
+        json!({
+            "op":"network.set","proxy":route,"credentials":{"username":"fixture-proxy-account","password":password}
+        })
+    };
+    let password = "fixture-proxy-password";
+    let replacement = "fixture-changed-password";
+    let engine = Engine::open_with_proxy_key(dir.path(), Some(&key)).unwrap();
+    assert_eq!(
+        ok(&engine, write(password)),
+        json!({
+            "proxy":redacted,"activeProxy":direct,"restartRequired":true
+        })
+    );
+    assert!(engine.active_proxy_credentials().unwrap().is_none());
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("servers.sqlite3")).unwrap();
+        let (raw, sealed): (String, Vec<u8>) = conn
+            .query_row(
+                "SELECT proxy,proxy_secret FROM network_settings",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), route);
+        for text in ["fixture-proxy-account", password] {
+            assert!(!sealed
+                .windows(text.len())
+                .any(|part| part == text.as_bytes()));
+        }
+    }
+    drop(engine);
+
+    let engine = Engine::open_with_proxy_key(dir.path(), Some(&key)).unwrap();
+    assert_eq!(
+        engine
+            .active_proxy_credentials()
+            .unwrap()
+            .unwrap()
+            .password(),
+        password
+    );
+    let get = json!({"op":"network.get"});
+    let retain = json!({"op":"network.set","proxy":route});
+    assert_eq!(ok(&engine, get.clone())["restartRequired"], false);
+    assert_eq!(ok(&engine, retain.clone())["restartRequired"], false);
+    assert_eq!(
+        ok(&engine, write(replacement)),
+        json!({
+            "proxy":redacted,"activeProxy":redacted,"restartRequired":true
+        })
+    );
+    assert_eq!(
+        engine
+            .active_proxy_credentials()
+            .unwrap()
+            .unwrap()
+            .password(),
+        password
+    );
+    assert_eq!(ok(&engine, write(password))["restartRequired"], false);
+    assert_eq!(ok(&engine, write(replacement))["restartRequired"], true);
+    assert_eq!(ok(&engine, retain)["restartRequired"], true);
+    drop(engine);
+
+    let engine = Engine::open_with_proxy_key(dir.path(), Some(&key)).unwrap();
+    assert_eq!(
+        engine
+            .active_proxy_credentials()
+            .unwrap()
+            .unwrap()
+            .password(),
+        replacement
+    );
+    let cleared = ok(
+        &engine,
+        json!({"op":"network.set","proxy":route,"credentials":null}),
+    );
+    assert_eq!(cleared["proxy"], route);
+    assert_eq!(cleared["activeProxy"], redacted);
+    assert_eq!(cleared["restartRequired"], true);
+    assert_eq!(
+        engine
+            .active_proxy_credentials()
+            .unwrap()
+            .unwrap()
+            .password(),
+        replacement
+    );
+    drop(engine);
+    assert!(Engine::open(dir.path())
+        .unwrap()
+        .active_proxy_credentials()
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn proxy_credentials_never_follow_a_route_change_and_can_be_removed_if_the_key_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open_with_proxy_key(dir.path(), Some(&[37; 32])).unwrap();
+    let route = json!({"mode":"socks5","host":"proxy.example","port":1080});
+    let pair = json!({"username":"fixture:user","password":"带空格 的密码"});
+    let set = json!({"op":"network.set","proxy":route,"credentials":pair});
+    ok(&engine, set.clone());
+    let second_route = json!({"mode":"socks5","host":"proxy2.example","port":1080});
+    assert_eq!(
+        ok(&engine, json!({"op":"network.set","proxy":second_route}))["proxy"],
+        second_route
+    );
+    ok(&engine, set.clone());
+    drop(engine);
+
+    let engine = Engine::open(dir.path()).unwrap();
+    assert_eq!(
+        engine.active_proxy_credentials().unwrap_err(),
+        "proxyCredentialsUnavailable"
+    );
+    assert_eq!(
+        invoke(&engine, set, false)["error"],
+        "proxyCredentialsUnavailable"
+    );
+    assert_eq!(
+        ok(&engine, json!({"op":"network.get"}))["activeProxy"]["hasCredentials"],
+        true
+    );
+    let clear = json!({"op":"network.set","proxy":route,"credentials":null});
+    assert_eq!(ok(&engine, clear)["proxy"], route);
+    drop(engine);
+    assert!(Engine::open(dir.path())
+        .unwrap()
+        .active_proxy_credentials()
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn legacy_manual_proxy_migrates_without_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path()).unwrap();
+    let route = json!({"mode":"http","host":"proxy.example","port":8080});
+    ok(&engine, json!({"op":"network.set","proxy":route}));
+    drop(engine);
+    rusqlite::Connection::open(dir.path().join("servers.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE network_settings DROP COLUMN proxy_secret; PRAGMA user_version=3;",
+        )
+        .unwrap();
+    let upgraded = Engine::open(dir.path()).unwrap();
+    assert_eq!(
+        ok(&upgraded, json!({"op":"network.get"}))["activeProxy"],
+        route
+    );
+}
+
+#[test]
 fn invalid_proxy_settings_cannot_overwrite_the_saved_route() {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(dir.path()).unwrap();

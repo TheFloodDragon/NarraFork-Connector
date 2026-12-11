@@ -410,11 +410,13 @@ dependencies = [
 name = "connector-app"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
  "connector-assets",
  "connector-layout",
  "connector-policy",
  "connector-profile-scope",
  "connector-service",
+ "getrandom 0.2.17",
  "jni 0.22.4",
  "rusqlite",
  "serde",
@@ -452,6 +454,7 @@ dependencies = [
 name = "connector-net"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "connector-profile-scope",
  "futures-util",
@@ -530,6 +533,7 @@ dependencies = [
  "sha2 0.11.2",
  "tauri",
  "tauri-build",
+ "tempfile",
  "url",
  "uuid",
  "webview2-com",

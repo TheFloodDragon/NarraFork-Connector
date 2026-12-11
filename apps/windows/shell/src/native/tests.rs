@@ -65,6 +65,99 @@ pub(super) fn run_directory() -> PathBuf {
 type Events = Rc<RefCell<Vec<NativeEvent>>>;
 const ENTRY: &str = "https://fixture.connector.invalid/test/";
 
+#[test]
+#[ignore = "needs an interactive desktop and stable WebView2 Runtime"]
+fn webview_http_proxy_answers_the_proxy_challenge() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+    };
+
+    const PAGE: &str = "http://auth-proxy-fixture.invalid/work/";
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (send, receive) = mpsc::channel();
+    let fixture = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut lines = BufReader::new((&mut stream).take(16384)).lines();
+            let request = lines
+                .next()
+                .and_then(std::result::Result::ok)
+                .unwrap_or_default();
+            let mut authenticated = false;
+            for line in lines
+                .map_while(std::result::Result::ok)
+                .take_while(|line| !line.is_empty())
+            {
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("proxy-authorization") {
+                        authenticated = value.trim() == "Basic Zml4dHVyZTpwYXNzd29yZA==";
+                    }
+                }
+            }
+            if request != format!("GET {PAGE} HTTP/1.1") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else if !authenticated {
+                let _ = stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"fixture\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                send.send(()).unwrap();
+                break;
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = [29; 32];
+    let engine = connector_app::Engine::open_with_proxy_key(dir.path(), Some(&key)).unwrap();
+    let settings = serde_json::json!({
+        "op":"network.set","proxy":{"mode":"http","host":"127.0.0.1","port":port},
+        "credentials":{"username":"fixture","password":"password"},
+    });
+    let reply: serde_json::Value =
+        serde_json::from_str(&engine.call(&settings.to_string())).unwrap();
+    assert_eq!(reply["ok"], true);
+    drop(engine);
+    let engine = connector_app::Engine::open_with_proxy_key(dir.path(), Some(&key)).unwrap();
+    let proxy = crate::network::BrowserProxy::from_engine(&engine).unwrap();
+    let profile = dir.path().join("profile");
+    fs::create_dir(&profile).unwrap();
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+    let hwnd = test_window();
+    let events: Events = Rc::default();
+    let record = events.clone();
+    let pane = NativePane::create_configured(
+        hwnd,
+        &profile,
+        &Url::parse(PAGE).unwrap(),
+        &proxy,
+        move |e| {
+            record.borrow_mut().push(e);
+            true
+        },
+    )
+    .unwrap();
+    ready(&[(&pane, &events)]);
+    pane.allow_navigation().unwrap();
+    pump_until(|| receive.try_recv().is_ok());
+    fixture.join().unwrap();
+    drop(pane);
+    pump_until(|| exited(&events));
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        CoUninitialize();
+    }
+}
+
 pub(super) fn open(hwnd: HWND, path: &Path) -> (NativePane, Events) {
     let events: Events = Rc::default();
     let record = events.clone();

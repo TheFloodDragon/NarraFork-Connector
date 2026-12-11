@@ -27,6 +27,9 @@ pub(super) trait Dialer: Send + Sync {
     fn absolute_form(&self, _ep: &Endpoint) -> bool {
         false
     }
+    fn proxy_authorization(&self) -> Option<&HeaderValue> {
+        None
+    }
     fn dial_socket<'a>(
         &'a self,
         ep: &'a Endpoint,
@@ -250,7 +253,8 @@ pub(super) async fn send(
     {
         return Err(NetError::InvalidInput);
     }
-    let target = if dialer.absolute_form(ep) {
+    let absolute_form = dialer.absolute_form(ep);
+    let target = if absolute_form {
         spec.url.as_str()
     } else {
         &spec.url[Position::BeforePath..]
@@ -265,6 +269,11 @@ pub(super) async fn send(
         .header(header::ACCEPT, "application/json")
         .header(header::ACCEPT_ENCODING, "identity")
         .header(header::CACHE_CONTROL, "no-store");
+    if absolute_form {
+        if let Some(value) = dialer.proxy_authorization() {
+            builder = builder.header(header::PROXY_AUTHORIZATION, value.clone());
+        }
+    }
     // Credential decisions use a fresh wire and never enter the read pool.
     let reusable = matches!(spec.purpose, Purpose::Public | Purpose::Read);
     if !reusable {

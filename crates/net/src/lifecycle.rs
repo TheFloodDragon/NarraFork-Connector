@@ -180,10 +180,28 @@ impl Default for Network {
 impl Network {
     /// Select one immutable process-wide route. Proxy failures never fall back to direct traffic.
     pub fn with_proxy(config: crate::ProxyConfig) -> Result<Self, NetError> {
+        Self::with_proxy_credentials(config, None)
+    }
+
+    pub fn with_proxy_credentials(
+        config: crate::ProxyConfig,
+        credentials: Option<crate::ProxyCredentials>,
+    ) -> Result<Self, NetError> {
         Ok(Self {
             entries: Mutex::default(),
-            dialer: Arc::new(crate::proxy::Platform::new(config)?),
+            dialer: Arc::new(crate::proxy::Platform::with_credentials(
+                config,
+                credentials,
+            )?),
         })
+    }
+
+    /// A saved authenticated route with unreadable credentials remains offline until restart.
+    pub fn with_unavailable_proxy_credentials() -> Self {
+        Self {
+            entries: Mutex::default(),
+            dialer: Arc::new(crate::proxy::UnavailableCredentials),
+        }
     }
     #[cfg(any(test, all(debug_assertions, feature = "test-fixtures")))]
     pub(super) fn synthetic(dialer: Arc<dyn Dialer>) -> Self {
