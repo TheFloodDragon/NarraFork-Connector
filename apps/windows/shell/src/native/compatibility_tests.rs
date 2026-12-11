@@ -6,8 +6,9 @@ use std::{
     fs,
 };
 use webview2_com::{
-    NavigationCompletedEventHandler, WebMessageReceivedEventHandler,
-    WebResourceRequestedEventHandler,
+    CallDevToolsProtocolMethodCompletedHandler, DownloadStartingEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::{
     Win32::{
@@ -60,6 +61,9 @@ struct Fixture {
 }
 impl Fixture {
     fn install(pane: &NativePane) -> Self {
+        Self::install_script(pane, SCRIPT)
+    }
+    fn install_script(pane: &NativePane, script: &'static [u8]) -> Self {
         let loaded = Rc::new(RefCell::new(Vec::new()));
         let requests = Rc::new(RefCell::new(BTreeMap::new()));
         let messages = Rc::new(Cell::new(0));
@@ -88,7 +92,7 @@ impl Fixture {
                 let url=Url::parse(&uri).map_err(|_|E_POINTER)?;
                 let (body,mime):(&[u8],&str)=match url.path() {
                     "/test/"|"/test/outline"|"/test/outline/fixture/page"|"/test/projects/p/teams/t"|"/test/settings/outline-import"|"/test/settings/remote-access"|"/test/settings/workspace"=>(HTML,"text/html; charset=utf-8"),
-                    "/test/compat.js"=>(SCRIPT,"text/javascript"),
+                    "/test/compat.js"=>(script,"text/javascript"),
                     "/test/api/plugins/fixture.html"=>(FRAME,"text/html; charset=utf-8"),
                     "/test/worker.js"=>(b"postMessage('classic');","text/javascript"),
                     "/test/module.js"=>(b"import {value} from './dependency.js';postMessage(value);","text/javascript"),
@@ -225,6 +229,202 @@ fn original_sandbox_frames_workers_and_reviewed_routes_load_without_host_ipc() {
     drop(pane);
     pump_until(|| exited(&events));
     assert!(sound_owner::may_play(&profile_id, Waiting));
+    unsafe {
+        DestroyWindow(hwnd).unwrap();
+        CoUninitialize();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+const WARM_TICKET: &str =
+    "https://fixture.connector.invalid/test/api/fs/download?ticket=fixture_warm_123456";
+const CLAIMED_TICKET: &str = "https://fixture.connector.invalid/test/api/storage/export/download?ticket=fixture_claim_123456";
+const WARM_SCRIPT: &[u8] = br#"'use strict';
+window.addEventListener('narrafork:connector-sound-owner-v1', event => {
+  if(event.detail==='waiting'){event.preventDefault();document.title='warm:claimed';}
+});
+alert('fixture');
+const accepted=confirm('fixture') || prompt('fixture','default')==='default';
+fetch('api/fs/download?ticket=fixture_warm_123456').then(response=>{
+  document.title=!accepted && response.status===403 ? 'warm:loaded' : 'warm:failed';
+});
+"#;
+
+fn fixture_gesture(core: &ICoreWebView2, expression: &str) {
+    let params =
+        serde_json::json!({"expression":expression,"userGesture":true,"returnByValue":true});
+    let wide: Vec<_> = params.to_string().encode_utf16().chain(Some(0)).collect();
+    let done = Rc::new(Cell::new(None));
+    let result = done.clone();
+    unsafe {
+        core.CallDevToolsProtocolMethod(
+            w!("Runtime.evaluate"),
+            PCWSTR(wide.as_ptr()),
+            &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| {
+                result.set(Some(
+                    hr.is_ok()
+                        && serde_json::from_str::<serde_json::Value>(&json)
+                            .is_ok_and(|v| v.get("exceptionDetails").is_none()),
+                ));
+                Ok(())
+            })),
+        )
+        .unwrap();
+    }
+    pump_until(|| done.get().is_some());
+    assert_eq!(done.get(), Some(true));
+}
+
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn warm_document_is_muted_before_navigation_and_promotes_without_reloading() {
+    use crate::{
+        network::BrowserProxy,
+        notices::SoundKind::{Chat, Waiting},
+    };
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+    let root = run_directory();
+    let profile_id = uuid::Uuid::new_v4().simple().to_string();
+    let path = root.join(&profile_id);
+    fs::create_dir(&path).unwrap();
+    let hwnd = test_window();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let log = events.clone();
+    let epoch = sound_owner::epoch(&profile_id);
+    let proxy = BrowserProxy::direct();
+    let pane = NativePane::create_with_mode(
+        hwnd,
+        &path,
+        &Url::parse(ENTRY).unwrap(),
+        &proxy,
+        PaneMode::Warm,
+        move |e| {
+            log.borrow_mut().push(e);
+            true
+        },
+    )
+    .unwrap();
+    // Warm viewports have real dimensions but cannot be assigned a visible layout.
+    pane.set_bounds(0, 0, 700, 400).unwrap();
+    assert!(!pane.0.visible_bounds());
+    ready(&[(&pane, &events)]);
+    let controller = pane.0.current().unwrap();
+    let core = unsafe { controller.CoreWebView2().unwrap() };
+    let fixture = Fixture::install_script(&pane, WARM_SCRIPT);
+    let started_muted = Rc::new(Cell::new(None));
+    let mute_at_start = started_muted.clone();
+    let blocked_blob = Rc::new(Cell::new(None));
+    let blob_result = blocked_blob.clone();
+    let mut flag = BOOL::default();
+    unsafe {
+        controller.IsVisible(&mut flag).unwrap();
+        assert!(!flag.as_bool());
+        let mut viewport = RECT::default();
+        controller.Bounds(&mut viewport).unwrap();
+        assert_eq!((viewport.right, viewport.bottom), (1024, 720));
+        core.Settings()
+            .unwrap()
+            .AreDefaultScriptDialogsEnabled(&mut flag)
+            .unwrap();
+        assert!(!flag.as_bool());
+        core.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |view, args| {
+                if platform::string(|p| args.ok_or(E_POINTER)?.Uri(p))? == ENTRY {
+                    let mut muted = BOOL::default();
+                    view.ok_or(E_POINTER)?
+                        .cast::<ICoreWebView2_8>()?
+                        .IsMuted(&mut muted)?;
+                    mute_at_start.set(Some(muted.as_bool()));
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )
+        .unwrap();
+        core.cast::<ICoreWebView2_4>()
+            .unwrap()
+            .add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                    let args = args.ok_or(E_POINTER)?;
+                    let mut cancel = BOOL::default();
+                    let mut handled = BOOL::default();
+                    args.Cancel(&mut cancel)?;
+                    args.Handled(&mut handled)?;
+                    blob_result.set(Some(cancel.as_bool() && handled.as_bool()));
+                    Ok(())
+                })),
+                &mut 0,
+            )
+            .unwrap();
+    }
+    pane.allow_navigation().unwrap();
+    let title = || platform::string(|p| unsafe { core.DocumentTitle(p) }).unwrap_or_default();
+    pump_until(|| !fixture.loaded.borrow().is_empty() && title().starts_with("warm:"));
+    assert_eq!(title(), "warm:loaded");
+    assert_eq!(started_muted.get(), Some(true));
+    assert!(fixture.denied.borrow().contains(WARM_TICKET));
+    assert_eq!(pane.focus(), Err("NATIVE_NOT_VISIBLE"));
+    assert_eq!(sound_owner::epoch(&profile_id), epoch);
+    pane.set_background_running(false);
+    assert!(!pane.0.activity.wants_suspend());
+    assert!(!pane.0.interactive());
+
+    fixture_gesture(&core, "window.open('/test/outline','_blank'); 1");
+    fixture_gesture(
+        &core,
+        "window.open('https://example.com/guide','_blank'); 1",
+    );
+    fixture_gesture(
+        &core,
+        "const a=document.createElement('a');\n\
+         a.href=URL.createObjectURL(new Blob(['fixture'],{type:'text/plain'}));\n\
+         a.download='fixture.txt'; document.body.append(a); a.click(); a.remove(); 1",
+    );
+    pump_until(|| blocked_blob.get().is_some());
+    assert_eq!(blocked_blob.get(), Some(true));
+    let lifecycle_only = || {
+        events
+            .borrow()
+            .iter()
+            .all(|e| matches!(e, NativeEvent::BrowserStarted(_) | NativeEvent::Ready))
+    };
+    assert!(lifecycle_only());
+
+    fixture_gesture(
+        &core,
+        "const f=document.createElement('iframe'); f.setAttribute('sandbox','allow-scripts');\n\
+         f.src='api/plugins/fixture.html'; document.body.append(f); 1",
+    );
+    pump_until(|| pane.0.download_frames.get() != 0);
+    let loads = fixture.loaded.borrow().len();
+    pane.promote_warm().unwrap();
+    pane.bind_downloads(&profile_id, &proxy, || true);
+    pane.set_bounds(0, 0, 700, 400).unwrap();
+    pump_until(|| title() == "warm:claimed" && sound_owner::may_play(&profile_id, Waiting));
+    assert!(!sound_owner::may_play(&profile_id, Chat));
+    assert_eq!(fixture.loaded.borrow().len(), loads);
+    assert!(pane.0.download_frames.get() > 0);
+    assert_eq!(pane.0.current().as_ref(), Some(&controller));
+    unsafe {
+        core.cast::<ICoreWebView2_8>()
+            .unwrap()
+            .IsMuted(&mut flag)
+            .unwrap();
+        assert!(!flag.as_bool());
+        core.Settings()
+            .unwrap()
+            .AreDefaultScriptDialogsEnabled(&mut flag)
+            .unwrap();
+        assert!(flag.as_bool());
+    }
+    fixture_gesture(&core, &format!("fetch({CLAIMED_TICKET:?}); 1"));
+    pump_until(|| fixture.denied.borrow().contains(CLAIMED_TICKET));
+    assert!(!save::has_active());
+    assert!(lifecycle_only());
+    drop(core);
+    drop(controller);
+    drop(pane);
+    pump_until(|| exited(&events));
     unsafe {
         DestroyWindow(hwnd).unwrap();
         CoUninitialize();

@@ -10,6 +10,7 @@ mod os;
 #[cfg(test)]
 mod packaging_tests;
 mod partition;
+mod preload;
 mod workspace;
 mod workspace_actions;
 

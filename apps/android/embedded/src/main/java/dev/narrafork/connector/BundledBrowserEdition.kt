@@ -37,6 +37,12 @@ internal object BrowserEdition {
     private fun visible(activity: Activity) = !activity.isFinishing && !activity.isDestroyed &&
         activity.hasWindowFocus() && EmbeddedPageOwner.unlocked(activity)
 
+    fun beginPage(activity: Activity, token: String, mode: WebBackgroundMode, warm: Boolean,
+                  onReady: () -> Unit, onEnded: () -> Unit, onDenied: () -> Unit) =
+        EmbeddedPageBinding.begin(activity, token, mode, warm, onReady, onEnded, onDenied)
+    fun holdsPageGrant(token: String): Boolean = EmbeddedPageBinding.holdsGrant(token)
+    fun pageEngineIdle(context: Context): Boolean = EmbeddedBrowserHost.isIdle(context)
+    fun updatePage(token: String, mode: WebBackgroundMode, warm: Boolean) = EmbeddedPageBinding.update(token, mode, warm)
     fun open(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy): Boolean =
         prepared == proxy && visible(activity) && EmbeddedBrowserHost.open(activity, server, servers, proxy)
 
@@ -49,19 +55,18 @@ internal object BrowserEdition {
 
     fun stopTask(context: Context, token: String) = EmbeddedBrowserHost.stopTask(context, token)
 
-    /** Called by the service on its main Looper, before acknowledging the new token. */
+    /** A rendering lease is allowed only for an already presented, independently bound page. */
     fun canStartTask(context: Context, token: String): Boolean {
         if (!opaqueId.matches(token) || !EmbeddedProfiles.inBrowserProcess(context) || !EmbeddedPageOwner.unlocked(context)) return false
-        val current = EmbeddedBrowserProcess.owner ?: return !EmbeddedBrowserProcess.claimed
-        return !current.closing && current.managed && current.token == token
+        val current = EmbeddedBrowserProcess.owner ?: return false
+        return current.requestsRendering() && current.token == token && EmbeddedPageBinding.isLive(token)
     }
 
-    /** Called after this exact service token is removed; no reliance on a manager Activity. */
+    /** Losing system background eligibility parks the session; the manager binding still owns it. */
     fun ownerStopped(context: Context, token: String) {
         if (!opaqueId.matches(token) || !EmbeddedProfiles.inBrowserProcess(context)) return
         val current = EmbeddedBrowserProcess.owner
-        if (current?.managed == true && current.token == token) current.closeBrowser()
-        else if (current == null) EmbeddedProfiles.retireIdle(context.applicationContext, token)
+        if (current?.bound == true && current.token == token && !current.closing) current.renderPolicyChanged()
     }
 
     /** One post-navigation notification, then one terminal notification, both for this nonce only. */

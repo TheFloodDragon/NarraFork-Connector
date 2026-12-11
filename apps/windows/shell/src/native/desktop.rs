@@ -1,5 +1,5 @@
 //! A remote controller is a child of this clipping HWND, never a Tauri Webview.
-use super::{NativeEvent, NativePane, State, platform};
+use super::{NativeEvent, NativePane, PaneMode, State, platform};
 use std::{
     cell::RefCell,
     path::Path,
@@ -197,7 +197,10 @@ impl Surface {
 #[test]
 #[ignore = "requires Windows WebView2 and an interactive desktop"]
 fn child_bounds_tab_switch_and_detach_preserve_the_original_document() {
-    use super::tests::{StoragePage, exited, open, pump_until, ready, run_directory, test_window};
+    use super::tests::{
+        ENTRY, StoragePage, exited, open, pump_until, ready, run_directory, test_window,
+    };
+    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_3, ICoreWebView2_8};
     use windows::{
         Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
         core::{BOOL, Interface},
@@ -215,30 +218,78 @@ fn child_bounds_tab_switch_and_detach_preserve_the_original_document() {
     std::fs::create_dir(&pa).unwrap();
     std::fs::create_dir(&pb).unwrap();
     let (first, fa) = open(a.handle(), &pa);
-    let (second, fb) = open(b.handle(), &pb);
+    let fb = Rc::new(RefCell::new(Vec::new()));
+    let log = fb.clone();
+    let second = NativePane::create_warm_on(
+        &b,
+        &pb,
+        &Url::parse(ENTRY).unwrap(),
+        &crate::network::BrowserProxy::direct(),
+        move |event| {
+            log.borrow_mut().push(event);
+            true
+        },
+    )
+    .unwrap();
+    assert!(second.0.current().is_none());
+    second.promote_warm().unwrap();
     first.set_bounds(0, 31, 600, 300).unwrap();
     a.place(0, 44, 600, 331, 31).unwrap();
     second.hide_on(&b).unwrap();
     ready(&[(&first, &fa), (&second, &fb)]);
+    let mut muted = BOOL::default();
+    unsafe {
+        second
+            .0
+            .current()
+            .unwrap()
+            .CoreWebView2()
+            .unwrap()
+            .cast::<ICoreWebView2_8>()
+            .unwrap()
+            .IsMuted(&mut muted)
+            .unwrap();
+    }
+    assert!(
+        !muted.as_bool(),
+        "a claim before controller ready is a normal creation"
+    );
     let one = StoragePage::install(&first);
     let two = StoragePage::install(&second);
     one.visit(&first, "", "empty");
     one.visit(&first, "?a", "alpha");
     two.visit(&second, "", "empty");
     let core = unsafe { first.0.current().unwrap().CoreWebView2().unwrap() };
+    let activity = core.cast::<ICoreWebView2_3>().unwrap();
+    let is_suspended = || {
+        let mut flag = BOOL::default();
+        unsafe { activity.IsSuspended(&mut flag).unwrap() };
+        flag.as_bool()
+    };
     let before = one.loaded.borrow().len();
     first.hide_on(&a).unwrap();
+    first.set_background_running(false);
+    pump_until(&is_suspended);
+    first.set_background_running(true);
+    pump_until(|| !is_suspended());
     second.set_bounds(0, 31, 600, 300).unwrap();
     b.place(0, 44, 600, 331, 31).unwrap();
     let mut visible = BOOL::default();
     unsafe {
         first.0.current().unwrap().IsVisible(&mut visible).unwrap();
     }
-    assert!(!visible.as_bool());
+    assert!(
+        !visible.as_bool(),
+        "resume must not reveal a hidden controller"
+    );
+    assert_eq!(first.focus(), Err("NATIVE_NOT_VISIBLE"));
+    first.set_background_running(false);
+    pump_until(&is_suspended);
     a.reparent_to(detached.0, "Detached").unwrap();
     first.parent_moved().unwrap();
     first.set_bounds(0, 31, 600, 300).unwrap();
     a.place(0, 0, 600, 331, 31).unwrap();
+    pump_until(|| !is_suspended());
     unsafe {
         assert_eq!(GetParent(a.hwnd), detached.0);
         assert_eq!(GetParent(b.hwnd), manager.0);
@@ -261,6 +312,7 @@ fn child_bounds_tab_switch_and_detach_preserve_the_original_document() {
         before,
         "tab switch and reparent must not reload"
     );
+    drop(activity);
     drop(core);
     drop(first);
     drop(second);
@@ -301,6 +353,17 @@ impl NativePane {
     ) -> platform::Result<Self> {
         Self::create_configured(surface.handle(), path, url, proxy, notify)
     }
+    /// Uses the ordinary navigation/PID handoff, but cannot display or accept input yet.
+    pub(crate) fn create_warm_on(
+        surface: &Surface,
+        path: &Path,
+        url: &Url,
+        proxy: &crate::network::BrowserProxy,
+        notify: impl Fn(NativeEvent) -> bool + 'static,
+    ) -> platform::Result<Self> {
+        surface.hide();
+        Self::create_with_mode(surface.handle(), path, url, proxy, PaneMode::Warm, notify)
+    }
     pub(crate) fn hide_on(&self, surface: &Surface) -> platform::Result<()> {
         // Hide the clipping HWND first. A failed COM call must not leave the old tab exposed.
         surface.hide();
@@ -331,14 +394,7 @@ fn discard(owner: &State) {
     });
 }
 pub(super) fn offer(owner: &Rc<State>, source: String, raw: &str) {
-    if !owner.allowed.get()
-        || !owner.secured.get()
-        || !owner.navigated.get()
-        || owner.closed.get()
-        || !owner.visible_bounds()
-        || !foreground(owner.parent.get())
-        || !owner.mount.document(&source)
-    {
+    if !owner.interactive() || !foreground(owner.parent.get()) || !owner.mount.document(&source) {
         return;
     }
     let Some(target) = owner.mount.external(raw) else {
@@ -389,8 +445,7 @@ impl NativePane {
         })?;
         let t = &self.0;
         if l.at.elapsed() >= TTL
-            || t.closed.get()
-            || !t.visible_bounds()
+            || !t.interactive()
             || !foreground(t.parent.get())
             || l.document != t.doc.get()
             || !t.mount.document(&l.source)
@@ -418,8 +473,7 @@ impl External {
             still_active()
                 && foreground(self.hwnd)
                 && self.owner.upgrade().is_some_and(|t| {
-                    !t.closed.get()
-                        && t.visible_bounds()
+                    t.interactive()
                         && t.doc.get() == self.document
                         && t.parent.get() == self.hwnd
                         && t.current()

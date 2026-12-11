@@ -79,7 +79,9 @@ pub(super) fn install(
                     }
                     // Cancel before looking at a shell handoff: never load this URL in the remote profile.
                     a.SetCancel(true)?;
-                    if let (Some(t), Some(raw), Some(sender)) = (owner, target, sender) {
+                    if let (Some(t), Some(raw), Some(sender)) = (owner, target, sender)
+                        && t.interactive()
+                    {
                         let (mut user, mut redirect) = (
                             windows::core::BOOL::default(),
                             windows::core::BOOL::default(),
@@ -130,7 +132,7 @@ pub(super) fn install(
         let ticket = Rc::downgrade(owner);
         core.add_WindowCloseRequested(
             &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
-                if let Some(t) = ticket.upgrade().filter(|t| !t.closed.get()) {
+                if let Some(t) = ticket.upgrade().filter(|t| !t.closed.get() && !t.is_warm()) {
                     t.close();
                     (t.notify)(NativeEvent::CloseRequested);
                 }
@@ -286,6 +288,31 @@ pub(super) fn install(
     downloads(owner, core)
 }
 
+pub(super) fn suppress_warm_dialogs(core: &ICoreWebView2) -> super::platform::Result<()> {
+    unsafe {
+        core.Settings()
+            .and_then(|s| s.SetAreDefaultScriptDialogsEnabled(false))
+            .and_then(|_| {
+                // Return without accepting, with no UI or deferred handoff.
+                core.add_ScriptDialogOpening(
+                    &ScriptDialogOpeningEventHandler::create(Box::new(|_, _| Ok(()))),
+                    &mut 0,
+                )
+            })
+    }
+    .map_err(|_| "RUNTIME_WARM_DIALOG_POLICY_FAILED")
+}
+
+pub(super) fn restore_script_dialogs(core: &ICoreWebView2) -> super::platform::Result<()> {
+    // WebView2 applies this setting on the next top-level navigation. Do not reload
+    // the adopted document or show any dialog that was requested before adoption.
+    unsafe {
+        core.Settings()
+            .and_then(|s| s.SetAreDefaultScriptDialogsEnabled(true))
+    }
+    .map_err(|_| "RUNTIME_WARM_DIALOG_POLICY_FAILED")
+}
+
 fn terminal_failure(kind: Option<COREWEBVIEW2_PROCESS_FAILED_KIND>) -> bool {
     !matches!(
         kind,
@@ -389,10 +416,7 @@ fn downloads(owner: &Rc<State>, core: &ICoreWebView2) -> Result<()> {
                     return Err(e);
                 }
                 a.SetHandled(true)?;
-                let Some(t) = ticket
-                    .upgrade()
-                    .filter(|t| !t.closed.get() && t.navigated.get() && t.visible_bounds())
-                else {
+                let Some(t) = ticket.upgrade().filter(|t| t.interactive()) else {
                     return Ok(());
                 };
                 if !sender

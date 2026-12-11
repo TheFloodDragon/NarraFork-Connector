@@ -54,7 +54,6 @@ pub(crate) struct Scope {
     server: String,
     active: Box<dyn Fn() -> bool>,
     proxy: crate::network::BrowserProxy,
-    frames: Cell<usize>,
 }
 
 impl NativePane {
@@ -70,14 +69,14 @@ impl NativePane {
                 server: server.to_owned(),
                 active: Box::new(active),
                 proxy: proxy.clone(),
-                frames: Cell::new(0),
             });
         }
     }
 }
 
 fn authorized(t: &State) -> bool {
-    !t.closed.get()
+    !t.is_warm()
+        && !t.closed.get()
         && t.download_scope
             .borrow()
             .as_ref()
@@ -294,7 +293,7 @@ pub(super) fn start(
         args.SetCancel(true)?;
         args.SetHandled(true)?;
     }
-    if !current(owner, owner.doc.get()) || !owner.visible_bounds() || !no_frames(owner) {
+    if !owner.interactive() || !current(owner, owner.doc.get()) || !no_frames(owner) {
         return Ok(());
     }
     let uri = string(|p| unsafe { op.Uri(p) })?;
@@ -404,10 +403,7 @@ pub(super) fn start(
 }
 
 fn no_frames(t: &State) -> bool {
-    t.download_scope
-        .borrow()
-        .as_ref()
-        .is_some_and(|s| s.frames.get() == 0)
+    t.download_frames.get() == 0 && t.download_scope.borrow().is_some()
 }
 
 fn live_count() -> usize {

@@ -69,6 +69,7 @@ private constructor(
     private val neighbours: List<MountPolicy>,
     private val host: Events,
     private val networkOwner: Long,
+    private var silentPreload: Boolean,
     private val workerGate: WorkerGrants,
     val grant: () -> Boolean,
 ) {
@@ -107,6 +108,8 @@ private constructor(
         private set
 
     @Volatile private var suspended = false // external system picker only; never for Home
+    private var renderEnabled = true
+    private var enginePaused = false
     @Volatile private var presented = false
     private var jsDialog: android.app.AlertDialog? = null
     private fun canShowUi() = presented && !closed && !suspended && host.interactive(this)
@@ -114,6 +117,9 @@ private constructor(
 
     fun setPresented(value: Boolean) {
         presented = value && !closed
+        if (presented && silentPreload) {
+            runCatching { WebViewCompat.setAudioMuted(web, false) }.onSuccess { silentPreload = false }
+        }
         (web as SiteWebView).allowInput(presented)
         if (!presented) { jsDialog?.dismiss(); jsDialog = null }
     }
@@ -448,13 +454,27 @@ private constructor(
         web.setDownloadListener { url, _, _, _, _ -> if (canShowUi()) host.download(url) }
     }
 
+    fun setRenderingEnabled(enabled: Boolean) {
+        if (closed || renderEnabled == enabled) return
+        renderEnabled = enabled
+        updateEnginePause()
+    }
+
+    private fun updateEnginePause() {
+        val pause = suspended || !renderEnabled
+        if (pause == enginePaused) return
+        // WebView can best-effort pause this view, not its JS timers. Never pauseTimers() here:
+        // it affects every WebView, including visible tabs. Don't stop or reload the document.
+        if (pause) web.onPause() else web.onResume()
+        enginePaused = pause
+    }
     fun pickerPause(pause: Boolean) {
         if (closed || suspended == pause) return
         suspended = pause
         restrictWorkers()
         if (pause) web.stopLoading()
         web.settings.blockNetworkLoads = pause
-        if (pause) web.onPause() else web.onResume()
+        updateEnginePause()
     }
 
     fun destroy() {
@@ -469,7 +489,7 @@ private constructor(
         (web.parent as? ViewGroup)?.removeView(web)
         runCatching {
             web.stopLoading()
-            web.onPause()
+            if (!enginePaused) web.onPause()
             web.settings.blockNetworkLoads = true
         }
         web.removeAllViews()
@@ -503,6 +523,9 @@ private constructor(
         }
             .getOrDefault(false)
 
+        fun preloadSilentlySupported(): Boolean = runCatching {
+            WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)
+        }.getOrDefault(false)
         fun new(
             activity: Activity,
             server: Server,
@@ -511,6 +534,7 @@ private constructor(
             networkOwner: Long,
             publicPage: Boolean = false,
             taskToken: String? = null,
+            silentPreload: Boolean = false,
             grant: () -> Boolean,
         ): SitePane {
             require(
@@ -558,8 +582,12 @@ private constructor(
                     }
                 )
                 p.cookieManager.setAcceptThirdPartyCookies(view, false)
+                if (silentPreload) {
+                    check(preloadSilentlySupported())
+                    WebViewCompat.setAudioMuted(view, true)
+                }
                 val pane =
-                    SitePane(server, taskToken, name, publicPage, view, mount, neighbours, host, networkOwner, gate, grant)
+                    SitePane(server, taskToken, name, publicPage, view, mount, neighbours, host, networkOwner, silentPreload, gate, grant)
                 view.allowInput(false)
                 pane.install()
                 live.getOrPut(name) { linkedSetOf() }.add(pane)

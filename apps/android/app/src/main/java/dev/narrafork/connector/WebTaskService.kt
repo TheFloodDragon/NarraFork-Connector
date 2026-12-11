@@ -44,12 +44,17 @@ class WebTaskService : Service() {
         private const val READY = 3
         private const val STOP = 4
         private const val DENIED = 5
+        private const val USER_CLOSE = 6
         private val main = Handler(Looper.getMainLooper())
         private val clients = mutableMapOf<String, Client>() // caller's main looper; never persisted
         @Volatile private var service: WebTaskService? = null // owner process only
 
         /** Dispatch while the Activity is still visible, not from an async page/network callback. */
-        fun begin(activity: Activity, token: String, onReady: () -> Unit, onStopped: () -> Unit, onDenied: () -> Unit) {
+        fun begin(activity: Activity, token: String, onReady: () -> Unit, onStopped: () -> Unit, onDenied: () -> Unit) =
+            beginForRendering(activity, token, onReady, onStopped, onDenied, onStopped)
+
+        fun beginForRendering(activity: Activity, token: String, onReady: () -> Unit, onStopped: () -> Unit,
+                              onDenied: () -> Unit, onUserClose: () -> Unit) {
             if (Looper.myLooper() != Looper.getMainLooper()) { main.post(onDenied); return }
             if (!opaqueId.matches(token) || clients.containsKey(token)) { onDenied(); return }
             if (!unlocked(activity)) {
@@ -61,7 +66,7 @@ class WebTaskService : Service() {
                 window.windowVisibility != View.VISIBLE || !canNotify(activity, create = true)) {
                 onDenied(); return
             }
-            val client = Client(token, SystemClock.elapsedRealtime() + START_WINDOW_MS, onReady, onStopped, onDenied)
+            val client = Client(token, SystemClock.elapsedRealtime() + START_WINDOW_MS, onReady, onStopped, onDenied, onUserClose)
             clients[token] = client
             main.postDelayed(client.timeout, START_WINDOW_MS)
             val started = try {
@@ -122,7 +127,7 @@ class WebTaskService : Service() {
 
     /** One independent return address per generation. A cancelled/expired caller cannot accept a late offer. */
     private class Client(val token: String, val deadline: Long, var ready: (() -> Unit)?,
-                         var stopped: (() -> Unit)?, var denied: (() -> Unit)?) {
+                         var stopped: (() -> Unit)?, var denied: (() -> Unit)?, var userClose: (() -> Unit)?) {
         val pipe = Messenger(Handler(Looper.getMainLooper()) { message -> receive(message); true })
         var owner: Messenger? = null
         val death = IBinder.DeathRecipient { main.post { finish(STOP) } }
@@ -148,6 +153,7 @@ class WebTaskService : Service() {
                     callback?.invoke()
                 }
                 STOP, DENIED -> if (owner == null || from?.binder == owner?.binder) finish(message.what)
+                USER_CLOSE -> if (owner != null && from?.binder == owner?.binder) finish(USER_CLOSE)
             }
         }
 
@@ -156,8 +162,12 @@ class WebTaskService : Service() {
             main.removeCallbacks(timeout)
             if (cancel) send(owner, STOP)
             owner?.binder?.let { runCatching { it.unlinkToDeath(death, 0) } }; owner = null
-            val callback = if (result == DENIED && ready != null) denied else stopped
-            ready = null; stopped = null; denied = null
+            val callback = when {
+                result == USER_CLOSE -> userClose
+                result == DENIED && ready != null -> denied
+                else -> stopped
+            }
+            ready = null; stopped = null; denied = null; userClose = null
             callback?.invoke()
         }
     }
@@ -199,7 +209,7 @@ class WebTaskService : Service() {
     private val stopReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == stopAction && intent.`package` == packageName && noticeGeneration != null &&
-                intent.getStringExtra(TOKEN) == noticeGeneration) removeAll(STOP)
+                intent.getStringExtra(TOKEN) == noticeGeneration) removeAll(USER_CLOSE)
         }
     }
     private val systemReceiver = object : BroadcastReceiver() {
@@ -290,7 +300,7 @@ class WebTaskService : Service() {
     }
 
     private fun reject(slot: Slot, reason: Int) {
-        if ((reason == STOP || BrowserEdition.bundled) && !slots.containsKey(slot.token)) BrowserEdition.ownerStopped(this, slot.token)
+        if ((reason != DENIED || BrowserEdition.bundled) && !slots.containsKey(slot.token)) BrowserEdition.ownerStopped(this, slot.token)
         send(slot.client, reason, slot.pipe)
     }
 
@@ -300,7 +310,7 @@ class WebTaskService : Service() {
         main.removeCallbacks(slot.timeout)
         runCatching { slot.client.binder.unlinkToDeath(slot.death, 0) }
         // The browser is in this process. Quiesce it before telling the manager, even if IPC died.
-        reject(slot, if (slot.granted) STOP else reason)
+        reject(slot, if (slot.granted && reason != USER_CLOSE) STOP else reason)
     }
 
     private fun remove(slot: Slot, reason: Int) {

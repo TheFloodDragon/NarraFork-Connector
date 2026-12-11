@@ -63,7 +63,7 @@ pub(super) fn run_directory() -> PathBuf {
 }
 
 type Events = Rc<RefCell<Vec<NativeEvent>>>;
-const ENTRY: &str = "https://fixture.connector.invalid/test/";
+pub(super) const ENTRY: &str = "https://fixture.connector.invalid/test/";
 
 #[test]
 #[ignore = "needs an interactive desktop and stable WebView2 Runtime"]

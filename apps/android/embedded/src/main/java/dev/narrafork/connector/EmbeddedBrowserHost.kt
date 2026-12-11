@@ -39,10 +39,10 @@ internal object EmbeddedBrowserHost {
     // Only a digest, never an Activity or a launch snapshot. Duplicate manager callbacks are benign.
     private var lastStage: String? = null
 
-    /** Called after the manager has received this service generation's start acknowledgement. */
+    /** Called after the manager has received the private page binding's acknowledgement. */
     @Synchronized
     fun stage(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy, token: String): Boolean {
-        if (!opaqueId.matches(token) || !WebTaskService.holdsGrant(token) || EmbeddedProfiles.inBrowserProcess(activity)) return false
+        if (!opaqueId.matches(token) || !EmbeddedPageBinding.holdsGrant(token) || EmbeddedProfiles.inBrowserProcess(activity)) return false
         return try {
             val ui = (activity as? MainActivity)?.ui
             val launch = EmbeddedLaunch.create(server, servers, proxy, ui?.theme, ui?.language, token)
@@ -66,7 +66,7 @@ internal object EmbeddedBrowserHost {
     /** User-initiated display only. No URL, snapshot, reservation or navigation is replayed here. */
     fun present(activity: Activity, token: String): Boolean {
         if (!opaqueId.matches(token) || activity.isFinishing || activity.isDestroyed || !activity.hasWindowFocus() ||
-            !WebTaskService.holdsGrant(token) || EmbeddedProfiles.inBrowserProcess(activity)) return false
+            !EmbeddedPageBinding.holdsGrant(token) || EmbeddedProfiles.inBrowserProcess(activity)) return false
         return try {
             if (!EmbeddedProfiles.presentable(activity, token)) return false
             activity.startActivity(Intent(activity, EmbeddedBrowserActivity::class.java)
@@ -82,8 +82,8 @@ internal object EmbeddedBrowserHost {
         runCatching {
             EmbeddedProfiles.closeTarget(app, null)?.takeIf { it.nonce == token }?.let { sendClose(app, it) }
         }
-        // Also covers the gap between starting the service and publishing a STAGE reservation.
-        WebTaskService.end(app, token)
+        // Also covers the gap between binding the page owner and publishing a STAGE reservation.
+        EmbeddedPageBinding.end(app, token)
     }
 
     fun open(context: Activity, server: Server, servers: List<Server>, proxy: HostProxy): Boolean {
@@ -232,13 +232,13 @@ class EmbeddedBrowserControlReceiver : BroadcastReceiver() {
         when (intent.action) {
             context.packageName + ".embedded.STAGE" -> {
                 val launch = runCatching { EmbeddedLaunch.fromStage(context, intent) }.getOrNull() ?: return
-                if (!WebTaskService.isLive(launch.nonce)) {
+                if (!EmbeddedPageBinding.isLive(launch.nonce)) {
                     EmbeddedProfiles.retireIdle(app, launch.nonce)
                     return
                 }
                 val source = intent.extras?.getBinder(EmbeddedProxySource.EXTRA)
                 if (!EmbeddedPageOwner.stage(app, launch, source) && EmbeddedBrowserProcess.owner?.token != launch.nonce) {
-                    WebTaskService.end(app, launch.nonce)
+                    EmbeddedPageBinding.end(app, launch.nonce)
                 }
             }
             context.packageName + ".embedded.CLOSE" -> {
@@ -556,7 +556,7 @@ internal object EmbeddedProfiles {
     private fun matches(record: JSONObject, launch: EmbeddedLaunch): Boolean =
         record.opt("nonce") == launch.nonce && record.opt("profile") == launch.server.profile
 
-    /** Called with an acknowledged, live service Binder in the manager. A claimed record with a
+    /** Called with an acknowledged, live page Binder in the manager. A claimed record with a
      * free OS lease is a dead runtime; only an unexpired STAGE or a lock-owning owner may be shown. */
     fun presentable(context: Context, token: String): Boolean {
         fun live(record: JSONObject?, held: Boolean): Boolean = record != null && record.has("taskDigest") &&
@@ -585,7 +585,7 @@ internal object EmbeddedProfiles {
     }
 
     fun claimTask(context: Context, launch: EmbeddedLaunch) {
-        check(inBrowserProcess(context) && WebTaskService.isLive(launch.nonce))
+        check(inBrowserProcess(context) && EmbeddedPageBinding.isLive(launch.nonce))
         val record = requireNotNull(readState(context))
         check(pending(record) && matches(record, launch) && record.opt("taskDigest") == launch.digest())
         check(!record.has("servicePid") || record.getInt("servicePid") == Process.myPid())
@@ -656,9 +656,9 @@ internal object EmbeddedProfiles {
             val record = readState(context)
             if (record == null || !target.matches(record) || record.getBoolean("claimed")) return@use false
             if (!record.optBoolean("cancelled")) atomicWrite(state(context), record.put("cancelled", true).toString())
-            record.has("taskDigest") && WebTaskService.isLive(target.nonce)
+            record.has("taskDigest") && EmbeddedPageBinding.isLive(target.nonce)
         }
-        if (stopService) WebTaskService.end(context, target.nonce)
+        if (stopService) EmbeddedPageBinding.end(context, target.nonce)
         retireIdle(context)
         return true
     }
@@ -677,10 +677,10 @@ internal object EmbeddedProfiles {
                 try {
                     val record = readState(app)
                     if (stoppedToken != null && record?.opt("nonce") == stoppedToken && record.has("taskDigest") &&
-                        !record.getBoolean("claimed") && !record.optBoolean("cancelled") && !WebTaskService.isLive(stoppedToken)) {
+                        !record.getBoolean("claimed") && !record.optBoolean("cancelled") && !EmbeddedPageBinding.isLive(stoppedToken)) {
                         atomicWrite(state(app), record.put("cancelled", true).toString())
                     }
-                    if (WebTaskService.hasLiveTask()) return@runCatching null
+                    if (EmbeddedPageBinding.hasHandoffs() || WebTaskService.hasLiveTask()) return@runCatching null
                     if (pending(record)) return@runCatching (requireNotNull(record).getLong("issuedAt") +
                         RESERVATION_MILLIS + 1 - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
                     EmbeddedBrowserProcess.lease = lease

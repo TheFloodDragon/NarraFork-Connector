@@ -4,49 +4,52 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WebPreloadPreferenceTest {
-    private val a = Server("a".repeat(32), "Private alias", "https://local.invalid/team/", "b".repeat(32), true, 9, "private-user", null)
+    private val a = Server("a".repeat(32), "Private alias", "https://local.invalid/team/", "b".repeat(32), true, 9, null, null)
     private val b = a.copy(id = "c".repeat(32), profile = "d".repeat(32))
-    private var saved: String? = null
-    private val choice = WebPreloadPreference({ saved }, { saved = it })
+    private val choice = WebPreloadPreference()
+    private fun take(vararg servers: Server, occupied: (String) -> Boolean = { false }) =
+        choice.take(servers.associateBy { it.id }, occupied)
 
-    @Test fun unsetNeverChoosesTheFirstServer() {
-        assertNull(choice.candidate(listOf(a, b)))
-        choice.remember(a.copy(selected = false))
-        choice.remember(a.copy(cleanup = "logout"))
-        assertNull(saved)
+    @Test fun defaultAndPassiveSettingsReadDoNotQueuePages() {
+        choice.offer(a)
+        assertNull(take(a))
+        choice.update(false, enableHere = true, connected = listOf(a))
+        assertNull(take(a))
+        choice.update(true, enableHere = false, connected = listOf(a))
+        assertNull(take(a))
     }
 
-    @Test fun optInStoresOnlyBindingAndFollowsRename() {
-        choice.remember(a)
-        assertEquals("${a.id}:${a.profile}:9", saved)
-        assertEquals(a.copy(name = "Renamed"), choice.candidate(listOf(b, a.copy(name = "Renamed"))))
-        assertFalse(choice.matches(b))
+    @Test fun optInQueuesBoundConnectedPagesOnceAndSkipsOpenPages() {
+        choice.update(true, enableHere = true, connected = listOf(a, b, b.copy(id = "e".repeat(32), selected = false)))
+        val renamed = b.copy(name = "Renamed")
+        assertEquals(renamed, take(a, renamed, occupied = { it == a.id }))
+        choice.offer(b)
+        choice.offer(a)
+        assertNull(take(a, b))
     }
 
-    @Test fun rotationDisconnectCleanupAndAmbiguousRecordsCannotOpen() {
-        choice.remember(a)
-        for (bad in listOf(a.copy(selected = false), a.copy(profile = b.profile), a.copy(epoch = 10), a.copy(cleanup = "remove"))) {
-            assertNull(choice.candidate(listOf(b, bad)))
+    @Test fun rotationDisconnectCleanupAndMountChangesInvalidateReservations() {
+        for (replacement in listOf(a.copy(selected = false), a.copy(profile = b.profile), a.copy(epoch = 10),
+                a.copy(cleanup = "remove"), a.copy(url = "https://local.invalid/elsewhere/"), a.copy(user = "other"))) {
+            choice.update(true, enableHere = true, connected = listOf(a))
+            assertNull(take(replacement))
+            choice.offer(replacement)
+            assertNull(take(replacement))
         }
-        assertNull(choice.candidate(listOf(a, a.copy(epoch = 10))))
-        assertNull(choice.candidate(listOf(b)))
     }
 
-    @Test fun changingOrForgettingOneTargetDoesNotSelectAnother() {
-        choice.remember(a)
-        choice.remember(b)
+    @Test fun cancelAndDisableDoNotRequeueButReconnectCan() {
+        choice.update(true, enableHere = true, connected = listOf(a, b))
+        choice.skip(a.id)
+        choice.offer(a)
+        assertEquals(b, take(a, b))
+        assertNull(take(a, b))
         choice.forget(a.id)
-        assertEquals(b, choice.candidate(listOf(a,b)))
-        choice.forget(b.id)
-        assertNull(choice.candidate(listOf(a,b)))
-    }
-
-    @Test fun corruptPreferenceFailsClosed() {
-        val prefix = "${a.id}:${a.profile}:"
-        for (bad in listOf("", prefix+"+9", prefix+"09", prefix+"0", prefix+"-1", prefix+"9007199254740992", prefix+"9:extra", "x".repeat(4096))) {
-            saved = bad
-            assertFalse(choice.matches(a))
-            assertNull(choice.candidate(listOf(a)))
-        }
+        choice.offer(a)
+        assertEquals(a, take(a))
+        choice.update(true, enableHere = true, connected = listOf(a))
+        choice.update(false, enableHere = false, connected = listOf(a))
+        choice.update(true, enableHere = false, connected = listOf(a))
+        assertNull(take(a))
     }
 }

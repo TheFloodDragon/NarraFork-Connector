@@ -266,7 +266,10 @@ internal class NativeSettings(
                 next == null || next.revision <= model.revision -> a.notice("未能确认保存结果，正在重新读取。", "Could not confirm the change. Reloading settings.")
                 else -> {
                     a.notice("设置已保存。", "Settings saved.")
-                    a.policyChanged()
+                    val enablePreload = server == null && patch?.opt("preloadWebPage") == true &&
+                        model.rows.optJSONObject("preloadWebPage")?.opt("value") != true &&
+                        next.rows.optJSONObject("preloadWebPage")?.opt("value") == true
+                    a.policyChanged(enablePreload)
                 }
             }
             a.render()
@@ -462,6 +465,10 @@ internal class NativeSettings(
             if (!action) p.addView(ui.note(t("此范围没有可用的设置。", "No settings are available in this scope.")))
             return
         }
+        if (category == SettingsGroup.WEB_LOADING) p.addView(ui.note(t(
+            "连接后可预加载已有网页登录授权、尚未打开的原页，不开启通知或音效。关闭后台渲染不会关闭已打开的网页。",
+            "Preload unopened pages for connected servers with website sign-in, without enabling notifications or audio. Turning off background rendering does not close open pages.",
+        )))
         val shown = if (category == SettingsGroup.SYNC) reasons(model.data.optJSONArray("blockedReasons")).toSet() else emptySet()
         if (category == SettingsGroup.SYNC) {
             keys.groupBy { key ->

@@ -1,4 +1,6 @@
 //! UI-STA only. Tauri owns the HWND, not the remote WebView2 controller.
+#[path = "native/activity.rs"]
+mod activity;
 #[cfg(test)]
 #[path = "native/compatibility_tests.rs"]
 mod compatibility_tests;
@@ -44,6 +46,7 @@ use windows::{
 #[derive(Clone, Copy, Debug)]
 pub enum NativeEvent {
     BrowserStarted(u32),
+    /// The verified controller is ready to start navigating, not a loaded document.
     Ready,
     Failed(&'static str),
     CloseRequested,
@@ -62,9 +65,25 @@ pub fn runtime_allowed() -> bool {
 
 pub struct NativePane(Rc<State>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaneMode {
+    Open,
+    Warm,
+}
+
+// Keep an ordinary-sized viewport for SPA layout without assigning a visible host slot.
+const WARM_VIEWPORT: RECT = RECT {
+    left: 0,
+    top: 0,
+    right: 1024,
+    bottom: 720,
+};
+
 struct State {
     notify: Box<dyn Fn(NativeEvent) -> bool>,
     mount: Mount,
+    mode: Cell<PaneMode>,
+    activity: activity::Background,
     sound: sound_owner::Lease,
     proxy_auth: Option<std::sync::Arc<crate::network::HttpProxyAuth>>,
     expected: PathBuf,
@@ -78,6 +97,7 @@ struct State {
     popup: RefCell<Option<Rc<popup::Request>>>,
     downloads: RefCell<Vec<ICoreWebView2DownloadOperation>>,
     download_scope: RefCell<Option<save::Scope>>,
+    download_frames: Cell<usize>,
     shortcuts: shortcuts::Router,
     browser: RefCell<Option<BrowserHandle>>,
     picker: RefCell<Option<windows::Win32::UI::Shell::IFileSaveDialog>>,
@@ -126,6 +146,16 @@ impl NativePane {
         proxy: &crate::network::BrowserProxy,
         on_event: impl Fn(NativeEvent) -> bool + 'static,
     ) -> Result<Self> {
+        Self::create_with_mode(parent, data_path, endpoint, proxy, PaneMode::Open, on_event)
+    }
+    fn create_with_mode(
+        parent: HWND,
+        data_path: &Path,
+        endpoint: &Url,
+        proxy: &crate::network::BrowserProxy,
+        mode: PaneMode,
+        on_event: impl Fn(NativeEvent) -> bool + 'static,
+    ) -> Result<Self> {
         if !runtime_allowed() {
             return Err("WEBVIEW_RUNTIME_OVERRIDE");
         }
@@ -143,7 +173,7 @@ impl NativePane {
         if data[..data.len() - 1].contains(&0) {
             return Err("PROFILE_DIRECTORY_UNSAFE");
         }
-        let state = State::new(parent, expected, mount, proxy_auth, on_event);
+        let state = State::new(parent, expected, mount, proxy_auth, mode, on_event);
         let pending = state.clone();
         let done =
             CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |status, env| {
@@ -191,12 +221,15 @@ impl State {
         expected: PathBuf,
         mount: Mount,
         proxy_auth: Option<std::sync::Arc<crate::network::HttpProxyAuth>>,
+        mode: PaneMode,
         on_event: impl Fn(NativeEvent) -> bool + 'static,
     ) -> Rc<Self> {
         Rc::new(Self {
             notify: Box::new(on_event),
             mount,
-            sound: sound_owner::Lease::new(&expected),
+            mode: Cell::new(mode),
+            activity: activity::Background::default(),
+            sound: sound_owner::Lease::new(&expected, mode == PaneMode::Open),
             proxy_auth,
             expected,
             parent: Cell::new(parent),
@@ -209,6 +242,7 @@ impl State {
             popup: RefCell::default(),
             downloads: RefCell::default(),
             download_scope: RefCell::default(),
+            download_frames: Cell::new(0),
             shortcuts: shortcuts::Router::default(),
             browser: RefCell::default(),
             exit: RefCell::default(),
@@ -305,6 +339,10 @@ impl State {
         self.live()?;
         platform::profile(&core, &self.expected)?;
         guard::install(self, c, &core, env).map_err(|_| "RUNTIME_SECURITY_UNSUPPORTED")?;
+        if self.is_warm() {
+            platform::set_warm_mute(&core, true)?;
+            guard::suppress_warm_dialogs(&core)?;
+        }
         // The host can move this pane while asynchronous controller creation is in flight.
         unsafe { c.SetParentWindow(self.parent.get()) }.map_err(|_| "NATIVE_REPARENT_FAILED")?;
         self.secured.set(true);
@@ -341,6 +379,42 @@ impl State {
 }
 
 impl NativePane {
+    /// Claim this warm controller in place. Layout and normal input still belong to the owner.
+    pub(crate) fn promote_warm(&self) -> Result<()> {
+        let state = &self.0;
+        state.live()?;
+        if !state.is_warm() {
+            return Ok(());
+        }
+        let restore = || {
+            if !state.secured.get() {
+                state.sound.register(&state.expected);
+                return Ok(None);
+            }
+            let core = unsafe { state.current().ok_or("NATIVE_NOT_READY")?.CoreWebView2() }
+                .map_err(|_| "NATIVE_NOT_READY")?;
+            guard::restore_script_dialogs(&core)?;
+            // Reserve the old page's sound policy before making the renderer audible.
+            state.sound.register(&state.expected);
+            platform::set_warm_mute(&core, false)?;
+            Ok(Some(core))
+        };
+        let core = match restore() {
+            Ok(core) => core,
+            Err(e) => {
+                state.fail(e);
+                return Err(e);
+            }
+        };
+        state.live()?;
+        state.bounds.set(RECT::default());
+        state.mode.set(PaneMode::Open);
+        if let Some(core) = core {
+            sound_owner::offer_current(state, &core);
+            shortcuts::activate(state);
+        }
+        Ok(())
+    }
     /// Called by the trusted owner only after durable PID recording.
     pub fn allow_navigation(&self) -> Result<()> {
         self.0.live()?;
@@ -364,12 +438,14 @@ impl NativePane {
             .checked_add_unsigned(h)
             .filter(|_| y >= 0)
             .ok_or("INVALID_NATIVE_BOUNDS")?;
-        self.0.bounds.set(RECT {
-            left: x,
-            top: y,
-            right,
-            bottom,
-        });
+        if !self.0.is_warm() {
+            self.0.bounds.set(RECT {
+                left: x,
+                top: y,
+                right,
+                bottom,
+            });
+        }
         self.0.apply_bounds()
     }
     pub fn set_parent(&self, window: &tauri::Window) -> Result<()> {
@@ -397,7 +473,7 @@ impl NativePane {
     }
     pub fn focus(&self) -> Result<()> {
         self.0.live()?;
-        if !self.0.navigated.get() || !self.0.visible_bounds() {
+        if !self.0.interactive() {
             return Err("NATIVE_NOT_VISIBLE");
         }
         let c = self.0.current().ok_or("NATIVE_NOT_READY")?;
@@ -406,7 +482,7 @@ impl NativePane {
     }
     pub fn go_back(&self) -> Result<()> {
         self.0.live()?;
-        if !self.0.navigated.get() {
+        if self.0.is_warm() || !self.0.navigated.get() {
             return Err("NATIVE_NOT_READY");
         }
         let c = self.0.current().ok_or("NATIVE_NOT_READY")?;
@@ -434,20 +510,43 @@ impl State {
     fn current(&self) -> Option<ICoreWebView2Controller> {
         self.controller.borrow().clone()
     }
+    fn is_warm(&self) -> bool {
+        self.mode.get() == PaneMode::Warm
+    }
     fn visible_bounds(&self) -> bool {
         let r = self.bounds.get();
         r.right > r.left && r.bottom > r.top
     }
-    fn apply_bounds(&self) -> Result<()> {
+    fn interactive(&self) -> bool {
+        !self.is_warm()
+            && !self.closed.get()
+            && self.allowed.get()
+            && self.secured.get()
+            && self.navigated.get()
+            && self.visible_bounds()
+    }
+    fn apply_bounds(self: &Rc<Self>) -> Result<()> {
+        let show = self.interactive();
+        if show && self.activity.set_running(true) {
+            self.refresh_background();
+        }
         if let Some(c) = self.current() {
+            let bounds = if self.is_warm() {
+                WARM_VIEWPORT
+            } else {
+                self.bounds.get()
+            };
             unsafe {
-                c.SetBounds(self.bounds.get()).and_then(|_| {
-                    c.SetIsVisible(
-                        self.navigated.get() && !self.closed.get() && self.visible_bounds(),
-                    )
-                })
+                if show {
+                    c.SetBounds(bounds).and_then(|_| c.SetIsVisible(true))
+                } else {
+                    c.SetIsVisible(false).and_then(|_| c.SetBounds(bounds))
+                }
             }
             .map_err(|_| "NATIVE_BOUNDS_FAILED")?;
+        }
+        if !show && self.activity.wants_suspend() {
+            self.refresh_background();
         }
         Ok(())
     }

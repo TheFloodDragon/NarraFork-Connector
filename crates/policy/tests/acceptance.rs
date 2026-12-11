@@ -95,6 +95,76 @@ fn desktop_lifetime_and_server_preferences_have_independent_scopes() {
     assert!(p.dispatch(&json!({"op":"policy.set","scope":"server","serverId":A,"expectedRevision":rev,"patch":{"keepRunningOnClose":false}})).is_err());
     assert_eq!(get(&mut p, A)["settings"]["background"]["value"], false);
 }
+
+#[test]
+fn web_loading_preferences_are_opt_in_and_device_only() {
+    let (dir, mut p) = rig();
+    set(&mut p, "", json!({"pauseAll":true})); // A database saved before these preferences existed.
+    let before = get(&mut p, "");
+    let rows = &before["settings"];
+    assert_eq!(rows["preloadWebPage"]["value"], false);
+    assert_eq!(rows["backgroundWebRendering"]["value"], "off");
+    assert_eq!(
+        rows["backgroundWebRendering"]["choices"],
+        json!(["off", "current", "all"])
+    );
+    for key in ["preloadWebPage", "backgroundWebRendering"] {
+        assert_eq!(rows[key]["scope"], "globalOnly");
+        assert_eq!(rows[key]["source"], "builtin");
+        assert_eq!(get(&mut p, A)["settings"][key]["scope"], "globalOnly");
+    }
+    for patch in [
+        json!({"preloadWebPage":true}),
+        json!({"backgroundWebRendering":"current"}),
+    ] {
+        assert!(p
+            .dispatch(&json!({"op":"policy.set","scope":"server","serverId":A,
+            "expectedRevision":before["revision"],"patch":patch}))
+            .is_err());
+    }
+    for patch in [
+        json!({"preloadWebPage":"true"}),
+        json!({"backgroundWebRendering":"connected"}),
+    ] {
+        assert!(p
+            .dispatch(&json!({"op":"policy.set","scope":"global",
+            "expectedRevision":before["revision"],"patch":patch}))
+            .is_err());
+    }
+    assert_eq!(get(&mut p, ""), before);
+
+    let current = set(
+        &mut p,
+        "",
+        json!({"preloadWebPage":true,"backgroundWebRendering":"current"}),
+    );
+    assert_eq!(
+        current["settings"]["backgroundWebRendering"]["value"],
+        "current"
+    );
+    for key in ["background", "notifyDone", "sound"] {
+        assert_eq!(current["settings"][key], rows[key]);
+    }
+    assert!(p
+        .dispatch(&json!({"op":"policy.set","scope":"global",
+        "expectedRevision":before["revision"],"patch":{"backgroundWebRendering":"off"}}))
+        .is_err());
+    set(&mut p, "", json!({"backgroundWebRendering":"all"}));
+    drop(p);
+    let mut p = PolicyStore::open(dir.path()).unwrap();
+    let reopened = get(&mut p, "");
+    assert_eq!(reopened["settings"]["preloadWebPage"]["value"], true);
+    assert_eq!(
+        reopened["settings"]["backgroundWebRendering"]["value"],
+        "all"
+    );
+    let reset = ui(
+        &mut p,
+        json!({"op":"policy.reset","scope":"global","expectedRevision":reopened["revision"]}),
+    );
+    assert_eq!(reset["settings"]["preloadWebPage"]["value"], false);
+    assert_eq!(reset["settings"]["backgroundWebRendering"]["value"], "off");
+}
 #[test]
 fn global_shortcut_edits_cannot_silently_break_an_instance_binding() {
     let (_dir, mut p) = rig();

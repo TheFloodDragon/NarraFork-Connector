@@ -8,12 +8,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SettingsCatalogTest {
-    private val groups = listOf(SettingsGroup.APPEARANCE, SettingsGroup.CONNECTION, SettingsGroup.WORKSPACE, SettingsGroup.SYNC,
+    private val groups = listOf(SettingsGroup.APPEARANCE, SettingsGroup.CONNECTION, SettingsGroup.WORKSPACE, SettingsGroup.WEB_LOADING, SettingsGroup.SYNC,
         SettingsGroup.NOTIFICATIONS, SettingsGroup.STORAGE, SettingsGroup.ACCOUNT, SettingsGroup.ABOUT)
     private val serverGroups = listOf(SettingsGroup.SYNC, SettingsGroup.NOTIFICATIONS, SettingsGroup.STORAGE, SettingsGroup.ACCOUNT)
     private val device = listOf(
         "restoreSelected", "pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving", "quietEnabled", "quietStart", "quietEnd",
         "theme", "language", "reduceMotion", "restoreLayout", "maxPanes", "shortcutMode", "publicBudgetMiB", "privateBudgetMiB",
+        "preloadWebPage", "backgroundWebRendering",
     )
     private val shared = listOf(
         "background", "status", "messages", "chat", "git", "tasks", "review", "prefetch", "notifyDone", "notifyWaiting", "notifyChat",
@@ -27,24 +28,25 @@ class SettingsCatalogTest {
 
     private fun visible(server: Boolean, rows: JSONObject) = SettingsCatalog.groups(server, rows).flatMap { SettingsCatalog.keys(it, server, rows) }
 
-    @Test fun allFortyPoliciesHaveOneHomeInStableDisplayOrder() {
+    @Test fun allCatalogPoliciesHaveOneHomeInStableDisplayOrder() {
         val all = device + shared
         val forward = rows(all)
         val reverse = rows(all.reversed())
         val visible = visible(false, forward)
         assertEquals(groups, SettingsCatalog.groups(false, forward))
-        assertEquals(listOf("appearance", "connection", "workspace", "sync", "notifications", "storage", "account", "about"), groups.map { it.key })
+        assertEquals(listOf("appearance", "connection", "workspace", "webLoading", "sync", "notifications", "storage", "account", "about"), groups.map { it.key })
         assertEquals(listOf("restoreSelected"), SettingsCatalog.keys(SettingsGroup.CONNECTION, false, forward))
         assertEquals(listOf("theme", "language", "reduceMotion"), SettingsCatalog.keys(SettingsGroup.APPEARANCE, false, forward))
         assertEquals(listOf("restoreLayout", "maxPanes", "shortcutMode"), SettingsCatalog.keys(SettingsGroup.WORKSPACE, false, forward))
         assertTrue(SettingsCatalog.matches(SettingsGroup.CONNECTION, "SOCKS5", false, forward))
         assertTrue(SettingsCatalog.matches(SettingsGroup.SYNC, "同步叙述者消息正文", true, forward))
         assertFalse(SettingsCatalog.matches(SettingsGroup.SYNC, "暂停所有服务器的后台同步", true, forward))
-        assertEquals(40, visible.size)
-        assertEquals(40, visible.distinct().size)
+        assertEquals(all.size, visible.size)
+        assertEquals(all.size, visible.distinct().size)
         assertEquals(all.sorted(), visible.sorted())
         for (group in groups) assertEquals(SettingsCatalog.keys(group, false, forward), SettingsCatalog.keys(group, false, reverse))
 
+        assertEquals(listOf("preloadWebPage", "backgroundWebRendering"), SettingsCatalog.keys(SettingsGroup.WEB_LOADING, false, forward))
         assertEquals(listOf("allowApprove"), SettingsCatalog.keys(SettingsGroup.ACCOUNT, false, forward))
         assertEquals(listOf("quietEnabled", "quietStart", "quietEnd"), SettingsCatalog.keys(SettingsGroup.NOTIFICATIONS, false, forward).takeLast(3))
         assertTrue("offlineLeaseMinutes" in SettingsCatalog.keys(SettingsGroup.STORAGE, false, forward))
@@ -55,6 +57,7 @@ class SettingsCatalogTest {
         assertEquals(shared.sorted(), visible(true, rows).sorted())
         assertEquals(serverGroups, SettingsCatalog.groups(true, rows))
         assertEquals(emptyList<String>(), SettingsCatalog.keys(SettingsGroup.APPEARANCE, true, rows))
+        assertTrue(SettingsCatalog.keys(SettingsGroup.WEB_LOADING, true, rows).isEmpty())
     }
 
     @Test fun serverRespectsCoreScopeAndEditingPermissionsWhileDeviceKeepsReadOnlyRows() {
@@ -119,6 +122,11 @@ class SettingsCatalogTest {
         check("shortcutMode", "disabled", "停用", "Disabled")
         check("allowApprove", true, "开启", "On")
         check("background", false, "关闭", "Off")
+        check("preloadWebPage", false, "关闭", "Off")
+        check("backgroundWebRendering", "off", "关闭", "Off")
+        check("backgroundWebRendering", "current", "仅当前查看页面", "Current page only")
+        check("backgroundWebRendering", "all", "所有已打开页面", "All open pages")
+        check("backgroundWebRendering", "unexpected", "不可用", "Unavailable")
     }
 
     @Test fun numericUnitsIncludeZeroAndSingularValues() {

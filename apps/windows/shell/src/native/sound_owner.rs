@@ -1,6 +1,6 @@
-//! Document-lifetime opt-in, not a bridge. An unmodified or hidden page may already
-//! play business sounds. Never add a native cue unless every page for that profile
-//! synchronously relinquished this category, or there is no page for the profile.
+//! Document-lifetime opt-in, not a bridge. An unmodified or hidden opened page may
+//! play business sounds. Never add a native cue unless every opened page for that
+//! profile relinquished the category. Warm controllers stay muted and unregistered.
 use super::{State, platform::string};
 use crate::{notices::SoundKind, partition::valid_id};
 #[path = "sound_pages.rs"]
@@ -45,27 +45,41 @@ pub(crate) fn may_play(profile: &str, kind: SoundKind) -> bool {
 
 pub(super) struct Lease {
     id: u128,
+    registered: Cell<bool>,
     navigation: Cell<Option<u64>>,
+    completed: Cell<Option<u64>>,
+    offered: Cell<Option<u64>>,
     // Retain the conservative reservation if COM cannot prove the controller closed.
     may_be_live: Cell<bool>,
     close_failed: Cell<bool>,
 }
 impl Lease {
-    pub(super) fn new(dir: &Path) -> Self {
-        let id = Uuid::new_v4().as_u128();
+    pub(super) fn new(dir: &Path, open: bool) -> Self {
+        let lease = Self {
+            id: Uuid::new_v4().as_u128(),
+            registered: Cell::new(false),
+            navigation: Cell::new(None),
+            completed: Cell::new(None),
+            offered: Cell::new(None),
+            may_be_live: Cell::new(false),
+            close_failed: Cell::new(false),
+        };
+        if open {
+            lease.register(dir);
+        }
+        lease
+    }
+    pub(super) fn register(&self, dir: &Path) {
+        if self.registered.replace(true) {
+            return;
+        }
         let profile = dir
             .file_name()
             .and_then(|p| p.to_str())
             .filter(|s| valid_id(s))
             .map(str::to_owned);
         if let Ok(mut p) = PAGES.lock() {
-            p.add(id, profile);
-        }
-        Self {
-            id,
-            navigation: Cell::new(None),
-            may_be_live: Cell::new(false),
-            close_failed: Cell::new(false),
+            p.add(self.id, profile);
         }
     }
     pub(super) fn reset(&self, navigation: Option<u64>) {
@@ -73,13 +87,18 @@ impl Lease {
             self.may_be_live.set(true);
         }
         self.navigation.set(navigation);
-        if let Ok(mut p) = PAGES.lock() {
+        self.completed.set(None);
+        self.offered.set(None);
+        if self.registered.get()
+            && let Ok(mut p) = PAGES.lock()
+        {
             p.mask(self.id, 0);
         }
     }
     pub(super) fn closed(&self) {
         self.navigation.set(None);
-        if !self.close_failed.get()
+        if self.registered.get()
+            && !self.close_failed.get()
             && let Ok(mut p) = PAGES.lock()
         {
             p.remove(self.id);
@@ -104,6 +123,24 @@ fn current(t: &State, core: &ICoreWebView2, id: u64) -> bool {
         && string(|p| unsafe { core.Source(p) })
             .is_ok_and(|s| s.starts_with("https://") && t.mount.document(&s))
 }
+pub(super) fn offer_current(t: &Rc<State>, view: &ICoreWebView2) {
+    let Some(id) = t.sound.completed.get() else {
+        return;
+    };
+    if t.is_warm() || !current(t, view, id) || t.sound.offered.replace(Some(id)) == Some(id) {
+        return;
+    }
+    let weak = Rc::downgrade(t);
+    let current_view = view.clone();
+    let _ = super::platform::evaluate_without_gesture(view, OFFER, move |mask| {
+        if let Some(t) = weak.upgrade()
+            && current(&t, &current_view, id)
+            && let Ok(mut p) = PAGES.lock()
+        {
+            p.mask(t.sound.id, mask);
+        }
+    });
+}
 pub(super) fn install(t: &Rc<State>, core: &ICoreWebView2) -> Result<()> {
     let weak = Rc::downgrade(t);
     unsafe {
@@ -120,19 +157,28 @@ pub(super) fn install(t: &Rc<State>, core: &ICoreWebView2) -> Result<()> {
                 {
                     return Ok(());
                 }
-                let weak = Rc::downgrade(&t);
-                let current_view = view.clone();
-                let _ = super::platform::evaluate_without_gesture(&view, OFFER, move |mask| {
-                    if let Some(t) = weak.upgrade()
-                        && current(&t, &current_view, id)
-                        && let Ok(mut p) = PAGES.lock()
-                    {
-                        p.mask(t.sound.id, mask);
-                    }
-                });
+                t.sound.completed.set(Some(id));
+                offer_current(&t, &view);
                 Ok(())
             })),
             &mut 0,
         )
     }
+}
+
+#[cfg(test)]
+#[test]
+fn warm_lease_stays_out_of_the_sound_ledger_until_claimed() {
+    let profile = Uuid::new_v4().simple().to_string();
+    let dir = Path::new(&profile);
+    let before = epoch(&profile);
+    let lease = Lease::new(dir, false);
+    lease.reset(Some(1));
+    assert_eq!(epoch(&profile), before);
+    assert!(may_play(&profile, SoundKind::Waiting));
+    lease.register(dir);
+    assert_ne!(epoch(&profile), before);
+    assert!(!may_play(&profile, SoundKind::Waiting));
+    lease.closed();
+    assert!(may_play(&profile, SoundKind::Waiting));
 }

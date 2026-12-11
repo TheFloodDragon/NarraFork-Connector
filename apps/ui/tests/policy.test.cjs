@@ -129,7 +129,7 @@ test('the desktop catalogue places every current native policy key in exactly on
   const h=fixture([model(null,1,rows)],{server:null});
   await renderSettings(h.ctx);
   const categories=btns(h.root).map(n=>n.getAttribute('data-setting-category')).filter(Boolean);
-  assert.deepEqual(categories,['appearance','network','workspace','sync','notifications','storage','account','about']);
+  assert.deepEqual(categories,['appearance','network','workspace','webLoading','sync','notifications','storage','account','about']);
   const placed=[];
   for(const category of categories) {
     await btns(h.root).find(n=>n.getAttribute('data-setting-category')===category).fire('click');
@@ -217,6 +217,38 @@ test("global success delivers the actual six appearance values, omitting serverI
   assert.equal(h.notifications.length, 1);
 });
 
+test("web page loading edits and defaults are device-only and independent of alerts", async () => {
+  const modes = ["off", "current", "all"];
+  const rows = { preloadWebPage: deviceRow(false), backgroundWebRendering: choice("off", modes), sound: row(true) };
+  const preloaded = { ...rows, preloadWebPage: deviceRow(true, { override: true, source: "global", parentValue: false }) };
+  const rendering = { ...preloaded, backgroundWebRendering: choice("current", modes, { override: "current", source: "global", parentValue: "off" }) };
+  const h = fixture([model(null, 0, rows), model(null, 1, preloaded), model(null, 2, rendering)], { server: null });
+  await renderSettings(h.ctx);
+  const category = btns(h.root).find(el => el.getAttribute("data-setting-category") === "webLoading");
+  assert.ok(category);
+  await category.fire("click");
+  const group = element(h.root, "H2", "Web page loading").parentNode;
+  assert.match(group.textContent, /without enabling notifications or audio/);
+  assert.equal(all(group).filter(el => el.textContent === "Effective value: Off").length, 2);
+  await option(h, "Preload web pages", "true");
+  await save(h);
+  const select = await edit(h, "Background rendering");
+  assert.deepEqual(select.children.map(el => [el.value, el.textContent]), [
+    ["", "Use built-in value: Off"], ["off", "Off"], ["current", "Current page only"], ["all", "All open pages"]
+  ]);
+  select.value = "current";
+  await select.fire("change");
+  await save(h);
+  assert.deepEqual(h.calls, [
+    ["policy.get", globalScope],
+    ["policy.set", { ...globalScope, expectedRevision: 0, patch: { preloadWebPage: true } }],
+    ["policy.set", { ...globalScope, expectedRevision: 1, patch: { backgroundWebRendering: "current" } }]
+  ]);
+  const server = fixture([model(a, 2, rows)]);
+  await renderSettings(server.ctx);
+  assert.doesNotMatch(server.root.textContent, /Web page loading|Preload web pages|Background rendering/);
+  assert.match(server.root.textContent, /Notification sound/);
+});
 test("platform pane cap and quiet-hours minute conversion follow the native values", async () => {
   const rows = { maxPanes: integer(2, 1, 2), quietStart: integer(1320, 0, 1439) };
   const h = fixture([model(null, 0, rows), model(null, 1, { ...rows, quietStart: integer(10, 0, 1439, { parentValue: 1320, override: 10, source: "global" }) })], { server: null });

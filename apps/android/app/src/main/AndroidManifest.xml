@@ -27,7 +27,7 @@
         </activity>
         <service android:name=".WebTaskService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Continue pages the user opened or chose to preload, until the last page closes; the notification can stop them." />
+                android:value="Keep already opened pages rendering when the user enables background rendering; the notification can close them." />
         </service>
         <activity android:name=".NotificationOpenActivity" android:exported="false"
             android:noHistory="true" android:excludeFromRecents="true" />

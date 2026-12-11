@@ -58,6 +58,9 @@ pub(in crate::native) fn ticket_navigation(
     unsafe {
         args.SetCancel(true)?;
     }
+    if !t.interactive() || !no_frames(t) {
+        return Ok(true);
+    }
     let (mut redirect, mut gesture) = (BOOL::default(), BOOL::default());
     unsafe {
         args.IsRedirected(&mut redirect)?;
@@ -91,18 +94,18 @@ pub(in crate::native) fn guard_requests(
     unsafe {
         core.cast::<ICoreWebView2_4>()?.add_FrameCreated(
             &FrameCreatedEventHandler::create(Box::new(move |_, a| {
-                if let Some(t) = owner.upgrade()
-                    && let Some(s) = t.download_scope.borrow().as_ref()
-                {
-                    s.frames.set(s.frames.get().saturating_add(1));
+                if let Some(t) = owner.upgrade() {
+                    // A frame created during preload remains part of this controller
+                    // when the trusted owner later binds its download scope.
+                    t.download_frames
+                        .set(t.download_frames.get().saturating_add(1));
                 }
                 let owner = owner.clone();
                 a.ok_or(E_FAIL)?.Frame()?.add_Destroyed(
                     &FrameDestroyedEventHandler::create(Box::new(move |_, _| {
-                        if let Some(t) = owner.upgrade()
-                            && let Some(s) = t.download_scope.borrow().as_ref()
-                        {
-                            s.frames.set(s.frames.get().saturating_sub(1));
+                        if let Some(t) = owner.upgrade() {
+                            t.download_frames
+                                .set(t.download_frames.get().saturating_sub(1));
                         }
                         Ok(())
                     })),
@@ -128,6 +131,7 @@ pub(in crate::native) fn guard_requests(
                     return Err(e);
                 }
                 if let Some(core) = sender
+                    && t.interactive()
                     && no_frames(&t)
                 {
                     resource(&t, &core, &a, &uri)?;
@@ -172,7 +176,7 @@ pub(in crate::native) fn resource(
 
 fn begin(t: &Rc<State>, raw: &str) {
     let epoch = t.doc.get();
-    if !current(t, epoch) || !t.visible_bounds() || !t.mount.resource(raw, false) {
+    if !t.interactive() || !no_frames(t) || !current(t, epoch) || !t.mount.resource(raw, false) {
         return;
     }
     let Some(ticket) = Ticket::parse(t.mount.entry(), raw) else {

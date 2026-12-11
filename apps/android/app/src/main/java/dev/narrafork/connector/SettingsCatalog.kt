@@ -13,6 +13,7 @@ internal enum class SettingsGroup(
     APPEARANCE("appearance", "通用与外观", "General and appearance", "主题、语言、减少动效", "Theme, language and reduced motion"),
     CONNECTION("connection", "连接与代理", "Connections and proxy", "直连、代理与启动时恢复", "Direct connection, proxy and startup"),
     WORKSPACE("workspace", "工作区与快捷键", "Workspace and shortcuts", "窗口布局与操作偏好", "Window layout and interaction preferences"),
+    WEB_LOADING("webLoading", "网页加载", "Web page loading", "预加载与后台渲染", "Preloading and background rendering"),
     SYNC("sync", "后台同步", "Background sync", "同步内容、设备限制和频率", "Content, device conditions and frequency"),
     NOTIFICATIONS("notifications", "通知与声音", "Notifications and sound", "任务提醒、声音与勿扰", "Task alerts, sound and quiet hours"),
     STORAGE("storage", "存储与缓存", "Storage and cache", "公共资源、消息缓存与保留时间", "Public assets, cached messages and retention"),
@@ -22,7 +23,7 @@ internal enum class SettingsGroup(
 
 /** Presentation only: values, inheritance, numeric limits and editing permissions come from policy.get. */
 internal object SettingsCatalog {
-    private enum class Display { PLAIN, THEME, LANGUAGE, SHORTCUT, CLOCK, MIB, DAYS, MINUTES, SECONDS, PANES, SESSIONS, WORKSPACES }
+    private enum class Display { PLAIN, THEME, LANGUAGE, SHORTCUT, WEB_RENDERING, CLOCK, MIB, DAYS, MINUTES, SECONDS, PANES, SESSIONS, WORKSPACES }
 
     private data class Item(val key: String, val zh: String, val en: String, val deviceOnly: Boolean, val display: Display)
 
@@ -42,6 +43,10 @@ internal object SettingsCatalog {
             device("restoreLayout", "启动时恢复窗口布局", "Restore window layout on startup"),
             device("maxPanes", "同时打开的窗口上限", "Maximum live panes", Display.PANES),
             device("shortcutMode", "键盘快捷键", "Keyboard shortcuts", Display.SHORTCUT),
+        ),
+        SettingsGroup.WEB_LOADING to listOf(
+            device("preloadWebPage", "预加载网页", "Preload web pages"),
+            device("backgroundWebRendering", "后台渲染", "Background rendering", Display.WEB_RENDERING),
         ),
         SettingsGroup.SYNC to listOf(
             shared("background", "允许后台同步", "Allow background sync"),
@@ -132,6 +137,12 @@ internal object SettingsCatalog {
                 "system" -> t("跟随系统", "System default")
                 "zh-CN" -> t("简体中文", "Simplified Chinese")
                 "en" -> t("英语", "English")
+                else -> unavailable
+            }
+            Display.WEB_RENDERING -> when (value) {
+                "off" -> t("关闭", "Off")
+                "current" -> t("仅当前查看页面", "Current page only")
+                "all" -> t("所有已打开页面", "All open pages")
                 else -> unavailable
             }
             Display.SHORTCUT -> when (value) {

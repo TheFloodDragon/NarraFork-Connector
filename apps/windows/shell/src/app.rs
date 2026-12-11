@@ -4,6 +4,7 @@ use crate::{
     native::{self, NativeEvent},
     os::{self, DesktopState, OsMonitor},
     partition::{Partitions, valid_id},
+    preload::{Binding, RenderMode, Reservation, Reservations},
     workspace::{self, Slot},
 };
 use connector_app::Engine;
@@ -39,6 +40,22 @@ pub struct Server {
     pub user_id: Option<String>,
     pub cleanup: Option<String>,
 }
+impl Server {
+    pub(crate) fn web_binding(&self) -> Option<Binding> {
+        (self.selected
+            && self.cleanup.is_none()
+            && valid_id(&self.id)
+            && valid_id(&self.profile)
+            && self.auth_epoch != 0)
+            .then(|| Binding {
+                server_id: self.id.clone(),
+                auth_epoch: self.auth_epoch,
+                profile: self.profile.clone(),
+                url: self.url.clone(),
+                user_id: self.user_id.clone(),
+            })
+    }
+}
 #[derive(Clone)]
 pub struct Host {
     pub tx: mpsc::Sender<Job>,
@@ -52,12 +69,28 @@ pub struct Host {
     visibility_queued: Arc<AtomicBool>,
     device_write: Arc<Mutex<()>>,
     inflight: Arc<AtomicUsize>,
+    preloads: Arc<Mutex<Reservations>>,
 }
 impl Host {
     pub fn active(&self, n: u64) -> bool {
         !self.exiting.load(Ordering::SeqCst)
             && self.unlocked.load(Ordering::SeqCst)
             && self.generation.load(Ordering::SeqCst) == n
+    }
+    pub(crate) fn preload_current(&self, ticket: &Reservation) -> bool {
+        self.preloads
+            .lock()
+            .is_ok_and(|p| p.current(ticket) && self.active(ticket.generation))
+    }
+    pub(crate) fn preload_closed(&self, id: &str) {
+        if let Ok(mut p) = self.preloads.lock() {
+            p.close(id);
+        }
+    }
+    pub(crate) fn clear_preloads(&self) {
+        if let Ok(mut p) = self.preloads.lock() {
+            p.clear();
+        }
     }
     fn visibility(&self) {
         if !self.visibility_queued.swap(true, Ordering::AcqRel) {
@@ -281,7 +314,11 @@ pub(crate) fn show_manager(app: &AppHandle, host: &Host, downloads: bool) -> boo
     else {
         return false;
     };
-    if workspace::focus_manager().is_err() || !host.active(generation) {
+    // Returning from the tray is a reveal, not a request to deselect the open page.
+    let returning = host.resident.load(Ordering::Acquire);
+    if ((downloads || !returning) && workspace::focus_manager().is_err())
+        || !host.active(generation)
+    {
         return false;
     }
     host.want_manager();
@@ -292,6 +329,9 @@ pub(crate) fn show_manager(app: &AppHandle, host: &Host, downloads: bool) -> boo
     if !host.active(generation) {
         let _ = w.hide();
         return false;
+    }
+    if let Some(window) = app.get_window(workspace::MANAGER) {
+        workspace::relayout(&window);
     }
     if downloads {
         let _ = w.eval("window.dispatchEvent(new Event('connector:open-downloads'))");
@@ -330,7 +370,180 @@ struct Worker {
     auth_gate: Arc<Mutex<()>>,
     auth_busy: Arc<AtomicBool>,
 }
+fn preload_setting(policy: &Value) -> Option<bool> {
+    policy["settings"]["preloadWebPage"]["value"].as_bool()
+}
 impl Worker {
+    fn authorize_preload(&self, binding: &Binding) -> Option<Server> {
+        let data = core(
+            &self.engine,
+            json!({"op":"openExistingWeb", "serverId":binding.server_id, "authEpoch":binding.auth_epoch}),
+            false,
+        )
+        .ok()?;
+        let server: Server = serde_json::from_value(data).ok()?;
+        (server.web_binding().as_ref() == Some(binding)).then_some(server)
+    }
+    fn preload_allowed(&self, generation: u64) -> bool {
+        self.host.active(generation)
+            && self.host.manager_ready.load(Ordering::Acquire)
+            && self.host.manager_wanted.load(Ordering::Acquire)
+            && !self.host.resident.load(Ordering::Acquire)
+            && self.network.credentials().is_ok()
+            && preload_setting(&self.global_policy()) == Some(true)
+    }
+    fn reserve_preloads(&self, rows: impl IntoIterator<Item = Server>, generation: u64) {
+        if !self.preload_allowed(generation) {
+            return;
+        }
+        let Ok(open) = ui(&self.app, workspace::list) else {
+            return;
+        };
+        for row in rows {
+            if !self.host.active(generation) {
+                return;
+            }
+            let Some(binding) = row.web_binding() else {
+                continue;
+            };
+            // All registered panes count, including inactive, loading and failed panes.
+            if open.iter().any(|pane| pane.server_id == row.id)
+                || !self
+                    .host
+                    .preloads
+                    .lock()
+                    .is_ok_and(|p| p.can_reserve(&row.id))
+                || self.authorize_preload(&binding).is_none()
+            {
+                continue;
+            }
+            if let Ok(mut p) = self.host.preloads.lock() {
+                if self.host.active(generation) {
+                    p.reserve(binding, generation);
+                }
+            }
+        }
+    }
+    fn reserve_selected_preloads(&self, generation: u64) {
+        if let Ok(rows) = servers(&self.engine) {
+            self.reserve_preloads(rows, generation);
+        }
+    }
+    // Taking a reservation does not itself create or navigate a controller.
+    fn take_preload(&self) -> Option<(Reservation, Server)> {
+        let generation = self.host.generation.load(Ordering::SeqCst);
+        while self.host.active(generation) {
+            let ticket = self.host.preloads.lock().ok()?.take(generation)?;
+            if let Some(server) = self.recheck_preload(&ticket) {
+                return Some((ticket, server));
+            }
+            self.host.preloads.lock().ok()?.discard(&ticket);
+        }
+        None
+    }
+    // Recheck the same ticket before starting remote work, not a newly selected login mode.
+    fn recheck_preload(&self, ticket: &Reservation) -> Option<Server> {
+        if !self.host.preload_current(ticket) || !self.preload_allowed(ticket.generation) {
+            return None;
+        }
+        let open = ui(&self.app, workspace::list).ok()?;
+        if open
+            .iter()
+            .any(|pane| pane.server_id == ticket.binding.server_id)
+        {
+            return None;
+        }
+        let server = self.authorize_preload(&ticket.binding)?;
+        self.host.preload_current(ticket).then_some(server)
+    }
+    fn discard_warm(&self, warm: workspace::WarmInfo) {
+        if let Ok(mut p) = self.host.preloads.lock() {
+            p.discard(&warm.reservation);
+        }
+        let _ = ui(&self.app, move || workspace::drop_warm(Some(&warm.pane_id)));
+    }
+    fn cancel_preload_for_open(&self, id: &str) {
+        if let Ok(mut p) = self.host.preloads.lock() {
+            p.cancel(id);
+        }
+        if let Ok(Some(warm)) = ui(&self.app, workspace::warm_info)
+            && warm.reservation.binding.server_id == id
+        {
+            self.discard_warm(warm);
+        }
+    }
+    fn keep_warm_within_limit(&self, opens_after: usize, max: usize) {
+        if opens_after >= max
+            && let Ok(Some(warm)) = ui(&self.app, workspace::warm_info)
+        {
+            self.discard_warm(warm);
+        }
+    }
+    fn maintain_preload(&self) {
+        let generation = self.host.generation.load(Ordering::SeqCst);
+        let policy = self.global_policy();
+        let limit = policy["settings"]["maxPanes"]["value"]
+            .as_u64()
+            .unwrap_or(6)
+            .clamp(1, 6) as usize;
+        let Ok((candidate, count)) = ui(&self.app, || {
+            (workspace::warm_info(), workspace::list().len())
+        }) else {
+            return;
+        };
+        let allowed = count < limit && self.preload_allowed(generation);
+        if let Some(warm) = candidate {
+            if allowed && self.recheck_preload(&warm.reservation).is_some() {
+                return;
+            }
+            self.discard_warm(warm);
+        }
+        if !allowed {
+            return;
+        }
+        let Ok(win) = workspace::make_window(&self.app, workspace::MANAGER) else {
+            return;
+        };
+        while let Some((reservation, server)) = self.take_preload() {
+            let id = Uuid::new_v4().simple().to_string();
+            let settings = match self.server_policy(&server.id) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            let Ok(path) = self.parts.prepare(&server.id, &server.profile, &id) else {
+                continue;
+            };
+            let host = self.host.clone();
+            let proxy = self.network.clone();
+            let pending_id = id.clone();
+            let target = win.clone();
+            let bindings = Self::bindings(&settings);
+            match ui(&self.app, move || {
+                workspace::create_warm(
+                    target,
+                    host,
+                    pending_id,
+                    server,
+                    &path,
+                    reservation,
+                    &proxy,
+                    bindings,
+                )
+            }) {
+                Ok(Ok(())) => return,
+                Ok(Err(_)) => {
+                    let _ = self.parts.finished(&id);
+                }
+                Err(_) => return, // Do not release the partition without proof no controller was started.
+            }
+        }
+    }
+    fn update_render_mode(&self) {
+        let settings = self.global_policy();
+        let mode =
+            RenderMode::parse(settings["settings"]["backgroundWebRendering"]["value"].as_str());
+        let _ = ui(&self.app, move || workspace::set_render_mode(mode));
+    }
     fn server_policy(&self, id: &str) -> Reply {
         core(
             &self.engine,
@@ -387,8 +600,7 @@ impl Worker {
             Err("cancelled".into())
         }
     }
-    fn restore_layout(&self, revision: u64) -> Reply {
-        let generation = self.host.generation.load(Ordering::SeqCst);
+    fn restore_layout(&self, revision: u64, generation: u64) -> Reply {
         if !self.host.active(generation) {
             return Err("deviceLocked".into());
         }
@@ -415,7 +627,7 @@ impl Worker {
                 } else {
                     open["slot"] = json!(place.slot);
                 }
-                self.dispatch(open)?;
+                self.dispatch(open, generation)?;
                 let rows = ui(&self.app, workspace::list)?;
                 let p = rows
                     .into_iter()
@@ -423,7 +635,7 @@ impl Worker {
                     .ok_or("paneClosed")?;
                 created.insert(p.pane_id.clone());
                 if place.detached && !p.detached {
-                    self.dispatch(json!({"op":"detachPane","paneId":p.pane_id}))?;
+                    self.dispatch(json!({"op":"detachPane","paneId":p.pane_id}), generation)?;
                 }
                 if plan.active_tab == Some(place.key) {
                     active_tab = Some(p.pane_id.clone());
@@ -436,15 +648,15 @@ impl Worker {
                 return Err("layout_withheld".into());
             }
             if plan.slots.iter().any(|p| !p.main_tab && !p.detached) {
-                self.dispatch(json!({"op":"tile","ratio":plan.ratio}))?;
+                self.dispatch(json!({"op":"tile","ratio":plan.ratio}), generation)?;
             }
             if let Some(active) = active_tab {
-                self.dispatch(json!({"op":"focusPane","paneId":active}))?;
+                self.dispatch(json!({"op":"focusPane","paneId":active}), generation)?;
             }
             if let Some(p) = focus {
-                let _ = self.dispatch(json!({"op":"focusPane","paneId":p}));
+                let _ = self.dispatch(json!({"op":"focusPane","paneId":p}), generation);
             } else if plan.active_tab.is_some() {
-                self.dispatch(json!({"op":"focusManager"}))?;
+                self.dispatch(json!({"op":"focusManager"}), generation)?;
             }
             Ok(json!({"restored":created.len(),"revision":revision}))
         })();
@@ -455,7 +667,7 @@ impl Worker {
         }
         result
     }
-    fn dispatch(&self, q: Value) -> Reply {
+    fn dispatch(&self, q: Value, generation: u64) -> Reply {
         let op = validate(&q)?;
         let id = q["serverId"].as_str().unwrap_or("");
         let pane = q["paneId"].as_str().unwrap_or("").to_owned();
@@ -508,8 +720,7 @@ impl Worker {
                 .and_then(|n| n.take())
                 .unwrap_or(Value::Null)),
             "open" => {
-                let epoch = self.host.generation.load(Ordering::SeqCst);
-                if !self.host.active(epoch) {
+                if !self.host.active(generation) {
                     return Err("deviceLocked".into());
                 }
                 self.network.credentials()?;
@@ -523,6 +734,18 @@ impl Worker {
                     || s.auth_epoch == 0
                 {
                     return Err("notSelected".into());
+                }
+                let binding = s.web_binding().ok_or("notSelected")?;
+                if q.get("mode").is_none() && q.get("slot").is_none() {
+                    let wanted = binding.clone();
+                    if let Some(pane) = ui(&self.app, move || {
+                        workspace::existing_page(&wanted, generation)
+                    })? {
+                        ui(&self.app, move || workspace::focus(&pane))??;
+                        self.cancel_preload_for_open(id);
+                        self.scope(id);
+                        return Ok(resp);
+                    }
                 }
                 let views = ui(&self.app, workspace::list)?;
                 let settings = self.server_policy(id)?;
@@ -552,21 +775,58 @@ impl Worker {
                         && views
                             .iter()
                             .any(|p| !p.detached && !p.main_tab && p.slot == slot));
-                let ticket = Uuid::new_v4().simple().to_string();
-                let label = if detached {
-                    format!("detached-{ticket}")
-                } else if !legacy {
-                    workspace::MANAGER.to_owned()
-                } else {
-                    workspace::WORK.to_owned()
+                let window_label = |ticket: &str| {
+                    if detached {
+                        format!("detached-{ticket}")
+                    } else if !legacy {
+                        workspace::MANAGER.to_owned()
+                    } else {
+                        workspace::WORK.to_owned()
+                    }
                 };
+                if let Some(warm) = ui(&self.app, workspace::warm_info)?.filter(|w| {
+                    w.reservation.generation == generation && binding == w.reservation.binding
+                }) && self.recheck_preload(&warm.reservation).is_some()
+                {
+                    let label = window_label(&warm.pane_id);
+                    let target = workspace::make_window(&self.app, &label)?;
+                    let reservation = warm.reservation.clone();
+                    let server = s.clone();
+                    let warm_bindings = Self::bindings(&settings);
+                    let adopted = ui(&self.app, move || {
+                        workspace::adopt_warm(target, &reservation, server, slot, warm_bindings)
+                    })?;
+                    if adopted == Ok(true) {
+                        self.cancel_preload_for_open(id);
+                        self.scope(id);
+                        return Ok(resp);
+                    }
+                    self.discard_warm(warm);
+                    let handle = self.app.clone();
+                    let _ = ui(&self.app, move || {
+                        if label != workspace::MANAGER
+                            && !workspace::has_panes(&label)
+                            && let Some(w) = handle.get_window(&label)
+                        {
+                            let _ = w.destroy();
+                        }
+                    });
+                    adopted?;
+                }
+                // An explicit open wins over queued or unrelated warm work at the pane limit.
+                self.cancel_preload_for_open(id);
+                self.keep_warm_within_limit(views.len() + 1, limit);
+                let ticket = Uuid::new_v4().simple().to_string();
+                let label = window_label(&ticket);
                 let win = workspace::make_window(&self.app, &label)?;
                 let path = self.parts.prepare(id, &s.profile, &ticket)?;
                 let host = self.host.clone();
                 let closing = ticket.clone();
                 let proxy = self.network.clone();
                 if let Err(e) = ui(&self.app, move || {
-                    workspace::create(win, host, ticket, s, slot, &path, epoch, &proxy, bindings)
+                    workspace::create(
+                        win, host, ticket, s, slot, &path, generation, &proxy, bindings,
+                    )
                 })? {
                     let label_to_drop = label.clone();
                     let handle = self.app.clone();
@@ -595,7 +855,7 @@ impl Worker {
                 self.confirm("close", None)?;
                 let closed = ui(&self.app, move || {
                     let old = workspace::list().into_iter().find(|p| p.pane_id == pane);
-                    workspace::drop_where(|p| p.pane_id == pane);
+                    workspace::close_where(|p| p.pane_id == pane);
                     old
                 })?
                 .ok_or("paneClosed")?;
@@ -670,7 +930,14 @@ impl Worker {
                     self.confirm(action, Some(srv))?;
                 }
                 let _guard = self.auth_gate.lock().map_err(|_| "hostUnavailable")?;
+                // Revoke before mutating the binding, including if core fails after deselecting.
+                if let Ok(mut p) = self.host.preloads.lock() {
+                    p.cancel(id);
+                }
                 let resp = core(&self.engine, q.clone(), false)?;
+                if let Ok(mut p) = self.host.preloads.lock() {
+                    p.deselect(id);
+                }
                 let srv: Server =
                     serde_json::from_value(resp.clone()).map_err(|_| "invalidCoreReply")?;
                 let sid = id.to_owned();
@@ -689,13 +956,46 @@ impl Worker {
                 Ok(resp)
             }
             "connect" => {
+                let was_unselected = self.engine.server(id).is_ok_and(|s| !s.selected);
                 let r = core(&self.engine, q.clone(), false)?;
                 self.scope(id);
+                if was_unselected
+                    && let Ok(row) = serde_json::from_value::<Server>(r.clone())
+                    && row.id == id
+                {
+                    self.reserve_preloads([row], generation);
+                }
                 Ok(r)
             }
             "paneGeometry" => ui(&self.app, workspace::geometry_state),
             "policy.set" | "policy.reset" => {
-                let saved = core(&self.engine, q.clone(), false)?;
+                let global = q["scope"] == "global";
+                let before = if global && q["patch"].get("preloadWebPage").is_some() {
+                    preload_setting(&self.global_policy())
+                } else {
+                    None
+                };
+                let saved = core(&self.engine, q.clone(), false);
+                if global {
+                    // Core can report a reconcile error after persisting settings; only a successful
+                    // enable arms work, but an already-persisted disable must still revoke work.
+                    let after = saved
+                        .as_ref()
+                        .ok()
+                        .and_then(preload_setting)
+                        .or_else(|| preload_setting(&self.global_policy()));
+                    match after {
+                        Some(true) if before == Some(false) && saved.is_ok() => {
+                            if let Ok(mut p) = self.host.preloads.lock() {
+                                p.begin_round();
+                            }
+                            self.reserve_selected_preloads(generation);
+                        }
+                        Some(true) => (),
+                        _ => self.host.clear_preloads(),
+                    }
+                }
+                let saved = saved?;
                 if op == "policy.reset"
                     || q["patch"].as_object().is_some_and(|p| {
                         p.keys()
@@ -707,7 +1007,7 @@ impl Worker {
                 Ok(saved)
             }
             "restoreLayout" => {
-                self.restore_layout(q["revision"].as_u64().ok_or("invalidRevision")?)
+                self.restore_layout(q["revision"].as_u64().ok_or("invalidRevision")?, generation)
             }
             "inbox.view" => crate::workspace_actions::view_challenge(core(&self.engine, q, false)?),
             "nativeLogin" | "nativeMfa" | "nativeRestore" => Err("nativeGestureRequired".into()),
@@ -928,11 +1228,19 @@ impl Worker {
             match choice.action {
                 Close::Cancel => return,
                 Close::Exit => begin_exit(&app, &host),
-                Close::Window | Close::Background => {
-                    let tray = os::tray::ready();
-                    if choice.action == Close::Background && !tray {
+                Close::Background => {
+                    if !os::tray::ready() || w.hide().is_err() {
                         return;
                     }
+                    host.manager_wanted.store(false, Ordering::SeqCst);
+                    host.resident.store(true, Ordering::SeqCst);
+                    host.clear_preloads();
+                    workspace::drop_warm(None);
+                    workspace::relayout(&w);
+                    host.visibility();
+                }
+                Close::Window => {
+                    let tray = os::tray::ready();
                     if label == "manager" {
                         if !tray && other {
                             workspace::drop_window(&label);
@@ -946,8 +1254,7 @@ impl Worker {
                             return;
                         }
                     }
-                    host.resident
-                        .store(choice.action == Close::Background, Ordering::SeqCst);
+                    host.resident.store(false, Ordering::SeqCst);
                     workspace::drop_window(&label);
                     if label != "manager"
                         && app
@@ -1035,9 +1342,11 @@ impl Worker {
                 .as_u64()
                 .unwrap_or(6)
                 .clamp(1, 6) as usize;
-            if ui(&self.app, workspace::list)?.len() >= limit {
+            let count = ui(&self.app, workspace::list)?.len();
+            if count >= limit {
                 return Err("paneLimit".into());
             }
+            self.keep_warm_within_limit(count + 1, limit);
             let ticket = Uuid::new_v4().simple().to_string();
             let path = self.parts.prepare(&server.id, &server.profile, &ticket)?;
             let win = match workspace::make_window(&self.app, &format!("popup-{ticket}")) {
@@ -1105,7 +1414,7 @@ impl Worker {
                                 crate::workspace_actions::confirm(h.0, "close", None)
                             }) && host.active(generation)
                             {
-                                workspace::drop_where(|p| p.pane_id == id);
+                                workspace::close_where(|p| p.pane_id == id);
                                 host.visibility();
                             }
                         }
@@ -1130,6 +1439,14 @@ impl Worker {
             }
             NativeEvent::BrowserStarted(pid) => {
                 let result = self.parts.started(&id, pid);
+                if let Ok(Some(warm)) = ui(&self.app, workspace::warm_info)
+                    && warm.pane_id == id
+                    && (result.is_err() || self.recheck_preload(&warm.reservation).is_none())
+                {
+                    self.discard_warm(warm);
+                    self.maintain_preload();
+                    return;
+                }
                 let host = self.host.clone();
                 let _ = ui(&self.app, move || {
                     let r = result.and_then(|_| workspace::navigate(&host, &id));
@@ -1216,20 +1533,29 @@ impl Worker {
             }
             NativeEvent::CloseRequested => {
                 let _ = ui(&self.app, move || {
-                    workspace::drop_where(|p| p.pane_id == id)
+                    workspace::close_where(|p| p.pane_id == id)
                 });
                 self.lifecycle();
             }
             NativeEvent::BrowserExited => {
                 let _ = self.parts.finished(&id);
+                if let Ok(Some(warm)) = ui(&self.app, workspace::warm_info)
+                    && warm.pane_id == id
+                {
+                    self.discard_warm(warm);
+                }
                 self.pending();
             }
         }
     }
-    fn pump(&self, rx: mpsc::Receiver<Job>) -> i32 {
+    fn pump(&self, rx: mpsc::Receiver<Job>, startup_generation: u64) -> i32 {
         self.pending();
         self.sync_tray();
         self.lifecycle();
+        // Before processing calls, the engine's selected rows can only come from startup restore.
+        self.reserve_selected_preloads(startup_generation);
+        self.update_render_mode();
+        self.maintain_preload();
         for job in rx {
             if self.host.exiting.load(Ordering::Acquire)
                 && !matches!(job, Job::Quit(_) | Job::StopServices)
@@ -1266,14 +1592,44 @@ impl Worker {
                         let policy_changed =
                             matches!(q["op"].as_str(), Some("policy.set" | "policy.reset"))
                                 && q["scope"] == "global";
-                        let result = self.dispatch(q);
-                        if policy_changed && result.is_ok() {
-                            self.sync_tray();
+                        let preload_changed = policy_changed
+                            || matches!(
+                                q["op"].as_str(),
+                                Some(
+                                    "connect"
+                                        | "open"
+                                        | "closePane"
+                                        | "disconnect"
+                                        | "logout"
+                                        | "remove"
+                                        | "restoreLayout"
+                                )
+                            );
+                        let result = self.dispatch(q, generation);
+                        if policy_changed {
+                            // The core may commit preferences before reporting a later reconcile error.
+                            self.update_render_mode();
+                            if result.is_ok() {
+                                self.sync_tray();
+                            }
                         }
                         let _ = reply.send(envelope(result));
+                        if preload_changed {
+                            self.maintain_preload();
+                        }
                     }
                 }
-                Job::Native(id, e) => self.native(id, e),
+                Job::Native(id, e) => {
+                    self.native(id, e);
+                    if matches!(
+                        e,
+                        NativeEvent::Failed(_)
+                            | NativeEvent::BrowserExited
+                            | NativeEvent::CloseRequested
+                    ) {
+                        self.maintain_preload();
+                    }
+                }
                 Job::Device => self.lifecycle(),
                 Job::Visibility => {
                     self.host.visibility_queued.store(false, Ordering::Release);
@@ -1285,6 +1641,7 @@ impl Worker {
                     generation,
                 } => {
                     self.close_window(label.clone(), hwnd, generation);
+                    self.maintain_preload();
                     self.host
                         .pending_close
                         .lock()
@@ -1376,6 +1733,8 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Stri
     // WebView2 caches environment options per user-data folder. Capture active routing before
     // creating even the manager environment; network.set only changes the next app start.
     let network = crate::network::BrowserProxy::from_engine(&engine)?;
+    // An initially locked/unknown desktop or any intervening lock voids this startup opportunity.
+    let startup_generation = host.generation.load(Ordering::SeqCst);
     let h = host.clone();
     let a = app.clone();
     let e = engine.clone();
@@ -1485,7 +1844,7 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Stri
         auth_gate: Arc::new(Mutex::new(())),
         auth_busy: Arc::new(AtomicBool::new(false)),
     };
-    let code = worker.pump(rx);
+    let code = worker.pump(rx, startup_generation);
     drop(worker);
     drop(monitor);
     exit.exit(code);
@@ -1505,6 +1864,7 @@ pub fn run() -> Result<(), String> {
         visibility_queued: Default::default(),
         device_write: Default::default(),
         inflight: Arc::new(AtomicUsize::new(0)),
+        preloads: Default::default(),
     };
     tauri::Builder::default()
         .manage(host.clone())
@@ -1558,6 +1918,11 @@ pub fn run() -> Result<(), String> {
                     }
                 }
                 WindowEvent::Focused(focused) => {
+                    if *focused && has_surface(w) {
+                        workspace::note_window_focus(w);
+                    } else {
+                        workspace::relayout(w);
+                    }
                     if label == "manager"
                         && *focused
                         && host.unlocked.load(Ordering::SeqCst)
@@ -1640,10 +2005,25 @@ mod tests {
         }
     }
     #[test]
+    fn preload_requires_an_enabled_local_boolean() {
+        for (v, enabled) in [
+            (json!(true), Some(true)),
+            (json!(false), Some(false)),
+            (json!("true"), None),
+        ] {
+            assert_eq!(
+                preload_setting(&json!({"settings":{"preloadWebPage":{"value":v}}})),
+                enabled
+            );
+        }
+        assert_eq!(preload_setting(&Value::Null), None);
+    }
+    #[test]
     fn web_does_not_control_host_facts_or_secrets() {
         for q in [
             json!({"op":"cleaned"}),
             json!({"op":"device.update"}),
+            json!({"op":"openExistingWeb","serverId":"0123456789abcdef0123456789abcdef","authEpoch":1}),
             json!({"op":"open","profile":"a"}),
             json!({"op":"nativeLogin","password":"example"}),
             json!({"op":"back","paneId":"../../"}),

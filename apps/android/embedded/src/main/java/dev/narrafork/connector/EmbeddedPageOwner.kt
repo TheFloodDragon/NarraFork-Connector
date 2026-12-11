@@ -70,9 +70,14 @@ internal class EmbeddedPageOwner private constructor(
     private var proxySource: IBinder?,
 ) {
     val token get() = launch.nonce
+    val bound get() = managed
     private val main = Handler(Looper.getMainLooper())
     private val network = app.getSystemService(ConnectivityManager::class.java)
     private var window: EmbeddedBrowserActivity? = null
+    private var everPresented = false
+    private var renderingAttempted = false
+    private var renderingRequested = false
+    private var renderingEpoch = 0L
     // Finish a stopped task-stack entry on revocation without keeping its detached UI alive.
     private var lastWindow: WeakReference<EmbeddedBrowserActivity>? = null
     private var status = "正在验证网页网络配置…" to "Verifying browser network settings…"
@@ -158,7 +163,7 @@ internal class EmbeddedPageOwner private constructor(
             connectivity.activeNetwork == original && connectivity.getNetworkCapabilities(original)
                 ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
         }.getOrDefault(false)
-        if (!unlocked(app) || !sameRoute || (managed && !WebTaskService.isLive(token))) {
+        if (!unlocked(app) || !sameRoute || (managed && !EmbeddedPageBinding.isLive(token))) {
             closeBrowser()
             return false
         }
@@ -209,7 +214,8 @@ internal class EmbeddedPageOwner private constructor(
                 }
                 closing = true
                 finishWindow()
-                if (managed) WebTaskService.end(app, token)
+                releaseRendering()
+                if (bound) EmbeddedPageBinding.end(app, token)
                 emitState("shutdown")
                 main.removeCallbacks(shutdownTimeout)
                 EmbeddedBrowserProcess.exit(app)
@@ -356,9 +362,63 @@ internal class EmbeddedPageOwner private constructor(
         // No sendNativeMessage handler or content-message delegate is exposed to remote pages.
     }
 
+    fun requestsRendering(): Boolean = bound && everPresented && renderingRequested && !closing
+
+    fun renderPolicyChanged() {
+        if (!enforceAdmission()) return
+        if (ownedTabs.isEmpty()) { maybeOpenSession(); return }
+        val activity = window
+        val mode = if (bound) EmbeddedPageBinding.mode(token) else WebBackgroundMode.OFF
+        val keep = everPresented && mode != WebBackgroundMode.OFF
+        if (!keep) {
+            releaseRendering()
+            renderingAttempted = false
+        } else if (!renderingAttempted && activity?.mayStartRenderingService() == true) {
+            acquireRendering(activity)
+        }
+        val warm = bound && !everPresented && EmbeddedPageBinding.canWarm(token)
+        val liveLease = renderingRequested && WebTaskService.isLive(token)
+        try {
+            ownedTabs.values.toList().forEach { tab ->
+                val selected = tab.id == currentTabId
+                tab.session.setActive(shouldRunWebDocument(activity != null || warm,
+                    selected && activity?.showingPage() == true, selected && warm,
+                    mode.keeps(opened = everPresented, current = selected), liveLease, pickerShield = false))
+            }
+        } catch (_: RuntimeException) {
+            fail(EmbeddedFailure.SESSION_OPEN, "无法调整网页的活动状态。", "The browser tab could not change activity state.")
+        }
+    }
+
+    private fun acquireRendering(activity: EmbeddedBrowserActivity) {
+        renderingAttempted = true
+        renderingRequested = true
+        val epoch = ++renderingEpoch
+        fun revoke(userClose: Boolean) {
+            if (epoch != renderingEpoch || !renderingRequested || closing) return
+            renderingRequested = false
+            if (userClose) closeBrowser() else renderPolicyChanged()
+        }
+        WebTaskService.beginForRendering(activity, token,
+            onReady = { if (renderingRequested && epoch == renderingEpoch && !closing) renderPolicyChanged() },
+            onStopped = { revoke(false) }, onDenied = { revoke(false) }, onUserClose = { revoke(true) })
+    }
+
+    private fun releaseRendering() {
+        if (!renderingRequested) return
+        renderingRequested = false
+        ++renderingEpoch
+        WebTaskService.end(app, token)
+    }
+
     private fun maybeOpenSession() {
         if (ownedTabs.isNotEmpty() || !routeConfirmed || !prefsReady || !guardConnectionsAllowed || !guardReady) return
-        if ((!managed && window == null) || !enforceAdmission()) return
+        if (!enforceAdmission()) return
+        if (window == null && (!bound || !EmbeddedPageBinding.canWarm(token))) {
+            // Security setup is complete; a hidden manager is no reason to shut it down or load a page.
+            main.removeCallbacks(startupTimeout)
+            return
+        }
         setStatus("正在连接本服务器…", "Connecting to this server…")
         if (openTab() != null) {
             main.removeCallbacks(startupTimeout)
@@ -392,8 +452,8 @@ internal class EmbeddedPageOwner private constructor(
             }
             next.open(requireNotNull(runtime))
             currentTabId = id
-            window?.display(next)
-            ownedTabs.values.forEach { it.session.setActive(true) }
+            window?.let { it.display(next); everPresented = true }
+            renderPolicyChanged()
             refreshTabs()
             if (!enforceAdmission()) return null
             next.loadUri(launch.server.url)
@@ -415,7 +475,7 @@ internal class EmbeddedPageOwner private constructor(
         val tab = ownedTabs[tabId]?.takeIf { it.id == tabId } ?: return false
         if (currentTabId != tabId) currentTabId = tabId
         window?.display(tab.session)
-        ownedTabs.values.forEach { it.session.setActive(true) }
+        renderPolicyChanged()
         refreshTabs()
         return !closing
     }
@@ -423,7 +483,7 @@ internal class EmbeddedPageOwner private constructor(
     fun showOverview(activity: EmbeddedBrowserActivity): Boolean {
         if (window !== activity || closing || !prefsReady || !guardReady || !enforceAdmission()) return false
         activity.showTabOverview(launch.server.name, tabs, currentTabId)
-        ownedTabs.values.forEach { it.session.setActive(true) }
+        renderPolicyChanged()
         return true
     }
 
@@ -451,7 +511,7 @@ internal class EmbeddedPageOwner private constructor(
         runCatching { tab.session.setActive(false) }
         runCatching { tab.session.stop() }
         runCatching { tab.session.close() }
-        if (wasSelected) ownedTabs.values.forEach { it.session.setActive(true) }
+        renderPolicyChanged()
         refreshTabs()
         return true
     }
@@ -645,7 +705,8 @@ internal class EmbeddedPageOwner private constructor(
         guardConnectionsAllowed = false
         runCatching { port?.disconnect() }
         port = null
-        if (managed) WebTaskService.end(app, token)
+        releaseRendering()
+        if (bound) EmbeddedPageBinding.end(app, token)
         val engine = runtime
         if (engine != null) {
             main.postDelayed(shutdownTimeout, 10000)
@@ -671,13 +732,15 @@ internal class EmbeddedPageOwner private constructor(
         if (!enforceAdmission()) return false
         val previous = window ?: lastWindow?.get()
         if (previous != null && previous !== activity) previous.ownerClosed()
+        if (window !== activity) renderingAttempted = renderingRequested
         lastWindow = WeakReference(activity)
         window = activity
         activity.renderTabs(launch.server.name, tabs, currentTabId)
         val current = currentTabId?.let { ownedTabs[it]?.session }
         if (current != null) {
             activity.display(current)
-            ownedTabs.values.forEach { it.session.setActive(true) }
+            everPresented = true
+            renderPolicyChanged()
             ownedTabs[currentTabId]?.let(::showCurrentTabStatus)
         } else maybeOpenSession()
         return !closing
@@ -688,8 +751,8 @@ internal class EmbeddedPageOwner private constructor(
         window = null
         try {
             activity.releaseDisplay()
-            // GeckoView releases only the presentation. Every document remains owned by this task.
-            if (managed && enforceAdmission()) ownedTabs.values.forEach { it.session.setActive(true) }
+            // GeckoView releases only the presentation. The binding owns the session.
+            renderPolicyChanged()
         } catch (_: Exception) { closeBrowser() }
     }
 
@@ -727,7 +790,7 @@ internal class EmbeddedPageOwner private constructor(
         }.getOrDefault(false)
 
         fun stage(context: Context, launch: EmbeddedLaunch, source: IBinder?): Boolean =
-            WebTaskService.isLive(launch.nonce) && obtain(context, launch, managed = true, source) != null
+            EmbeddedPageBinding.isLive(launch.nonce) && obtain(context, launch, managed = true, source) != null
 
         fun legacy(context: Context, launch: EmbeddedLaunch, source: IBinder?): EmbeddedPageOwner? =
             obtain(context, launch, managed = false, source)
@@ -737,7 +800,7 @@ internal class EmbeddedPageOwner private constructor(
             if (!EmbeddedProfiles.inBrowserProcess(context) || !unlocked(context)) return null
             val previous = EmbeddedBrowserProcess.owner
             if (previous != null) return previous.takeIf { !it.closing && it.managed == managed && it.launch == launch }
-            if (EmbeddedBrowserProcess.claimed || (!managed && (WebTaskService.hasLiveTask() ||
+            if (EmbeddedBrowserProcess.claimed || (!managed && (EmbeddedPageBinding.hasHandoffs() || WebTaskService.hasLiveTask() ||
                     !runCatching { EmbeddedProfiles.isReserved(context, launch) }.getOrDefault(false)))) return null
             if (launch.proxy.hasCredentials != (source != null)) return null
             val owner = EmbeddedPageOwner(context.applicationContext, launch, managed, source)

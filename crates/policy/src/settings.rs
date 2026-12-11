@@ -87,6 +87,11 @@ const DEFS: &[Def] = &[
     global("language", Choice("system", &["system", "zh-CN", "en"])),
     global("reduceMotion", Bool(false)),
     global("restoreLayout", Bool(true)),
+    global("preloadWebPage", Bool(false)),
+    global(
+        "backgroundWebRendering",
+        Choice("off", &["off", "current", "all"]),
+    ),
     global(
         "maxPanes",
         Int(if MOBILE { 2 } else { 6 }, 1, if MOBILE { 2 } else { 6 }),

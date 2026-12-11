@@ -34,8 +34,9 @@ internal class MainActivity : Activity(), SitePane.Events {
     internal lateinit var auth: NativeAuth
     private val panes = mutableListOf<SitePane>() // presented ordinary panes only; never hidden preloads
     private val pageTasks = WebPageTasks(this)
-    private val preloadPreference by lazy { WebPreloadPreference(this) }
+    private val preloadPreference = WebPreloadPreference()
     private var restorePass = 0L
+    private var preloadPolicyPass = -1L
     private var restoring = false
     private var launcherReturn = false
     private var pickerShield = false
@@ -48,6 +49,8 @@ internal class MainActivity : Activity(), SitePane.Events {
     internal val canRequestWeb get() = ready && !blockedUntilReload
     internal val canPresentWeb get() = canRequestWeb && !restoring && !configuring && hasWindowFocus()
     internal val checkingWebNetwork get() = configuring
+    internal val ordinaryWebForeground get() = canRequestWeb && !restoring && !configuring && !pickerShield &&
+        webNetworkReady && webTransportUsable()
     internal fun webTransportUsable() = !isDestroyed && !isFinishing && !locked() && online &&
         network.activeNetwork == networkIdentity && hasNetwork()
     private val labels = mutableMapOf<SitePane, TextView>()
@@ -58,6 +61,7 @@ internal class MainActivity : Activity(), SitePane.Events {
     internal val selectedTabId get() = activeTabId
     private val visiblePaneLimit get() = if (wide) minOf(maxPanes, PageRegistry.MAX_VISIBLE_TABLET) else PageRegistry.MAX_VISIBLE_MOBILE
     private val main = Handler(Looper.getMainLooper())
+    private val preloadPump = Runnable { maybeAutomaticPreload() }
     private val maintenance = mutableSetOf<String>()
     private val attempted = mutableSetOf<Pair<String, Long>>()
     @Volatile private var foreground = false
@@ -68,6 +72,7 @@ internal class MainActivity : Activity(), SitePane.Events {
     private var pendingPicker: Triple<Int, Int, Intent?>? = null
     private var root: LinearLayout? = null
     private var global = JSONObject()
+    internal val webBackgroundMode get() = WebBackgroundMode.parse(global.optJSONObject("backgroundWebRendering")?.opt("value"))
     private var maxPanes = 2
     private var restoreLayout = false
     private var checkingLayout = false
@@ -239,6 +244,7 @@ internal class MainActivity : Activity(), SitePane.Events {
             waiting.forEach { it() }
             pageTasks.advance()
             if (canRequestWeb && screen == "home") { render(); maybeRestoreLayout() }
+            maybeAutomaticPreload()
             if (canRequestWeb && screen == "network") pages.networkChanged()
         }
         core.request(cmd("network.get")) { reply ->
@@ -356,6 +362,7 @@ internal class MainActivity : Activity(), SitePane.Events {
     override fun onResume() {
         super.onResume()
         foreground = true
+        pageTasks.enterRenderingVisit()
         screenedOff = !getSystemService(PowerManager::class.java).isInteractive
         if (ready) enter()
         else {
@@ -394,26 +401,29 @@ internal class MainActivity : Activity(), SitePane.Events {
                 val notification = notifications.takePendingAction()
                 pageTasks.managerReturned(launcherReturn && notification == null)
                 launcherReturn = false
-                if (notification != null) { startup.cancel(); pageTasks.cancelPendingWindows(); pages.viewAction(notification) }
-                pageTasks.advance(); maybeStartupPreload(); maybeRestoreLayout()
+                if (notification != null) {
+                    startup.cancel(); preloadPreference.clearPending()
+                    pageTasks.cancelPendingWindows(); pages.viewAction(notification)
+                }
+                pageTasks.advance(); maybeRestoreLayout(); maybeAutomaticPreload()
             }
         }
         core.request(cmd("policy.get", "scope" to "global")) { r ->
-            if (ready && r.optBoolean("ok")) {
-                global = r.getJSONObject("data").getJSONObject("settings")
-                applyAppearance()
-                maybeRestoreLayout()
-            }
+            if (ready && restorePass == pass && r.optBoolean("ok")) applyGlobal(r.getJSONObject("data").getJSONObject("settings"))
         }
         main.postDelayed(ticks, 15_000)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && canRequestWeb) { pageTasks.advance(); if (!restoring) maybeStartupPreload() }
+        if (hasFocus && canRequestWeb) {
+            pageTasks.advance(); refreshWebRendering()
+            if (!restoring) maybeAutomaticPreload()
+        }
     }
 
     override fun onPause() {
+        if (screen == "web") panes.firstOrNull { it.web.hasFocus() }?.let(::noteViewedPane)
         startup.cancel()
         // Drop native foreground rights before onStop (including multi-window and picker transitions).
         settingsDuringRecreation = if (ready && !blockedUntilReload && screen in setOf("settings", "settingsCategory", "network"))
@@ -427,7 +437,7 @@ internal class MainActivity : Activity(), SitePane.Events {
             pickerShield = files.isPicking
             pageDialog?.dismiss(); pageDialog = null
             allOrdinaryPanes().forEach { it.setPresented(false) }
-            pageTasks.hide(pickerShield)
+            pageTasks.hide()
             panes.toList().filter { !it.canKeepInBackground || !pageTasks.contains(it) && !pickerShield }.forEach(::discard)
             if (pickerShield) allOrdinaryPanes().forEach { it.pickerPause(true) } else files.cancel()
             auth.abort(); verified.clear(); attempted.clear(); pages.invalidate(); generation++
@@ -444,7 +454,20 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     private fun allOrdinaryPanes() = (panes + pageTasks.allPanes()).distinct()
 
+    internal fun refreshWebRendering() {
+        if (isDestroyed) return
+        val canRender = ordinaryWebForeground
+        val visible = if (canRender && screen == "web") panes.toSet() else emptySet()
+        pageTasks.updateRendering(webBackgroundMode, canRender, canRender && hasWindowFocus(), visible, pickerShield)
+    }
+
+    internal fun closeFromWebTaskNotification() {
+        revokeWeb()
+        if (!isDestroyed && !isFinishing) { render(); scopes() }
+    }
+
     private fun revokeWeb() {
+        preloadPreference.clearPending()
         startup.cancel()
         checkingLayout = false
         launcherReturn = false
@@ -514,7 +537,10 @@ internal class MainActivity : Activity(), SitePane.Events {
             val notification = notifications.takePendingAction()
             pageTasks.managerReturned(launcherReturn && notification == null)
             launcherReturn = false
-            if (notification != null) { pageTasks.cancelPendingWindows(); pages.viewAction(notification) }
+            if (notification != null) {
+                preloadPreference.clearPending()
+                pageTasks.cancelPendingWindows(); pages.viewAction(notification)
+            }
             pageTasks.advance()
         }
     }
@@ -693,11 +719,22 @@ internal class MainActivity : Activity(), SitePane.Events {
         }
     }
 
-    internal fun policyChanged() {
+    private fun applyGlobal(settings: JSONObject, enablePreload: Boolean = false) {
+        global = settings
+        preloadPolicyPass = restorePass
+        preloadPreference.update(global.optJSONObject("preloadWebPage")?.opt("value") == true, enablePreload, unopenedServers())
+        refreshWebRendering()
+        if (!preloadPreference.enabled) pageTasks.cancelAutomaticPreloads()
+        applyAppearance()
+        maybeRestoreLayout()
+        maybeAutomaticPreload()
+    }
+
+    internal fun policyChanged(enablePreload: Boolean = false) {
+        val pass = restorePass
         core.request(cmd("policy.get", "scope" to "global")) { r ->
-            if (r.optBoolean("ok") && ready) {
-                global = r.getJSONObject("data").getJSONObject("settings")
-                applyAppearance()
+            if (r.optBoolean("ok") && ready && restorePass == pass) {
+                applyGlobal(r.getJSONObject("data").getJSONObject("settings"), enablePreload)
                 scopes()
             }
         }
@@ -775,7 +812,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         if (restoring && dest in setOf("auth", "reader", "inbox", "web")) {
             notice("正在核对连接，请稍后重试。", "Checking the connection. Retry shortly."); return
         }
-        if (panes.isNotEmpty() && dest != "web" && !confirmed) {
+        if (dest != "web" && !confirmed && panes.any { !it.canKeepInBackground || !pageTasks.contains(it) }) {
             ui.confirm(
                 t("离开网页？", "Leave the page?"),
                 t(
@@ -801,7 +838,7 @@ internal class MainActivity : Activity(), SitePane.Events {
             pageTasks.cancelPendingWindows()
             if (panes.isNotEmpty()) {
                 rememberLayout()
-                panes.toList().filterNot(pageTasks::contains).forEach(::discard)
+                panes.toList().filter { !it.canKeepInBackground || !pageTasks.contains(it) }.forEach(::discard)
                 panes.forEach { it.setPresented(false) }
                 panes.clear()
             }
@@ -829,6 +866,7 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     internal fun render() {
         if (isDestroyed) return
+        refreshWebRendering()
         paneLayoutDirty = false
         val shell = ui.column()
         shell.setBackgroundColor(ui.paper)
@@ -1023,7 +1061,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         val openButton = ui.primary(action) {
             if (s.cleanup != null) cleanup(s)
             else if (s.selected) open(s)
-            else request(cmd("connect", "serverId" to s.id)) { reload() }
+            else connect(s)
         }
         val config = resources.configuration
         if (config.screenWidthDp >= 340 && config.fontScale <= 1.3f) {
@@ -1038,6 +1076,20 @@ internal class MainActivity : Activity(), SitePane.Events {
         }
         pageTasks.status(s.id)?.let { body.addView(ui.text(it, 14, muted = true)) }
         ui.gap(body, 12)
+    }
+
+    private fun connect(s: Server) {
+        if (!canRequestWeb || servers[s.id]?.selected != false) return
+        request(cmd("connect", "serverId" to s.id)) { data ->
+            val connected = runCatching { Server.parse(data as JSONObject) }.getOrNull()
+            reload {
+                val current = servers[s.id]
+                if (connected != null && current != null && webBinding(connected, current) && !pageTasks.hasPage(current.id)) {
+                    preloadPreference.offer(current)
+                    maybeAutomaticPreload()
+                }
+            }
+        }
     }
 
     private fun add() {
@@ -1137,22 +1189,9 @@ internal class MainActivity : Activity(), SitePane.Events {
         }
         options[t("退出此账号", "Sign out")] = { retire(s, false) }
         options[t("移除服务器", "Remove server")] = { retire(s, true) }
-        if (!s.selected) { menu(s.name, options); return }
-        val startup = android.widget.CheckBox(ui.controlContext).apply {
-            text = t("启动时预加载这台服务器", "Preload this site at startup")
-            setTextColor(ui.ink); minimumHeight = ui.dp(48); isSaveEnabled = false
-            isChecked = preloadPreference.matches(s)
-            setOnCheckedChangeListener { _, checked ->
-                if (canRequestWeb && webBinding(s, servers[s.id])) {
-                    if (checked) preloadPreference.remember(s) else preloadPreference.forget(s.id)
-                    startup.cancel() // applies next launch; toggling is not a request to navigate
-                    if (checked) notice("下次启动时只预加载已有的网页登录。", "Next launch will preload only an existing website sign-in.")
-                }
-            }
-        }
-        val holder = ui.column().apply { setPadding(ui.dp(16), 0, ui.dp(12), 0); addView(startup) }
-        ui.dialog(ui.dialogBuilder().setTitle(s.name).setView(holder).setItems(options.keys.toTypedArray()) { _, i ->
-            if (canRequestWeb && webBinding(s, servers[s.id])) options.values.elementAt(i)()
+        if (!s.selected) menu(s.name, options)
+        else menu(s.name, options.mapValues { (_, action) ->
+            { if (webBinding(s, servers[s.id])) action() }
         })
     }
 
@@ -1240,15 +1279,23 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     internal fun cancelPreload(s: Server) {
+        preloadPreference.skip(s.id)
         startup.cancel()
         pageTasks.cancelPreload(s.id)
     }
 
-    private fun maybeStartupPreload() {
-        if (!startup.take(canPresentWeb && lastError == null)) return
-        val target = preloadPreference.candidate(servers.values) ?: return
-        if (!pageTasks.any && screen == "home" && webTransportUsable())
-            pageTasks.start(target, present = false, existingOnly = true)
+    private fun unopenedServers() = servers.values.filterNot { pageTasks.hasPage(it.id) }
+
+    internal fun skipAutomaticPreload(serverId: String) = preloadPreference.skip(serverId)
+
+    private fun maybeAutomaticPreload() {
+        if (preloadPolicyPass != restorePass || !canPresentWeb || !webTransportUsable() || !webNetworkReady || lastError != null) return
+        if (startup.take(true) && screen == "home") unopenedServers().forEach(preloadPreference::offer)
+        if (!preloadPreference.enabled || checkingLayout) return
+        while (pageTasks.canStartAutomaticPreload()) {
+            val target = preloadPreference.take(servers, pageTasks::hasPage) ?: return
+            pageTasks.start(target, present = false, existingOnly = true, automatic = true)
+        }
     }
 
     private fun revokeServerWeb(s: Server) {
@@ -1260,10 +1307,9 @@ internal class MainActivity : Activity(), SitePane.Events {
         files.cancelServer(s.id)
     }
 
-    internal fun createTaskPane(s: Server, activeToken: String?, taskToken: String): SitePane =
-        SitePane.new(this, s, servers.values.toList(), this, proxyOwner, taskToken = taskToken, grant = {
-            webTransportUsable() && (if (activeToken == null) ready else WebTaskService.isLive(activeToken))
-        })
+    internal fun createTaskPane(s: Server, taskToken: String, silentPreload: Boolean): SitePane =
+        SitePane.new(this, s, servers.values.toList(), this, proxyOwner, taskToken = taskToken,
+            silentPreload = silentPreload, grant = ::webTransportUsable)
 
     internal fun cancelLayoutContinuation() { checkingLayout = false; autoLayoutBlocked = true }
 
@@ -1299,12 +1345,12 @@ internal class MainActivity : Activity(), SitePane.Events {
     internal fun webStateChanged() {
         if (activeTabId != null && pageTasks.tab(activeTabId!!) == null) {
             val visible = panes.lastOrNull()
-            val fallback = visible?.let(pageTasks::tabId) ?: pageTasks.tabs().lastOrNull()?.id
+            val fallback = visible?.let(pageTasks::tabId) ?: pageTasks.tabs().lastOrNull { pageTasks.wasOpened(it.id) }?.id
             activeTabId = fallback
             if (visible != null) current = visible.server.id
         }
         if (screen == "web" && panes.isEmpty()) {
-            val next = pageTasks.tabs().lastOrNull()
+            val next = pageTasks.tabs().lastOrNull { pageTasks.wasOpened(it.id) }
             if (canRequestWeb && next != null) {
                 activeTabId = next.id
                 pageTasks.activate(next.id)
@@ -1312,9 +1358,13 @@ internal class MainActivity : Activity(), SitePane.Events {
                 screen = "home"; current = null; activeTabId = null
             }
         }
-        if (canRequestWeb && (screen == "home" || screen == "web" && paneLayoutDirty)) render()
+        if (canRequestWeb && (screen == "home" || screen == "web" && paneLayoutDirty)) render() else refreshWebRendering()
         refreshTabChrome()
-        if (!isDestroyed) scopes()
+        if (!isDestroyed) {
+            scopes()
+            main.removeCallbacks(preloadPump)
+            if (preloadPreference.enabled) main.post(preloadPump)
+        }
     }
 
     override fun interactive(pane: SitePane) = canRequestWeb && !restoring && screen == "web" && !pickerShield &&
@@ -1478,6 +1528,14 @@ internal class MainActivity : Activity(), SitePane.Events {
         shell.addView(progress, LinearLayout.LayoutParams(-1, ui.dp(3)))
     }
 
+    private fun noteViewedPane(pane: SitePane) {
+        val tab = pageTasks.tabId(pane) ?: return
+        if (activeTabId == tab || !interactive(pane)) return
+        activeTabId = tab
+        current = pane.server.id
+        refreshTabChrome()
+        refreshWebRendering()
+    }
     private fun webLayout(shell: LinearLayout) {
         if (wide) addTabStrip(shell) else addProgressIndicator(shell)
         val work = ui.row()
@@ -1546,6 +1604,10 @@ internal class MainActivity : Activity(), SitePane.Events {
             ui.rule(box)
             (p.web.parent as? ViewGroup)?.removeView(p.web)
             box.addView(p.web, LinearLayout.LayoutParams(-1, 0, 1f))
+            p.web.setOnTouchListener { _, event ->
+                if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) noteViewedPane(p)
+                false
+            }
             p.setPresented(true)
             changed(p)
         }
@@ -1598,7 +1660,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         if (pane !in panes) { pageTasks.failedHidden(pane); return }
         val closingId = pageTasks.tabId(pane)
         discard(pane)
-        if (closingId == activeTabId) activeTabId = pageTasks.tabs().lastOrNull()?.id
+        if (closingId == activeTabId) activeTabId = pageTasks.tabs().lastOrNull { pageTasks.wasOpened(it.id) }?.id
         rememberLayout()
         if (panes.isEmpty() && pageTasks.tabs().isEmpty()) {
             screen = "home"
@@ -1679,7 +1741,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         if (!interactive(parent)) return
         val scope = parent.fileScope
         if (scope == null || !parent.ownsPublicMarkdown(url)) {
-            notice("无法验证此 Markdown 分享链接。文件未请求。")
+            notice("无法验证此 Markdown 分享链接。文件未请求。", "Could not verify this Markdown share link. No file was requested.")
             return
         }
         files.saveGet(parent.web, scope, url, ownerProven = true, repeatable = true)

@@ -50,6 +50,9 @@ internal object EmbeddedGeckoPreferences {
             "network.http.http3.enable" to false,
             "network.http.http3.enable_0rtt" to false,
             "network.webtransport.enabled" to false,
+            // A hidden first load has no user gesture. Never enable autoplay or Web Audio for warming.
+            "media.autoplay.default" to 5, // BLOCKED_ALL
+            "media.autoplay.blocking_policy" to 0, // Sticky user activation also gates Web Audio.
             "media.peerconnection.enabled" to false,
             "media.navigator.enabled" to false,
             "dom.push.enabled" to false,

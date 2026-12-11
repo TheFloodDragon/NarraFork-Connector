@@ -2,7 +2,6 @@ package dev.narrafork.connector;
 
 import android.app.Activity;
 import android.content.Context;
-import android.net.Uri;
 import android.webkit.CookieManager;
 import android.webkit.ServiceWorkerClient;
 import android.webkit.ServiceWorkerController;
@@ -15,6 +14,7 @@ import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -39,23 +39,28 @@ public final class ContinuityFakes {
     static final String URL = "https://site.invalid/work/", NAME = "Continuity fixture";
     static final String ID2 = "1123456789abcdef0123456789abcdef", PROFILE2 = "bbcdef0123456789abcdef0123456789";
     static final String URL2 = "https://other.invalid/work/", NAME2 = "Second fixture";
-    static boolean multi, selected, deferList;
-    static Function1<JSONObject, Unit> pendingOpen, pendingList;
+    static boolean multi, selected, deferList, deferNetwork, preloadEnabled;
+    static String backgroundMode;
+    static Function1<JSONObject, Unit> pendingOpen, pendingList, pendingNetwork;
     static JSONObject pendingOpenRecord;
-    static Function0<Unit> ready, stopped;
-    static String requestedToken, grantedToken;
+    static Function0<Unit> ready, stopped, denied, userClose;
     static final Set<String> requestedTokens = new HashSet<>(), grantedTokens = new HashSet<>();
-    static int begins, opens, logouts;
+    static int begins, opens, disconnects, logouts;
+    static final List<Boolean> renderingRequestsWithAttachedPage = new ArrayList<>();
     static final List<WebView> loads = new ArrayList<>();
-    static final List<Boolean> loadWhileBackground = new ArrayList<>();
+    static final List<Boolean> loadWhileBackground = new ArrayList<>(), loadWhileMuted = new ArrayList<>();
     static final Map<WebView, Profile> profiles = new IdentityHashMap<>();
+    static final Map<WebView, Boolean> audioMuted = new IdentityHashMap<>();
+    static final Set<WebView> renderingPaused = Collections.newSetFromMap(new IdentityHashMap<>());
     static final List<String> operations = new ArrayList<>();
 
     static void reset() {
-        multi = selected = true; deferList = false; pendingOpen = pendingList = null; pendingOpenRecord = null;
-        ready = stopped = null; requestedToken = grantedToken = null; begins = opens = logouts = 0;
-        requestedTokens.clear(); grantedTokens.clear();
-        loads.clear(); loadWhileBackground.clear(); profiles.clear(); operations.clear();
+        multi = selected = true; deferList = deferNetwork = preloadEnabled = false; backgroundMode = null;
+        pendingOpen = pendingList = pendingNetwork = null; pendingOpenRecord = null;
+        ready = stopped = denied = userClose = null; begins = opens = disconnects = logouts = 0;
+        requestedTokens.clear(); grantedTokens.clear(); renderingRequestsWithAttachedPage.clear();
+        loads.clear(); loadWhileBackground.clear(); loadWhileMuted.clear(); profiles.clear(); audioMuted.clear();
+        renderingPaused.clear(); operations.clear();
     }
     static JSONObject record() throws Exception { return record(ID, PROFILE, NAME, URL); }
     static JSONObject record2() throws Exception { return record(ID2, PROFILE2, NAME2, URL2); }
@@ -73,6 +78,21 @@ public final class ContinuityFakes {
         assertNotNull("resume should be waiting for list revalidation", pendingList);
         Function1<JSONObject,Unit> list = pendingList; pendingList = null; deferList = false;
         list.invoke(ok(new JSONArray().put(record())));
+    }
+    static void releaseNetwork() throws Exception {
+        assertNotNull("resume should be waiting for network revalidation", pendingNetwork);
+        Function1<JSONObject,Unit> network = pendingNetwork; pendingNetwork = null; deferNetwork = false;
+        network.invoke(networkReply());
+    }
+    private static JSONObject networkReply() throws Exception {
+        JSONObject direct = new JSONObject().put("mode", "direct");
+        return ok(new JSONObject().put("proxy", direct).put("activeProxy", direct).put("restartRequired", false));
+    }
+    private static JSONObject policyReply() throws Exception {
+        JSONObject settings = new JSONObject();
+        if (backgroundMode != null) settings.put("backgroundWebRendering", new JSONObject().put("value", backgroundMode));
+        if (preloadEnabled) settings.put("preloadWebPage", new JSONObject().put("value", true));
+        return ok(new JSONObject().put("settings", settings));
     }
     @Implements(value=CoreClient.class, isInAndroidSdk=false)
     public static class Core {
@@ -92,9 +112,10 @@ public final class ContinuityFakes {
                     if (deferList) { assertNull(pendingList); pendingList = done; }
                     else done.invoke(ok(new JSONArray().put(record()))); return;
                 case "network.get":
-                    JSONObject direct = new JSONObject().put("mode", "direct");
-                    done.invoke(ok(new JSONObject().put("proxy", direct).put("activeProxy", direct).put("restartRequired", false))); return;
-                case "policy.get": done.invoke(ok(new JSONObject().put("settings", new JSONObject()))); return;
+                    if (deferNetwork) { assertNull(pendingNetwork); pendingNetwork = done; }
+                    else done.invoke(networkReply()); return;
+                case "policy.get": done.invoke(policyReply()); return;
+                case "disconnect": disconnects++; selected = false; done.invoke(ok(new JSONObject())); return;
                 case "logout": logouts++; selected = false; done.invoke(ok(new JSONObject())); return;
                 case "device.scope": case "device.update": case "device.revoke": done.invoke(ok(new JSONObject())); return;
                 default: throw new AssertionError("Unexpected core command: " + op);
@@ -104,15 +125,24 @@ public final class ContinuityFakes {
     @Implements(value=WebTaskService.Companion.class, isInAndroidSdk=false)
     public static class ServiceLease {
         @Implementation protected void begin(Activity a, String token, Function0<Unit> onReady, Function0<Unit> onStopped, Function0<Unit> onDenied) {
+            register(a, token, onReady, onStopped, onDenied, null);
+        }
+        @Implementation protected void beginForRendering(Activity a, String token, Function0<Unit> onReady,
+                Function0<Unit> onStopped, Function0<Unit> onDenied, Function0<Unit> onUserClose) {
+            renderingRequestsWithAttachedPage.add(loads.stream().anyMatch(WebView::isAttachedToWindow));
+            register(a, token, onReady, onStopped, onDenied, onUserClose);
+        }
+        private static void register(Activity a, String token, Function0<Unit> onReady, Function0<Unit> onStopped,
+                Function0<Unit> onDenied, Function0<Unit> onUserClose) {
             assertTrue("FGS registration was not made from foreground", ((MainActivity)a).getReady$main());
-            begins++; requestedToken = token; requestedTokens.add(token);
-            ready = () -> { if (requestedTokens.remove(token)) { grantedTokens.add(token); grantedToken = token; } return onReady.invoke(); };
+            begins++; assertTrue(requestedTokens.add(token));
+            ready = () -> { if (requestedTokens.remove(token)) grantedTokens.add(token); return onReady.invoke(); };
             stopped = () -> { clear(token); return onStopped.invoke(); };
+            denied = () -> { clear(token); return onDenied.invoke(); };
+            userClose = onUserClose == null ? null : () -> { clear(token); return onUserClose.invoke(); };
         }
         private static void clear(String token) {
             requestedTokens.remove(token); grantedTokens.remove(token);
-            if (token.equals(requestedToken)) requestedToken = null;
-            if (token.equals(grantedToken)) grantedToken = grantedTokens.stream().findFirst().orElse(null);
         }
         @Implementation protected boolean holdsGrant(String token) { return grantedTokens.contains(token); }
         @Implementation protected boolean isLive(String token) { return grantedTokens.contains(token); }
@@ -122,7 +152,8 @@ public final class ContinuityFakes {
     @Implements(value=WebViewFeature.class, isInAndroidSdk=false)
     public static class Features {
         @Implementation protected static boolean isFeatureSupported(String key) {
-            return WebViewFeature.PROXY_OVERRIDE.equals(key) || (multi && WebViewFeature.MULTI_PROFILE.equals(key));
+            return WebViewFeature.PROXY_OVERRIDE.equals(key) || WebViewFeature.MUTE_AUDIO.equals(key) ||
+                    (multi && WebViewFeature.MULTI_PROFILE.equals(key));
         }
     }
     @Implements(value=ProxyController.class, isInAndroidSdk=false)
@@ -153,6 +184,9 @@ public final class ContinuityFakes {
         @Implementation protected static Profile getProfile(WebView view) {
             Profile profile = profiles.get(view); assertNotNull("anonymous WebView partition", profile); return profile;
         }
+        @Implementation protected static void setAudioMuted(WebView view, boolean muted) {
+            audioMuted.put(view, muted);
+        }
     }
     private static class Workers extends ServiceWorkerController {
         private final ServiceWorkerWebSettings settings = new ServiceWorkerWebSettings() {
@@ -169,9 +203,17 @@ public final class ContinuityFakes {
     @Implements(WebView.class)
     public static class NavigationSpy extends ShadowWebView {
         @RealObject WebView web;
+        @Implementation public void onPause() { renderingPaused.add(web); }
+        @Implementation public void onResume() { renderingPaused.remove(web); }
         @Implementation @Override protected void loadUrl(String url, Map<String,String> headers) {
-            assertTrue(URL.equals(url) || URL2.equals(url)); assertTrue(profiles.containsKey(web));
-            loads.add(web); loadWhileBackground.add(!((MainActivity)web.getContext()).getReady$main());
+            assertTrue(URL.equals(url) || URL2.equals(url));
+            Profile profile = profiles.get(web);
+            assertNotNull("navigation without an isolated profile", profile);
+            assertEquals(URL.equals(url) ? PROFILE : PROFILE2, profile.getName());
+            MainActivity activity = (MainActivity)web.getContext();
+            assertTrue("navigation without a validated WebView route", activity.getWebNetworkReady$main());
+            loads.add(web); loadWhileBackground.add(!activity.getReady$main());
+            loadWhileMuted.add(Boolean.TRUE.equals(audioMuted.get(web)));
             super.loadUrl(url, headers);
         }
     }

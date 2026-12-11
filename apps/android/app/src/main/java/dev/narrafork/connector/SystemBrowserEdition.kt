@@ -15,6 +15,11 @@ internal object BrowserEdition {
         WebViewNetwork.ensure(owner, proxy, done)
     fun available(): Boolean = SitePane.available()
     fun sweep(context: Context) = SitePane.sweepTemporary()
+    fun beginPage(activity: Activity, token: String, mode: WebBackgroundMode, warm: Boolean,
+                  onReady: () -> Unit, onEnded: () -> Unit, onDenied: () -> Unit) = onDenied()
+    fun holdsPageGrant(token: String): Boolean = false
+    fun pageEngineIdle(context: Context): Boolean = true
+    fun updatePage(token: String, mode: WebBackgroundMode, warm: Boolean) = Unit
     fun open(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy): Boolean = false
     fun stage(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy, token: String) = false
     fun present(activity: Activity, token: String) = false

@@ -19,6 +19,7 @@ import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
@@ -64,6 +65,9 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         val secondLoadingProgress: Boolean,
         val secondLoadedProgress: Boolean,
         val start: Long,
+        val shown: Long,
+        val notificationAt: Long,
+        val preShowQuietMs: Long,
         val firstLoaded: Long,
         val secondLoaded: Long,
         val firstReturned: Long,
@@ -79,60 +83,92 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
     }
 
     private fun positive(site: Server, name: String, relay: EmbeddedProxyFixture?): JSONObject {
-        val preload = name.startsWith("preload_")
-        val pending = name != "home_resume"
-        val probe = EmbeddedFixture.Wire(holdDocument = pending, trustedReturn = true)
+        val preload = relay != null
+        val automatic = name == "preload_socks"
+        val deferred = name == "pending_open_home"
+        val probe = EmbeddedFixture.Wire(holdDocument = preload || deferred, trustedReturn = true)
         val marker = if (site.id == a.id) "wire-a" else "wire-b"
         val stage = origin.begin(java.net.URI(site.url).path, writeMarker = marker, wire = probe)
-        val hidden = probe.gates.getValue("hidden"); val shown = probe.gates.getValue("shown")
+        val firstGate = probe.gates.getValue("hidden"); val secondGate = probe.gates.getValue("shown")
         val documentsBefore = relay?.documentRequests?.get() ?: 0
         val windowsBefore = browserWindows.get()
+        fun noEarlyWindow() = browserWindows.get() == windowsBefore && !browserInTasks()
+        val notificationsEnabled = nm.areNotificationsEnabled()
+        check(noWebTask())
         events.clear()
         val start = System.nanoTime()
-        main { if (preload) manager.preload(site) else manager.open(site) }
-        // In pending cases HOME is the very next action; don't wait for startup IPC or a document.
-        if (!pending) {
-            waitFor("browser_not_presented") { browserVisible() }
-            waitFor("first_challenge_not_in_flight") { hidden.requestedAt.get() > 0 }
+        if (automatic) {
+            // Automatic preload requires an existing web sign-in binding, not a previously loaded document.
+            request(cmd("open", "serverId" to site.id, "authEpoch" to site.epoch))
+            setGlobalPolicy(JSONObject().put("preloadWebPage", true), enablePreload = true)
+        } else main { if (preload) manager.preload(site) else manager.open(site) }
+
+        var homeAt = 0L; var homeQuiet = 0L; var returnAt = 0L; var visibleAt = 0L
+        var earlyBrowserWindows = 0
+        if (deferred) {
+            // Don't wait for IPC/Gecko: an unstarted document must wait for the manager's return.
+            homeAt = home()
+            homeQuiet = observe(1_500) {
+                check(atHome() && noEarlyWindow() && noWebTask() && stage.requests.get() == 0 &&
+                    events.none { it.phase == "ready" }) { "pending_open_navigated_behind_home" }
+            }
+            earlyBrowserWindows = browserWindows.get() - windowsBefore
+            returnAt = System.nanoTime()
+            ctx.startActivity(managerIntent())
         }
-        val home = home()
-        val documentRelease = if (pending) System.nanoTime().also { probe.document.countDown() } else 0L
+        val expectedFirstWindow: () -> Boolean = if (preload) ({ managerVisible() && noEarlyWindow() }) else ::browserVisible
+        waitFor("first_document_not_started_in_expected_window") {
+            check(noWebTask()) { "off_started_rendering_service" }
+            expectedFirstWindow() && stage.firstDocumentAt.get() > 0
+        }
+        if (deferred) visibleAt = System.nanoTime()
         val active = ready(site)
-        waitFor("hidden_page_did_not_request_challenge") { hidden.requestedAt.get() > 0 }
-        check(atHome() && stage.reports.isEmpty() && hidden.reportedAt.get() == 0L) { "early_hidden_report_or_foreground" }
-        hidden.release()
-        val first = readReport(stage, "hidden", ::atHome)
-        val fresh = name == "home_resume" || name == "preload_socks"
+        val documentRelease = if (preload || deferred) System.nanoTime().also { probe.document.countDown() } else 0L
+        waitFor("first_challenge_not_in_flight") {
+            check(expectedFirstWindow() && noWebTask())
+            firstGate.requestedAt.get() > 0
+        }
+        firstGate.release()
+        val first = readReport(stage, "hidden") { expectedFirstWindow() && noWebTask() }
+        val fresh = name == "home_resume" || automatic
         for (key in listOf("cookie", "local", "indexed")) {
             val prior = first.getJSONObject("prior")
             check(prior.has(key) && (if (fresh) prior.isNull(key) else prior.getString(key) == marker) &&
                 first.getJSONObject("saved").getString(key) == marker) { "preload_profile_storage_mismatch" }
         }
-        waitFor("next_challenge_not_in_flight") { shown.requestedAt.get() > 0 }
-        val hiddenPid = livePid(active)
-        val hiddenWindowCount = browserWindows.get() - windowsBefore
-        check(atHome() && stage.count("document") == 1 && (!preload || (hiddenWindowCount == 0 && am.appTasks.none {
-            it.taskInfo?.topActivity?.className == EmbeddedBrowserActivity::class.java.name }))) { "preload_presented_or_reloaded" }
-        val returnAt = System.nanoTime()
-        if (preload) {
-            bringManager(); main { manager.open(site) }
-        } else {
-            // Same intent as a launcher icon tap. No CLEAR_TOP / CLEAR_TASK or test-only attach.
-            ctx.startActivity(managerIntent())
+        waitFor("next_challenge_not_in_flight") {
+            check(expectedFirstWindow() && noWebTask())
+            secondGate.requestedAt.get() > 0
         }
-        waitFor("return_did_not_present_browser") { browserVisible() }
-        val visibleAt = System.nanoTime()
+        val hiddenPid = livePid(active)
+        if (!deferred) {
+            homeAt = home()
+            homeQuiet = observe(1_500) {
+                check(atHome() && noWebTask() && ownerLive(active) && stage.count("document") == 1 &&
+                    stage.count("report") == 1 && (!preload || noEarlyWindow())) { "home_lost_or_presented_the_page" }
+            }
+            earlyBrowserWindows = browserWindows.get() - windowsBefore
+            returnAt = System.nanoTime()
+            if (preload) {
+                bringManager(); main { manager.open(site) }
+            } else {
+                // Same intent as a launcher icon tap. No CLEAR_TOP / CLEAR_TASK or test-only attach.
+                ctx.startActivity(managerIntent())
+            }
+            waitFor("return_did_not_present_browser") { browserVisible() }
+            visibleAt = System.nanoTime()
+        }
         val shownPid = livePid(active)
-        shown.release()
+        secondGate.release()
         val firstTap = System.nanoTime()
         var nextTap = 0L
         waitFor("restored_document_did_not_accept_real_touch", 15_000) {
-            check(browserVisible() && stage.count("document") == 1)
+            check(browserVisible() && noWebTask() && stage.count("document") == 1)
             val now = SystemClock.uptimeMillis()
-            if (shown.reportedAt.get() == 0L && now >= nextTap) { tapDocument(); nextTap = now + 500 }
-            shown.reportedAt.get() > 0L
+            if (secondGate.reportedAt.get() == 0L && now >= nextTap) { tapDocument(); nextTap = now + 500 }
+            secondGate.reportedAt.get() > 0L
         }
-        val second = readReport(stage, "shown", ::browserVisible)
+        val second = readReport(stage, "shown") { browserVisible() && noWebTask() }
         check(!first.getBoolean("trustedTap") && second.getBoolean("trustedTap") && second.getString("visibility") == "visible" &&
             first.getString("memory") == second.getString("memory") &&
             stage.count("document") == 1 && stage.count("challenge") == 2 && stage.count("report") == 2 &&
@@ -141,41 +177,61 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         val docs = (relay?.documentRequests?.get() ?: 0) - documentsBefore
         if (relay != null) check(docs == 1 && proxied!!.challenges.get() == 2 && proxied.reports.get() == 2 &&
             proxied.scripts.get() == 1 && relay.fault.get() == null) { "preload_bypassed_proxy" }
-        if (name == "home_resume") check(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
-        else stopFromNotification()
+        check(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
         stopped(active); bringManager()
-        return JSONObject().put("start", start).put("home", home).put("documentRelease", documentRelease)
-            .put("documentAt", stage.firstDocumentAt.get()).put("firstRequest", hidden.requestedAt.get())
-            .put("firstRelease", hidden.releasedAt.get()).put("firstReport", hidden.reportedAt.get()).put("return", returnAt)
-            .put("shown", visibleAt).put("secondRelease", shown.releasedAt.get()).put("secondReport", shown.reportedAt.get())
+        if (automatic) setGlobalPolicy(JSONObject().put("preloadWebPage", false))
+        return JSONObject().put("start", start).put("home", homeAt).put("documentRelease", documentRelease)
+            .put("documentAt", stage.firstDocumentAt.get()).put("firstRequest", firstGate.requestedAt.get())
+            .put("firstRelease", firstGate.releasedAt.get()).put("firstReport", firstGate.reportedAt.get()).put("return", returnAt)
+            .put("shown", visibleAt).put("secondRelease", secondGate.releasedAt.get()).put("secondReport", secondGate.reportedAt.get())
             .put("tap", firstTap).put("trustedTap", second.getBoolean("trustedTap"))
             .put("firstNonce", first.getString("memory")).put("secondNonce", second.getString("memory"))
             .put("prior", first.getJSONObject("prior")).put("saved", first.getJSONObject("saved"))
-            .put("firstChallenge", hidden.challenge).put("firstProof", hidden.proof.get())
-            .put("secondChallenge", shown.challenge).put("secondProof", shown.proof.get())
+            .put("firstChallenge", firstGate.challenge).put("firstProof", firstGate.proof.get())
+            .put("secondChallenge", secondGate.challenge).put("secondProof", secondGate.proof.get())
             .put("hiddenPid", hiddenPid).put("shownPid", shownPid).put("documents", stage.count("document"))
             .put("blocked", stage.count("blocked")).put("blockedAttempts", first.getInt("blockedAttempts"))
-            .put("earlyBrowserWindows", hiddenWindowCount).put("relayDocuments", docs)
+            .put("earlyBrowserWindows", earlyBrowserWindows).put("relayDocuments", docs)
             .put("relayChallenges", proxied?.challenges?.get() ?: 0).put("relayReports", proxied?.reports?.get() ?: 0)
+            .put("homeQuietMs", homeQuiet).put("firstWindow", if (preload) "manager" else "browser")
+            .put("preloadTrigger", if (automatic) "automatic" else if (preload) "manual" else "none")
+            .put("notificationsEnabled", notificationsEnabled).put("noWebTask", true)
             .put("fixtureEvidence", fixtureEvidence(hiddenPid, listOf(stage)))
     }
 
     private fun revoked(name: String, site: Server): JSONObject {
         val pending = name == "pending_cancel"
+        val closeByNotification = pending || name == "background_close"
         val probe = EmbeddedFixture.Wire(holdDocument = pending)
         val stage = origin.begin(java.net.URI(site.url).path, wire = probe)
         val hidden = probe.gates.getValue("hidden"); val late = probe.gates.getValue("shown")
         events.clear()
-        main { if (pending) manager.preload(site) else manager.open(site) }
-        if (!pending) waitFor("browser_not_open_for_revoke") { browserVisible() && hidden.requestedAt.get() > 0 }
-        val home = home()
+        val windowsBefore = browserWindows.get()
+        check(noWebTask())
+        // Even with CURRENT, warming (including an in-flight document) cannot grant rendering in Home.
+        main { if (closeByNotification) manager.preload(site) else manager.open(site) }
         val active = ready(site)
-        waitFor("missing_prior_request") { if (pending) stage.firstDocumentAt.get() > 0 else hidden.requestedAt.get() > 0 }
-        if (!pending) {
-            check(atHome()); hidden.release(); readReport(stage, "hidden", ::atHome)
+        val preShowQuiet = if (closeByNotification) {
+            waitFor("preload_has_no_document_to_promote") { stage.firstDocumentAt.get() > 0 }
+            observeUnpresented(windowsBefore)
+        } else 0L
+        if (closeByNotification) main { manager.open(site) }
+        waitFor("browser_not_open_for_revoke") { browserVisible() }
+        val visibleAt = System.nanoTime()
+        val notificationAt = if (closeByNotification) awaitRenderingNotification() else 0L
+        if (!pending) waitFor("missing_prior_request") { hidden.requestedAt.get() > 0 }
+        fun firstReport(expectedWindow: () -> Boolean) {
+            hidden.release(); readReport(stage, "hidden", expectedWindow)
             waitFor("missing_request_to_revoke") { late.requestedAt.get() > 0 }
         }
-        check(atHome() && stage.count("document") == 1 && livePid(active) == active.pid)
+        if (!closeByNotification) firstReport { browserVisible() && noWebTask() }
+        val home = home()
+        if (name == "background_close") firstReport { atHome() && renderingNotification() != null }
+        val permissionLoss = if (name == "background_close") {
+            loseAndRestoreNotificationPermission(active, stage)
+        } else null
+        check(atHome() && stage.count("document") == 1 && ownerLive(active) &&
+            (if (closeByNotification) renderingNotification() != null else noWebTask()))
         val beforeReports = stage.count("report")
         val beforeRequests = stage.requests.get()
         val stopAt = System.nanoTime()
@@ -192,19 +248,18 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         }
         // Release as soon as the real owner acknowledges revocation. Do not wait for a dead PID to
         // make a broken but still-live document look quiet during asynchronous Gecko shutdown.
-        if (name != "process_loss") waitFor("wire_owner_did_not_accept_revoke") {
-            events.any { it.phase == "closing" && it.pid == active.pid && it.profile == active.profile && it.token == active.token }
-        } else waitFor("test_kill_not_observed") { !File("/proc/${active.pid}").exists() }
+        if (name != "process_loss") awaitClosing(active)
+        else waitFor("test_kill_not_observed") { !File("/proc/${active.pid}").exists() }
         val revokedAt = System.nanoTime()
-        if (pending) probe.document.countDown() else late.release()
-        val lateRelease = if (pending) System.nanoTime() else late.releasedAt.get()
+        val lateRelease = if (pending) System.nanoTime().also { probe.document.countDown() }
+            else { late.release(); late.releasedAt.get() }
         stopped(active, killed = name == "process_loss")
         val gone = System.nanoTime()
         if (name == "background_clear") check(clearResult.poll(60, TimeUnit.SECONDS) == true &&
             !File(ctx.noBackupFilesDir, "embedded-profiles/${site.profile}").exists() &&
             File(ctx.noBackupFilesDir, "embedded-profiles/${b.profile}").isDirectory) { "clear_not_targeted" }
         fun noTraffic() = stage.requests.get() == beforeRequests && stage.count("report") == beforeReports &&
-            late.reportedAt.get() == 0L && stage.reports.isEmpty() && EmbeddedBrowserHost.isIdle(ctx) && notification() == null &&
+            late.reportedAt.get() == 0L && stage.reports.isEmpty() && EmbeddedBrowserHost.isIdle(ctx) && noWebTask() &&
             events.none { it.phase == "ready" && it.pid != active.pid }
         val quiet = observe(2500) { check(noTraffic()) { "traffic_after_revoke" } }
         if (name == "lock_revoke") unlock()
@@ -216,6 +271,8 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             .put("pid", active.pid).put("documents", stage.count("document")).put("priorReports", beforeReports)
             .put("lateReports", stage.count("report") - beforeReports).put("lateRequests", stage.requests.get() - beforeRequests)
             .put("quietMs", quiet).put("returnQuietMs", returnQuiet).put("exit", if (name == "process_loss") "killed" else "shutdown")
+            .put("shown", visibleAt).put("notificationAt", notificationAt).put("preShowQuietMs", preShowQuiet)
+            .put("noWebTask", !closeByNotification).put("permissionLoss", permissionLoss ?: JSONObject.NULL)
             .put("fixtureEvidence", fixtureEvidence(active.pid, listOf(stage)))
     }
 
@@ -229,7 +286,9 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             overviewRows().size == 1 && containsText(overviewRows().single(), "Tab 1")
         }
         selectOverviewTab("Tab 1")
-        check(ownerLive(pair.active) && processes().count { it.pid == pair.active.pid } == 1) { "close_b_closed_shared_owner" }
+        check(ownerLive(pair.active) && renderingNotification() != null && processes().count { it.pid == pair.active.pid } == 1) {
+            "close_b_closed_shared_owner_or_rendering_service"
+        }
         val nonFinalReceipt = listOf("embedded-engine-shutdown.json", "embedded-engine-shutdown.json.bak", "embedded-engine-shutdown.json.new")
             .any { File(ctx.noBackupFilesDir, it).exists() }
         val nonFinalShutdown = events.any { it.phase == "shutdown" && it.pid == pair.active.pid && it.token == pair.active.token }
@@ -238,10 +297,10 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         val bSettled = awaitQuietRequests(pair.second, quietMs = 1200, timeoutMs = 8000)
         val aAfterClose = pair.first.requests.get()
         val closeAt = System.nanoTime()
+        waitFor("remaining_tab_stopped_requesting", 8_000) { pair.first.requests.get() > aAfterClose }
         val quiet = observe(2500) {
-            check(pair.second.requests.get() == bSettled && pair.first.requests.get() > aAfterClose && ownerLive(pair.active)) {
-                "closing_b_stopped_a_or_left_b_traffic"
-            }
+            check(pair.second.requests.get() == bSettled && pair.first.requests.get() > aAfterClose &&
+                ownerLive(pair.active) && renderingNotification() != null) { "closing_b_stopped_a_or_left_b_traffic" }
         }
         val finalClose = System.nanoTime().also { closeOverviewTab("Tab 1") }
         stopped(pair.active)
@@ -261,6 +320,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         bringManager()
         return JSONObject().put("start", pair.start).put("firstLoaded", pair.firstLoaded).put("secondLoaded", pair.secondLoaded)
             .put("firstReturned", pair.firstReturned).put("secondReturned", pair.secondReturned).put("returnedAgain", pair.returnedAgain)
+            .put("shown", pair.shown).put("notificationAt", pair.notificationAt).put("preShowQuietMs", pair.preShowQuietMs)
             .put("closeB", closeAt).put("finalClose", finalClose).put("gone", gone).put("quietMs", quiet)
             .put("shutdownQuietMs", shutdownQuiet)
             .put("ownerPid", pair.active.pid).put("exit", "shutdown").put("nonFinalReceipt", nonFinalReceipt)
@@ -277,10 +337,17 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
 
     private fun multiTabRevoke(site: Server): JSONObject {
         val pair = openTabPair(site)
+        val home = home()
+        check(renderingNotification() != null)
+        val deniedAt = System.nanoTime()
         val beforeDeniedA = pair.first.requests.get()
         val beforeDeniedB = pair.second.requests.get()
         val serviceInfo = ctx.packageManager.getServiceInfo(ComponentName(ctx, WebTaskService::class.java), 0)
-        check(!serviceInfo.exported && serviceInfo.processName.endsWith(":embeddedbrowser")) { "service_export_boundary_missing" }
+        val bindingInfo = ctx.packageManager.getServiceInfo(ComponentName(ctx, EmbeddedPageBindingService::class.java), 0)
+        check(!serviceInfo.exported && serviceInfo.processName.endsWith(":embeddedbrowser") &&
+            !bindingInfo.exported && bindingInfo.processName == serviceInfo.processName && bindingInfo.permission == permission) {
+            "service_export_boundary_missing"
+        }
         val serviceDenial = shellOutput("am start-foreground-service -n ${ctx.packageName}/dev.narrafork.connector.WebTaskService")
         val controlDenial = shellOutput("am broadcast -a ${ctx.packageName}.embedded.CLOSE -n " +
             "${ctx.packageName}/dev.narrafork.connector.EmbeddedBrowserControlReceiver --es profile ${pair.active.profile} " +
@@ -290,12 +357,11 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             .any(denialText::contains) || (!serviceInfo.exported && serviceDenial.lowercase().contains("error:"))
         check(denied) { "external_service_start_was_not_denied" }
         waitFor("service_permission_denial_disrupted_tabs", 10_000) {
-            ownerLive(pair.active) && pair.first.requests.get() > beforeDeniedA && pair.second.requests.get() > beforeDeniedB
+            atHome() && ownerLive(pair.active) && renderingNotification() != null &&
+                pair.first.requests.get() > beforeDeniedA && pair.second.requests.get() > beforeDeniedB
         }
         val afterDeniedA = pair.first.requests.get()
         val afterDeniedB = pair.second.requests.get()
-        val deniedAt = System.nanoTime()
-        val home = home()
         val beforeStopA = pair.first.requests.get()
         val beforeStopB = pair.second.requests.get()
         val stop = System.nanoTime()
@@ -325,6 +391,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         check(receipt) { "multi_tab_revoke_missing_shutdown_receipt" }
         return JSONObject().put("start", pair.start).put("firstLoaded", pair.firstLoaded).put("secondLoaded", pair.secondLoaded)
             .put("firstReturned", pair.firstReturned).put("secondReturned", pair.secondReturned).put("returnedAgain", pair.returnedAgain)
+            .put("shown", pair.shown).put("notificationAt", pair.notificationAt).put("preShowQuietMs", pair.preShowQuietMs)
             .put("home", home).put("permissionAttempt", deniedAt).put("servicePermissionDenied", denied)
             .put("stop", stop).put("revoked", revoked).put("gone", gone).put("quietMs", quiet).put("returnQuietMs", returnQuiet)
             .put("ownerPid", pair.active.pid).put("exit", "shutdown").put("shutdownReceipt", receipt).put("shutdownEvent", shutdown)
@@ -345,9 +412,15 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         val root = fixtures[0]; val first = fixtures[1]; val second = fixtures[2]
         events.clear()
         val start = System.nanoTime()
-        main { manager.open(site) }
+        val windowsBefore = browserWindows.get()
+        main { manager.preload(site) }
         val active = ready(site)
-        waitFor("tab_workspace_root_missing") { browserVisible() && root.count("document") >= 1 }
+        waitFor("tab_workspace_preload_missing") { root.count("document") == 1 }
+        val preShowQuiet = observeUnpresented(windowsBefore)
+        main { manager.open(site) }
+        waitFor("tab_workspace_root_missing") { browserVisible() }
+        val visibleAt = System.nanoTime()
+        val notificationAt = awaitRenderingNotification()
         clickText("Tab A")
         val firstWire = requireNotNull(first.wire)
         val firstGate = firstWire.gates.getValue("hidden")
@@ -413,8 +486,8 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             "tab_switch_reloaded_or_crossed_profile_mount"
         }
         return TabPair(active, fixtures, root, first, second, firstMemory, secondMemory, firstLoadingProgress,
-            firstLoadedProgress, secondLoadingProgress, secondLoadedProgress, start, firstLoaded, secondLoaded,
-            firstReturned, secondReturned, returnedAgain)
+            firstLoadedProgress, secondLoadingProgress, secondLoadedProgress, start, visibleAt, notificationAt, preShowQuiet,
+            firstLoaded, secondLoaded, firstReturned, secondReturned, returnedAgain)
     }
 
     private fun fixtureEvidence(pid: Int, stages: List<EmbeddedFixture.Stage>, role: String = "browser"): JSONObject {
@@ -449,11 +522,14 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
     }
 
     private fun clickText(text: String) {
-        val root = requireNotNull(automation.rootInActiveWindow)
-        val node = root.findAccessibilityNodeInfosByText(text).orEmpty().firstOrNull {
-            it.isVisibleToUser && (it.text?.toString() == text || it.contentDescription?.toString() == text)
-        } ?: error("missing_accessible_text_$text")
-        clickNode(node)
+        var node: AccessibilityNodeInfo? = null
+        waitFor("missing_accessible_text_$text", 12_000) {
+            node = automation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text).orEmpty().firstOrNull {
+                it.isVisibleToUser && (it.text?.toString() == text || it.contentDescription?.toString() == text)
+            }
+            node != null
+        }
+        clickNode(requireNotNull(node))
     }
 
     private fun clickNode(node: AccessibilityNodeInfo) {
@@ -521,7 +597,80 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
     }
 
     private fun ownerLive(active: Event) = processes().any { it.pid == active.pid } && File("/proc/${active.pid}").exists() &&
-        !EmbeddedBrowserHost.isIdle(ctx) && notification() != null
+        !EmbeddedBrowserHost.isIdle(ctx) && events.none { it.phase == "closing" && it.token == active.token }
+
+    private fun observeUnpresented(windowsBefore: Int): Long = observe(750) {
+        check(managerVisible() && noWebTask() && browserWindows.get() == windowsBefore && !browserInTasks()) {
+            "preload_started_rendering_service_or_opened_window"
+        }
+    }
+
+    private fun setNotificationAccess(enabled: Boolean) {
+        if (nm.areNotificationsEnabled() == enabled) return
+        // This runner uses the owned API 28 AVD, where the actual Settings switch is the app-wide permission.
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val settings = requireNotNull(intent.resolveActivity(ctx.packageManager)).packageName
+        ctx.startActivity(intent)
+        var toggle: AccessibilityNodeInfo? = null
+        waitFor("notification_settings_switch_missing", 12_000) {
+            toggle = automation.rootInActiveWindow?.takeIf { it.packageName?.toString() == settings }
+                ?.findAccessibilityNodeInfosByViewId("$settings:id/switch_widget").orEmpty()
+                .singleOrNull { it.isVisibleToUser && it.isCheckable && it.isEnabled && it.isChecked != enabled }
+            toggle != null
+        }
+        clickNode(requireNotNull(toggle))
+        waitFor("notification_settings_not_applied", 12_000) { nm.areNotificationsEnabled() == enabled }
+    }
+
+    private fun withoutNotifications(run: () -> JSONObject): JSONObject {
+        val originallyEnabled = nm.areNotificationsEnabled()
+        val result = try {
+            setNotificationAccess(false)
+            bringManager()
+            run()
+        } finally {
+            setNotificationAccess(originallyEnabled)
+        }
+        bringManager()
+        return result
+    }
+
+    private fun loseAndRestoreNotificationPermission(active: Event, stage: EmbeddedFixture.Stage): JSONObject {
+        check(atHome() && renderingNotification() != null && nm.areNotificationsEnabled())
+        try {
+            setNotificationAccess(false)
+            waitFor("permission_loss_left_rendering_service", 12_000) {
+                check(ownerLive(active) && stage.count("document") == 1) { "permission_loss_revoked_page" }
+                noWebTask()
+            }
+            val lost = System.nanoTime()
+            home()
+            val deniedQuiet = observe(1_500) {
+                check(atHome() && ownerLive(active) && noWebTask() && stage.count("document") == 1)
+            }
+            setNotificationAccess(true)
+            val enabled = System.nanoTime()
+            home()
+            val unpresentedQuiet = observe(1_500) {
+                check(atHome() && ownerLive(active) && noWebTask() && stage.count("document") == 1)
+            }
+            val returnAt = System.nanoTime()
+            ctx.startActivity(managerIntent())
+            waitFor("permission_restore_did_not_reattach_page") { browserVisible() }
+            val shown = System.nanoTime()
+            val notificationAt = awaitRenderingNotification()
+            val pid = livePid(active)
+            check(ownerLive(active) && stage.count("document") == 1)
+            val home = home()
+            check(renderingNotification() != null)
+            return JSONObject().put("lost", lost).put("enabled", enabled).put("return", returnAt).put("shown", shown)
+                .put("notificationAt", notificationAt).put("home", home).put("deniedQuietMs", deniedQuiet)
+                .put("unpresentedQuietMs", unpresentedQuiet).put("pid", pid).put("documents", stage.count("document"))
+        } finally {
+            setNotificationAccess(true)
+        }
+    }
 
     private fun shellOutput(command: String): String =
         ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command)).use {
@@ -546,31 +695,71 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             acknowledged
         }
         val home = home()
-        fun quiet() = stage.requests.get() == 0 && events.none { it.phase == "ready" }
-        // A provisional foreground notice is permitted during handshake but is not a page grant.
+        fun quiet() = stage.requests.get() == 0 && events.none { it.phase == "ready" } && noWebTask()
         val quietMs = observe(12_000) { check(quiet() && atHome()) { "cancelled_start_ran" } }
-        check(notification() == null && EmbeddedBrowserHost.isIdle(ctx)) { "cancelled_service_did_not_exit" }
+        check(EmbeddedBrowserHost.isIdle(ctx)) { "cancelled_binding_survived" }
         bringManager()
-        val returnQuiet = observe(2500) { check(quiet() && !browserVisible()) { "late_callback_resurrected_preload" } }
+        val returnQuiet = observe(2500) { check(quiet() && !browserInTasks()) { "late_callback_resurrected_preload" } }
         return JSONObject().put("start", start).put("home", home).put("requests", stage.requests.get())
             .put("registered", registered).put("ready", events.count { it.phase == "ready" }).put("quietMs", quietMs).put("returnQuietMs", returnQuiet)
             .put("fixtureEvidence", fixtureEvidence(Process.myPid(), listOf(stage), "instrumentation"))
+            .put("noWebTask", true).put("disconnect", disconnectPreload(site))
+    }
+
+    private fun disconnectPreload(site: Server): JSONObject {
+        val probe = EmbeddedFixture.Wire()
+        val stage = origin.begin(java.net.URI(site.url).path, wire = probe)
+        val challenge = probe.gates.getValue("hidden")
+        events.clear()
+        val windowsBefore = browserWindows.get()
+        main { manager.preload(site) }
+        val active = ready(site)
+        waitFor("disconnect_preload_had_no_pending_challenge") { challenge.requestedAt.get() > 0 }
+        val preShowQuiet = observeUnpresented(windowsBefore)
+        val requests = stage.requests.get()
+        clickText(main { manager.t("管理 ", "Manage ") + site.name })
+        val stop = System.nanoTime()
+        clickText(main { manager.t("断开连接", "Disconnect") })
+        awaitClosing(active)
+        challenge.release()
+        stopped(active)
+        val gone = System.nanoTime()
+        waitFor("disconnected_server_still_selected") { main { manager.servers[site.id]?.selected == false } }
+        val quiet = observe(2_500) {
+            check(managerVisible() && !browserInTasks() && noWebTask() && EmbeddedBrowserHost.isIdle(ctx) &&
+                stage.requests.get() == requests && stage.count("report") == 0) { "disconnected_preload_ran_again" }
+        }
+        return JSONObject().put("priorRequest", challenge.requestedAt.get()).put("stop", stop).put("lateRelease", challenge.releasedAt.get())
+            .put("gone", gone).put("preShowQuietMs", preShowQuiet).put("quietMs", quiet).put("pid", active.pid)
+            .put("documents", stage.count("document")).put("lateReports", stage.count("report"))
+            .put("lateRequests", stage.requests.get() - requests)
     }
 
     private fun outage(site: Server, relay: EmbeddedProxyFixture): JSONObject {
         val stage = origin.begin(java.net.URI(site.url).path, wire = EmbeddedFixture.Wire())
         events.clear(); relay.unavailable.set(true)
         val before = relay.unavailableAttempts.get()
+        val windowsBefore = browserWindows.get()
         try {
             main { manager.preload(site) }
-            val home = home(); val active = ready(site)
-            waitFor("proxy_received_no_preload") { relay.unavailableAttempts.get() > before }
-            val quietMs = observe(15_000) {
-                check(atHome() && stage.requests.get() == 0 && relay.fault.get() == null) { "preload_outage_leaked_to_origin" }
+            val active = ready(site)
+            waitFor("proxy_received_no_preload") {
+                check(managerVisible() && noWebTask() && stage.requests.get() == 0)
+                relay.unavailableAttempts.get() > before
             }
-            notification()?.let { stopFromNotification() }; stopped(active); bringManager()
+            val proxyAttempt = System.nanoTime()
+            val preShowQuiet = observeUnpresented(windowsBefore)
+            val home = home()
+            val quietMs = observe(15_000) {
+                check(atHome() && ownerLive(active) && noWebTask() && browserWindows.get() == windowsBefore &&
+                    !browserInTasks() && stage.requests.get() == 0 && relay.fault.get() == null) { "preload_outage_leaked_to_origin" }
+            }
+            bringManager(); main { manager.cancelPreload(site) }
+            stopped(active)
+            check(stage.requests.get() == 0) { "preload_outage_leaked_on_manager_return" }
             return JSONObject().put("home", home).put("pid", active.pid).put("denials", relay.unavailableAttempts.get() - before)
                 .put("originRequests", stage.requests.get()).put("quietMs", quietMs)
+                .put("preShowQuietMs", preShowQuiet).put("proxyAttempt", proxyAttempt).put("noWebTask", true)
                 .put("fixtureEvidence", fixtureEvidence(active.pid, listOf(stage)))
         } finally { relay.unavailable.set(false) }
     }
@@ -585,9 +774,12 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             check(it.token.matches(Regex("[0-9a-f]{32}")) && it.pid > 0 && it.pid != Process.myPid() && pids.add(it.pid))
         }
     }
+    private fun awaitClosing(active: Event) = waitFor("wire_owner_did_not_accept_revoke") {
+        events.any { it.phase == "closing" && it.pid == active.pid && it.profile == active.profile && it.token == active.token }
+    }
     private fun stopped(active: Event, killed: Boolean = false) {
         waitFor("runtime_or_foreground_service_survived") {
-            processes().none { it.pid == active.pid } && !File("/proc/${active.pid}").exists() && notification() == null &&
+            processes().none { it.pid == active.pid } && !File("/proc/${active.pid}").exists() && noWebTask() &&
                 EmbeddedBrowserHost.isIdle(ctx)
         }
         if (!killed) waitFor("no_shutdown_for_wire_pid", 5000) {
@@ -602,8 +794,19 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
     private fun notification() = nm.activeNotifications.filter {
         it.packageName == ctx.packageName && it.notification.flags and Notification.FLAG_FOREGROUND_SERVICE != 0
     }.also { check(it.size <= 1) { "duplicate_foreground_notification" } }.singleOrNull()
+    @Suppress("DEPRECATION")
+    private fun foregroundWebTask() = am.getRunningServices(50).any {
+        it.service == ComponentName(ctx, WebTaskService::class.java) && it.foreground &&
+            it.process == ctx.packageName + ":embeddedbrowser"
+    }
+    private fun noWebTask() = notification() == null && !foregroundWebTask()
+    private fun renderingNotification() = notification()?.takeIf { foregroundWebTask() }
+    private fun awaitRenderingNotification(): Long {
+        waitFor("no_gecko_rendering_service", 12_000) { browserVisible() && renderingNotification() != null }
+        return System.nanoTime()
+    }
     private fun stopFromNotification() {
-        val action = requireNotNull(notification()).notification.actions.single()
+        val action = requireNotNull(renderingNotification()).notification.actions.single()
         check(action.actionIntent.creatorPackage == ctx.packageName)
         action.actionIntent.send()
     }
@@ -635,6 +838,17 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         main { manager.core.request(cmd) { done.offer(it) } }
         return requireNotNull(done.poll(30, TimeUnit.SECONDS)).also { check(it.optBoolean("ok")) { "wire_core_operation_failed" } }
     }
+    private fun globalPolicy() = request(cmd("policy.get", "scope" to "global")).getJSONObject("data")
+    private fun setGlobalPolicy(patch: JSONObject, enablePreload: Boolean = false) {
+        val result = request(cmd("policy.set", "scope" to "global", "expectedRevision" to globalPolicy().getLong("revision"),
+            "patch" to patch)).getJSONObject("data").getJSONObject("settings")
+        for (key in patch.keys()) check(result.getJSONObject(key).get("value") == patch.get(key))
+        main { manager.policyChanged(enablePreload) }
+    }
+    private fun setBackground(mode: WebBackgroundMode) {
+        setGlobalPolicy(JSONObject().put("backgroundWebRendering", mode.name.lowercase()))
+        waitFor("manager_did_not_apply_web_background_mode") { main { manager.webBackgroundMode == mode } }
+    }
     private fun configure(proxy: HostProxy) {
         request(cmd("network.set", "proxy" to proxy.json()))
         main { manager.finishAndRemoveTask() }; waitFor("manager_not_closed") { main { manager.isDestroyed } }
@@ -657,8 +871,11 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         waitFor("launcher_never_became_foreground") { atHome() }
         return System.nanoTime()
     }
+    private fun managerVisible() = automation.rootInActiveWindow?.packageName?.toString() == ctx.packageName &&
+        main { manager.canRequestWeb && manager.hasWindowFocus() }
+    private fun browserInTasks() = am.appTasks.any { it.taskInfo?.topActivity?.className == EmbeddedBrowserActivity::class.java.name }
     private fun browserVisible() = automation.rootInActiveWindow?.packageName?.toString() == ctx.packageName &&
-        am.appTasks.any { it.taskInfo?.topActivity?.className == EmbeddedBrowserActivity::class.java.name } && main { !manager.hasWindowFocus() }
+        browserInTasks() && main { !manager.hasWindowFocus() }
     private fun tapDocument() {
         val root = requireNotNull(automation.rootInActiveWindow); check(root.packageName == ctx.packageName)
         val area = Rect().also(root::getBoundsInScreen); check(!area.isEmpty)
@@ -701,28 +918,43 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && event.packageName == ctx.packageName &&
                 event.className == EmbeddedBrowserActivity::class.java.name) browserWindows.incrementAndGet()
         }
+        fun scenario(name: String, run: () -> JSONObject) = execute(name) {
+            val mode = main { manager.webBackgroundMode }
+            run().put("lifecycleVersion", 2).put("backgroundMode", mode.name.lowercase())
+        }
         try {
             newManager()
+            val defaults = globalPolicy().getJSONObject("settings")
+            check(defaults.getJSONObject("backgroundWebRendering").getString("value") == "off" &&
+                !defaults.getJSONObject("preloadWebPage").getBoolean("value") && main { manager.webBackgroundMode == WebBackgroundMode.OFF })
             a = add("Wire A", "/nf-a/"); b = add("Wire B", "/nf-b/")
             select(a)
-            execute("home_resume") { positive(a, "home_resume", null) }
-            execute("pending_open_home") { positive(a, "pending_open_home", null) }
+            scenario("home_resume") {
+                check(nm.areNotificationsEnabled()) { "fresh_emulator_notifications_disabled" }
+                positive(a, "home_resume", null)
+            }
+            scenario("pending_open_home") { withoutNotifications { positive(a, "pending_open_home", null) } }
             for (mode in listOf("http", "socks5")) {
                 EmbeddedProxyFixture(mode, origin.port).use { relay ->
                     val prefix = if (mode == "http") "preload_http" else "preload_socks"
                     configure(relay.config)
                     val site = select(if (mode == "http") a else b)
-                    execute(prefix) { positive(site, prefix, relay) }
-                    execute("${prefix}_outage") { outage(site, relay) }
+                    scenario(prefix) {
+                        if (mode == "http") withoutNotifications { positive(site, prefix, relay) } else positive(site, prefix, relay)
+                    }
+                    scenario("${prefix}_outage") { outage(site, relay) }
                 }
             }
             configure(HostProxy.input("direct")); select(a)
-            execute("multi_tab_close") { multiTabClose(a) }
-            execute("multi_tab_revoke") { multiTabRevoke(a) }
+            setBackground(WebBackgroundMode.ALL)
+            scenario("multi_tab_close") { multiTabClose(a) }
+            scenario("multi_tab_revoke") { multiTabRevoke(a) }
             for (name in listOf("background_close", "lock_revoke", "process_loss", "pending_cancel", "background_clear")) {
-                execute(name) { revoked(name, a) }
+                val mode = if (name == "background_close" || name == "pending_cancel") WebBackgroundMode.CURRENT else WebBackgroundMode.OFF
+                if (main { manager.webBackgroundMode } != mode) setBackground(mode)
+                scenario(name) { revoked(name, a) }
             }
-            execute("pending_manager_cancel") { immediateCancellation(a) }
+            scenario("pending_manager_cancel") { immediateCancellation(a) }
         } finally {
             try {
                 if (!power.isInteractive || keyguard.isKeyguardLocked) unlock()

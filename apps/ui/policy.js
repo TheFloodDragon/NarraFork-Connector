@@ -61,6 +61,10 @@
       ['askOnClose', '关闭最后一个窗口前询问', 'Ask before closing the last window'],
       ['openMode', '默认打开方式', 'Default opening mode']
     ]],
+    ['webLoading', '网页加载', 'Web page loading', [
+      ['preloadWebPage', '预加载网页', 'Preload web pages'],
+      ['backgroundWebRendering', '后台渲染', 'Background rendering']
+    ]],
     ['keys', '快捷键', 'Shortcuts', [
       ['keySave','保存设置','Save settings'], ['keySearch','叙述者搜索','Search narrator'],
       ['keyNextTab','下一个标签','Next tab'], ['keyPrevTab','上一个标签','Previous tab'],
@@ -112,6 +116,7 @@
     ]]
   ];
   const labels = new Map(groups.flatMap(group => group[3].map(([key, zh, en]) => [key, [zh, en]])));
+  const webLoadingKeys = new Set(groups.find(group => group[0] === 'webLoading')[3].map(row => row[0]));
   const appearance = ['language', 'theme', 'reduceMotion', 'shortcutMode', 'restoreLayout', 'maxPanes'];
   const sync = new Set(groups.find(group => group[0] === 'sync')[3].map(row => row[0]));
   const volumeKey = key => key === 'soundMasterVolume' || key.startsWith('soundVolume');
@@ -120,6 +125,7 @@
     system: ['跟随系统', 'System'], light: ['浅色', 'Light'], dark: ['深色', 'Dark'],
     'zh-CN': ['简体中文', 'Simplified Chinese'], en: ['英语', 'English'],
     standard: ['标准', 'Standard'], disabled: ['停用', 'Disabled'], tab:['主窗口标签','Main window tab'], window:['独立窗口','Separate window'],
+    off: ['关闭', 'Off'], current: ['仅当前查看页面', 'Current page only'], all: ['所有已打开页面', 'All open pages'],
     chime:['和弦','Chime'], bell:['铃声','Bell'], pulse:['短音','Pulse']
   };
   const sources = { builtin: ['内置默认', 'Built-in default'], global: ['本机全局', 'Device default'], server: ['此 NF 覆盖', 'Server override'] };
@@ -169,6 +175,7 @@
     for (const [key, r] of Object.entries(data.settings)) {
       if (!labels.has(key)) { unknown = true; continue; }
       if (!record(r) || !['globalOnly', 'both'].includes(r.scope)) throw invalidReply();
+      if (webLoadingKeys.has(key) && r.scope !== 'globalOnly') throw invalidReply();
       if (scope.scope === 'server' && r.scope === 'globalOnly') continue;
       if (typeof r.source !== 'string' || !own(sources, r.source) || typeof r.active !== 'boolean' || !validReasons(r.blockedReasons)) throw invalidReply();
       const rule = rules(r);
@@ -267,6 +274,7 @@
     {id:'appearance', icon:'palette', name:['通用与外观','General and appearance'], hint:['主题、语言、减少动效','Theme, language and reduced motion'], terms:'theme language dark light 深色 浅色', keys:['theme','language','reduceMotion'], device:true},
     {id:'network', icon:'network', name:['连接与代理','Connections and proxy'], hint:['直连、代理与启动时恢复','Direct connection, proxy and startup'], terms:'http socks5 proxy 全局 端口 直连 网络 重启', keys:['restoreSelected'], device:true},
     {id:'workspace', icon:'keyboard', name:['工作区与快捷键','Workspace and shortcuts'], hint:['窗口、托盘、布局与按键','Windows, tray, layouts and keys'], terms:'layout windows keyboard shortcuts 窗口 快捷键 托盘', keys:[...keysFor('desktop'),'restoreLayout','maxPanes','shortcutMode',...keysFor('keys')]},
+    {id:'webLoading', icon:'monitor', name:['网页加载','Web page loading'], hint:['预加载与后台渲染','Preloading and background rendering'], terms:'preload webview renderer 页面 预加载 后台 渲染', keys:keysFor('webLoading'), device:true},
     {id:'sync', icon:'refresh-cw', name:['后台同步','Background sync'], hint:['同步内容、设备限制和频率','Content, device conditions and frequency'], terms:'sync background 后台 暂停 间隔', keys:[...keysFor('sync'),...keysFor('device'),...keysFor('limits')]},
     {id:'notifications', icon:'radio-tower', name:['通知与声音','Notifications and sound'], hint:['事件提醒、勿扰、音量与音色','Alerts, quiet hours, volume and tones'], terms:'notification sound quiet hours 通知 勿扰 提醒 静音 音效', keys:[...keysFor('notifications').filter(key => key!=='allowApprove'),...keysFor('sounds')]},
     {id:'storage', icon:'hard-drive', name:['存储与缓存','Storage and cache'], hint:['公共资源、消息缓存、保留时间','Public assets, message cache and retention'], terms:'cache storage privacy retention 数据 隐私 用量 离线', keys:keysFor('cache')},
@@ -471,6 +479,9 @@
         exportButton.id='diagnostics-export';
         content.push(node('p','subtle',t('摘要仅在主动导出时读取，不含服务器地址、账号或消息，也不会自动上传。','The summary is read only on request. It has no server addresses, accounts or messages, and is not uploaded.')),exportButton);
       } else {
+        if (selected.id==='webLoading') content.push(node('p','subtle',t(
+          '连接后可预加载已有网页登录授权、尚未打开的原页，不开启通知或音效。关闭后台渲染不会关闭已打开的网页。',
+          'Preload unopened pages for connected servers with website sign-in, without enabling notifications or audio. Turning off background rendering does not close open pages.')));
         if (selected.id==='network'&&!server) showNetwork(content);
         if (!ctx.native) {
           if (selected.id==='appearance') {

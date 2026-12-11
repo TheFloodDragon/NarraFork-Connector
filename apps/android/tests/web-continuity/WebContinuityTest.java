@@ -2,6 +2,7 @@ package dev.narrafork.connector;
 
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -128,7 +129,7 @@ public class WebContinuityTest {
     }
     private View dialogRoot(AlertDialog dialog) { return dialog.getWindow().getDecorView(); }
     private void loadFirstTab() throws Exception {
-        begin(false);deliverReady();releaseOpen();idle();assertEquals(1,loads.size());
+        begin(false);releaseOpen();idle();assertEquals(1,loads.size());
         WebView web=loads.get(0);
         Shadows.shadowOf(web).getWebChromeClient().onProgressChanged(web,100);
         Shadows.shadowOf(web).getWebViewClient().onPageFinished(web,URL);idle();
@@ -139,7 +140,8 @@ public class WebContinuityTest {
     private void openNewTabFromOverview(String expectedDescription) throws Exception {
         AlertDialog dialog=showOverview();
         View plus=findDescription(dialogRoot(dialog),expectedDescription);
-        click(plus,"new tab control");assertNotNull(ready);deliverReady();assertNotNull(pendingOpen);releaseOpen();idle();
+        int previousOpens=opens;
+        click(plus,"new tab control");assertEquals(previousOpens+1,opens);releaseOpen();idle();
     }
     private void openBesideSecondServer() throws Exception {
         click(findDescription(root(),"Open a new tab beside"),"tablet new tab beside");
@@ -148,7 +150,7 @@ public class WebContinuityTest {
             assertTrue(choices.performItemClick(choices.getChildAt(i-choices.getFirstVisiblePosition()),i,choices.getItemIdAtPosition(i)));
             idle();opened=true;break;
         }
-        assertTrue("second server offered for a visible side tab",opened);deliverReady();releaseOpen();idle();
+        assertTrue("second server offered for a visible side tab",opened);releaseOpen();idle();
     }
     private static Method registryMethod(Object target,String name,int arguments) throws Exception {
         for(Method method:target.getClass().getDeclaredMethods())
@@ -186,7 +188,16 @@ public class WebContinuityTest {
     }
     private void begin(boolean preload) {
         if(preload){menuItem("Preload site");confirm();}else button("Open site");
-        assertEquals(1,begins);assertNotNull(ready);assertEquals(0,opens);assertEquals(0,loads.size());
+        assertEquals("request the core grant without waiting for FGS",1,opens);
+        assertNotNull(pendingOpen);assertTrue(loads.isEmpty());assertNoServiceRequests();
+    }
+    private static void assertNoServiceRequests() {
+        assertEquals(0,begins);assertTrue(requestedTokens.isEmpty());assertTrue(grantedTokens.isEmpty());
+    }
+    private static void assertOneRenderingRequest() {
+        assertEquals(1,begins);
+        assertEquals("acquire the rendering lease only after showing a page",List.of(true),renderingRequestsWithAttachedPage);
+        assertEquals(1,requestedTokens.size());assertTrue(grantedTokens.isEmpty());
     }
     private void leave() {
         controller.windowFocusChanged(false).userLeaving().pause().stop();background=true;idle();
@@ -194,20 +205,16 @@ public class WebContinuityTest {
         assertNull("WebView attached while behind Home",find(root(),v->v instanceof WebView));
     }
     private void resume() { controller.restart().start().resume().postResume().visible().windowFocusChanged(true);background=false;idle(); }
-    private void deliverReady() { assertNotNull(ready);ready.invoke();idle(); }
-    private void deliverStop() { assertNotNull(stopped);stopped.invoke();idle(); }
+    private static void deliverReady() { assertNotNull(ready);ready.invoke();idle(); }
     private int liveDialogs(){int count=0;for(android.app.Dialog d:ShadowDialog.getShownDialogs())if(d.isShowing())count++;return count;}
 
-    private void assertNoBackgroundUi(WebView web) {
-        assertFalse(activity.getReady$main());assertEquals("home",activity.getScreen$main());
-        assertNull(web.getParent());assertFalse(web.isAttachedToWindow());assertFalse(web.isFocusable());
+    private void assertNoHiddenUi(WebView web) {
+        assertFalse(web.isAttachedToWindow());assertFalse(web.isFocusable());
         assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,web.getImportantForAccessibility());
         assertNull(web.onCreateInputConnection(new EditorInfo()));assertFalse(web.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK,null));
         String toastBefore=ShadowToast.getTextOfLatestToast();assertEquals(0,liveDialogs());
-        WebViewClient client=Shadows.shadowOf(web).getWebViewClient();WebChromeClient chrome=Shadows.shadowOf(web).getWebChromeClient();
-        assertNotNull(client);assertNotNull(chrome);
-        // Simulate renderer notifications, not a loaded document, IPC or real HTTP response.
-        client.onPageStarted(web,URL,null);client.onPageCommitVisible(web,URL);
+        WebChromeClient chrome=Shadows.shadowOf(web).getWebChromeClient();assertNotNull(chrome);
+        // Simulate renderer UI callbacks, not a loaded document, IPC or real HTTP response.
         JsResult result=new JsResult(r->{});
         org.robolectric.shadows.ShadowJsResult js=org.robolectric.shadow.api.Shadow.extract(result);
         assertFalse(js.wasCancelled());assertTrue(chrome.onJsAlert(web,URL,"fixture",result));assertTrue(js.wasCancelled());
@@ -217,48 +224,102 @@ public class WebContinuityTest {
             public boolean isCaptureEnabled(){return false;} public CharSequence getTitle(){return "fixture";}
             public String getFilenameHint(){return null;} public android.content.Intent createIntent(){return new android.content.Intent(android.content.Intent.ACTION_GET_CONTENT);}
         }));assertEquals(1,files.get());
-        assertEquals("background page callback showed a Toast",toastBefore,ShadowToast.getTextOfLatestToast());assertEquals(0,liveDialogs());
-        assertNull(Shadows.shadowOf(activity.getApplication()).peekNextStartedActivity());assertNull(find(root(),v->v instanceof WebView));
-    }
-    private void roundTrip(boolean preload) throws Exception {
-        begin(preload);leave();deliverReady();assertEquals(1,opens);assertTrue(loads.isEmpty());
-        releaseOpen();idle();assertEquals(1,loads.size());WebView web=loads.get(0);
-        assertEquals(List.of(true),loadWhileBackground);assertEquals(PROFILE,profiles.get(web).getName());assertNoBackgroundUi(web);
-        deferList=true;resume();assertNotNull(pendingList);assertNull(web.getParent());
-        releaseList();idle();if(preload){assertEquals("home",activity.getScreen$main());assertNull(web.getParent());button("Open preloaded site");}
-        assertEquals("web",activity.getScreen$main());assertSame(web,find(root(),v->v instanceof WebView));assertTrue(web.isAttachedToWindow());
-        leave();assertNoBackgroundViewOrLaunch();resume();assertSame(web,find(root(),v->v instanceof WebView));
-        assertEquals(1,loads.size());assertEquals(1,opens);assertEquals(1,begins);assertEquals(0,Shadows.shadowOf(web).getReloadInvocations());
-        leave();deliverStop();assertTrue(Shadows.shadowOf(web).wasDestroyCalled());deliverReady();resume();
-        assertEquals("home",activity.getScreen$main());assertNoBackgroundViewOrLaunch();assertEquals(1,loads.size());assertEquals(1,opens);
-        System.out.println((preload?"preload":"open")+": background lease+grant, loadUrl=1, initial attachment=none, identity retained across two returns, stop destroys, no second navigation");
+        assertEquals("hidden page callback showed a Toast",toastBefore,ShadowToast.getTextOfLatestToast());assertEquals(0,liveDialogs());
+        assertNoBackgroundViewOrLaunch();
     }
     private void assertNoBackgroundViewOrLaunch(){assertNull(find(root(),v->v instanceof WebView));assertNull(Shadows.shadowOf(activity.getApplication()).peekNextStartedActivity());}
-    @Test public void delayedOpenLoadsHiddenThenReattachesSameWebView() throws Exception { roundTrip(false); }
-    @Test public void confirmedPreloadWaitsForExplicitPresentation() throws Exception { roundTrip(true); }
-    @Test public void stoppedBeforeGrantCannotResurrectDocument() throws Exception {
-        begin(false);deliverReady();assertEquals(1,opens);leave();deliverStop();releaseOpen();deliverReady();resume();
-        assertTrue(loads.isEmpty());assertTrue(profiles.isEmpty());assertEquals("home",activity.getScreen$main());assertNoBackgroundViewOrLaunch();
+    private void assertShown(WebView web) {
+        assertEquals("web",activity.getScreen$main());assertSame(web,find(root(),v->v instanceof WebView));
+        assertTrue(web.isAttachedToWindow());assertFalse(Shadows.shadowOf(web).wasDestroyCalled());
+    }
+    private static void assertSingleNavigation(WebView web) {
+        assertEquals(List.of(web),loads);assertEquals(List.of(false),loadWhileBackground);assertEquals(1,opens);
+        assertEquals(PROFILE,profiles.get(web).getName());assertEquals(0,Shadows.shadowOf(web).getReloadInvocations());
+    }
+    private void showPreloadedSite() {
+        assertEquals("home",activity.getScreen$main());assertEquals(1,loads.size());
+        WebView web=loads.get(0);assertNull(web.getParent());
+        assertEquals("mute before the first navigation",List.of(true),loadWhileMuted);
+        assertEquals(Boolean.TRUE,audioMuted.get(web));assertNoHiddenUi(web);assertNoServiceRequests();
+        button("Open preloaded site");assertShown(web);
+        assertEquals("unmute at first presentation",Boolean.FALSE,audioMuted.get(web));assertSingleNavigation(web);
+    }
+    private void setBackgroundMode(String mode) {
+        backgroundMode=mode;activity.policyChanged$main(false);idle();
+    }
+
+    @Test public void defaultOffWaitsForForegroundRevalidationAndReattachesSameWebView() throws Exception {
+        begin(false);leave();releaseOpen();idle();
+        assertTrue("a grant delivered behind Home must not navigate",loads.isEmpty());assertTrue(profiles.isEmpty());
+        assertNoBackgroundViewOrLaunch();
+
+        deferList=deferNetwork=true;
+        resume();assertNotNull(pendingList);assertTrue(loads.isEmpty());assertNoBackgroundViewOrLaunch();
+        releaseList();idle();assertNotNull(pendingNetwork);assertTrue(loads.isEmpty());assertNoBackgroundViewOrLaunch();
+        releaseNetwork();idle();assertEquals(1,loads.size());WebView web=loads.get(0);assertShown(web);
+
+        leave();assertTrue(renderingPaused.contains(web));assertNoHiddenUi(web);
+        resume();assertShown(web);assertFalse(renderingPaused.contains(web));
+        assertSingleNavigation(web);assertNoServiceRequests();
+    }
+    @Test public void confirmedPreloadIsMutedAndWaitsForExplicitPresentation() throws Exception {
+        setBackgroundMode("current");begin(true);releaseOpen();idle();showPreloadedSite();assertOneRenderingRequest();
+    }
+    @Test public void automaticPreloadDoesNotRequestAllModeLeaseUntilShown() throws Exception {
+        setBackgroundMode("all");preloadEnabled=true;activity.policyChanged$main(true);idle();
+        assertEquals(1,opens);assertTrue(operations.contains("openExistingWeb"));assertNoServiceRequests();
+        releaseOpen();idle();showPreloadedSite();assertOneRenderingRequest();
+    }
+    @Test public void currentModeLosingNotificationEligibilityPausesButRetainsPage() throws Exception {
+        setBackgroundMode("current");loadFirstTab();WebView web=loads.get(0);assertShown(web);
+        assertOneRenderingRequest();deliverReady();assertEquals(1,grantedTokens.size());
+        leave();assertFalse("a live rendering grant keeps the current page running",renderingPaused.contains(web));
+        assertNoHiddenUi(web);
+        assertNotNull(stopped);stopped.invoke();idle();assertTrue(grantedTokens.isEmpty());
+        assertTrue(renderingPaused.contains(web));assertFalse(Shadows.shadowOf(web).wasDestroyCalled());
+        resume();assertShown(web);assertFalse(renderingPaused.contains(web));assertSingleNavigation(web);
+    }
+    @Test public void deniedRenderingLeaseDoesNotChangeDocumentLifetime() throws Exception {
+        setBackgroundMode("current");loadFirstTab();WebView web=loads.get(0);assertShown(web);
+        assertOneRenderingRequest();assertNotNull(denied);denied.invoke();idle();deliverReady();
+        assertEquals("do not retry within the same foreground visit",1,begins);assertTrue(grantedTokens.isEmpty());
+        assertShown(web);leave();assertTrue(renderingPaused.contains(web));
+        resume();assertShown(web);assertSingleNavigation(web);
+    }
+    @Test public void notificationCloseRevokesBothPagesBehindHome() throws Exception {
+        setBackgroundMode("all");loadFirstTab();assertOneRenderingRequest();deliverReady();
+        openNewTabFromOverview("New tab on "+NAME);assertEquals(2,loads.size());
+        assertEquals("all opened tabs share one lease",1,begins);assertEquals(1,grantedTokens.size());
+        leave();assertTrue("a live all-mode grant keeps both opened pages running",renderingPaused.isEmpty());
+        assertNotNull(userClose);userClose.invoke();idle();assertTrue(grantedTokens.isEmpty());
+        for(WebView web:loads)assertTrue(Shadows.shadowOf(web).wasDestroyCalled());
+        deliverReady();resume();assertEquals("home",activity.getScreen$main());assertNoBackgroundViewOrLaunch();
+        assertEquals(2,loads.size());assertEquals(2,opens);assertEquals(1,begins);
+    }
+    @Test public void lockScreenRevokesRetainedWebView() throws Exception {
+        loadFirstTab();WebView web=loads.get(0);leave();
+        activity.sendBroadcast(new Intent(Intent.ACTION_SCREEN_OFF));idle();
+        assertTrue(Shadows.shadowOf(web).wasDestroyCalled());resume();
+        assertEquals("home",activity.getScreen$main());assertNoBackgroundViewOrLaunch();assertSingleNavigation(web);
+    }
+    @Test public void disconnectInvalidatesAnAlreadyRequestedGrant() throws Exception {
+        begin(false);menuItem("Disconnect");assertEquals(1,disconnects);
+        leave();releaseOpen();idle();resume();assertTrue(loads.isEmpty());assertTrue(profiles.isEmpty());assertNoBackgroundViewOrLaunch();
     }
     @Test public void signOutInvalidatesAnAlreadyRequestedGrant() throws Exception {
-        begin(false);deliverReady();assertNotNull(pendingOpen);menuItem("Sign out");confirm();assertEquals(1,logouts);
-        leave();releaseOpen();deliverReady();resume();assertTrue(loads.isEmpty());assertTrue(profiles.isEmpty());assertNoBackgroundViewOrLaunch();
+        begin(false);menuItem("Sign out");confirm();assertEquals(1,logouts);
+        leave();releaseOpen();idle();resume();assertTrue(loads.isEmpty());assertTrue(profiles.isEmpty());assertNoBackgroundViewOrLaunch();
     }
     @Test public void destroyedActivityRejectsLateCoreGrant() throws Exception {
-        begin(false);deliverReady();leave();controller.destroy();destroyed=true;assertTrue(activity.isDestroyed());
-        releaseOpen();deliverReady();assertTrue(loads.isEmpty());assertTrue(profiles.isEmpty());
+        begin(false);leave();controller.destroy();destroyed=true;assertTrue(activity.isDestroyed());
+        releaseOpen();idle();assertTrue(loads.isEmpty());assertTrue(profiles.isEmpty());
         assertNull(Shadows.shadowOf(activity.getApplication()).peekNextStartedActivity());
     }
     @Test public void unavailableProfileProviderStopsBeforeStorageOrNavigation(){
-        multi=false;begin(false);leave();String toastBefore=ShadowToast.getTextOfLatestToast();deliverReady();resume();
-        assertEquals(0,opens);assertTrue(profiles.isEmpty());assertTrue(loads.isEmpty());assertNoBackgroundViewOrLaunch();
-        assertEquals("unavailable provider showed a Toast",toastBefore,ShadowToast.getTextOfLatestToast());
+        multi=false;button("Open site");String toastBefore=ShadowToast.getTextOfLatestToast();leave();resume();
+        assertEquals(0,opens);assertTrue(profiles.isEmpty());assertTrue(loads.isEmpty());assertNoBackgroundViewOrLaunch();assertNoServiceRequests();
+        assertEquals("unavailable provider showed a Toast behind Home",toastBefore,ShadowToast.getTextOfLatestToast());
         assertEquals("home",activity.getScreen$main());
-    }
-    @Test public void readyWithoutALiveServiceGrantCannotNavigate() {
-        begin(false); leave(); requestedToken = null; requestedTokens.clear(); deliverReady(); resume();
-        assertNull(grantedToken); assertEquals(0,opens); assertTrue(profiles.isEmpty()); assertTrue(loads.isEmpty());
-        assertNoBackgroundViewOrLaunch();
     }
     @Test public void pageRegistryCountsPendingAndPreloadReservationsAndIgnoresStaleTabCallbacks() throws Exception {
         Class<?> type=Class.forName("dev.narrafork.connector.PageRegistry");
@@ -327,9 +388,9 @@ public class WebContinuityTest {
     public void tabletShowsScrollableSelectedTabsAndPreloadStatus() throws Exception {
         Server second=addSecondServer();loadFirstTab();Configuration tablet=new Configuration(activity.getResources().getConfiguration());
         assertTrue("tablet qualifier supplies a wide layout",tablet.screenWidthDp>=720);
-        assertTrue(activity.getCanRequestWeb$main());int beginsBefore=begins;
-        activity.preload$main(second);assertEquals("preload reserves an FGS lease",beginsBefore+1,begins);
-        deliverReady();assertNotNull("preload must request its server grant; ops="+operations,pendingOpen);releaseOpen();idle();
+        assertTrue(activity.getCanRequestWeb$main());
+        activity.preload$main(second);assertNoServiceRequests();
+        assertNotNull("preload must request its server grant; ops="+operations,pendingOpen);releaseOpen();idle();
         Shadows.shadowOf(loads.get(1)).getWebChromeClient().onProgressChanged(loads.get(1),54);
         AlertDialog overview=showOverview();View overviewRoot=dialogRoot(overview);
         assertNotNull(find(overviewRoot,v->v instanceof TextView && ((TextView)v).getText().toString().contains("Preloaded")));
@@ -337,15 +398,19 @@ public class WebContinuityTest {
         openNewTabFromOverview("New tab on "+NAME2);
         openNewTabFromOverview("New tab on "+NAME2);
         int navigations=loads.size();
+        WebView left=loads.get(0);
         click(find(root(),v->v instanceof Button && v.getContentDescription()!=null &&
                 v.getContentDescription().toString().startsWith(NAME+",")),"switch to original tab");
+        assertShown(left);
         click(find(root(),v->v instanceof Button && v.getContentDescription()!=null &&
                 v.getContentDescription().toString().startsWith(NAME2+",")),"switch to another loaded tab");
+        assertEquals(PROFILE2,profiles.get(find(root(),v->v instanceof WebView)).getName());
         View original=find(root(),v->v instanceof Button && v.getContentDescription()!=null &&
                 v.getContentDescription().toString().startsWith(NAME+","));
         assertNotNull("original tab absent after B selection: "+buttonDescriptions(root()),original);click(original,"return to original tab");
-        assertEquals("A to B to A reuses existing WebViews",navigations,loads.size());
+        assertShown(left);assertEquals("A to B to A reuses existing WebViews",navigations,loads.size());
         openBesideSecondServer();assertEquals(5,loads.size());
+        assertTrue(left.isAttachedToWindow());assertTrue(loads.get(4).isAttachedToWindow());
         openNewTabFromOverview("New tab on "+NAME2);
         openNewTabFromOverview("New tab on "+NAME2);
         openNewTabFromOverview("New tab on "+NAME2);
@@ -362,12 +427,15 @@ public class WebContinuityTest {
                 strip.getChildAt(0).getWidth()>strip.getWidth());
         Button selected=(Button)find(strip,v->v instanceof Button && v.isSelected());assertNotNull("active tab has clear selection",selected);
         assertEquals(8,((ViewGroup)find(strip,v->v instanceof Button).getParent()).getChildCount());
+        assertNoServiceRequests();
     }
     @Test public void closedWebViewCallbacksCannotChangeTheReplacementTab() throws Exception {
         loadFirstTab();WebView old=loads.get(0);WebChromeClient staleChrome=Shadows.shadowOf(old).getWebChromeClient();
         WebViewClient staleClient=Shadows.shadowOf(old).getWebViewClient();AlertDialog overview=showOverview();
         click(findDescription(dialogRoot(overview),"Close tab "+NAME),"close first tab");confirm();assertEquals("home",activity.getScreen$main());
-        button("Open site");assertEquals(2,begins);deliverReady();releaseOpen();idle();WebView current=loads.get(1);assertNotSame(old,current);
+        assertTrue(Shadows.shadowOf(old).wasDestroyCalled());
+        button("Open site");assertEquals(2,opens);releaseOpen();idle();WebView current=loads.get(1);assertNotSame(old,current);
+        assertShown(current);assertNoServiceRequests();
         Shadows.shadowOf(current).getWebChromeClient().onProgressChanged(current,33);idle();
         View shell=((ViewGroup)root()).getChildAt(0);ProgressBar progress=(ProgressBar)find(root(),v->v instanceof ProgressBar);
         assertNotNull(progress);assertEquals(33,progress.getProgress());

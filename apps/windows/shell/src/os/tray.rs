@@ -294,14 +294,14 @@ pub fn ask_close(hwnd: HWND, background: bool, prefer_background: bool, download
     let caption = wide("NarraFork Connector");
     let heading = wide("关闭最后一个窗口？");
     let detail = match (background, downloads) {
-        (true, false) => "窗口将关闭，登录信息会保留。",
-        (true, true) => "关闭来源页面将中止其未完成的下载。登录信息会保留。",
+        (true, false) => "留在托盘会隐藏窗口并保留已打开的页面。",
+        (true, true) => "留在托盘会保留页面；完全退出将中止未完成的下载。",
         (false, false) => "系统托盘当前不可用。完全退出将停止后台同步，登录信息会保留。",
         (false, true) => "系统托盘当前不可用。完全退出将中止下载并停止后台同步，登录信息会保留。",
     };
     let content = wide(detail);
     let remember = wide("记住我的选择（下次不再提醒）");
-    let run = wide("留在系统托盘\n只有已单独启用且具备条件的实例会继续同步。");
+    let run = wide("留在系统托盘\n保留已打开的页面；后台渲染与同步分别按设置运行。");
     let quit = wide("完全退出\n关闭所有页面，并停止后台工作。");
     let mut buttons = Vec::new();
     if background {

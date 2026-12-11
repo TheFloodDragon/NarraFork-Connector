@@ -165,6 +165,25 @@ public class WebTaskServiceSandbox {
         assertFalse(WebTaskService.Companion.holdsGrant(A)); assertEquals(List.of(A), BrowserEdition.closed);
     }
 
+    @Test public void renderingLeaseLossIsNotAnExplicitUserClose() throws Exception {
+        WebTaskService.Companion.beginForRendering(activity.get(), A, () -> event("ready:" + A),
+                () -> event("stop:" + A), () -> event("deny:" + A), () -> event("close:" + A));
+        deliver(takeStart());
+        NotificationManager manager = activity.get().getSystemService(NotificationManager.class);
+        shadowOf(manager).setNotificationsEnabled(false);
+        if (Build.VERSION.SDK_INT >= 29) activity.get().sendBroadcast(new Intent(NotificationManager.ACTION_APP_BLOCK_STATE_CHANGED));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1100));
+        assertFalse(live(A));
+        assertEquals(List.of("ready:" + A, "stop:" + A), events);
+
+        shadowOf(manager).setNotificationsEnabled(true);
+        WebTaskService.Companion.beginForRendering(activity.get(), B, () -> event("ready:" + B),
+                () -> event("stop:" + B), () -> event("deny:" + B), () -> event("close:" + B));
+        deliver(takeStart());
+        notice().actions[0].actionIntent.send(); idle();
+        assertFalse(live(B));
+        assertEquals(List.of("ready:" + A, "stop:" + A, "ready:" + B, "close:" + B), events);
+    }
     @Test public void redeliveryFromDeadServiceNeverReopensPage() {
         begin(A); Intent retry = takeStart(); assertNotNull(retry);
         assertEquals(Service.START_NOT_STICKY, service.get().onStartCommand(retry, Service.START_FLAG_RETRY, ++startId));

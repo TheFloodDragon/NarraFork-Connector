@@ -1,53 +1,48 @@
 package dev.narrafork.connector
 
-import android.content.Context
-import android.content.SharedPreferences
+/** UI-thread, session-local reservations. The caller still needs openExistingWeb before any navigation. */
+internal class WebPreloadPreference {
+    var enabled = false
+        private set
+    private val attempted = mutableSetOf<String>()
+    private val pending = linkedMapOf<String, Server>()
 
-/** An opt-in for one existing web identity, not a saved page, URL or authorization. */
-internal class WebPreloadPreference(
-    private val read: () -> String?,
-    private val write: (String?) -> Unit,
-) {
-    constructor(context: Context) : this(context.applicationContext.getSharedPreferences("web-preload-v1", Context.MODE_PRIVATE))
-
-    private constructor(prefs: SharedPreferences) : this(
-        { try { prefs.getString("target", null) } catch (_: ClassCastException) { null } },
-        { value -> prefs.edit().apply { if (value == null) remove("target") else putString("target", value) }.apply() },
-    )
-
-    private data class Binding(val id: String, val profile: String, val epoch: Long) {
-        fun encode() = "$id:$profile:$epoch"
-
-        companion object {
-            private fun checked(id: String, profile: String, epoch: Long): Binding? =
-                if (opaqueId.matches(id) && opaqueId.matches(profile) && epoch in 1L..9007199254740991L)
-                    Binding(id, profile, epoch) else null
-
-            fun from(s: Server) = checked(s.id, s.profile, s.epoch)
-
-            fun decode(raw: String?): Binding? {
-                if (raw == null || raw.length !in 67..82) return null
-                val parts = raw.split(':', limit = 3)
-                if (parts.size != 3) return null
-                val epoch = parts[2].toLongOrNull() ?: return null
-                return checked(parts[0], parts[1], epoch)?.takeIf { it.encode() == raw }
-            }
+    fun update(enabled: Boolean, enableHere: Boolean, connected: Collection<Server>) {
+        this.enabled = enabled
+        if (!enabled) clearPending()
+        else if (enableHere) {
+            clearPending()
+            attempted.clear() // An explicit enable starts a new round; a settings read does not.
+            connected.forEach(::offer)
         }
     }
 
-    fun remember(s: Server) {
-        if (s.selected && s.cleanup == null) Binding.from(s)?.let { write(it.encode()) }
+    fun offer(server: Server) {
+        if (enabled && server.selected && server.cleanup == null && attempted.add(server.id))
+            pending[server.id] = server
     }
 
-    fun matches(s: Server): Boolean = Binding.decode(read())?.let { it == Binding.from(s) } == true
+    fun skip(id: String) {
+        attempted.add(id)
+        pending.remove(id)
+    }
 
     fun forget(id: String) {
-        if (Binding.decode(read())?.id == id) write(null)
+        attempted.remove(id)
+        pending.remove(id)
     }
 
-    fun candidate(servers: Collection<Server>): Server? {
-        val binding = Binding.decode(read()) ?: return null
-        return servers.singleOrNull { it.id == binding.id }
-            ?.takeIf { it.selected && it.cleanup == null && binding == Binding.from(it) }
+    fun clearPending() = pending.clear()
+
+    fun take(servers: Map<String, Server>, occupied: (String) -> Boolean): Server? {
+        if (!enabled) return null
+        val entries = pending.values.iterator()
+        while (entries.hasNext()) {
+            val requested = entries.next()
+            entries.remove()
+            val current = servers[requested.id] ?: continue
+            if (webBinding(requested, current) && !occupied(current.id)) return current
+        }
+        return null
     }
 }

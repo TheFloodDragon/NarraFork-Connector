@@ -15,6 +15,22 @@ use windows::{
 
 pub(super) type Result<T> = std::result::Result<T, &'static str>;
 
+pub(super) fn set_warm_mute(core: &ICoreWebView2, mute: bool) -> Result<()> {
+    let audio: ICoreWebView2_8 = core.cast().map_err(|_| "RUNTIME_WARM_MUTE_UNSUPPORTED")?;
+    let mut actual = windows::core::BOOL::default();
+    unsafe {
+        audio
+            .SetIsMuted(mute)
+            .and_then(|_| audio.IsMuted(&mut actual))
+    }
+    .map_err(|_| "RUNTIME_WARM_MUTE_FAILED")?;
+    if actual.as_bool() == mute {
+        Ok(())
+    } else {
+        Err("RUNTIME_WARM_MUTE_FAILED")
+    }
+}
+
 /// Execute only host-authored page adapters. WebView2 ExecuteScript can confer transient
 /// activation even on load, which makes a subsequent timer look like a user popup.
 pub(super) fn evaluate_without_gesture(

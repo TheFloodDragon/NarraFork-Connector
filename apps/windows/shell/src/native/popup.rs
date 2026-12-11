@@ -54,13 +54,7 @@ fn provenance(
     sender: &ICoreWebView2,
     args: &ICoreWebView2NewWindowRequestedEventArgs,
 ) -> Result<Option<(String, String)>> {
-    if owner.closed.get()
-        || !owner.navigated.get()
-        || !owner.secured.get()
-        || !owner.allowed.get()
-        || !owner.visible_bounds()
-        || owner.popup.borrow().is_some()
-    {
+    if !owner.interactive() || owner.popup.borrow().is_some() {
         return Ok(None);
     }
     unsafe {
@@ -167,10 +161,7 @@ impl Request {
             return false;
         }
         self.owner.upgrade().is_some_and(|owner| {
-            !owner.closed.get()
-                && owner.allowed.get()
-                && owner.navigated.get()
-                && owner.visible_bounds()
+            owner.interactive()
                 && owner.doc.get() == self.epoch
                 && owner.mount.document(&self.target)
                 && owner
@@ -398,6 +389,7 @@ impl NativePane {
             expected,
             self.0.mount.clone(),
             self.0.proxy_auth.clone(),
+            super::PaneMode::Open,
             on_event,
         );
         request.child.replace(Rc::downgrade(&state));

@@ -31,8 +31,10 @@
         <service android:name=".WebTaskService" android:exported="false" android:process=":embeddedbrowser"
             android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Continue pages the user opened or chose to preload, until the last page closes; the notification can stop them." />
+                android:value="Render already-open webpages in the background only when the user explicitly enables it; the notification can stop them." />
         </service>
+        <service android:name=".EmbeddedPageBindingService" android:exported="false"
+            android:process=":embeddedbrowser" android:permission="${applicationId}.permission.ENGINE_CONTROL" />
         <activity android:name=".EmbeddedBrowserActivity" android:exported="false" android:launchMode="singleTop"
             android:process=":embeddedbrowser" android:permission="${applicationId}.permission.ENGINE_CONTROL"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout"

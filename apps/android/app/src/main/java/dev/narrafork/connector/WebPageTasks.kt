@@ -1,5 +1,8 @@
 package dev.narrafork.connector
 
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import java.util.UUID
 
 /** A page grant binds the partition and account, not the mutable display name or native /me. */
@@ -36,6 +39,28 @@ internal class WebWindowRequest(present: Boolean) {
     fun shown() { if (!stopped) presented = true }
     fun cancel() { stopped = true; pending = false; presented = false }
 }
+
+internal enum class WebBackgroundMode {
+    OFF, CURRENT, ALL;
+
+    fun keeps(opened: Boolean, current: Boolean): Boolean = opened && when (this) {
+        OFF -> false
+        CURRENT -> current
+        ALL -> true
+    }
+
+    companion object {
+        fun parse(raw: Any?): WebBackgroundMode = when (raw) {
+            "current" -> CURRENT
+            "all" -> ALL
+            else -> OFF
+        }
+    }
+}
+
+internal fun shouldRunWebDocument(foregroundReady: Boolean, visible: Boolean, warming: Boolean,
+                                 keptByMode: Boolean, liveLease: Boolean, pickerShield: Boolean): Boolean =
+    !pickerShield && (foregroundReady && (visible || warming || keptByMode) || keptByMode && liveLease)
 
 internal enum class PageTabState { OPENED, PRELOAD, LOADING, ERROR }
 
@@ -79,17 +104,19 @@ internal class PageRegistry {
 
 /** UI-thread operation table. An Activity's visibility grants presentation, never task identity. */
 internal class WebPageTasks(private val a: MainActivity) {
-    private enum class Lease { REQUESTED, ACTIVE, FOREGROUND_ONLY }
+    private enum class Lease { REQUESTED, ACTIVE, PASSIVE }
     private enum class Phase { REGISTERED, RESERVING, STAGING, NAVIGATED }
     private class Work(val tab: PageTab, val server: Server, val mounts: Map<String, String>, val existingOnly: Boolean,
-                       present: Boolean, var beside: Boolean) {
+                       present: Boolean, var beside: Boolean, val automatic: Boolean) {
         val window = WebWindowRequest(present)
         val wantsWindow get() = window.pending
         val presented get() = window.presented
         val token = UUID.randomUUID().toString().replace("-", "")
-        var lease = Lease.REQUESTED
+        var lease = Lease.PASSIVE
         var phase = Phase.REGISTERED
         var stageSent = false
+        var waitForEngineUntil = 0L
+        var retryEngineQueued = false
         var proxy: HostProxy? = null
         val panes = linkedSetOf<SitePane>() // root and any independently guarded child windows
         var unobserve: () -> Unit = {}
@@ -97,42 +124,109 @@ internal class WebPageTasks(private val a: MainActivity) {
         fun complete() { val copy = completions.toList(); completions.clear(); copy.forEach { it() } }
     }
 
+    private val main = Handler(Looper.getMainLooper())
     private val work = linkedMapOf<String, Work>()
     private val registry = PageRegistry()
     private val messages = mutableMapOf<String, String>()
     private var lastBundledWindow: String? = null
+    private var renderingLease: String? = null
+    private var renderingAttempted = false
     private fun mounts() = a.servers.mapValues { it.value.url }
     private fun live(w: Work) = work[w.token] === w
     private fun matches(w: Work) = webBinding(w.server, a.servers[w.server.id]) && w.mounts == mounts() &&
         (w.proxy == null || w.proxy == a.networkState?.activeProxy)
-    private fun entitled(w: Work) = w.lease != Lease.ACTIVE || WebTaskService.holdsGrant(w.token) &&
-        (BrowserEdition.bundled || WebTaskService.isLive(w.token))
-    private fun waiting(id: String) = work.values.lastOrNull { it.server.id == id && !it.presented }
+    private fun entitled(w: Work) = w.lease != Lease.ACTIVE || BrowserEdition.holdsPageGrant(w.token)
+    private fun waiting(id: String) = work.values.lastOrNull {
+        it.server.id == id && !it.presented && (!it.automatic || it.phase == Phase.NAVIGATED)
+    }
+    fun hasPage(id: String) = registry.tabs.any { it.serverId == id }
+    fun wasOpened(id: String) = work.values.any { it.tab.id == id && it.window.requested }
+    fun canStartAutomaticPreload() = (if (BrowserEdition.bundled) !any else SitePane.preloadSilentlySupported()) &&
+        registry.size < PageRegistry.MAX_LIVE_TABS && work.values.none { it.automatic && it.phase != Phase.NAVIGATED }
     val any get() = registry.size > 0
-    fun tabs() = registry.tabs
+    fun tabs() = registry.tabs.filterNot { tab ->
+        work.values.any { it.tab === tab && it.automatic && !it.window.requested && it.phase != Phase.NAVIGATED }
+    }
     fun tab(id: String) = registry.get(id)
     fun tabId(pane: SitePane) = work.values.firstOrNull { pane in it.panes }?.tab?.id
     fun tabPane(id: String) = work.values.firstOrNull { it.tab.id == id }?.panes?.firstOrNull()
-    fun hasPreload(id: String) = waiting(id) != null || registry.tabs.any { it.serverId == id && it.state == PageTabState.PRELOAD }
+    fun hasPreload(id: String) = waiting(id) != null
     fun status(id: String): String? {
         val w = waiting(id) ?: return messages[id]
         return if (w.phase == Phase.NAVIGATED) a.t("已开始预加载", "Preload started")
         else a.t("正在准备网页…", "Preparing site…")
     }
 
+    fun enterRenderingVisit() { renderingAttempted = renderingLease != null }
+
+    fun updateRendering(mode: WebBackgroundMode, foregroundReady: Boolean, mayAcquire: Boolean,
+                        visible: Set<SitePane>, pickerShield: Boolean) {
+        if (BrowserEdition.bundled) {
+            work.values.toList().forEach { BrowserEdition.updatePage(it.token, mode, foregroundReady) }
+            return
+        }
+        val transport = a.webTransportUsable() && a.webNetworkReady
+        val eligible = if (!transport || mode == WebBackgroundMode.OFF) emptySet() else work.values.filter { w ->
+            mode.keeps(w.presented, w.tab.id == a.selectedTabId) && matches(w) &&
+                w.panes.any { !it.closed && it.canKeepInBackground }
+        }.toSet()
+        if (eligible.isEmpty()) {
+            releaseRenderingLease()
+            renderingAttempted = false
+        } else if (mayAcquire && !pickerShield && !renderingAttempted) {
+            acquireRenderingLease()
+        }
+        val liveLease = renderingLease?.let { WebTaskService.holdsGrant(it) && WebTaskService.isLive(it) } == true
+        for (w in work.values.toList()) for (pane in w.panes.toList()) {
+            pane.setRenderingEnabled(shouldRunWebDocument(foregroundReady, pane in visible, !w.window.requested,
+                w in eligible && pane.canKeepInBackground, liveLease, pickerShield))
+        }
+    }
+
+    private fun acquireRenderingLease() {
+        // One independent process lease. It never grants a server binding or owns any WebView.
+        val token = UUID.randomUUID().toString().replace("-", "")
+        renderingAttempted = true
+        renderingLease = token
+        fun revoke(userClose: Boolean) {
+            if (renderingLease != token) return // Ignore released/replaced grants and late callbacks.
+            renderingLease = null
+            if (userClose) a.closeFromWebTaskNotification() else a.refreshWebRendering()
+        }
+        WebTaskService.beginForRendering(a, token,
+            onReady = { if (renderingLease == token) a.refreshWebRendering() },
+            onStopped = { revoke(false) }, onDenied = { revoke(false) }, onUserClose = { revoke(true) })
+    }
+
+    private fun releaseRenderingLease() {
+        val token = renderingLease ?: return
+        renderingLease = null
+        WebTaskService.end(a, token)
+    }
+
     fun start(server: Server, present: Boolean, beside: Boolean = false, existingOnly: Boolean = false,
-              newTab: Boolean = false, done: () -> Unit = {}) {
+              newTab: Boolean = false, automatic: Boolean = false, done: () -> Unit = {}) {
+        if (automatic && (!existingOnly || present || !canStartAutomaticPreload() || hasPage(server.id))) { done(); return }
         if (!a.canRequestWeb || !webBinding(server, a.servers[server.id]) || !a.webTransportUsable()) {
-            a.notice("当前不能加载网页。请检查连接后重试。", "Cannot load this site. Check the connection and retry.")
+            if (!automatic) a.notice("当前不能加载网页。请检查连接后重试。", "Cannot load this site. Check the connection and retry.")
             done(); return
         }
+        if (!present && !BrowserEdition.bundled && !SitePane.preloadSilentlySupported()) {
+            if (!automatic) a.notice("当前 WebView 无法静音预加载，请直接打开原页。",
+                "This WebView cannot preload silently. Open the original page instead.")
+            done(); return
+        }
+        if (!automatic) a.skipAutomaticPreload(server.id)
         val forceNew = newTab && !BrowserEdition.bundled
         val same = if (forceNew) null else work.values.firstOrNull {
             it.tab.id == a.selectedTabId && it.server.id == server.id && matches(it)
         } ?: if (forceNew) null else work.values.lastOrNull {
             it.server.id == server.id && matches(it)
         }
-        if (same != null) {
+        if (same != null && present && same.automatic && same.phase < Phase.STAGING) {
+            // A quiet authorization read cannot make an explicit first-open fail.
+            stop(same)
+        } else if (same != null) {
             if (present) { same.window.request(); same.beside = beside; same.completions += done }
             else done()
             pump(same); return
@@ -141,6 +235,9 @@ internal class WebPageTasks(private val a: MainActivity) {
             it.serverId == server.id && it.state == PageTabState.ERROR && work.values.none { w -> w.tab.id == it.id }
         }.forEach { registry.close(it.id) }
         // Gecko owns one runtime; the ordinary WebView registry reserves each open/preload up front.
+        val evicted = if (present && (BrowserEdition.bundled && any || registry.size >= PageRegistry.MAX_LIVE_TABS))
+            work.values.firstOrNull { it.automatic && !it.window.requested } else null
+        evicted?.let { stop(it) }
         if (BrowserEdition.bundled && any) {
             a.notice("请先关闭或取消现有网页任务。", "Close or cancel the existing site task first.")
             done(); return
@@ -151,11 +248,27 @@ internal class WebPageTasks(private val a: MainActivity) {
                 "You can keep up to ${PageRegistry.MAX_LIVE_TABS} site tabs. Close a tab before opening another.")
             done(); return
         }
-        val w = Work(tab, server, mounts(), existingOnly, present, beside)
+        val w = Work(tab, server, mounts(), existingOnly, present, beside, automatic)
         w.proxy = a.networkState?.activeProxy
+        if (BrowserEdition.bundled && evicted != null) w.waitForEngineUntil = SystemClock.elapsedRealtime() + 12_000
         w.completions += done
         work[w.token] = w
         messages.remove(server.id)
+        pump(w)
+        a.webStateChanged()
+    }
+
+    private fun requestPageBinding(w: Work) {
+        if (w.waitForEngineUntil != 0L && !BrowserEdition.pageEngineIdle(a)) {
+            if (SystemClock.elapsedRealtime() >= w.waitForEngineUntil) failLoad(w)
+            else if (!w.retryEngineQueued) {
+                w.retryEngineQueued = true
+                main.postDelayed({ w.retryEngineQueued = false; pump(w) }, 120)
+            }
+            return
+        }
+        // Authorize the site first; ineligible automatic candidates should not launch Gecko.
+        w.lease = Lease.REQUESTED
         try {
             w.unobserve = BrowserEdition.observeTask(a, w.token) { navigated ->
                 if (live(w)) {
@@ -165,20 +278,10 @@ internal class WebPageTasks(private val a: MainActivity) {
                     }
                 }
             }
-            WebTaskService.begin(a, w.token,
+            BrowserEdition.beginPage(a, w.token, a.webBackgroundMode, a.ordinaryWebForeground,
                 onReady = { if (live(w) && w.lease == Lease.REQUESTED) { w.lease = Lease.ACTIVE; pump(w) } },
-                onStopped = { if (live(w)) stop(w, release = false) },
-                onDenied = {
-                    if (live(w)) {
-                        if (w.wantsWindow && a.canRequestWeb) {
-                            w.lease = Lease.FOREGROUND_ONLY
-                            a.notice("后台网页任务不可用；离开应用后此页将关闭。",
-                                "Background site loading is unavailable. This page will close when you leave.")
-                            pump(w)
-                        } else fail(w, a.t("无法启动后台网页任务。请检查网页任务通知权限后重试。",
-                            "Background loading could not start. Check site-task notification permissions and retry."))
-                    }
-                })
+                onEnded = { if (live(w)) stop(w) },
+                onDenied = { if (live(w)) failLoad(w) })
         } catch (_: RuntimeException) { fail(w, a.t("无法启动网页任务。", "Could not start the site task.")) }
         a.webStateChanged()
     }
@@ -189,18 +292,20 @@ internal class WebPageTasks(private val a: MainActivity) {
     fun managerReturned(fromLauncher: Boolean) {
         val w = lastBundledWindow?.let(work::get)
         lastBundledWindow = null
-        if (fromLauncher && w != null && w.presented && w.lease == Lease.ACTIVE && matches(w)) w.window.request()
+        if (fromLauncher && w != null && w.presented && entitled(w) && matches(w)) w.window.request()
     }
     private fun pump(w: Work) {
         if (!live(w)) return
         if (!matches(w) || !entitled(w) || !a.webTransportUsable()) { stop(w); return }
+        if (!BrowserEdition.bundled && !a.canRequestWeb) return
         if (w.lease == Lease.REQUESTED || a.files.isPicking) return
-        if (w.lease == Lease.FOREGROUND_ONLY && !a.canRequestWeb) { stop(w); return }
+        if (w.automatic && !w.window.requested && !a.canPresentWeb) return
         if (a.checkingWebNetwork) return
         if (!a.webNetworkReady) {
             if (a.proxyError != null) fail(w, a.networkErrorText())
             return
         }
+        if (!a.ordinaryWebForeground) return
         when (w.phase) {
             Phase.REGISTERED -> {
                 if (!BrowserEdition.available()) {
@@ -236,23 +341,18 @@ internal class WebPageTasks(private val a: MainActivity) {
     }
 
     private fun stage(w: Work) {
+        if (BrowserEdition.bundled && w.lease == Lease.PASSIVE) {
+            requestPageBinding(w)
+            return
+        }
         val route = w.proxy ?: return stop(w)
-        if (BrowserEdition.bundled && w.lease == Lease.FOREGROUND_ONLY && !a.canPresentWeb) return
         if (w.stageSent) return
         w.stageSent = true
         try {
             if (BrowserEdition.bundled) {
-                if (w.lease == Lease.FOREGROUND_ONLY) {
-                    if (!a.canRequestWeb || !BrowserEdition.open(a, w.server, a.servers.values.toList(), route)) {
-                        failLoad(w); return
-                    }
-                    // Legacy window-only Gecko owns its foreground lifetime; no service or resumable warm task.
-                    stop(w); return
-                }
                 if (!BrowserEdition.stage(a, w.server, a.servers.values.toList(), route, w.token)) failLoad(w)
             } else {
-                val activeToken = w.token.takeIf { w.lease == Lease.ACTIVE }
-                val p = a.createTaskPane(w.server, activeToken, w.token)
+                val p = a.createTaskPane(w.server, w.token, silentPreload = !w.window.requested)
                 w.panes += p
                 registry.update(w.tab.id, PageTabState.LOADING)
                 p.load(w.server.url) // The only navigation; promotion just attaches this view.
@@ -269,12 +369,14 @@ internal class WebPageTasks(private val a: MainActivity) {
         } catch (_: RuntimeException) { false }
         if (!shown) { failLoad(w); return }
         w.window.shown()
+        a.refreshWebRendering()
         if (BrowserEdition.bundled) lastBundledWindow = w.token
         w.complete()
     }
 
     fun activate(id: String, beside: Boolean = false) {
         val tab = registry.get(id) ?: return
+        a.skipAutomaticPreload(tab.serverId)
         val w = work.values.firstOrNull { it.tab.id == id }
         if (w == null) {
             a.servers[tab.serverId]?.let { start(it, present = true, beside = beside) }
@@ -287,6 +389,7 @@ internal class WebPageTasks(private val a: MainActivity) {
     }
 
     fun closeTab(id: String): Boolean {
+        registry.get(id)?.let { a.skipAutomaticPreload(it.serverId) }
         val w = work.values.firstOrNull { it.tab.id == id }
         if (w != null) stop(w)
         else if (registry.close(id) == null) return false
@@ -325,10 +428,12 @@ internal class WebPageTasks(private val a: MainActivity) {
         }
         a.refreshTabChrome()
     }
-    fun hide(picker: Boolean) {
-        work.values.filter { it.lease == Lease.FOREGROUND_ONLY && !(picker && it.presented) }
-            .toList().forEach { stop(it) }
+    fun hide() {
+        if (BrowserEdition.bundled) return // The binder and engine survive ordinary Activity hiding.
+        work.values.filter { it.automatic && !it.window.requested && it.panes.firstOrNull()?.committed != true }
+            .forEach { stop(it) }
     }
+    fun cancelAutomaticPreloads() = work.values.filter { it.automatic && !it.window.requested }.forEach { stop(it) }
     fun cancelPreload(id: String) { waiting(id)?.let { stop(it) }; messages.remove(id); a.webStateChanged() }
     fun cancelPendingWindows() { work.values.filter { it.wantsWindow && !it.presented }.toList().forEach { stop(it) } }
     fun revoke(id: String) {
@@ -337,6 +442,8 @@ internal class WebPageTasks(private val a: MainActivity) {
         messages.remove(id)
     }
     fun revokeAll() {
+        renderingAttempted = true
+        releaseRenderingLease()
         work.values.toList().forEach { stop(it) }
         registry.tabs.forEach { registry.close(it.id) }
         messages.clear()
@@ -345,22 +452,22 @@ internal class WebPageTasks(private val a: MainActivity) {
         "Could not load the isolated site. Check the connection or wait for the previous site to close, then retry."))
     private fun fail(w: Work, message: String) {
         if (!live(w)) return
+        if (w.automatic && !w.window.requested) { stop(w); return }
         messages[w.server.id] = message
         registry.update(w.tab.id, PageTabState.ERROR)
         if (w.wantsWindow || a.screen == "home") a.tell(message)
         stop(w, keepTab = !BrowserEdition.bundled)
     }
-    private fun stop(w: Work, release: Boolean = true, keepTab: Boolean = false) {
+    private fun stop(w: Work, keepTab: Boolean = false) {
         if (work.remove(w.token) !== w) return
         w.window.cancel()
-        a.cancelLayoutContinuation()
+        if (!w.automatic || w.window.requested) a.cancelLayoutContinuation()
         if (lastBundledWindow == w.token) lastBundledWindow = null
         w.unobserve()
-        if (w.stageSent && BrowserEdition.bundled && w.lease != Lease.FOREGROUND_ONLY) BrowserEdition.stopTask(a, w.token)
+        if (BrowserEdition.bundled) BrowserEdition.stopTask(a, w.token)
         w.panes.toList().forEach(a::destroyTaskPane)
         w.panes.clear()
         if (!keepTab) registry.close(w.tab.id)
-        if (release) WebTaskService.end(a, w.token)
         w.complete()
         a.webStateChanged()
     }

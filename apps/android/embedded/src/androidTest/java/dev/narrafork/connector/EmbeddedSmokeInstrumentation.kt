@@ -246,7 +246,7 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
                 "restricted_domain_filter_bypassed")
             completed.add("restricted_domains")
         }
-        // The service-backed suite listens to nonce-bound events itself. Keep the original 19 cold
+        // The manager-owned suite listens to nonce-bound events itself. Keep the original 19 cold
         // processes and their real shutdown receipts independent of the intentional process-death test.
         targetContext.unregisterReceiver(receiver); receiverRegistered = false
         EmbeddedWireLifecycle(this, server, { profiles.add(it) }).run { name, run ->

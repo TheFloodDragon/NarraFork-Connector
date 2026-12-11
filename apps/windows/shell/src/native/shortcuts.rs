@@ -109,7 +109,8 @@ fn eligible_route(entry: &str, source: &str) -> bool {
         && route != "settings/providers/tokendance/callback"
 }
 fn authorized(owner: &State) -> Option<ICoreWebView2> {
-    if owner.closed.get()
+    if owner.is_warm()
+        || owner.closed.get()
         || !owner.secured.get()
         || !owner.allowed.get()
         || !owner.navigated.get()
@@ -139,7 +140,7 @@ fn ready(owner: &State) -> bool {
             && IsIconic(root) == 0
     };
     foreground
-        && owner.visible_bounds()
+        && owner.interactive()
         && !owner.picking.get()
         && owner.shortcuts.installed.get() == Some(owner.doc.get())
         && authorized(owner).is_some()
@@ -154,7 +155,7 @@ fn invoke(router: &Router, mode: u8, action: Action) -> String {
         router.name, action as u8
     )
 }
-fn activate(owner: &Rc<State>) {
+pub(super) fn activate(owner: &Rc<State>) {
     let router = &owner.shortcuts;
     let serial = bump(&router.serial);
     router.installed.set(None);
@@ -339,8 +340,7 @@ pub(super) fn install(
                     return Ok(());
                 };
                 // No cross-process focus/DOM requests during synchronous input. tick() rechecks source.
-                if t.closed.get()
-                    || !t.visible_bounds()
+                if !t.interactive()
                     || t.shortcuts.installed.get() != Some(t.doc.get())
                     || t.picking.get()
                 {
@@ -366,6 +366,9 @@ pub(super) fn install(
 impl NativePane {
     pub(crate) fn set_shortcut_guard(&self, guard: impl Fn() -> bool + 'static) {
         self.0.shortcuts.guard.replace(Some(Box::new(guard)));
+        if self.0.shortcuts.installed.get() != Some(self.0.doc.get()) {
+            activate(&self.0);
+        }
     }
     pub(crate) fn set_shortcuts(&self, bindings: Bindings) {
         if *self.0.shortcuts.bindings.borrow() != bindings {

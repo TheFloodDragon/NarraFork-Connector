@@ -57,7 +57,7 @@ class EmbeddedBrowserActivity : Activity() {
         val launch = if (requested == null) runCatching { EmbeddedLaunch.fromIntent(this, intent) }.getOrNull() else null
         if (!EmbeddedPageOwner.unlocked(this)) {
             EmbeddedBrowserProcess.owner?.closeBrowser()
-            if (requested != null) WebTaskService.end(this, requested)
+            if (requested != null) EmbeddedPageBinding.end(this, requested)
             if (launch != null) runCatching { EmbeddedProfiles.cancelPending(this, launch.server.profile, launch.nonce) }
             finish()
             EmbeddedProfiles.retireIdle(applicationContext, requested)
@@ -93,7 +93,7 @@ class EmbeddedBrowserActivity : Activity() {
         if (requested != token) {
             // A cancelled, still-empty presenter may receive the new PRESENT via singleTop. A
             // stale envelope can never replace an attached window or bootstrap a new generation.
-            if (owner != null || !WebTaskService.isLive(requested) ||
+            if (owner != null || !EmbeddedPageBinding.isLive(requested) ||
                 EmbeddedBrowserProcess.owner?.let { it.token != requested || it.closing } == true) return
             token = requested
             setIntent(intent)
@@ -109,20 +109,20 @@ class EmbeddedBrowserActivity : Activity() {
         val current = EmbeddedBrowserProcess.owner
         if (!EmbeddedPageOwner.unlocked(this)) {
             current?.closeBrowser()
-            WebTaskService.end(this, requested)
+            EmbeddedPageBinding.end(this, requested)
             finish()
             EmbeddedProfiles.retireIdle(applicationContext, requested)
             return
         }
-        if (current == null && WebTaskService.isLive(requested) && SystemClock.elapsedRealtime() < deadline) {
+        if (current == null && EmbeddedPageBinding.isLive(requested) && SystemClock.elapsedRealtime() < deadline) {
             // STAGE and PRESENT are different IPCs. Only the former may create a managed owner.
             main.postDelayed(waitForStage, 40)
             return
         }
         if (current == null || current.token != requested || current.closing ||
-            (current.managed && !WebTaskService.isLive(requested))) {
+            (current.managed && !EmbeddedPageBinding.isLive(requested))) {
             // An expired presentation is not authority to cancel some still-pending network task.
-            if (current?.token == requested && current.managed && !WebTaskService.isLive(requested)) current.closeBrowser()
+            if (current?.token == requested && current.managed && !EmbeddedPageBinding.isLive(requested)) current.closeBrowser()
             finish()
             if (current == null) EmbeddedProfiles.retireIdle(applicationContext)
             return
@@ -413,6 +413,15 @@ class EmbeddedBrowserActivity : Activity() {
         finish()
     }
 
+    internal fun showingPage(): Boolean = resumed && !overviewVisible && view?.session != null
+
+    internal fun mayStartRenderingService(): Boolean = showingPage() && !isFinishing && !isDestroyed &&
+        hasWindowFocus() && view?.isAttachedToWindow == true
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && resumed) owner?.renderPolicyChanged()
+    }
     override fun onResume() {
         super.onResume()
         resumed = true
@@ -429,7 +438,7 @@ class EmbeddedBrowserActivity : Activity() {
     }
 
     override fun onStop() {
-        // An explicit foreground-only fallback has no service entitlement after it is hidden.
+        // A normal Home/app switch detaches the display, not the bound Gecko session.
         owner?.windowStopped(this, isChangingConfigurations)
         super.onStop()
     }
@@ -462,7 +471,7 @@ class EmbeddedBrowserActivity : Activity() {
         val requested = token
         val current = EmbeddedBrowserProcess.owner
         if (requested != null && current?.token == requested) current.closeBrowser()
-        else if (requested != null && WebTaskService.isLive(requested)) WebTaskService.end(this, requested)
+        else if (requested != null && EmbeddedPageBinding.isLive(requested)) EmbeddedPageBinding.end(this, requested)
         finish()
     }
 }

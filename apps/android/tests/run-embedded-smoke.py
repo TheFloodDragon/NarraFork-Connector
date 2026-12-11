@@ -23,6 +23,7 @@ POSITIVE_CASES = ('home_resume', 'pending_open_home', 'preload_http', 'preload_s
 OUTAGE_CASES = ('preload_http_outage', 'preload_socks_outage')
 REVOKE_CASES = ('background_close', 'background_clear', 'lock_revoke', 'process_loss', 'pending_cancel')
 TAB_CASES = ('multi_tab_close', 'multi_tab_revoke')
+CURRENT_MODE_CASES = ('background_close', 'pending_cancel')
 WIRE_CASES = POSITIVE_CASES + OUTAGE_CASES + REVOKE_CASES + TAB_CASES + ('pending_manager_cancel',)
 REQUIRED_CASES = (
     'render', 'direct', 'mount_filter', 'storage_isolation', 'cold_restart',
@@ -62,6 +63,7 @@ def wire_evidence(fields):
         return result
 
     evidence, pids, nonces, challenges, bindings = {}, set(), set(), set(), set()
+    suite_version = None
     for name in WIRE_CASES:
         def require(valid):
             if not valid:
@@ -72,24 +74,47 @@ def wire_evidence(fields):
         except (KeyError, TypeError, ValueError) as error:
             raise RuntimeError('Missing or invalid wire receipt: ' + name) from error
         require(isinstance(item, dict))
+        version = item.get('lifecycleVersion', 1)
+        require(type(version) is int and version in (1, 2) and suite_version in (None, version))
+        suite_version = version
+        if version == 2:
+            expected_mode = 'all' if name in TAB_CASES else 'current' if name in CURRENT_MODE_CASES else 'off'
+            require(item.get('backgroundMode') == expected_mode)
 
-        def number(key):
-            result = item.get(key)
+        def number(key, record=item):
+            result = record.get(key)
             require(type(result) is int and result >= 0)
             return result
 
-        def ordered(*keys):
-            values = [number(key) for key in keys]
+        def ordered(*keys, record=item):
+            values = [number(key, record) for key in keys]
             return 0 < values[0] and all(a < b for a, b in zip(values, values[1:]))
 
         if name in POSITIVE_CASES:
-            require(ordered('start', 'home', 'firstRelease', 'firstReport', 'return', 'shown', 'secondRelease', 'tap', 'secondReport')
-                    and item.get('trustedTap') is True)
-            require(ordered('start', 'documentAt', 'firstRequest', 'firstRelease'))
-            if name == 'home_resume':
-                require(number('documentRelease') == 0 and ordered('firstRequest', 'home'))
+            require(item.get('trustedTap') is True and ordered('start', 'documentAt', 'firstRequest', 'firstRelease',
+                                                                'firstReport', 'secondRelease', 'tap', 'secondReport'))
+            if version == 1:
+                require(ordered('start', 'home', 'firstRelease', 'firstReport', 'return', 'shown', 'secondRelease'))
+                if name == 'home_resume':
+                    require(number('documentRelease') == 0 and ordered('firstRequest', 'home'))
+                else:
+                    require(ordered('home', 'documentRelease', 'firstRequest'))
             else:
-                require(ordered('home', 'documentRelease', 'firstRequest'))
+                trigger = {'preload_http': 'manual', 'preload_socks': 'automatic'}.get(name, 'none')
+                require(item.get('noWebTask') is True and number('homeQuietMs') >= 1500
+                        and item.get('preloadTrigger') == trigger
+                        and item.get('notificationsEnabled') is (name not in ('pending_open_home', 'preload_http'))
+                        and item.get('firstWindow') == ('manager' if name.startswith('preload_') else 'browser'))
+                require(ordered('home', 'return', 'shown', 'secondRelease'))
+                if name == 'pending_open_home':
+                    require(ordered('start', 'home', 'return', 'documentAt', 'shown', 'documentRelease', 'firstRequest')
+                            and number('earlyBrowserWindows') == 0)
+                else:
+                    require(ordered('firstReport', 'home'))
+                    if name == 'home_resume':
+                        require(number('documentRelease') == 0)
+                    else:
+                        require(ordered('documentAt', 'documentRelease', 'firstRequest'))
             nonce = item.get('firstNonce')
             require(isinstance(nonce, str) and re.fullmatch(r'[0-9a-f]{32}', nonce) and nonce == item.get('secondNonce') and nonce not in nonces)
             nonces.add(nonce)
@@ -110,18 +135,41 @@ def wire_evidence(fields):
         elif name in OUTAGE_CASES:
             pid = number('pid')
             require(number('home') > 0 and number('denials') > 0 and number('originRequests') == 0 and number('quietMs') >= 15000)
+            if version == 2:
+                require(ordered('proxyAttempt', 'home') and number('preShowQuietMs') >= 750 and item.get('noWebTask') is True)
         elif name in REVOKE_CASES:
             pid = number('pid')
             require(ordered('home', 'stop', 'revoked', 'lateRelease', 'gone') and ordered('priorRequest', 'stop'))
             if name == 'pending_cancel':
                 require(number('firstReport') == number('priorReports') == 0)
             else:
-                require(ordered('home', 'firstReport', 'priorRequest', 'stop') and number('priorReports') == 1)
+                require(number('priorReports') == 1 and (ordered('home', 'firstReport', 'priorRequest', 'stop')
+                        if version == 1 or name == 'background_close' else ordered('shown', 'firstReport', 'priorRequest', 'home')))
             require(number('documents') == 1 and number('lateReports') == number('lateRequests') == 0 and
                     number('quietMs') >= 2500 and number('returnQuietMs') >= 2500 and
                     item.get('exit') == ('killed' if name == 'process_loss' else 'shutdown'))
+            if version == 2:
+                current = name in CURRENT_MODE_CASES
+                require(item.get('noWebTask') is (not current))
+                if current:
+                    require(ordered('shown', 'notificationAt', 'home') and number('preShowQuietMs') >= 750)
+                    if name == 'pending_cancel':
+                        require(ordered('priorRequest', 'shown'))
+                else:
+                    require(number('notificationAt') == number('preShowQuietMs') == 0)
+                loss = item.get('permissionLoss')
+                if name == 'background_close':
+                    require(isinstance(loss, dict))
+                    require(ordered('lost', 'enabled', 'return', 'shown', 'notificationAt', 'home', record=loss)
+                            and number('priorRequest') < number('lost', loss) < number('home', loss) < number('stop')
+                            and number('deniedQuietMs', loss) >= 1500 and number('unpresentedQuietMs', loss) >= 1500
+                            and number('pid', loss) == pid and number('documents', loss) == 1)
+                else:
+                    require(loss is None)
         elif name in TAB_CASES:
             pid = number('ownerPid')
+            if version == 2:
+                require(ordered('start', 'shown', 'notificationAt', 'firstLoaded') and number('preShowQuietMs') >= 750)
             require(item.get('exit') == 'shutdown' and number('firstDocuments') == number('secondDocuments') == 1 and
                     item.get('firstLoadingProgress') is True and item.get('firstLoadedProgress') is True and
                     item.get('secondLoadingProgress') is True and item.get('secondLoadedProgress') is True)
@@ -151,6 +199,14 @@ def wire_evidence(fields):
             pid = None
             require(ordered('start', 'home') and item.get('registered') is True and number('requests') == number('ready') == 0 and
                     number('quietMs') >= 12000 and number('returnQuietMs') >= 2500)
+            if version == 2:
+                disconnect = item.get('disconnect')
+                require(item.get('noWebTask') is True and isinstance(disconnect, dict))
+                require(ordered('priorRequest', 'stop', 'lateRelease', 'gone', record=disconnect)
+                        and number('preShowQuietMs', disconnect) >= 750 and number('quietMs', disconnect) >= 2500
+                        and number('documents', disconnect) == 1
+                        and number('lateReports', disconnect) == number('lateRequests', disconnect) == 0
+                        and number('pid', disconnect) > 0 and number('pid', disconnect) not in pids)
         else:
             raise RuntimeError('Unknown required wire case: ' + name)
 
@@ -160,6 +216,8 @@ def wire_evidence(fields):
         require(type(proof_pid) is int and proof_pid > 0)
         if name == 'pending_manager_cancel':
             require(proof.get('pidRole') == 'instrumentation')
+            if version == 2:
+                require(number('pid', disconnect) != proof_pid)
         else:
             require(proof.get('pidRole') == 'browser' and proof_pid == pid and pid not in pids)
             pids.add(pid)
@@ -212,6 +270,10 @@ def wire_evidence(fields):
                         stage_records[2]['requests'] == number('secondRequestsAfterStop'))
         elif name not in OUTAGE_CASES and name not in ('pending_cancel', 'pending_manager_cancel'):
             require(stage_records[0]['boundRequests'] > 0)
+            if version == 2 and name in POSITIVE_CASES:
+                counts = stage_records[0]['counts']
+                require(counts.get('document') == 1 and counts.get('challenge') == counts.get('report') == 2
+                        and counts.get('blocked', 0) == 0)
         evidence[name] = item
     return evidence
 
