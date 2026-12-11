@@ -7,6 +7,8 @@
   const number = x => Number.isSafeInteger(x) && x >= 0;
   const cleanText = (s, max) => typeof s === 'string' && s.length > 0 && s.length <= max*2 && [...s].length <= max && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(s);
   const fields = Object.freeze({
+    edition: [], 'hosted.status': [], 'hosted.install': ['source'], 'hosted.cancel': [], 'hosted.configure': ['host','port'],
+    'hosted.start': [], 'hosted.stop': [], 'hosted.restart': [],
     list: [], panes: [], paneGeometry: [], takeNotice: [], 'diagnostics.export': [], add: ['url','name'], rename: ['serverId','name'], connect: ['serverId'], disconnect: ['serverId'],
     logout: ['serverId'], remove: ['serverId'], open: ['serverId','slot','mode'], closePane: ['paneId'], focusPane: ['paneId'],
     focusManager: [], attachTab:['paneId'], 'downloads.list':[], 'downloads.clear':[], 'downloads.cancel':['id'], 'downloads.reveal':['id'],
@@ -45,6 +47,8 @@
         const route = proxy(args.proxy);
         args = Object.hasOwn(args,'credentials') ? {proxy:route,credentials:proxyCredentials(route.mode,args.credentials)} : {proxy:route};
       }
+      if (op === 'hosted.install' && !['github','official'].includes(args.source)) throw fail('invalidRequest');
+      if (op === 'hosted.configure') args = hostedConfiguration(args);
       if (!invoke) throw fail('preview');
       let out;
       try { out = await invoke('connector', {request:{op, ...args}}); } catch { throw fail('hostUnavailable'); }
@@ -54,8 +58,47 @@
         throw fail(typeof code === 'string' && /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(code) ? code : 'hostUnavailable');
       }
       if (!Object.hasOwn(out, 'data')) throw fail('invalidCoreReply');
+      if (op === 'edition') return edition(out.data);
+      if (op.startsWith('hosted.')) return hostedStatus(out.data);
       return op === 'diagnostics.export' ? diagnosticSummary(out.data) : out.data;
     };
+  }
+  function edition(data) {
+    if (!plain(data) || typeof data.standalone !== 'boolean') throw fail('invalidCoreReply');
+    return {standalone:data.standalone};
+  }
+  function hostedConfiguration(data) {
+    try {
+      if (!plain(data) || !Number.isInteger(data.port) || data.port < 1024 || data.port > 65535 || typeof data.host !== 'string') throw fail('invalidHostedConfiguration');
+      const host = data.host.toLowerCase() === 'localhost' ? '127.0.0.1' : data.host;
+      const route = proxy({mode:'http',host,port:data.port});
+      if (!['127.0.0.1','::1','0.0.0.0','::'].includes(route.host)) throw fail('invalidHostedConfiguration');
+      // Loopback/wildcard bindings keep the embedded Web and local control reachable; LAN addresses are display-only.
+      return {host:route.host,port:route.port};
+    } catch { throw fail('invalidHostedConfiguration'); }
+  }
+  const hostedPhases = ['missing','downloading','verifying','starting','running','reconnecting','stopping','stopped','error'];
+  function hostedStatus(data) {
+    // Display only service facts from the trusted local host, never its paths, tokens or launch arguments.
+    try {
+      if (!plain(data) || !hostedPhases.includes(data.phase) || !['github','official'].includes(data.source) ||
+          !number(data.received) || !(data.total === null || number(data.total)) ||
+          !(data.pid === null || number(data.pid) && data.pid > 0) ||
+          !(data.version === null || cleanText(data.version,128)) || typeof data.installed !== 'boolean' ||
+          (Object.hasOwn(data,'prerelease') && typeof data.prerelease !== 'boolean') ||
+          !Array.isArray(data.lanUrls) || data.lanUrls.length > 64 || !Array.isArray(data.logs) || data.logs.length > 256) throw fail('invalidCoreReply');
+      const configuration = hostedConfiguration(data);
+      const log = value => {
+        if (typeof value !== 'string' || value.length > 32768) throw fail('invalidCoreReply');
+        return value.replace(/\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g,'')
+          .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,'').slice(0,8192);
+      };
+      const url = data.url === null ? null : mount(data.url);
+      const lanUrls = [...new Set(data.lanUrls.map(mount))];
+      const error = data.error === null ? null : log(data.error);
+      return {phase:data.phase,source:data.source,...configuration,received:data.received,total:data.total,pid:data.pid,
+        version:data.version,url,lanUrls,error,logs:data.logs.map(log),installed:data.installed,...(Object.hasOwn(data,'prerelease')?{prerelease:data.prerelease}:{})};
+    } catch { throw fail('invalidCoreReply'); }
   }
   function diagnosticSummary(data) {
     // Serialize this projection only: host extensions must never reach the clipboard or the DOM.
@@ -207,7 +250,7 @@
     if (e.target?.closest?.('input,textarea,select,[contenteditable=true],dialog')) return null;
     return {KeyN:'add', KeyL:'layout', KeyS:'servers'}[e.code] || null;
   }
-  const api={id, number, cleanText, fail, trustedInvoke, client, mount, proxy, proxyCredentials, network, serverView, servers, panes, paneMatchesServer, noticeInbox, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
+  const api={id, number, cleanText, fail, trustedInvoke, client, edition, hostedConfiguration, hostedStatus, mount, proxy, proxyCredentials, network, serverView, servers, panes, paneMatchesServer, noticeInbox, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
   if (typeof module === 'object' && module.exports) module.exports = Object.freeze(api);
   else globalThis.NFModel = Object.freeze(api);
 })();

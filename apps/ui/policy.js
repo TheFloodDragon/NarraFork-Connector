@@ -115,6 +115,7 @@
     ]]
   ];
   const labels = new Map(groups.flatMap(group => group[3].map(([key, zh, en]) => [key, [zh, en]])));
+  const singleLabels = {pauseAll:['暂停后台同步','Pause background sync'],restoreSelected:['启动时恢复已保存的连接','Restore saved connection on startup'],messageBudgetMiB:['消息上限（MiB）','Message limit (MiB)']};
   const appearance = ['language', 'theme', 'reduceMotion', 'shortcutMode', 'restoreLayout', 'maxPanes'];
   const sync = new Set(groups.find(group => group[0] === 'sync')[3].map(row => row[0]));
   const volumeKey = key => key === 'soundMasterVolume' || key.startsWith('soundVolume');
@@ -196,7 +197,7 @@
 
   function editor(p, key, row, server, save, cancel) {
     const { node, t, button } = p;
-    const label = t(...labels.get(key));
+    const label = t(...(p.ctx.standalone && own(singleLabels,key) ? singleLabels[key] : labels.get(key)));
     const box = node('div', 'field-row');
     const mode = node('select', 'select');
     mode.setAttribute('aria-label', label);
@@ -267,7 +268,9 @@
   function scopeInfo(p, server) {
     const { t, node } = p;
     const info = node('div', 'setting-info');
-    if (!server) {
+    if (p.ctx.standalone) {
+      info.append(node('p', 'subtle', t('唯一受管服务与本机工作台使用同一份设置。不会更改原工作页的业务设置。', 'One settings profile serves the managed service and local workspace. Original work page settings stay unchanged.')));
+    } else if (!server) {
       info.append(node('p', 'subtle', t('本机默认值适用于未单独覆盖的 NF。不会更改原站设置。', 'Device defaults apply to servers without an override. Original site settings stay unchanged.')));
     } else {
       info.append(node('strong', '', t(`仅此 NF：${server.name}`, `This server only: ${server.name}`)));
@@ -284,7 +287,7 @@
     const p = mount(ctx);
     if (!p) return;
     const { t, body, node, button, message, current } = p;
-    const server = ctx.server;
+    const server = ctx.standalone ? null : ctx.server;
     const scope = server ? { scope: 'server', serverId: server.id } : { scope: 'global' };
     if (!ctx.native) {
       body.append(scopeInfo(p, server), message(t('未连接原生宿主，无法读取或保存本机策略。', 'Native host unavailable. Device policies cannot be read or saved.')));
@@ -359,12 +362,12 @@
         for (const [key, zhLabel, enLabel] of fields) {
           const r = model.rows.get(key);
           if (!r) continue;
-          const label = t(zhLabel, enLabel), value = display(t, key, r.value);
+          const label = ctx.standalone && own(singleLabels,key) ? t(...singleLabels[key]) : t(zhLabel, enLabel), value = display(t, key, r.value);
           const item = node('div', 'setting-row'), info = node('div', 'setting-info');
           const valueLine = node('div', 'actions');
-          const source = server && r.override === null ? t('继承全局', 'Device default (inherited)') : t(...sources[r.source]);
+          const source = ctx.standalone ? r.source === 'builtin' ? t('内置默认','Built-in default') : t('已保存','Saved') : server && r.override === null ? t('继承全局', 'Device default (inherited)') : t(...sources[r.source]);
           valueLine.append(node('span', '', t(`当前值：${value}`, `Effective value: ${value}`)), node('span', server && r.override !== null ? 'tag selected' : 'tag', source));
-          if (!server && r.scope === 'globalOnly') valueLine.append(node('small', 'subtle', t('仅本机全局', 'Device only')));
+          if (!ctx.standalone && !server && r.scope === 'globalOnly') valueLine.append(node('small', 'subtle', t('仅本机全局', 'Device only')));
           info.append(node('strong', '', label), valueLine);
           if (r.override !== null && r.override !== r.value) info.append(node('p', 'subtle', t(`已保存的覆盖：${display(t, key, r.override)}`, `Saved override: ${display(t, key, r.override)}`)));
           if (sync.has(key)) {
@@ -401,12 +404,12 @@
             if (draft?.key === key) {
               const attempted=draft.value;
               const pending=node('div','actions');
-              pending.append(node('span','subtle',t('未保存：','Unsaved: ')+(attempted===null?t('恢复继承','Inherit'):display(t,key,attempted))));
+              pending.append(node('span','subtle',t('未保存：','Unsaved: ')+(attempted===null?ctx.standalone?t('恢复默认','Use default'):t('恢复继承','Inherit'):display(t,key,attempted))));
               pending.append(button(t('应用此草稿','Apply this draft'),()=>change({[key]:attempted}),'save'));
               section.append(pending);
             }
           } else {
-            const edit = button(t(`编辑${zhLabel}`, `Edit ${enLabel}`), () => { if (!busy) { editing = key; draw(); } }, 'pencil', false, true);
+            const edit = button(ctx.standalone ? t(`编辑${label}`,`Edit ${label}`) : t(`编辑${zhLabel}`, `Edit ${enLabel}`), () => { if (!busy) { editing = key; draw(); } }, 'pencil', false, true);
             edit.disabled = editing !== null;
             item.append(edit);
             if (server && r.override !== null) {
@@ -419,12 +422,12 @@
         nodes.push(section);
       }
       if (model.unknown) nodes.push(message(t('包含此版本不认识的设置。为保留这些设置，不能重置整个范围。', 'Some settings are not recognized by this version. Reset is unavailable to preserve them.')));
-      const overrides = [...model.rows].filter(([, r]) => r.override !== null).map(([key]) => labels.get(key));
-      const reset = button(server ? t('重置此 NF 的覆盖', 'Reset server overrides') : t('重置全局覆盖', 'Reset device overrides'), () => {
+      const overrides = [...model.rows].filter(([, r]) => r.override !== null).map(([key]) => ctx.standalone && own(singleLabels,key) ? singleLabels[key] : labels.get(key));
+      const reset = button(ctx.standalone ? t('恢复默认设置','Restore default settings') : server ? t('重置此 NF 的覆盖', 'Reset server overrides') : t('重置全局覆盖', 'Reset device overrides'), () => {
         const zh = overrides.map(x => x[0]).join('、'), en = overrides.map(x => x[1]).join(', ');
         return change(null, [
-          (server ? `清除“${server.name}”的以下覆盖，恢复继承全局值？` : '清除以下全局覆盖，恢复内置默认值？继承这些值的 NF 也将随之更改。') + `\n\n${zh}\n\n保留凭证、网站数据、缓存以及会话固定和静音设置。`,
-          (server ? `Remove these overrides for ${server.name} and inherit device values?` : 'Restore these device defaults to built-in values? Servers inheriting them will also change.') + `\n\n${en}\n\nCredentials, site data, caches, pins and muted sessions are kept.`
+          (ctx.standalone ? '将以下设置恢复为内置默认值？这会同时影响受管服务与本机工作台。' : server ? `清除“${server.name}”的以下覆盖，恢复继承全局值？` : '清除以下全局覆盖，恢复内置默认值？继承这些值的 NF 也将随之更改。') + `\n\n${zh}\n\n保留凭证、网站数据、缓存以及会话固定和静音设置。`,
+          (ctx.standalone ? 'Restore these settings to built-in defaults for the managed service and local workspace?' : server ? `Remove these overrides for ${server.name} and inherit device values?` : 'Restore these device defaults to built-in values? Servers inheriting them will also change.') + `\n\n${en}\n\nCredentials, site data, caches, pins and muted sessions are kept.`
         ]);
       }, 'rotate-ccw');
       reset.disabled = !overrides.length || model.unknown || editing !== null;

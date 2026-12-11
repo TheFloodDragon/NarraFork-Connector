@@ -2,7 +2,13 @@
 
 mod app;
 mod auth;
+#[cfg(feature = "standalone")]
+mod bootstrap;
+#[cfg(feature = "standalone")]
+mod hosted;
 mod lifecycle;
+#[cfg(feature = "standalone")]
+mod managed_process;
 mod native;
 mod network;
 mod notices;
@@ -10,6 +16,7 @@ mod os;
 #[cfg(test)]
 mod packaging_tests;
 mod partition;
+mod profile;
 mod workspace;
 mod workspace_actions;
 

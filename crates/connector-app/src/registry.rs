@@ -442,3 +442,66 @@ impl Registry {
         Ok(result)
     }
 }
+
+/// Only a native managed host may change a loopback endpoint while preserving its site identity.
+pub(crate) fn managed_endpoint(raw: &str) -> Result<String> {
+    let endpoint = Endpoint::parse(raw).map_err(|_| "invalidEndpoint".to_owned())?;
+    let canonical = endpoint.canonical();
+    let port = canonical
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| canonical.strip_prefix("http://[::1]:"))
+        .and_then(|tail| tail.strip_suffix('/'))
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port >= 1024);
+    if port.is_none() {
+        return Err("invalidEndpoint".into());
+    }
+    Ok(canonical.to_owned())
+}
+impl Registry {
+    pub(crate) fn managed_at(&mut self, url: &str) -> Result<Server> {
+        let url = managed_endpoint(url)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let count: u32 = tx
+            .query_row("SELECT count(*) FROM servers", [], |r| r.get(0))
+            .map_err(db)?;
+        if count > 1 {
+            return Err("managedServerConflict".into());
+        }
+        let existing = tx
+            .query_row(&format!("{FIELDS} LIMIT 1"), [], record)
+            .optional()
+            .map_err(db)?;
+        let id = if let Some(existing) = existing {
+            if existing.cleanup.is_some() {
+                return Err("cleanupPending".into());
+            }
+            if existing.url != url {
+                if existing.auth_epoch >= 9_007_199_254_740_991 {
+                    return Err("revisionExhausted".into());
+                }
+                tx.execute("DELETE FROM selected WHERE server_id=?", [&existing.id])
+                    .map_err(db)?;
+                tx.execute(
+                    "UPDATE servers SET url=?2,auth_epoch=auth_epoch+1,wanted=0 WHERE id=?1",
+                    params![existing.id, url],
+                )
+                .map_err(db)?;
+            }
+            existing.id
+        } else {
+            tx.query_row(
+                "INSERT INTO servers(url,name) VALUES(?1,'NarraFork') RETURNING id",
+                [&url],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(db)?
+        };
+        let result = get(&tx, &id)?;
+        tx.commit().map_err(db)?;
+        Ok(result)
+    }
+}

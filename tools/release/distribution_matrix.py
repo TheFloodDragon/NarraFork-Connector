@@ -10,7 +10,7 @@ MATRIX = ROOT / "distribution-matrix.json"
 EXPECTED_VARIANTS = {"standard", "baseline", "standalone", "standalone-baseline"}
 EXPECTED_ROWS = {
     ("windows", variant, arch)
-    for variant in ("standard", "baseline")
+    for variant in ("standard", "baseline", "standalone", "standalone-baseline")
     for arch in ("x64", "arm64")
 } | {
     ("android", variant, abi)
@@ -34,12 +34,19 @@ def validate_matrix(path=MATRIX):
         raise ValueError("unsupported distribution matrix schema")
     if set(data.get("variants", {})) != EXPECTED_VARIANTS:
         raise ValueError("distribution matrix must declare exactly the four product variants")
-    if data["variants"]["standard"].get("status") != "available":
-        raise ValueError("standard variant must be available")
-    if data["variants"]["baseline"].get("status") != "available":
-        raise ValueError("baseline variant must be available")
-    if any(data["variants"][name].get("status") != "deferred" for name in ("standalone", "standalone-baseline")):
-        raise ValueError("standalone variants must remain deferred until implemented")
+    if any(facts.get("status") != "available" for facts in data["variants"].values()):
+        raise ValueError("all four implemented product variants must be available")
+    standalone_id = data.get("packageNames", {}).get("windowsStandalone")
+    if standalone_id != "app.narrafork.connector.standalone" or standalone_id == data["packageNames"].get("windows"):
+        raise ValueError("Standalone must have its own Windows application identity")
+    for variant in ("standalone", "standalone-baseline"):
+        facts = data["variants"][variant]
+        artifact = facts.get("artifacts", {}).get("windows", {})
+        if (facts.get("platforms") != ["windows"] or artifact.get("applicationId") != standalone_id
+                or artifact.get("bundledServer") is not False or artifact.get("ciSigning") != "unsigned"
+                or artifact.get("ciInstallable") is not True or artifact.get("format") != "exe"
+                or set(facts.get("notApplicable", {})) != {"android", "harmony"}):
+            raise ValueError("Standalone variants require Windows-only unsigned installers without a bundled NF server")
     rows = data.get("ciMatrix")
     if not isinstance(rows, list):
         raise ValueError("ciMatrix must be a list")
@@ -63,6 +70,11 @@ def validate_matrix(path=MATRIX):
                 raise ValueError("Windows builds must require protected refs and approved runtime inputs")
             if row.get("runnerGroup") != "nf-isolated-build" or not row.get("policyVariable"):
                 raise ValueError("Windows builds must use the isolated build runner and pinned input policy")
+            arch = row["arch"]
+            target = {"x64": "x86_64-pc-windows-msvc", "arm64": "aarch64-pc-windows-msvc"}[arch]
+            if (runner != ["self-hosted", "Windows", f"nf-windows-{arch}"] or row.get("target") != target
+                    or row["policyVariable"] != f"NF_POLICY_WINDOWS_{arch.upper()}"):
+                raise ValueError("Windows builds must use the matching native architecture, target and input policy")
         if row["platform"] == "harmony":
             if (row.get("requiresLicensedSdk") is not True or row.get("runnerGroup") != "nf-isolated-build"
                     or not row.get("policyVariable")):
@@ -83,6 +95,14 @@ def validate_matrix(path=MATRIX):
     harmony = json.loads((ROOT / "apps/harmony/AppScope/app.json5").read_text(encoding="utf-8"))
     if data["packageNames"]["windows"] != tauri["identifier"]:
         raise ValueError("Windows identity differs from Tauri configuration")
+    for variant in ("standalone", "standalone-baseline"):
+        overlay = json.loads((ROOT / f"apps/windows/shell/tauri.{variant}.conf.json").read_text(encoding="utf-8"),
+                             object_pairs_hook=_unique_object)
+        if (overlay.get("identifier") != standalone_id or overlay.get("productName") != "NarraFork Connector Standalone"
+                or overlay.get("mainBinaryName") != "connector-windows-standalone"
+                or overlay.get("bundle", {}).get("windows", {}).get("nsis", {}).get("installerHooks")
+                != f"installer/{variant}.nsh"):
+            raise ValueError(f"Standalone identity or installer hook differs from Tauri overlay: {variant}")
     if data["packageNames"]["harmony"] != harmony["app"]["bundleName"]:
         raise ValueError("Harmony identity differs from AppScope configuration")
     return data
@@ -119,7 +139,9 @@ def workflow_summary(data, env):
             status = "Scheduled"
         lines.append(f"| {target} | {row['variant']} | {status} |")
     lines += ["", "Harmony baseline: not applicable (system ArkWeb).",
-              "Deferred: standalone and standalone-baseline. No placeholder artifacts.", ""]
+              "Standalone variants: Windows x64/ARM64 only; no bundled NarraFork server.",
+              "Windows installers require independently approved per-variant NSIS policies.",
+              "CI artifacts are unsigned development previews, not signed or device-accepted releases.", ""]
     return "\n".join(lines)
 
 

@@ -26,7 +26,13 @@ TARGETS = {
     "windows-arm64": ("arm64", "aarch64-pc-windows-msvc"),
 }
 APPLICATION_ID = "app.narrafork.connector"
-COMPONENT_POLICIES = {"standard": "nsis_components", "baseline": "baseline_nsis_components"}
+STANDALONE_ID = "app.narrafork.connector.standalone"
+STANDALONE_NAME = "NarraFork Connector Standalone"
+STANDALONE_VARIANTS = {"standalone", "standalone-baseline"}
+BASELINE_VARIANTS = {"baseline", "standalone-baseline"}
+COMPONENT_POLICIES = {"standard": "nsis_components", "baseline": "baseline_nsis_components",
+                      "standalone": "standalone_nsis_components",
+                      "standalone-baseline": "standalone_baseline_nsis_components"}
 
 
 def run(*args, cwd=ROOT, capture=False, env=None):
@@ -97,13 +103,16 @@ def windows_policy(target, app_version):
     return root, policy, policy_sha
 
 
-def application_config(shell):
+def application_config(shell, variant="standard"):
+    must(variant in COMPONENT_POLICIES, "unsupported Windows variant")
     config = load(shell / "tauri.conf.json")
     app_version = config["version"]
     must(config["identifier"] == APPLICATION_ID and isinstance(app_version, str) and VERSION.fullmatch(app_version),
          "unexpected Tauri application identity or version")
     cargo = tomllib.loads((shell / "Cargo.toml").read_text(encoding="utf-8"))["package"]
-    must(cargo["name"] + ".exe" == audit.APP and cargo["version"] == app_version,
+    must(cargo["name"] + ".exe" == audit.APP and cargo["version"] == app_version and
+         config.get("mainBinaryName", cargo["name"]) + ".exe" == audit.APP and
+         config["productName"] == "NarraFork Connector",
          "Cargo and Tauri application identities differ")
     must(not any(os.path.lexists(shell / filename) for filename in (
         "tauri.windows.conf.json", "tauri.conf.json5", "tauri.windows.conf.json5", "Tauri.toml", "Tauri.windows.toml")),
@@ -117,7 +126,28 @@ def application_config(shell):
          not {"signCommand", "certificateThumbprint", "timestampUrl"} & windows.keys() and
          nsis["installMode"] == "currentUser" and nsis["installerHooks"] == "installer/hooks.nsh" and
          not nsis.get("template"), "unexpected Tauri signing, runtime, updater or elevation configuration")
+    if variant in STANDALONE_VARIANTS:
+        overlay = load(shell / f"tauri.{variant}.conf.json")
+        expected = {"$schema": "https://schema.tauri.app/config/2", "productName": STANDALONE_NAME,
+                    "mainBinaryName": audit.STANDALONE_APP.removesuffix(".exe"), "identifier": STANDALONE_ID,
+                    "bundle": {"windows": {"nsis": {"installerHooks": f"installer/{variant}.nsh"}}}}
+        must(overlay == expected, "unexpected Standalone Tauri identity, executable or installer configuration")
+        config.update({key: overlay[key] for key in ("productName", "mainBinaryName", "identifier")})
+        nsis["installerHooks"] = overlay["bundle"]["windows"]["nsis"]["installerHooks"]
+    elif variant == "baseline":
+        nsis["installerHooks"] = "installer/baseline.nsh"
     return config
+
+
+def tauri_arguments(shell, work, variant, triple):
+    arguments = ["--target", triple, "--bundles", "nsis"]
+    if variant in STANDALONE_VARIANTS:
+        arguments += ["--features", "standalone", "--config", shell / f"tauri.{variant}.conf.json"]
+    elif variant == "baseline":
+        overlay = work / "baseline.json"
+        dump(overlay, {"bundle": {"windows": {"nsis": {"installerHooks": str(shell / "installer/baseline.nsh")}}}})
+        arguments += ["--config", overlay]
+    return arguments
 
 
 def powershell():
@@ -185,7 +215,7 @@ def application_identity(app, config, arch):
 
 
 def audit_installer(installer, app, notice, references, components_policy, sevenzip, arch, variant, work):
-    baseline = variant == "baseline"
+    baseline = variant in BASELINE_VARIANTS
     role = "runtime" if baseline else "bootstrapper"
     limit = references[role].stat().st_size + 25 * audit.MIB if baseline else 20 * audit.MIB
     installer = audit.regular(installer, limit)
@@ -198,7 +228,7 @@ def audit_installer(installer, app, notice, references, components_policy, seven
                            bootstrapper=references.get("bootstrapper"), runtime=references.get("runtime"),
                            nsis_components=components_policy, baseline_nsis_components=components_policy)
     components = {}
-    audit.windows_installer(installer, arch, args, work, components, [], baseline=baseline)
+    audit.windows_installer(installer, arch, args, work, components, [], baseline=baseline, variant=variant)
     must(components["notices"]["sha256"] == digest(notice), "installer notices differ from reviewed inventory")
     must(digest(installer) == artifact_sha, "installer changed during audit")
     return artifact_sha, components
@@ -219,7 +249,7 @@ def publish(output, installer, manifest):
 
 
 def build(variant, target, output):
-    must(variant in COMPONENT_POLICIES, "only standard and baseline Windows variants can be built")
+    must(variant in COMPONENT_POLICIES, "unsupported Windows variant")
     must(target in TARGETS, "unsupported Windows target")
     arch, triple = TARGETS[target]
     source, run_id, attempt = workflow_identity(arch)
@@ -228,7 +258,7 @@ def build(variant, target, output):
     shell = ROOT / "apps/windows/shell"
     inputs = shell / "release-inputs"
     must(not os.path.lexists(inputs), "release-inputs already exists; refusing to overwrite runner data")
-    config = application_config(shell)
+    config = application_config(shell, variant)
     app_version = config["version"]
     root, policy, policy_sha = windows_policy(target, app_version)
     signtool, sevenzip = (external_tool(policy, key) for key in ("signtool", "sevenzip"))
@@ -241,14 +271,18 @@ def build(variant, target, output):
 
     with tempfile.TemporaryDirectory(prefix="nf-ci-windows-") as temporary:
         work = Path(temporary)
+        must(COMPONENT_POLICIES[variant] in policy, "missing independently approved per-variant NSIS component policy")
         components_policy = pinned(root, policy[COMPONENT_POLICIES[variant]])
         audit.auxiliary_refs(components_policy, arch, variant)
         references, records = approved_inputs(root, policy, arch, signtool, work)
         inventory = work / "inventory"
         inventory.mkdir()
-        run(sys.executable, "-B", HERE / "inventory.py", "--platform", "windows", "--source-id", source,
-            "--build-id", f"{run_id}.{attempt}", "--version", app_version, "--target", triple,
-            "--cargo-manifest", "apps/windows/shell/Cargo.toml", "--out", inventory)
+        inventory_arguments = ["--platform", "windows", "--source-id", source, "--build-id", f"{run_id}.{attempt}",
+                               "--version", app_version, "--target", triple, "--windows-variant", variant,
+                               "--cargo-manifest", "apps/windows/shell/Cargo.toml", "--out", inventory]
+        if variant in STANDALONE_VARIANTS:
+            inventory_arguments += ["--features", "standalone"]
+        run(sys.executable, "-B", HERE / "inventory.py", *inventory_arguments)
         notice = audit.regular(inventory / audit.NOTICE, audit.MAX_MEMBER)
 
         cargo_target = work / "tauri-target"
@@ -258,12 +292,8 @@ def build(variant, target, output):
                     "NF_SIGNED_APP_REFERENCE", "NF_PRESIGNED_NSIS_MAP", "NF_VERIFIED_SIGNTOOL"):
             env.pop(key, None)
         env["CARGO_TARGET_DIR"] = str(cargo_target)
-        arguments = ["--target", triple, "--bundles", "nsis"]
-        if variant == "baseline":
-            overlay = work / "baseline.json"
-            dump(overlay, {"bundle": {"windows": {"nsis": {"installerHooks": str(shell / "installer/baseline.nsh")}}}})
-            arguments += ["--config", overlay]
-        payload = "runtime" if variant == "baseline" else "bootstrapper"
+        arguments = tauri_arguments(shell, work, variant, triple)
+        payload = "runtime" if variant in BASELINE_VARIANTS else "bootstrapper"
         inputs.mkdir()
         try:
             for file in (references[payload], references["loader"], notice):
@@ -275,7 +305,8 @@ def build(variant, target, output):
         release = cargo_target / triple / "release"
         installers = list((release / "bundle/nsis").glob("*-setup.exe"))
         must(len(installers) == 1, "expected one freshly generated Windows NSIS installer")
-        app = release / audit.APP
+        application_name = audit.STANDALONE_APP if variant in STANDALONE_VARIANTS else audit.APP
+        app = release / application_name
         identity, app_sha = application_identity(app, config, arch)
         artifact_sha, components = audit_installer(installers[0], app, notice, references, components_policy,
                                                    sevenzip, arch, variant, work)
@@ -287,10 +318,12 @@ def build(variant, target, output):
             "schemaVersion": 1, "sourceCommit": source, "runId": run_id, "runAttempt": attempt,
             "platform": "windows", "variant": variant, "architecture": arch,
             "applicationId": config["identifier"], "applicationName": identity["name"],
-            "version": identity["version"], "applicationSha256": app_sha,
-            "signing": "unsigned-ci", "artifact": f"NarraFork-{app_version}-windows-{variant}-{arch}-unsigned.exe",
+            "applicationExecutable": application_name, "version": identity["version"], "applicationSha256": app_sha,
+            "cargoFeatures": ["standalone"] if variant in STANDALONE_VARIANTS else [], "bundledServer": False,
+            "signing": "unsigned-ci", "packageType": "nsis-installer", "acceptance": "not-accepted",
+            "artifact": f"NarraFork-{app_version}-windows-{variant}-{arch}-unsigned.exe",
             "sha256": artifact_sha, "policySha256": policy_sha,
-            "runtime": policy["runtime"]["version"] if variant == "baseline" else "WebView2 bootstrapper",
+            "runtime": policy["runtime"]["version"] if variant in BASELINE_VARIANTS else "WebView2 bootstrapper",
             "approvedInputs": {role: records[role] for role in (payload, "loader")},
         })
 

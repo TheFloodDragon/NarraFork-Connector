@@ -19,6 +19,7 @@ fn release_origin_contains_only_known_manager_assets() {
         "panes.js",
         "policy.js",
         "reader.js",
+        "hosted.js",
         "workbench.js",
         "workbench.css",
         "desktop-tabs.js",

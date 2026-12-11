@@ -57,6 +57,7 @@ pub struct Engine {
     active_proxy: ProxySetting,
     active_proxy_credentials: Result<Option<ProxyCredentials>>,
     proxy_key: Option<ProxyKey>,
+    single_server: bool,
 }
 
 impl Engine {
@@ -67,13 +68,44 @@ impl Engine {
 
     /// The optional key is kept in the platform credential store by the native host.
     pub fn open_with_proxy_key(dir: &Path, proxy_key: Option<&[u8; 32]>) -> Result<Self> {
+        Self::open_with_mode(dir, proxy_key, false)
+    }
+    /// A native Standalone host must prove process ownership before selecting its only endpoint.
+    pub fn open_single_server(dir: &Path, proxy_key: Option<&[u8; 32]>) -> Result<Self> {
+        Self::open_with_mode(dir, proxy_key, true)
+    }
+    fn open_with_mode(
+        dir: &Path,
+        proxy_key: Option<&[u8; 32]>,
+        single_server: bool,
+    ) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|_| "storeUnavailable".to_owned())?;
         let registry = Registry::open(dir)?;
         // Read before restoring selected servers so no request can use a stale or default route.
-        let active_proxy = registry.proxy()?;
+        let saved_proxy = registry.proxy()?;
+        let active_proxy = if single_server {
+            ProxySetting {
+                route: ProxyConfig::default(),
+                sealed: None,
+            }
+        } else {
+            saved_proxy
+        };
         let proxy_key = proxy_key.copied().map(ProxyKey::new);
         let active_proxy_credentials = active_proxy.credentials(proxy_key.as_ref());
-        let policy = Arc::new(Mutex::new(PolicyStore::open(&dir.join("policy"))?));
+        let mut policy = PolicyStore::open(&dir.join("policy"))?;
+        if single_server {
+            let records = registry.list()?;
+            if records.len() > 1 {
+                return Err("managedServerConflict".into());
+            }
+            policy.collapse_to_global(records.first().map(|s| s.id.as_str()))?;
+            let settings = policy.dispatch(&json!({"op":"policy.get","scope":"global"}))?;
+            if settings["revision"].as_u64() == Some(0) {
+                policy.dispatch(&json!({"op":"policy.set","scope":"global","expectedRevision":0,"patch":{"keepRunningOnClose":true,"askOnClose":false}}))?;
+            }
+        }
+        let policy = Arc::new(Mutex::new(policy));
         let services = match &active_proxy_credentials {
             Ok(credentials) => connector_service::Services::open_with_proxy_credentials(
                 dir,
@@ -93,13 +125,16 @@ impl Engine {
             active_proxy,
             active_proxy_credentials,
             proxy_key,
+            single_server,
             assets: Mutex::new(None),
             layout: Mutex::new(None),
             registry: Mutex::new(registry),
             closed: AtomicBool::new(false),
             mutations: Mutex::new(()),
         };
-        engine.restore_selected()?;
+        if !single_server {
+            engine.restore_selected()?;
+        }
         Ok(engine)
     }
     pub fn active_proxy(&self) -> &ProxyConfig {
@@ -138,6 +173,13 @@ impl Engine {
         }
         let r: Value = serde_json::from_str(request).map_err(|_| "invalidRequest".to_owned())?;
         let op = text(&r, "op")?;
+        if self.single_server
+            && !native
+            && (matches!(op, "add" | "rename" | "remove")
+                || matches!(op, "policy.set" | "policy.reset") && r["scope"] != "global")
+        {
+            return Err("managedServerOnly".into());
+        }
         match (native, op) {
             (false, "list") => Ok(json!(lock(&self.registry)?.list()?)),
             (false, "add") => Ok(json!(lock(&self.registry)?

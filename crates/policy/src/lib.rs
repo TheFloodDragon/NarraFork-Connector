@@ -725,3 +725,12 @@ impl Drop for PolicyStore {
         self.work.cancel_all();
     }
 }
+
+impl PolicyStore {
+    /// Native-only single-service initialization. Does not create a new settings implementation.
+    pub fn collapse_to_global(&mut self, server: Option<&str>) -> PResult<()> {
+        self.cfg = Config::collapse_single(&mut self.db, server)?;
+        self.work.cancel_all();
+        Ok(())
+    }
+}

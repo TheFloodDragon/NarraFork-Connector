@@ -12,14 +12,16 @@ env:
   PYTHONDONTWRITEBYTECODE: '1'
 jobs:
   test:
-    name: Tests (${{ matrix.platform }})
+    name: Checks (${{ matrix.platform }}, ${{ matrix.variant }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {platform: linux, runner: ubuntu-24.04}
-          - {platform: windows-x64, runner: windows-2025, target: x86_64-pc-windows-msvc}
-          - {platform: windows-arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc}
+          - {platform: linux, variant: shared, runner: ubuntu-24.04}
+          - {platform: windows-x64, variant: standard, runner: windows-2025, target: x86_64-pc-windows-msvc}
+          - {platform: windows-arm64, variant: standard, runner: windows-11-arm, target: aarch64-pc-windows-msvc}
+          - {platform: windows-x64, variant: standalone, runner: windows-2025, target: x86_64-pc-windows-msvc}
+          - {platform: windows-arm64, variant: standalone, runner: windows-11-arm, target: aarch64-pc-windows-msvc}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 100
     steps:
@@ -59,22 +61,49 @@ jobs:
         env:
           RUST_TARGET: ${{ matrix.target }}
           BUILD_PLATFORM: ${{ matrix.platform }}
+          BUILD_VARIANT: ${{ matrix.variant }}
         run: |
+          $features = @()
+          $binary = 'connector-windows.exe'
+          $applicationId = 'app.narrafork.connector'
+          if ($env:BUILD_VARIANT -eq 'standalone') {
+            $features = @('--features', 'standalone')
+            $binary = 'connector-windows-standalone.exe'
+            $applicationId = 'app.narrafork.connector.standalone'
+            $env:TAURI_CONFIG = Get-Content -LiteralPath 'apps/windows/shell/tauri.standalone.conf.json' -Raw
+          }
           rustup target add $env:RUST_TARGET
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --workspace --all-targets --target $env:RUST_TARGET
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --manifest-path apps/windows/shell/Cargo.toml --locked --release --target $env:RUST_TARGET
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($env:BUILD_PLATFORM -eq 'windows-x64') {
-            cargo test --manifest-path apps/windows/shell/Cargo.toml --locked --release --target $env:RUST_TARGET -- --test-threads=1
+          # Keep the existing standard-mode tests; Standalone rows compile only.
+          if ($env:BUILD_VARIANT -eq 'standard') {
+            cargo test --locked --workspace --all-targets --target $env:RUST_TARGET
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          cargo build --manifest-path apps/windows/shell/Cargo.toml --locked --release --target $env:RUST_TARGET @features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:BUILD_VARIANT -eq 'standard' -and $env:BUILD_PLATFORM -eq 'windows-x64') {
+            cargo test --manifest-path apps/windows/shell/Cargo.toml --locked --release --target $env:RUST_TARGET @features -- --test-threads=1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          # Cargo itself does not apply Tauri's mainBinaryName rename. Stage a distinct
+          # preview process name; neither these bytes nor this receipt are a release.
+          New-Item -ItemType Directory -Path dist | Out-Null
+          $preview = Join-Path 'dist' $binary
+          Copy-Item -LiteralPath "apps/windows/shell/target/$env:RUST_TARGET/release/connector-windows.exe" -Destination $preview
+          $config = Get-Content -LiteralPath 'apps/windows/shell/tauri.conf.json' -Raw | ConvertFrom-Json
+          [ordered]@{
+            schemaVersion = 1; sourceCommit = $env:GITHUB_SHA; runId = $env:GITHUB_RUN_ID
+            runAttempt = $env:GITHUB_RUN_ATTEMPT; platform = 'windows'; variant = $env:BUILD_VARIANT
+            applicationId = $applicationId; version = $config.version; artifact = $binary
+            signing = 'unsigned-ci'; packageType = 'bare-executable'; acceptance = 'not-accepted'
+            bundledServer = $false; bytes = (Get-Item -LiteralPath $preview).Length
+            sha256 = (Get-FileHash -LiteralPath $preview -Algorithm SHA256).Hash.ToLowerInvariant()
+          } | ConvertTo-Json | Set-Content -LiteralPath 'dist/build.json' -Encoding utf8
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: startsWith(matrix.platform, 'windows-')
         with:
-          name: ci-unsigned-shell-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: apps/windows/shell/target/${{ matrix.target }}/release/connector-windows.exe
+          name: ci-unsigned-shell-${{ matrix.platform }}-${{ matrix.variant }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/
           if-no-files-found: error
           retention-days: 7
 
@@ -90,9 +119,17 @@ jobs:
             github.event_name == 'push' && github.ref_protected && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.NF_RELEASE_INPUT_ROOT != '' && vars.NF_POLICY_WINDOWS_X64 != '' && ',"windows-x64"' || '',
             github.event_name == 'push' && github.ref_protected && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.NF_RELEASE_INPUT_ROOT != '' && vars.NF_POLICY_WINDOWS_ARM64 != '' && ',"windows-arm64"' || '',
             github.event_name == 'push' && github.ref_protected && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.NF_RELEASE_INPUT_ROOT != '' && vars.NF_INVENTORY_HARMONY_ARM64 != '' && ',"harmony-arm64"' || '')) }}
-        variant: [standard, baseline]
+        variant: [standard, baseline, standalone, standalone-baseline]
         exclude:
+          - {target: android-armv7, variant: standalone}
+          - {target: android-armv7, variant: standalone-baseline}
+          - {target: android-arm64, variant: standalone}
+          - {target: android-arm64, variant: standalone-baseline}
+          - {target: android-x86_64, variant: standalone}
+          - {target: android-x86_64, variant: standalone-baseline}
           - {target: harmony-arm64, variant: baseline}
+          - {target: harmony-arm64, variant: standalone}
+          - {target: harmony-arm64, variant: standalone-baseline}
     runs-on: >-
       ${{ startsWith(matrix.target, 'android-') && 'ubuntu-24.04' ||
         fromJSON('{"windows-x64":{"group":"nf-isolated-build","labels":"nf-windows-x64"},"windows-arm64":{"group":"nf-isolated-build","labels":"nf-windows-arm64"},"harmony-arm64":{"group":"nf-isolated-build","labels":"nf-commercial-harmony7"}}')[matrix.target] }}

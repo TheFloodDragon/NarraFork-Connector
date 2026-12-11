@@ -9,8 +9,13 @@ use windows::{
 };
 
 const SETTINGS: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings");
+#[cfg(not(feature = "standalone"))]
 const APP: PCWSTR =
     w!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\app.narrafork.connector");
+#[cfg(feature = "standalone")]
+const APP: PCWSTR = w!(
+    r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\app.narrafork.connector.standalone"
+);
 
 fn missing(code: windows::Win32::Foundation::WIN32_ERROR) -> bool {
     code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND

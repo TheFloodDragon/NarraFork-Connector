@@ -12,8 +12,15 @@ class DistributionMatrixTests(unittest.TestCase):
         data = matrix.validate_matrix()
         rows = {(row["platform"], row["variant"], row["arch"]) for row in data["ciMatrix"]}
         self.assertEqual(rows, matrix.EXPECTED_ROWS)
-        self.assertEqual(data["variants"]["standalone"]["status"], "deferred")
-        self.assertEqual(data["variants"]["standalone-baseline"]["status"], "deferred")
+        self.assertEqual(len(rows), 15)
+        for variant in ("standalone", "standalone-baseline"):
+            self.assertEqual(data["variants"][variant]["status"], "available")
+            self.assertEqual(data["variants"][variant]["platforms"], ["windows"])
+            artifact = data["variants"][variant]["artifacts"]["windows"]
+            self.assertEqual(artifact["applicationId"], "app.narrafork.connector.standalone")
+            self.assertFalse(artifact["bundledServer"])
+            for arch in ("x64", "arm64"):
+                self.assertIn(("windows", variant, arch), rows)
         self.assertEqual(data["variants"]["baseline"]["notApplicable"].keys(), {"harmony"})
 
     def test_duplicate_rows_and_unknown_variants_are_rejected(self):
@@ -40,21 +47,29 @@ class DistributionMatrixTests(unittest.TestCase):
         env = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF_PROTECTED": "true", "GITHUB_REF": "refs/heads/main",
                "NF_DEFAULT_BRANCH": "main", "NF_HAS_INPUT_ROOT": "true", "NF_HAS_WINDOWS_X64": "true"}
         summary = matrix.workflow_summary(data, env)
-        self.assertEqual(summary.count("| Scheduled |"), 8)
+        self.assertEqual(summary.count("| Scheduled |"), 10)
         self.assertIn("Not scheduled: isolated runner inputs not configured", summary)
         self.assertIn("standalone-baseline", summary)
+        self.assertIn("no bundled NarraFork server", summary)
+        self.assertIn("not signed or device-accepted releases", summary)
+        self.assertNotIn("Deferred:", summary)
         for change in ({"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_REF_PROTECTED": "false"},
                        {"GITHUB_REF": "refs/tags/main"}, {"GITHUB_REF": "refs/heads/other"}):
             with self.subTest(change=change):
                 summary = matrix.workflow_summary(data, {**env, **change})
                 self.assertEqual(summary.count("| Scheduled |"), 6)
-                self.assertEqual(summary.count("requires protected default-branch push"), 5)
+                self.assertEqual(summary.count("requires protected default-branch push"), 9)
 
     def test_row_selection_rejects_unsupported_variants(self):
         data = matrix.validate_matrix()
         self.assertEqual(matrix.build_row(data, "android-armv7", "baseline")["arch"], "armeabi-v7a")
-        for target, variant in (("harmony-arm64", "baseline"), ("windows-x64", "standalone"),
-                                ("android-x86_64", "standalone-baseline")):
+        for target in ("windows-x64", "windows-arm64"):
+            for variant in ("standalone", "standalone-baseline"):
+                row = matrix.build_row(data, target, variant)
+                self.assertTrue(row["protectedOnly"] and row["requiresApprovedInputs"])
+                self.assertEqual(row["runnerGroup"], "nf-isolated-build")
+        for target, variant in (("harmony-arm64", "baseline"), ("harmony-arm64", "standalone"),
+                                ("android-x86_64", "standalone-baseline"), ("windows-x64", "unknown")):
             with self.subTest(target=target, variant=variant), self.assertRaisesRegex(ValueError, "no implemented build"):
                 matrix.build_row(data, target, variant)
 

@@ -35,6 +35,7 @@ FIXTURE = """(() => {
     window.fixtureCalls.push(q.op);
     const ok=data=>({ok:true,data});
     switch(q.op){
+      case 'edition':return ok({standalone:false});
       case 'list':return window.directoryUnavailable ? {ok:false,error:'registryUnavailable'} : ok(window.fixtureMismatch ? records.map(s=>s.id===B ? {...s,authEpoch:8} : s) : records);
       case 'panes':return ok(tabs??panes);
       case 'focusManager':if(tabs){tabs.forEach(p=>p.active=false);changedTabs();}return ok(null);
@@ -266,7 +267,7 @@ def management_fixture(browser, output):
     expect(page.locator('.rail-server')).to_have_count(2)
     expect(page.locator('.slot.left')).to_contain_text('fixture-a')
     expect(page.locator('.slot.right')).to_contain_text('https://fixture.invalid/b/')
-    assert set(page.evaluate('fixtureCalls')) == {'list', 'panes', 'paneGeometry', 'policy.get', 'takeNotice'}
+    assert set(page.evaluate('fixtureCalls')) == {'edition', 'list', 'panes', 'paneGeometry', 'policy.get', 'takeNotice'}
     capture(page, output, 'synthetic-pair')
     page.evaluate("window.fakeDownload={id:'e'.repeat(32),serverId:'a'.repeat(32),name:'notes.pdf',kind:'blob',status:'receiving',received:3072,total:null}")
     page.locator('#downloads-top').click()

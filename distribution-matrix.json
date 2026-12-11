@@ -4,6 +4,7 @@
   "packageNames": {
     "android": "dev.narrafork.connector",
     "windows": "app.narrafork.connector",
+    "windowsStandalone": "app.narrafork.connector.standalone",
     "harmony": "org.narrafork.connector"
   },
   "androidVersion": {
@@ -34,14 +35,28 @@
       "description": "复用标准版宿主与业务内核，只在构建/安装包中加入兼容 WebView 运行时。"
     },
     "standalone": {
-      "status": "deferred",
-      "platforms": [],
-      "reason": "NF 服务器操控宿主尚未实现；不生成占位工件。"
+      "status": "available",
+      "platforms": ["windows"],
+      "artifacts": {
+        "windows": {"format": "exe", "runtime": "WebView2 Evergreen（已有或由引导器安装）", "ciSigning": "unsigned", "ciInstallable": true, "applicationId": "app.narrafork.connector.standalone", "bundledServer": false}
+      },
+      "notApplicable": {
+        "android": "本机 NF 服务端操控宿主仅在 Windows 实现。",
+        "harmony": "本机 NF 服务端操控宿主仅在 Windows 实现。"
+      },
+      "description": "Windows 独立产品：操控本机 NF，独立应用与数据身份；安装包不内置 NF 服务端。"
     },
     "standalone-baseline": {
-      "status": "deferred",
-      "platforms": [],
-      "reason": "standalone 宿主与对应 baseline 引擎组合均尚未实现；不生成占位工件。"
+      "status": "available",
+      "platforms": ["windows"],
+      "artifacts": {
+        "windows": {"format": "exe", "runtime": "随安装程序分发的 WebView2 Evergreen", "ciSigning": "unsigned", "ciInstallable": true, "applicationId": "app.narrafork.connector.standalone", "bundledServer": false}
+      },
+      "notApplicable": {
+        "android": "本机 NF 服务端操控宿主仅在 Windows 实现。",
+        "harmony": "本机 NF 服务端操控宿主仅在 Windows 实现。"
+      },
+      "description": "Standalone 的离线 WebView2 安装档；与 standalone 共用产品身份，不内置 NF 服务端。"
     }
   },
   "ciMatrix": [
@@ -49,6 +64,10 @@
     {"platform":"windows","variant":"standard","arch":"arm64","runner":["self-hosted","Windows","nf-windows-arm64"],"runnerGroup":"nf-isolated-build","policyVariable":"NF_POLICY_WINDOWS_ARM64","target":"aarch64-pc-windows-msvc","protectedOnly":true,"requiresApprovedInputs":true},
     {"platform":"windows","variant":"baseline","arch":"x64","runner":["self-hosted","Windows","nf-windows-x64"],"runnerGroup":"nf-isolated-build","policyVariable":"NF_POLICY_WINDOWS_X64","target":"x86_64-pc-windows-msvc","protectedOnly":true,"requiresApprovedInputs":true},
     {"platform":"windows","variant":"baseline","arch":"arm64","runner":["self-hosted","Windows","nf-windows-arm64"],"runnerGroup":"nf-isolated-build","policyVariable":"NF_POLICY_WINDOWS_ARM64","target":"aarch64-pc-windows-msvc","protectedOnly":true,"requiresApprovedInputs":true},
+    {"platform":"windows","variant":"standalone","arch":"x64","runner":["self-hosted","Windows","nf-windows-x64"],"runnerGroup":"nf-isolated-build","policyVariable":"NF_POLICY_WINDOWS_X64","target":"x86_64-pc-windows-msvc","protectedOnly":true,"requiresApprovedInputs":true},
+    {"platform":"windows","variant":"standalone","arch":"arm64","runner":["self-hosted","Windows","nf-windows-arm64"],"runnerGroup":"nf-isolated-build","policyVariable":"NF_POLICY_WINDOWS_ARM64","target":"aarch64-pc-windows-msvc","protectedOnly":true,"requiresApprovedInputs":true},
+    {"platform":"windows","variant":"standalone-baseline","arch":"x64","runner":["self-hosted","Windows","nf-windows-x64"],"runnerGroup":"nf-isolated-build","policyVariable":"NF_POLICY_WINDOWS_X64","target":"x86_64-pc-windows-msvc","protectedOnly":true,"requiresApprovedInputs":true},
+    {"platform":"windows","variant":"standalone-baseline","arch":"arm64","runner":["self-hosted","Windows","nf-windows-arm64"],"runnerGroup":"nf-isolated-build","policyVariable":"NF_POLICY_WINDOWS_ARM64","target":"aarch64-pc-windows-msvc","protectedOnly":true,"requiresApprovedInputs":true},
     {"platform":"android","variant":"standard","arch":"armeabi-v7a","artifactArch":"armv7","protectedOnly":false,"runner":"ubuntu-24.04","target":"armv7-linux-androideabi"},
     {"platform":"android","variant":"standard","arch":"arm64-v8a","artifactArch":"arm64","protectedOnly":false,"runner":"ubuntu-24.04","target":"aarch64-linux-android"},
     {"platform":"android","variant":"standard","arch":"x86_64","artifactArch":"x86_64","protectedOnly":false,"runner":"ubuntu-24.04","target":"x86_64-linux-android"},

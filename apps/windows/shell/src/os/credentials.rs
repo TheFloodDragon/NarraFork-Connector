@@ -16,7 +16,15 @@ use zeroize::{Zeroize, Zeroizing};
 const MAX: usize = CRED_MAX_CREDENTIAL_BLOB_SIZE as usize;
 const LOGIN_TAG: &[u8; 4] = b"NFL1";
 const KEY_LEN: usize = 32;
+// Keep hosted targets unchanged: engine tiers share one vault, product modes do not.
+#[cfg(not(feature = "standalone"))]
+const VAULT_NAMESPACE: &str = "NarraFork.Connector";
+#[cfg(feature = "standalone")]
+const VAULT_NAMESPACE: &str = "NarraFork.Connector.Standalone";
+#[cfg(not(feature = "standalone"))]
 const PROXY_KEY_TARGET: &str = "NarraFork.Connector/v1/settings/proxy-key\0";
+#[cfg(feature = "standalone")]
+const PROXY_KEY_TARGET: &str = "NarraFork.Connector.Standalone/v1/settings/proxy-key\0";
 
 #[derive(Clone, Copy)]
 enum Slot {
@@ -34,7 +42,7 @@ impl Slot {
             Self::CacheKey => "cache-key",
             Self::ProxyKey => return PROXY_KEY_TARGET.encode_utf16().collect(),
         };
-        format!("NarraFork.Connector/v1/{profile}/{name}\0")
+        format!("{VAULT_NAMESPACE}/v1/{profile}/{name}\0")
             .encode_utf16()
             .collect()
     }
@@ -65,7 +73,7 @@ impl ProfileLock {
     }
 
     fn acquire_named(purpose: &str) -> io::Result<Self> {
-        let name: Vec<_> = format!(r"Global\NarraFork.Connector.Vault.v1.{purpose}")
+        let name: Vec<_> = format!(r"Global\{VAULT_NAMESPACE}.Vault.v1.{purpose}")
             .encode_utf16()
             .chain(Some(0))
             .collect();

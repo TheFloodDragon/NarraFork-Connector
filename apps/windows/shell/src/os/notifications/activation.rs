@@ -222,8 +222,8 @@ mod tests {
         }
         let _cookie = Cookie(cookie); // transient fixture only; no product class/registry entry.
         let (t1, t2) = (
-            "0123456789abcdefedcba98765432100",
-            "0123456789ABCDEFedcba98765432100",
+            "0123456789abcdefedcba987654321000",
+            "0123456789ABCDEFedcba987654321000",
         );
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -235,6 +235,12 @@ mod tests {
                 };
                 assert!(activate(AUMID, t1).is_ok());
                 assert!(activate("other.app", t1).is_err());
+                let other_product = if cfg!(feature = "standalone") {
+                    "app.narrafork.connector"
+                } else {
+                    "app.narrafork.connector.standalone"
+                };
+                assert!(activate(other_product, t1).is_err());
                 assert!(activate(AUMID, t2).is_err());
                 assert!(activate(AUMID, "https://example.org/").is_err());
                 assert!(
