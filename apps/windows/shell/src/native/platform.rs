@@ -1,3 +1,4 @@
+use crate::{StartupCode, StartupFailure, StartupReason, StartupStage};
 use std::{
     fs,
     os::windows::fs::MetadataExt,
@@ -118,6 +119,84 @@ pub(super) fn runtime_allowed() -> bool {
         }
     }
     true
+}
+
+const MIN_WEBVIEW2_VERSION: [u32; 4] = [132, 0, 0, 0];
+type StartupResult<T> = std::result::Result<T, StartupFailure>;
+
+/// Inspect the stable Runtime without starting a browser or installing anything.
+/// Match the channel used by the remote environments, never an Edge preview fallback.
+pub(super) fn check_startup_runtime() -> StartupResult<()> {
+    check_runtime_policy(runtime_allowed())?;
+    let options = webview2_com::CoreWebView2EnvironmentOptions::default();
+    unsafe { options.set_release_channels(COREWEBVIEW2_RELEASE_CHANNELS_STABLE) };
+    let options: ICoreWebView2EnvironmentOptions = options.into();
+    let mut ptr = PWSTR::null();
+    let result = unsafe {
+        GetAvailableCoreWebView2BrowserVersionStringWithOptions(
+            PCWSTR::null(),
+            &options,
+            &mut ptr,
+        )
+    };
+    let _allocation = CoTaskMemPWSTR::from(ptr);
+    if let Err(error) = result {
+        return validate_runtime_probe(Err(error.code().0));
+    }
+    if ptr.is_null() {
+        return Err(StartupFailure::new(
+            StartupStage::Runtime,
+            StartupReason::Unverified,
+        ));
+    }
+    let version = unsafe { PCWSTR(ptr.0).to_string() }.map_err(|error| {
+        StartupFailure::capture(StartupStage::Runtime, StartupReason::Unverified, &error)
+    })?;
+    validate_runtime_probe(Ok(&version))
+}
+
+fn check_runtime_policy(allowed: bool) -> StartupResult<()> {
+    if !allowed {
+        return Err(StartupFailure::new(
+            StartupStage::RuntimeConfiguration,
+            StartupReason::UnsafeConfiguration,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_runtime_probe(probe: std::result::Result<&str, i32>) -> StartupResult<()> {
+    let raw = probe.map_err(|code| {
+        let reason = if code == windows::core::HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0).0 {
+            StartupReason::MissingRuntime
+        } else {
+            StartupReason::Unavailable
+        };
+        StartupFailure::new(StartupStage::Runtime, reason).with_code(StartupCode::HResult(code))
+    })?;
+    let invalid = || StartupFailure::new(StartupStage::Runtime, StartupReason::Unverified);
+    if raw.is_empty() || raw.len() > 64 {
+        return Err(invalid());
+    }
+    let mut observed = [0u32; 4];
+    let mut parts = raw.split('.');
+    for value in &mut observed {
+        let part = parts.next().ok_or_else(invalid)?;
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        *value = part.parse().map_err(|_| invalid())?;
+    }
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    if observed < MIN_WEBVIEW2_VERSION {
+        return Err(StartupFailure::new(
+            StartupStage::Runtime,
+            StartupReason::OutdatedRuntime,
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn parent(window: &tauri::Window) -> Result<HWND> {
@@ -247,6 +326,76 @@ impl Drop for BrowserHandle {
     fn drop(&mut self) {
         unsafe {
             let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(test)]
+mod startup_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn overridden_runtime_configuration_is_rejected_before_probing() {
+        assert_eq!(
+            check_runtime_policy(false),
+            Err(StartupFailure::new(
+                StartupStage::RuntimeConfiguration,
+                StartupReason::UnsafeConfiguration,
+            )),
+        );
+        assert!(check_runtime_policy(true).is_ok());
+    }
+
+    #[test]
+    fn excessive_version_data_is_not_echoed_as_a_diagnostic() {
+        let version = "9".repeat(65);
+        let failure = validate_runtime_probe(Ok(&version)).unwrap_err();
+        assert_eq!(failure, StartupFailure::new(StartupStage::Runtime, StartupReason::Unverified));
+        assert!(!failure.to_string().contains(&version));
+    }
+
+    #[test]
+    fn only_missing_runtime_hresult_is_classified_as_missing() {
+        let missing = windows::core::HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0).0;
+        let denied = windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0).0;
+        assert_eq!(
+            validate_runtime_probe(Err(missing)),
+            Err(StartupFailure::new(StartupStage::Runtime, StartupReason::MissingRuntime)
+                .with_code(StartupCode::HResult(missing))),
+        );
+        assert_eq!(
+            validate_runtime_probe(Err(denied)),
+            Err(StartupFailure::new(StartupStage::Runtime, StartupReason::Unavailable)
+                .with_code(StartupCode::HResult(denied))),
+        );
+    }
+
+    #[test]
+    fn stable_runtime_must_meet_the_installer_minimum() {
+        for version in ["132.0.0.0", "132.0.1.2", "158.0.4370.45"] {
+            assert!(validate_runtime_probe(Ok(version)).is_ok());
+        }
+        for version in ["0.0.0.0", "131.9999.9999.9999"] {
+            assert_eq!(
+                validate_runtime_probe(Ok(version)),
+                Err(StartupFailure::new(StartupStage::Runtime, StartupReason::OutdatedRuntime)),
+            );
+        }
+        let minimum = MIN_WEBVIEW2_VERSION.map(|part| part.to_string()).join(".");
+        assert!(include_str!("../../installer/hooks.nsh")
+            .contains(&format!("!define NF_MIN_ENGINE \"{minimum}\"")));
+    }
+
+    #[test]
+    fn preview_or_malformed_version_is_not_an_installed_stable_runtime() {
+        for version in [
+            "", "158", "158.0.0", "158.0.0.0.1", "158.0.0.0 beta",
+            "158.0.0.0\0", " 158.0.0.0", "158.-1.0.0", "4294967296.0.0.0",
+        ] {
+            assert_eq!(
+                validate_runtime_probe(Ok(version)),
+                Err(StartupFailure::new(StartupStage::Runtime, StartupReason::Unverified)),
+            );
         }
     }
 }

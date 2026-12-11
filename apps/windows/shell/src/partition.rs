@@ -1,4 +1,5 @@
 //! The UDF and its crash journal are owned by this host, never by the renderer.
+use crate::{StartupFailure, StartupReason, StartupStage};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     fs::{self, File, OpenOptions},
@@ -8,7 +9,10 @@ use std::{
     sync::Mutex,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+        FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
     System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         WaitForSingleObject,
@@ -142,8 +146,21 @@ pub struct Partitions {
     _exclusive: File,
 }
 
+fn host_lock_failure(error: io::Error) -> StartupFailure {
+    let reason = match error.raw_os_error() {
+        Some(code)
+            if code == ERROR_SHARING_VIOLATION as i32 || code == ERROR_LOCK_VIOLATION as i32 =>
+        {
+            StartupReason::AlreadyRunning
+        }
+        _ if error.kind() == io::ErrorKind::PermissionDenied => StartupReason::PermissionDenied,
+        _ => StartupReason::Unavailable,
+    };
+    StartupFailure::capture(StartupStage::Profiles, reason, &error)
+}
+
 impl Partitions {
-    pub fn open(root: &Path) -> R<Self> {
+    pub fn open(root: &Path) -> std::result::Result<Self, StartupFailure> {
         directory_chain(root, true)?;
         let lock = root.join("host.lock");
         plain_file_or_absent(&lock)?;
@@ -154,7 +171,7 @@ impl Partitions {
             .truncate(false)
             .share_mode(0)
             .open(lock)
-            .map_err(|_| "hostAlreadyRunning")?;
+            .map_err(host_lock_failure)?;
         for name in ["profiles", "retired", "manager", "core"] {
             real_dir(&root.join(name), true)?;
         }
@@ -314,6 +331,35 @@ impl Partitions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_windows_lock_conflicts_are_existing_instances() {
+        for code in [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION] {
+            let failure = host_lock_failure(io::Error::from_raw_os_error(code as i32));
+            assert!(failure.is_already_running());
+            assert!(failure.to_string().contains(&format!("Win32: {code}")));
+        }
+        for code in [5, 3, 112] {
+            let failure = host_lock_failure(io::Error::from_raw_os_error(code));
+            assert!(!failure.is_already_running());
+            assert!(failure.to_string().contains(&format!("Win32: {code}")));
+        }
+    }
+
+    #[test]
+    fn lock_permission_error_keeps_no_filename_or_exception_text() {
+        let failure = host_lock_failure(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "C:\\Users\\private\\profile\\host.lock credential=private",
+        ));
+        assert_eq!(
+            failure,
+            StartupFailure::new(StartupStage::Profiles, StartupReason::PermissionDenied),
+        );
+        assert!(!failure.is_already_running());
+        assert!(!failure.to_string().contains("private"));
+        assert!(!failure.to_string().contains("host.lock"));
+    }
     fn id(c: char) -> String {
         c.to_string().repeat(32)
     }
@@ -332,7 +378,8 @@ mod tests {
         let p = dir();
         {
             let store = Partitions::open(&p).unwrap();
-            assert!(Partitions::open(&p).is_err());
+            let duplicate = Partitions::open(&p).err().expect("second host must be blocked");
+            assert!(duplicate.is_already_running());
             let a = store.prepare(&id('a'), &id('b'), &id('c')).unwrap();
             let b = store.prepare(&id('d'), &id('e'), &id('f')).unwrap();
             fs::write(a.join("dummy"), b"A").unwrap();

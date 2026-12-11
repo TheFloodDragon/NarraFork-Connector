@@ -63,6 +63,10 @@ pub fn runtime_allowed() -> bool {
     platform::runtime_allowed()
 }
 
+pub(crate) fn check_startup_runtime() -> std::result::Result<(), crate::StartupFailure> {
+    platform::check_startup_runtime()
+}
+
 pub struct NativePane(Rc<State>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]

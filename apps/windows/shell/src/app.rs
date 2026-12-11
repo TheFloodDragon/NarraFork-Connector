@@ -1,5 +1,5 @@
 use crate::{
-    auth,
+    StartupFailure, StartupReason, StartupStage, auth,
     lifecycle::{self, Choice, Close, Request},
     native::{self, NativeEvent},
     os::{self, DesktopState, OsMonitor},
@@ -1799,58 +1799,112 @@ impl Worker {
         1
     }
 }
-fn prove_manager(view: tauri::webview::PlatformWebview, expected: &Path) -> bool {
+fn prove_manager(
+    view: tauri::webview::PlatformWebview,
+    expected: &Path,
+) -> Result<(), StartupFailure> {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2Environment7, ICoreWebView2Settings3,
     };
-    let Ok(env) = view.environment().cast::<ICoreWebView2Environment7>() else {
-        return false;
-    };
+    let env = view
+        .environment()
+        .cast::<ICoreWebView2Environment7>()
+        .map_err(|error| {
+            StartupFailure::capture(
+                StartupStage::ManagerEnvironment,
+                StartupReason::Unsupported,
+                &error,
+            )
+        })?;
     let mut p = PWSTR::null();
-    if unsafe { env.UserDataFolder(&mut p) }.is_err() || p.is_null() {
-        return false;
+    let result = unsafe { env.UserDataFolder(&mut p) };
+    // Own the allocation even when the COM call fails after setting its out pointer.
+    let allocation = webview2_com::CoTaskMemPWSTR::from(p);
+    result.map_err(|error| {
+        StartupFailure::capture(StartupStage::ManagerUserData, StartupReason::Unverified, &error)
+    })?;
+    if p.is_null() {
+        return Err(StartupFailure::new(
+            StartupStage::ManagerUserData,
+            StartupReason::Unverified,
+        ));
     }
-    let got = webview2_com::take_pwstr(p);
-    let (Ok(a), Ok(b)) = (std::fs::canonicalize(got), std::fs::canonicalize(expected)) else {
-        return false;
-    };
-    if a != b {
-        return false;
-    }
+    let got = unsafe { windows::core::PCWSTR(p.0).to_string() }.map_err(|error| {
+        StartupFailure::capture(StartupStage::ManagerUserData, StartupReason::Unverified, &error)
+    })?;
+    drop(allocation);
+    verify_manager_directory(Path::new(&got), expected)?;
     let controller = view.controller();
     // The native content inset is expressed in DPI-aware logical pixels. Keep browser
     // zoom from changing only the local chrome; Windows display scaling still applies.
-    unsafe {
-        controller
-            .CoreWebView2()
-            .and_then(|v| v.Settings())
-            .and_then(|s| {
-                s.SetIsZoomControlEnabled(false)?;
-                s.cast::<ICoreWebView2Settings3>()?
-                    .SetAreBrowserAcceleratorKeysEnabled(false)
-            })
-            .and_then(|_| controller.SetZoomFactor(1.0))
-            .is_ok()
-    }
+    let settings = unsafe { controller.CoreWebView2() }
+        .and_then(|view| unsafe { view.Settings() })
+        .map_err(|error| {
+            StartupFailure::capture(StartupStage::ManagerSettings, StartupReason::Unavailable, &error)
+        })?;
+    unsafe { settings.SetIsZoomControlEnabled(false) }.map_err(|error| {
+        StartupFailure::capture(StartupStage::ManagerSettings, StartupReason::Unavailable, &error)
+    })?;
+    let settings = settings.cast::<ICoreWebView2Settings3>().map_err(|error| {
+        StartupFailure::capture(StartupStage::ManagerSettings, StartupReason::Unsupported, &error)
+    })?;
+    unsafe { settings.SetAreBrowserAcceleratorKeysEnabled(false) }.map_err(|error| {
+        StartupFailure::capture(StartupStage::ManagerSettings, StartupReason::Unavailable, &error)
+    })?;
+    unsafe { controller.SetZoomFactor(1.0) }.map_err(|error| {
+        StartupFailure::capture(StartupStage::ManagerZoom, StartupReason::Unavailable, &error)
+    })?;
+    Ok(())
 }
-fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), String> {
+
+fn verify_manager_directory(actual: &Path, expected: &Path) -> Result<(), StartupFailure> {
+    let actual = std::fs::canonicalize(actual).map_err(|error| {
+        StartupFailure::capture(
+            StartupStage::ManagerReportedDirectory,
+            StartupReason::Unavailable,
+            &error,
+        )
+    })?;
+    let expected = std::fs::canonicalize(expected).map_err(|error| {
+        StartupFailure::capture(
+            StartupStage::ManagerExpectedDirectory,
+            StartupReason::Unavailable,
+            &error,
+        )
+    })?;
+    if actual != expected {
+        return Err(StartupFailure::new(
+            StartupStage::ManagerDirectory,
+            StartupReason::DirectoryMismatch,
+        ));
+    }
+    Ok(())
+}
+fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), StartupFailure> {
     if !native::runtime_allowed() {
         return Err("unsafeWebViewConfiguration".into());
     }
     let root = app
         .path()
         .app_local_data_dir()
-        .map_err(|_| "profileRootUnavailable")?;
+        .map_err(|error| {
+            StartupFailure::capture(StartupStage::ProfileRoot, StartupReason::Unavailable, &error)
+        })?;
     let parts = match Partitions::open(&root) {
         Ok(parts) => parts,
-        Err("hostAlreadyRunning")
-            if std::env::args_os().len() == 1 && os::tray::reopen_existing(&root) =>
+        Err(error)
+            if error.is_already_running()
+                && std::env::args_os().len() == 1
+                && os::tray::reopen_existing(&root) =>
         {
             app.exit(0);
             return Ok(());
         }
-        Err(e) => return Err(e.into()),
+        Err(error) => return Err(error),
     };
+    // A secondary launch can still reopen the lock owner without creating a new Runtime.
+    // Inspect loader options on the UI STA, just like the actual browser environment.
+    ui(&app, native::check_startup_runtime)??;
     // Only the lock owner registers the COM factory and the activation window.
     let early = crate::notices::early();
     let tray_root = root.clone();
@@ -1867,11 +1921,13 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Stri
             &root.join("core"),
             key.as_ref()
                 .and_then(|bytes| bytes.as_slice().try_into().ok()),
-        )?)
+        )
+        .map_err(|code| StartupFailure::local(StartupStage::Core, &code))?)
     };
     // WebView2 caches environment options per user-data folder. Capture active routing before
     // creating even the manager environment; network.set only changes the next app start.
-    let network = crate::network::BrowserProxy::from_engine(&engine)?;
+    let network = crate::network::BrowserProxy::from_engine(&engine)
+        .map_err(|code| StartupFailure::local(StartupStage::Network, &code))?;
     // An initially locked/unknown desktop or any intervening lock voids this startup opportunity.
     let startup_generation = host.generation.load(Ordering::SeqCst);
     let h = host.clone();
@@ -1916,7 +1972,9 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Stri
         }
         let _ = h.tx.send(Job::Device);
     })
-    .map_err(|_| "desktopMonitorUnavailable")?;
+    .map_err(|error| {
+        StartupFailure::capture(StartupStage::Desktop, StartupReason::Unavailable, &error)
+    })?;
     if monitor.state() == DesktopState::Unknown && !tray_ready {
         return Err("noRecoverySurface".into());
     }
@@ -1946,30 +2004,48 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Stri
             }
         })
         .build()
-        .map_err(|_| "managerUnavailable")?;
+        .map_err(|error| {
+            StartupFailure::capture(StartupStage::ManagerCreate, StartupReason::Unavailable, &error)
+        })?;
     let (ok, checked) = mpsc::sync_channel(1);
     win.with_webview(move |v| {
         let _ = ok.send(prove_manager(v, &dir));
     })
-    .map_err(|_| "unverifiedManager")?;
-    if !checked.recv().unwrap_or(false) {
-        return Err("unverifiedManager".into());
-    }
+    .map_err(|error| {
+        StartupFailure::capture(StartupStage::ManagerVerify, StartupReason::Unverified, &error)
+    })?;
+    checked.recv().map_err(|error| {
+        StartupFailure::capture(StartupStage::ManagerVerify, StartupReason::Unavailable, &error)
+    })??;
     host.manager_ready.store(true, Ordering::Release);
     win.navigate(
         "https://tauri.localhost/index.html"
             .parse()
-            .map_err(|_| "managerUnavailable")?,
+            .map_err(|error| {
+                StartupFailure::capture(
+                    StartupStage::ManagerNavigate,
+                    StartupReason::Unavailable,
+                    &error,
+                )
+            })?,
     )
-    .map_err(|_| "managerUnavailable")?;
+    .map_err(|error| {
+        StartupFailure::capture(StartupStage::ManagerNavigate, StartupReason::Unavailable, &error)
+    })?;
     if host.unlocked.load(Ordering::SeqCst) {
         let manager = win.clone();
         let h = host.clone();
         ui(&app, move || {
             if h.unlocked.load(Ordering::SeqCst) && h.manager_wanted.load(Ordering::Acquire) {
-                manager.show().map_err(|_| "managerUnavailable")?;
+                manager.show().map_err(|error| {
+                    StartupFailure::capture(
+                        StartupStage::ManagerShow,
+                        StartupReason::Unavailable,
+                        &error,
+                    )
+                })?;
             }
-            Ok::<(), &str>(())
+            Ok::<(), StartupFailure>(())
         })??;
     }
     let notices = crate::notices::start(app.clone(), engine.clone(), host.clone(), early);
@@ -1990,7 +2066,7 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Stri
     exit.exit(code);
     Ok(())
 }
-pub fn run() -> Result<(), String> {
+pub fn run() -> Result<(), StartupFailure> {
     let (tx, rx) = mpsc::channel();
     let host = Host {
         tx,
@@ -2015,10 +2091,17 @@ pub fn run() -> Result<(), String> {
                 .name("connector-host".into())
                 .spawn(move || {
                     let h = handle.clone();
-                    if start(handle, host, rx).is_err() {
-                        crate::startup_error();
+                    if let Err(failure) = start(handle, host, rx) {
+                        crate::startup_error(&failure);
                         h.exit(1);
                     }
+                })
+                .map_err(|error| {
+                    StartupFailure::capture(
+                        StartupStage::Worker,
+                        StartupReason::Unavailable,
+                        &error,
+                    )
                 })?;
             Ok(())
         })
@@ -2078,7 +2161,9 @@ pub fn run() -> Result<(), String> {
             }
         })
         .build(tauri::generate_context!())
-        .map_err(|_| "hostUnavailable".to_owned())?
+        .map_err(|error| {
+            StartupFailure::capture(StartupStage::Host, StartupReason::Unavailable, &error)
+        })?
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested {
                 code: None, api, ..
@@ -2096,6 +2181,35 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manager_directory_mismatch_is_not_a_generic_startup_failure() {
+        let expected = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        assert!(verify_manager_directory(expected.path(), expected.path()).is_ok());
+        let failure = verify_manager_directory(other.path(), expected.path()).unwrap_err();
+        assert_eq!(
+            failure,
+            StartupFailure::new(
+                StartupStage::ManagerDirectory,
+                StartupReason::DirectoryMismatch,
+            ),
+        );
+        assert!(!failure.to_string().contains(&expected.path().display().to_string()));
+        assert!(!failure.to_string().contains(&other.path().display().to_string()));
+    }
+
+    #[test]
+    fn manager_directory_io_failure_keeps_the_failing_stage() {
+        let root = tempfile::tempdir().unwrap();
+        let absent = root.path().join("not-created");
+        let expected = verify_manager_directory(root.path(), &absent).unwrap_err();
+        let reported = verify_manager_directory(&absent, root.path()).unwrap_err();
+        assert!(expected.to_string().starts_with("MANAGER_EXPECTED_DIRECTORY:UNAVAILABLE"));
+        assert!(reported.to_string().starts_with("MANAGER_REPORTED_DIRECTORY:UNAVAILABLE"));
+        assert!(!expected.to_string().contains("not-created"));
+        assert!(!reported.to_string().contains("not-created"));
+    }
     #[test]
     fn manager_is_only_fixed_bundled_document() {
         assert!(trusted(
