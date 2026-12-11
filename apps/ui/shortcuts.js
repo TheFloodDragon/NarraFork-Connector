@@ -8,7 +8,7 @@
     keyNextTab:['下一个标签','Next tab'], keyPrevTab:['上一个标签','Previous tab'],
     keyCloseTab:['关闭当前标签','Close current tab'], keyDownloads:['打开下载','Open downloads']});
   const reserved = {Ctrl:new Set('ABCIKLNOPRTUVXYZ'), 'Ctrl+Shift':new Set('CIJNTVWZ'), 'Alt+Shift':new Set(['L','N','S','Tab'])};
-  const protectedFocus = 'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="combobox"], dialog, [role="dialog"], [data-shortcut-editor], .xterm, .monaco-editor, .cm-editor, iframe, webview';
+  const protectedFocus = 'textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="combobox"], dialog, [role="dialog"], [data-shortcut-editor], .xterm, .monaco-editor, .cm-editor, iframe, webview';
   function valid(value) {
     if (value === '') return true;
     if (typeof value !== 'string' || value.length > 14) return false;
@@ -30,18 +30,28 @@
     const candidate = key && prefix + '+' + key;
     return valid(candidate) ? candidate : null;
   }
-  function match(e, values, mode) {
+  function match(e, values, mode, saveOwner) {
     const pressed = chord(e);
     if (!pressed || mode === 'disabled' || values?.shortcutMode === 'disabled') return null;
-    const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
-    if (path.some(el => el?.isContentEditable || el?.localName?.includes('-') || el?.closest?.(protectedFocus))) return null;
     const assigned = new Map();
     for (const key of keys) {
       const value = values && Object.hasOwn(values, key) ? values[key] : defaults[key];
       if (!valid(value) || value && assigned.has(value)) return null;
       if (value) assigned.set(value, key);
     }
-    return assigned.get(pressed) || null;
+    const action = assigned.get(pressed);
+    if (!action) return null;
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+    if (path.some(el => {
+      if (el?.isContentEditable || el?.localName?.includes('-') || el?.closest?.(protectedFocus)) return true;
+      const field = el?.closest?.('input, select');
+      if (!field) return false;
+      // Only the explicitly registered settings editor may save from its native controls.
+      return action !== 'keySave' || !saveOwner?.isConnected || !saveOwner.contains?.(field) ||
+        field.disabled || field.readOnly || !(field.localName === 'select' ||
+          field.localName === 'input' && ['number','time','range'].includes(field.type));
+    })) return null;
+    return action;
   }
   const display = (t, value) => value || t('未绑定','Unbound');
   function conflict(rows, key, candidate) {

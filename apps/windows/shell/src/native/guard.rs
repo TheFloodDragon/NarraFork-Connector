@@ -283,6 +283,25 @@ pub(super) fn install(
             &mut 0,
         )?;
     }
+    // A zoom readout is optional and never changes bounds or owns a controller reference.
+    let weak = Rc::downgrade(owner);
+    let zoom = ZoomFactorChangedEventHandler::create(Box::new(move |_, _| {
+        let Some(t) = weak.upgrade().filter(|t| t.interactive()) else {
+            return Ok(());
+        };
+        let Some(controller) = t.current() else {
+            return Ok(());
+        };
+        let mut factor = 0.0;
+        if unsafe { controller.ZoomFactor(&mut factor) }.is_ok()
+            && factor.is_finite()
+            && factor > 0.0
+        {
+            (t.notify)(NativeEvent::ZoomChanged(factor));
+        }
+        Ok(())
+    }));
+    let _ = unsafe { c.add_ZoomFactorChanged(&zoom, &mut 0) };
     // Optional cooperation must never prevent an old page from opening.
     let _ = super::sound_owner::install(owner, core);
     downloads(owner, core)

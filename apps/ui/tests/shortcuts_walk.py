@@ -94,14 +94,21 @@ def check_page(page):
     press_at('#neutral','Control+s',0,1)
     assert page.evaluate('used') == 1
     page.locator('#save').evaluate('b => b.disabled=true')
-    press_at('#neutral','Control+s',0,3)
-    assert page.evaluate('used') == 1
+    # The fixture's own handler prevents unsupported keys; the adapter must yield to it.
+    press_at('#neutral','Control+s',0,2)
+    assert take(0,1) == 3 and page.evaluate('used') == 1
     assert dom('settings/appearance', '<main><button id="neutral">Save</button></main>') == 1
-    press_at('#neutral','Control+s',0,3)
-    assert page.evaluate('seen.some(([key])=>key==="s")')
-    assert dom('settings/appearance', SETTINGS + '<button data-nf-shortcut="settings-save">X</button><button data-nf-shortcut="settings-save">Y</button>') == 1
-    press_at('#neutral','Control+s',0,3)
-    assert page.evaluate('used') == 0
+    press_at('#neutral','Control+s',0,2)
+    assert take(0,1) == 3 and page.evaluate('seen.some(([key])=>key==="s")')
+    # Unrelated controls outside main cannot mask the reviewed floating Save.
+    outside = SETTINGS + '<button data-nf-shortcut="settings-save">X</button><button data-nf-shortcut="settings-save">Y</button>'
+    assert dom('settings/appearance', outside) == 1
+    press_at('#neutral','Control+s',0,1)
+    assert page.evaluate('used') == 1
+    duplicate = SETTINGS.replace('</main>', '<button data-nf-shortcut="settings-save">X</button><button data-nf-shortcut="settings-save">Y</button></main>')
+    assert dom('settings/appearance', duplicate) == 1
+    press_at('#neutral','Control+s',0,2)
+    assert take(0,1) == 3 and page.evaluate('used') == 0
     assert dom('settings/security', SETTINGS) == 1
     press_at('#ordinary','Control+s',0,0)
     assert dom('login',SETTINGS) == 0
@@ -121,6 +128,46 @@ def check_page(page):
     press_at('#neutral','Control+f',1,1)
     assert page.evaluate('document.activeElement.id') == 'panel-query' and page.evaluate('used') == 1
     assert take(5,1) == 0  # no shell action from the page callable
+    hidden = SETTINGS.replace('</main>', '<button data-nf-shortcut="settings-save" hidden>Old save</button></main>')
+    assert dom('settings/appearance///?tab=general#section', hidden) == 1
+    press_at('#neutral','Control+s',0,1)
+    assert page.evaluate('used') == 1
+    disabled = SETTINGS.replace('</main>', '<button data-nf-shortcut="settings-save" disabled>Disabled save</button></main>')
+    assert dom('settings/appearance', disabled) == 1
+    press_at('#neutral','Control+s',0,2)
+    assert take(0,1) == 3 and page.evaluate('used') == 0
+    assert dom('settings/appearance', SETTINGS + '<main><button>Other region</button></main>') == 1
+    press_at('#neutral','Control+s',0,2)
+    assert take(0,1) == 3 and page.evaluate('used') == 0
+    for change in [
+        "const old=document.querySelector('#save'), fresh=old.cloneNode(true);fresh.onclick=()=>used++;old.replaceWith(fresh)",
+        "document.querySelector('#save').disabled=true",
+        "history.replaceState({},'',location.pathname+'?different=1')",
+        "history.replaceState({},'',location.pathname+'#different')",
+    ]:
+        assert dom('settings/appearance', SETTINGS) == 1
+        page.locator('#neutral').focus(); page.keyboard.press('Control+s')
+        page.evaluate('() => {' + change + '}')
+        assert take(0) == 2 and page.evaluate('used') == 0
+    recorder = SETTINGS.replace('</main>', '<div data-shortcut-editor><button id="recorder">Record</button></div></main>')
+    assert dom('settings/appearance', recorder) == 1
+    press_at('#recorder','Control+s',0,0)
+    open_search = '''<main><button id="neutral">Focus</button>
+      <button id="save" data-nf-shortcut="narrator-search" aria-expanded="true">Toggle</button>
+      <input id="query" data-nf-shortcut="narrator-search"></main>'''
+    assert dom('narrators/demo', open_search) == 1
+    press_at('#neutral','Control+f',1,1)
+    assert page.evaluate('document.activeElement.id') == 'query' and page.evaluate('used') == 0
+    assert dom('narrators/demo', open_search.replace('<input id="query"', '<input readonly id="query"')) == 1
+    press_at('#neutral','Control+f',1,2)
+    assert take(1,1) == 3 and page.evaluate('used') == 0
+    assert dom('narrators/demo', open_search.replace('</main>', '<input data-nf-shortcut="narrator-search"></main>')) == 1
+    press_at('#neutral','Control+f',1,2)
+    assert take(1,1) == 3 and page.evaluate('used') == 0
+    assert dom('tools', open_search) == 1
+    press_at('#neutral','Control+f',1,0)
+    assert take(1,1) == 2 and page.evaluate('used') == 0
+    print('  scoped and unique targets, replaced controls, URL changes and open search: PASS')
     assert install([''] * 6) == 0 and page.evaluate('name => typeof window[name]',NAME) == 'undefined'
     assert install(entry='https://other.invalid/sub/') == 0
     print('  original-site save/search shapes, wrong mount, ambiguous controls, unknown page and disable: PASS')

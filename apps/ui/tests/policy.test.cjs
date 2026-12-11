@@ -460,3 +460,62 @@ test("only the mapper is used for host errors; old rows do not survive a failed 
   assert.doesNotMatch(h.root.textContent, /raw-private-host-message|Waiting alert|Unread/);
   assert.equal(h.calls.length, 2);
 });
+
+require('../shortcuts.js');
+function currentSaveFixture(responses, props = {}) {
+  let command = null;
+  const h = fixture(responses, {...props,registerSave:value => {command=value;}});
+  return {...h,saveCommand:() => command};
+}
+test('current editor save hook uses the same scoped revision write once and retires immediately', async () => {
+  const original = row(false), changed = {...original,value:true,override:true,source:'server'};
+  const h = currentSaveFixture([model(a,6,{background:original}),model(a,7,{background:changed})]);
+  await renderSettings(h.ctx); assert.equal(h.saveCommand(), null);
+  await option(h, 'Allow background sync', 'true');
+  const command = h.saveCommand(); assert.ok(command && h.root.contains(command.owner));
+  const saving = command.save(); assert.equal(h.saveCommand(), null);
+  assert.equal(command.save(), false); await saving;
+  assert.deepEqual(h.calls, [['policy.get',sid(a)],['policy.set',{...sid(a),expectedRevision:6,patch:{background:true}}]]);
+  assert.equal(h.saveCommand(), null); assert.equal(h.notifications.length, 1);
+});
+test('save hook preserves numeric validation and never writes unchanged or invalid drafts', async () => {
+  const original = integer(6,1,6), changed = {...original,value:2,override:2,source:'global'};
+  const h = currentSaveFixture([model(null,0,{maxPanes:original}),model(null,1,{maxPanes:changed})], {server:null});
+  await renderSettings(h.ctx); const select = await edit(h, 'Live pane limit');
+  assert.equal(h.saveCommand().save(), false); assert.equal(h.calls.length, 1);
+  select.value='custom'; await select.fire('change');
+  const input = all(h.root).find(element => element.tagName==='INPUT' && element.type==='number');
+  assert.ok(input); input.value='0'; await input.fire('input');
+  assert.equal(h.saveCommand().save(), false); assert.equal(h.calls.length, 1);
+  input.value='2'; await input.fire('input'); await h.saveCommand().save();
+  assert.deepEqual(h.calls, [['policy.get',globalScope],['policy.set',{...globalScope,expectedRevision:0,patch:{maxPanes:2}}]]);
+});
+test('old save hooks cannot reach a replaced server scope or a cancelled editor', async () => {
+  const h = currentSaveFixture([model(a,1,{background:row(false)}),model(b,3,{background:row(false)})]);
+  await renderSettings(h.ctx); await option(h,'Allow background sync','true');
+  const old = h.saveCommand(); await renderSettings({...h.ctx,server:b});
+  assert.equal(old.save(), false); assert.equal(h.saveCommand(), null);
+  await option(h,'Allow background sync','true'); const cancelled = h.saveCommand();
+  await element(h.root,'BUTTON','Cancel').fire('click');
+  assert.equal(cancelled.save(), false); assert.equal(h.saveCommand(), null);
+  assert.deepEqual(h.calls, [['policy.get',sid(a)],['policy.get',sid(b)]]);
+});
+test('revision conflict clears keyboard save and never retries the retired callback', async () => {
+  const conflict = Object.assign(new Error('untrusted wording'),{code:'revisionConflict'});
+  const h = currentSaveFixture([model(a,2,{background:row(false)}),conflict]);
+  await renderSettings(h.ctx); await option(h,'Allow background sync','true'); const command=h.saveCommand();
+  await command.save(); assert.equal(h.saveCommand(),null); assert.equal(command.save(),false);
+  assert.equal(h.calls.length,2); assert.match(h.root.textContent,/Settings changed elsewhere/);
+});
+test('shortcut recorder has no general save hook even with a writable shortcut row', async () => {
+  const shortcut = row('Ctrl+S',{type:'shortcut'});
+  const h = currentSaveFixture([model(a,1,{keySave:shortcut})]);
+  await renderSettings(h.ctx);
+  await element(h.root,'BUTTON','Edit Save settings').fire('click');
+  assert.equal(h.saveCommand(),null); assert.ok(element(h.root,'BUTTON','Save'));
+  assert.equal(h.calls.length,1);
+});
+test('preview settings never register a writable keyboard save or request a policy', async () => {
+  const h = currentSaveFixture([], {native:false,server:null});
+  await renderSettings(h.ctx); assert.equal(h.saveCommand(),null); assert.deepEqual(h.calls,[]);
+});

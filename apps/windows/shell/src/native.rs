@@ -57,6 +57,7 @@ pub enum NativeEvent {
     PopupRequested(u128),
     ExternalRequested(u128),
     Shortcut(shortcuts::Action),
+    ZoomChanged(f64),
 }
 
 pub fn runtime_allowed() -> bool {

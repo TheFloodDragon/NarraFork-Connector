@@ -256,22 +256,15 @@ pub fn make_window(app: &AppHandle, label: &str) -> R<Window> {
         .build()
         .map_err(|_| ERR)
 }
-fn geometry(
-    w: u32,
-    h: u32,
-    ratio: u32,
-    both: bool,
-    slot: Slot,
-    header: u32,
-) -> (i32, u32, u32, u32) {
+fn geometry(w: u32, h: u32, ratio: u32, both: bool, slot: Slot) -> (i32, u32, u32, u32) {
     let split = (u64::from(w) * u64::from(ratio.clamp(20, 80)) / 100) as u32;
     let (x, width) = match (both, slot) {
         (true, Slot::Left) => (0, split.saturating_sub(1)),
         (true, Slot::Right) => (split as i32, w - split),
         _ => (0, w),
     };
-    let top = header.min(h);
-    (x, width, top, h - top)
+    // Status controls overlay the native content; they never reserve a browser inset.
+    (x, width, 0, h)
 }
 fn inset(label: &str, h: u32, dpi: f64) -> u32 {
     if label == MANAGER {
@@ -302,7 +295,7 @@ fn layout(s: &Panes, w: &Window) -> R<()> {
     };
     let y = inset(w.label(), size.height, scale);
     let h = size.height - y;
-    let header = (31. * scale).round().clamp(1., 256.) as u32;
+    let status_height = (31. * scale).round().clamp(1., 256.) as u32;
     let position = |p: &Pane| {
         (shown && !minimized && p.live() && (!p.info.main_tab || p.info.active))
             .then(|| {
@@ -312,7 +305,6 @@ fn layout(s: &Panes, w: &Window) -> R<()> {
                     s.ratio,
                     w.label() == WORK && members.len() > 1,
                     p.info.slot,
-                    header,
                 )
             })
             .filter(|(_, width, _, height)| *width > 0 && *height > 0)
@@ -323,13 +315,14 @@ fn layout(s: &Panes, w: &Window) -> R<()> {
     }
     let mut result = Ok(());
     for p in &members {
-        if let Some((x, width, badge, height)) = position(p) {
+        if let Some((x, width, top, height)) = position(p) {
             let placed = (|| {
+                p.surface.set_ready(p.info.ready);
                 if let Some(v) = &p.view {
                     v.set_background_running(true);
-                    v.set_bounds(0, badge as i32, width, height)?;
+                    v.set_bounds(0, top as i32, width, height)?;
                 }
-                p.surface.place(x, y, width, h, badge)
+                p.surface.place(x, y, width, h, status_height)
             })();
             if placed.is_err() {
                 s.hide(p);
@@ -500,6 +493,7 @@ fn notify(host: Host, ticket: String, epoch: u64) -> impl Fn(NativeEvent) -> boo
                 | NativeEvent::PopupRequested(_)
                 | NativeEvent::ExternalRequested(_)
                 | NativeEvent::Shortcut(_)
+                | NativeEvent::ZoomChanged(_)
         ) || host.active(epoch);
         host.tx.send(Job::Native(ticket.clone(), e)).is_ok() && accepted
     }
@@ -986,6 +980,7 @@ pub fn ready(id: &str) {
         if let Some(warm) = s.warm.as_mut().filter(|warm| warm.pane.info.pane_id == id) {
             if warm.current() && warm.pane.view.is_some() {
                 warm.pane.info.ready = true;
+                warm.pane.surface.set_ready(true);
             }
             return None;
         }
@@ -994,6 +989,7 @@ pub fn ready(id: &str) {
             return None;
         }
         p.info.ready = true;
+        p.surface.set_ready(true);
         Some((p.window.clone(), p.host.clone(), p.generation))
     });
     if let Some((win, host, epoch)) = owner {
@@ -1056,6 +1052,27 @@ pub fn page_shortcut(id: &str, action: Action) -> R<()> {
             return Err("NATIVE_NOT_VISIBLE");
         }
         p.view.as_ref().ok_or(ERR)?.page_shortcut(action)
+    })
+}
+pub fn shortcut_unavailable(id: &str) -> R<()> {
+    UI.with(|c| {
+        let s = c.borrow();
+        let p = s.items.get(id).ok_or("paneClosed")?;
+        if !p.visible() || !p.surface.foreground() {
+            return Err("NATIVE_NOT_VISIBLE");
+        }
+        // A status update only: never select a tab, reveal Manager or move input focus.
+        p.surface.shortcut_unavailable()
+    })
+}
+pub fn zoom_changed(id: &str, factor: f64) -> R<()> {
+    UI.with(|c| {
+        let s = c.borrow();
+        let p = s.items.get(id).ok_or("paneClosed")?;
+        if !p.visible() || !p.surface.foreground() {
+            return Err("NATIVE_NOT_VISIBLE");
+        }
+        p.surface.zoom_changed(factor)
     })
 }
 pub fn focus(id: &str) -> R<()> {
@@ -1288,11 +1305,14 @@ mod tests {
     fn lanes_are_disjoint_at_tiny_and_large_sizes() {
         for w in [0, 1, 9, 1001, 3840] {
             for ratio in [20, 50, 80] {
-                let l = geometry(w, 900, ratio, true, Slot::Left, 34);
-                let r = geometry(w, 900, ratio, true, Slot::Right, 34);
+                let l = geometry(w, 900, ratio, true, Slot::Left);
+                let r = geometry(w, 900, ratio, true, Slot::Right);
                 assert!(l.1 <= r.0 as u32);
                 assert_eq!(r.0 as u32 + r.1, w);
-                assert_eq!(l.2 + l.3, 900);
+                assert_eq!(l.2, 0);
+                assert_eq!(r.2, 0);
+                assert_eq!(l.3, 900);
+                assert_eq!(r.3, 900);
             }
         }
     }
@@ -1302,10 +1322,23 @@ mod tests {
             for height in [0, 1, 40, 600] {
                 let y = inset(MANAGER, height, scale);
                 assert_eq!(y, height.min((44. * scale).ceil() as u32));
-                let (_, w, b, h) = geometry(521, height - y, 50, false, Slot::Left, 31);
+                let (_, w, top, h) = geometry(521, height - y, 50, false, Slot::Left);
                 assert_eq!(w, 521);
-                assert_eq!(y + b + h, height);
+                assert_eq!(top, 0);
+                assert_eq!(y + h, height);
                 assert_eq!(inset(WORK, height, scale), 0);
+            }
+        }
+    }
+    #[test]
+    fn normal_pages_keep_the_full_content_height_without_a_status_inset() {
+        for height in [0, 1, 30, 31, 32, 700] {
+            for split in [false, true] {
+                for slot in [Slot::Left, Slot::Right] {
+                    let (_, _, top, content) = geometry(1000, height, 50, split, slot);
+                    assert_eq!(top, 0);
+                    assert_eq!(content, height);
+                }
             }
         }
     }
@@ -1420,6 +1453,7 @@ mod tests {
             NativeEvent::PopupRequested(1),
             NativeEvent::ExternalRequested(1),
             NativeEvent::Shortcut(Action::CloseTab),
+            NativeEvent::ZoomChanged(1.25),
             NativeEvent::CloseRequested,
             NativeEvent::DownloadStarted,
             NativeEvent::DownloadFailed(ERR),

@@ -19,6 +19,7 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
   const pages={home:['工作台','Workbench'],servers:['服务器','Servers'],layout:['窗口布局','Window layout'],inbox:['收件箱','Inbox'],downloads:['下载中心','Download center'],settings:['设置','Settings']};
   const navigation=[['home','layout-dashboard'],['servers','server'],['layout','columns-2',['工作区','Workspace']],['inbox','inbox'],['downloads','archive-restore'],['settings','settings-2']];
   let keyBindings = {...globalThis.NFShortcuts?.defaults};
+  let saveShortcut = null;
   const nameOf=x=>t(...x), preview=()=>t('浏览器预览','Browser preview');
   const messages={
     preview:['请在桌面连接器中完成此操作。','Open the desktop connector to do this.'],
@@ -64,7 +65,7 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
   function tag(text, cls='') {return el('span','tag '+cls,text);}
   function status(s) {return s.cleanup ? t('待清理','Cleanup pending') : s.selected ? t('已选连接','Selected') : t('未选连接','Not selected');}
   const account = s=>s.userId || t('未登录','Not signed in');
-  function dispose() {for (const f of state.disposers.splice(0)) { try { f(); } catch { /* disposed */ } } ++state.view;}
+  function dispose() {saveShortcut=null;for (const f of state.disposers.splice(0)) { try { f(); } catch { /* disposed */ } } ++state.view;}
   function context(root, server) {
     const ticket=state.view;
     const current=()=>ticket===state.view && (!server || state.servers.some(s=>s.id===server.id &&
@@ -74,6 +75,17 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
       t,notify,error,confirm:ask,model:M,refresh:()=>refresh(),openOriginal:()=>openOriginal(server),
       call:(op,args)=>call(op,args),onDispose:f=>{if(typeof f==='function'&&state.view===ticket)state.disposers.push(f);},current,
       settingsView:state.settingsView,openSettingsScope:id=>{if(current()&&state.screen==='settings')navigate('settings',id);},
+      registerSave:command=>{
+        if(!current())return;
+        if(!command||typeof command.save!=='function'||command.owner?.ownerDocument!==document){saveShortcut=null;return;}
+        const owner=command.owner;
+        const live=()=>current()&&state.screen==='settings'&&!document.hidden&&root.contains(owner)&&owner.isConnected&&
+          (!native||state.panesKnown&&!state.panes.some(p=>p.mainTab&&p.active))&&
+          !owner.closest('[hidden],[inert],[aria-hidden="true"]')&&
+          (typeof owner.checkVisibility==='function'?owner.checkVisibility({visibilityProperty:true,opacityProperty:true}):
+            owner.getClientRects().length>0&&getComputedStyle(owner).visibility==='visible');
+        saveShortcut={owner,current:live,save:()=>live()?command.save():false};
+      },
       openDiagnostics:()=>{if(current())return diagnosticsDialog();},
       renderPreviewAppearance:container=>{if(!native&&current())drawAppearance(container);},
       onAppearance:v=>{applyPrefs(v);queueDraw();},onSettings:s=>{if(!server)applyBindings(s);}
@@ -444,7 +456,13 @@ if($('dialog').open)return;
 if(prefs.shortcutMode!=='disabled'&&e.isTrusted&&!e.isComposing&&e.keyCode!==229&&!e.defaultPrevented&&!e.getModifierState?.('AltGraph')&&!e.target?.closest?.('textarea,[contenteditable],select,[data-shortcut-editor]')&&(e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.code==='KeyK'){
   const search=$(state.screen==='settings'?'settings-search':'filter');if(search){e.preventDefault();search.focus();return;}
 }
-    const cmd=globalThis.NFShortcuts?.match(e,keyBindings,prefs.shortcutMode);
+    const save=saveShortcut?.current()?saveShortcut:null;
+    const cmd=globalThis.NFShortcuts?.match(e,keyBindings,prefs.shortcutMode,save?.owner);
+    if(cmd==='keySave'){
+      e.preventDefault();
+      if(save){try{Promise.resolve(save.save()).catch(err=>{if(save.current())warn(err);});}catch(err){if(save.current())warn(err);}}
+      return;
+    }
     if(cmd==='keyDownloads'){e.preventDefault();openDownloads();return;}
     if(native && (cmd==='keyNextTab'||cmd==='keyPrevTab') && state.panes.some(p=>p.mainTab)){
       e.preventDefault();const tabs=[null,...state.panes.filter(p=>p.mainTab)], index=Math.max(0,tabs.findIndex(p=>p?.active));

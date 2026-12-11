@@ -196,6 +196,55 @@ fn real_controller_routes_focused_keys_and_leaves_terminal_input_alone() {
     pump_until(|| {
         platform::string(|p| unsafe { core.DocumentTitle(p) }).is_ok_and(|s| s == "saved")
     });
+    // An unsupported Save must stay with this same physical foreground document.
+    let source = platform::string(|p| unsafe { core.Source(p) }).unwrap();
+    let unavailable = events
+        .borrow()
+        .iter()
+        .filter(|e| matches!(e, NativeEvent::Shortcut(Action::Unavailable)))
+        .count();
+    assert_eq!(
+        step(
+            &core,
+            r#"(()=>{
+                document.querySelector('.mantine-Affix-root button').remove();
+                document.title='unsupported';
+                document.querySelector('#field').focus();
+                return 1;
+            })()"#,
+        ),
+        1,
+    );
+    key(hwnd, &core, VK_S);
+    pump_until(|| {
+        events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, NativeEvent::Shortcut(Action::Unavailable)))
+            .count() == unavailable + 1
+    });
+    assert_eq!(platform::string(|p| unsafe { core.Source(p) }).unwrap(), source);
+    assert_eq!(
+        step(
+            &core,
+            "document.title==='unsupported'&&document.activeElement.id==='field'?1:0",
+        ),
+        1,
+    );
+    assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
+    assert_eq!(
+        step(
+            &core,
+            r#"(()=>{
+                const button=document.createElement('button');
+                button.className='mantine-Button-root';button.textContent='commit';
+                button.onclick=()=>document.title='saved';
+                document.querySelector('.mantine-Affix-root').append(button);
+                return 1;
+            })()"#,
+        ),
+        1,
+    );
     assert_eq!(
         step(&core, "(()=>{document.activeElement.blur();return 1})()"),
         1
@@ -342,6 +391,79 @@ fn real_controller_targeted_input_checks_page_receipts_without_desktop_keys() {
     ctrl(&core, "j", "KeyJ", 74);
     assert_eq!(receipt(Action::Downloads), 0);
     assert_eq!(step(&core, "document.title==='terminal'?1:0"), 1);
+    // These are targeted renderer receipts, not Win32 input or Manager navigation tests.
+    let check = |script: &str| assert_eq!(step(&core, script), 1);
+    let source = platform::string(|p| unsafe { core.Source(p) }).unwrap();
+    check(r#"(()=>{
+        document.querySelector('#field').focus();document.querySelector('#save').remove();
+        document.title='unchanged';return 1;
+    })()"#);
+    ctrl(&core, "s", "KeyS", 83);
+    assert_eq!(receipt(Action::Save), 3);
+    check("document.title==='unchanged'&&document.activeElement.id==='field'?1:0");
+    // A control appearing after the key cannot become the target of that old receipt.
+    ctrl(&core, "s", "KeyS", 83);
+    check(r#"(()=>{
+        const button=document.createElement('button');button.id='save';
+        button.setAttribute('data-nf-shortcut','settings-save');button.textContent='Late';
+        button.onclick=()=>document.title='late';document.querySelector('main').append(button);
+        return 1;
+    })()"#);
+    assert_eq!(receipt(Action::Save), 2);
+    check("document.title==='unchanged'?1:0");
+    ctrl(&core, "s", "KeyS", 83);
+    check(r#"(()=>{
+        const old=document.querySelector('#save'), fresh=old.cloneNode(true);
+        fresh.onclick=()=>document.title='replacement';old.replaceWith(fresh);return 1;
+    })()"#);
+    assert_eq!(receipt(Action::Save), 2);
+    check("document.title==='unchanged'?1:0");
+    check("(()=>{document.querySelector('#save').disabled=true;return 1})()");
+    ctrl(&core, "s", "KeyS", 83);
+    assert_eq!(receipt(Action::Save), 3);
+    check(r#"(()=>{
+        const first=document.querySelector('#save');first.disabled=false;
+        const other=first.cloneNode(true);other.id='duplicate';
+        other.onclick=()=>document.title='duplicate';document.querySelector('main').append(other);
+        return 1;
+    })()"#);
+    ctrl(&core, "s", "KeyS", 83);
+    assert_eq!(receipt(Action::Save), 3);
+    check("document.title==='unchanged'&&document.activeElement.id==='field'?1:0");
+    // When the site's own handler consumes an unsupported Save, no unavailable action follows.
+    check(r#"(()=>{
+        document.querySelector('#save').remove();document.querySelector('#duplicate').remove();
+        document.onkeydown=e=>{if(e.ctrlKey&&e.key==='s'){document.title='site-saved';e.preventDefault()}};
+        return 1;
+    })()"#);
+    ctrl(&core, "s", "KeyS", 83);
+    assert_eq!(receipt(Action::Save), 2);
+    check("document.title==='site-saved'?1:0");
+    check(r#"(()=>{
+        document.onkeydown=null;document.title='unchanged';
+        const password=document.createElement('input');password.id='password';password.type='password';
+        document.querySelector('main').append(password);password.focus();return 1;
+    })()"#);
+    ctrl(&core, "s", "KeyS", 83);
+    assert_eq!(receipt(Action::Save), 0);
+    check(r#"(()=>{
+        const editor=document.createElement('textarea');editor.id='editor';
+        document.querySelector('main').append(editor);editor.focus();return 1;
+    })()"#);
+    ctrl(&core, "s", "KeyS", 83);
+    assert_eq!(receipt(Action::Save), 0);
+    check(r#"(()=>{
+        const button=document.createElement('button');button.id='save';
+        button.setAttribute('data-nf-shortcut','settings-save');button.textContent='Current';
+        button.onclick=()=>document.title='unexpected';document.querySelector('main').append(button);
+        document.querySelector('#field').focus();return 1;
+    })()"#);
+    ctrl(&core, "s", "KeyS", 83);
+    check("(()=>{history.replaceState({},'',location.pathname+'#changed');return 1})()");
+    assert_eq!(receipt(Action::Save), 2);
+    check("document.title==='unchanged'?1:0");
+    check("(()=>{history.replaceState({},'', '/test/settings');return 1})()");
+    assert_eq!(platform::string(|p| unsafe { core.Source(p) }).unwrap(), source);
     assert_eq!(
         step(&core, "(()=>{document.activeElement.blur();return 1})()"),
         1

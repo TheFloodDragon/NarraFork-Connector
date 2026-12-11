@@ -245,10 +245,13 @@
       }
       return uint(v) && v >= rule.min && v <= rule.max ? v : undefined;
     }
-    const submit = button(t('保存', 'Save'), () => {
+    const requestSave = () => {
+      if (!p.current() || !p.body.contains(box) || submit.disabled) return false;
       const v = read();
       if (v !== undefined && v !== row.override) return save(v);
-    }, 'save', true);
+      return false;
+    };
+    const submit = button(t('保存', 'Save'), requestSave, 'save', true);
     function syncInput() {
       if (number) {
         number.disabled = mode.value !== 'custom';
@@ -266,7 +269,7 @@
     if (number) box.append(number, hint);
     box.append(submit, button(t('取消', 'Cancel'), cancel, 'x'));
     syncInput();
-    return { box, mode };
+    return { box, mode, save:requestSave };
   }
 
   const keysFor = group => groups.find(row => row[0] === group)[3].map(row => row[0]);
@@ -439,6 +442,7 @@
         const editField=r.rule.type==='shortcut'?globalThis.NFShortcuts.editor:editor;
         const ed=editField(p,key,r,server,v=>change({[key]:v}),()=>{editing=null;draft=null;draw(key);},model.rows);
         wrap.append(ed.box);focus=ed.mode;
+        if (ed.save) ctx.registerSave?.({owner:ed.box, save:ed.save});
         if (draft?.key===key) {
           const attempted=draft.value, pending=node('div','actions settings-draft');
           pending.append(node('span','subtle',t('未保存：','Unsaved: ')+(attempted===null?t('恢复继承','Inherit'):display(t,key,attempted))),
@@ -458,6 +462,7 @@
     }
     function draw(focusKey) {
       if (!current()) return;
+      ctx.registerSave?.(null);
       const query=queryText(), options=categories.filter(available);
       let selected=options.find(c=>c.id===view.group);
       if (!selected) selected=options.find(c=>c.id===(server?'sync':'appearance')) || options.find(c=>c.keys.some(k=>model?.rows.has(k))) || options[0];

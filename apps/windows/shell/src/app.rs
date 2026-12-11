@@ -1557,12 +1557,16 @@ impl Worker {
                             }
                         }
                         Action::Unavailable => {
-                            if show_manager(&app, &host, false) {
-                                if let Some(w) = app.get_webview_window("manager") {
-                                    let _=w.eval("window.dispatchEvent(new Event('connector:shortcut-unavailable'))");
-                                }
-                            }
+                            let _ = workspace::shortcut_unavailable(&id);
                         }
+                    }
+                });
+            }
+            NativeEvent::ZoomChanged(factor) => {
+                let host = self.host.clone();
+                let _ = ui(&self.app, move || {
+                    if workspace::source_visible(&host, &id) {
+                        let _ = workspace::zoom_changed(&id, factor);
                     }
                 });
             }
