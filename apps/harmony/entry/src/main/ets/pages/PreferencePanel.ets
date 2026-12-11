@@ -1,27 +1,23 @@
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
-import { Assets, NetworkSettings, Policy, ProxyConfig, ProxyCredentials, ProxyStatus, Scalar, Server, Setting,
+import { Assets, Connector, NetworkSettings, Policy, ProxyConfig, ProxyCredentials, ProxyStatus, Scalar, Server, Setting,
   proxyCredentialInput, proxyInput } from '../host/Connector';
 import { host } from '../host/SessionHost';
 import { applyAppearance, text } from '../host/Appearance';
-import { notificationPermission, requestNotificationPermission } from '../platform/NativePlatform';
 
 class Option {
   key: string; zh: string; en: string; choices: string[];
   constructor(key: string, zh: string, en: string, choices: string[] = []) { this.key = key; this.zh = zh; this.en = en; this.choices = choices; }
 }
-const GENERAL: Option[] = [new Option('restoreSelected','启动时恢复所选服务器','Restore selected servers'),new Option('pauseAll','暂停全部后台任务','Pause all background work'),
-  new Option('unmeteredOnly','仅非计量网络','Unmetered networks only'),new Option('chargingOnly','仅充电时','Only while charging'),new Option('respectPowerSaving','遵从省电模式','Respect power saving'),
-  new Option('quietEnabled','设备勿扰时段','Use quiet hours'),new Option('quietStart','勿扰开始时间','Quiet hours start'),new Option('quietEnd','勿扰结束时间','Quiet hours end'),
-  new Option('publicBudgetMiB','公共仓总限额（MiB）','Public store cap (MiB)'),new Option('privateBudgetMiB','私有仓总限额（MiB）','Private store cap (MiB)'),
-  new Option('language','壳语言','App language',['system','zh-CN','en']),new Option('theme','壳外观','App appearance',['system','light','dark']),new Option('reduceMotion','减少动态效果','Reduce motion')];
-const SERVICE: Option[] = [new Option('background','允许后台同步','Background sync'),new Option('autoFollowActive','自动跟踪活跃叙述者','Auto-follow active narrators'),
-  new Option('status','状态与收件箱','Status and inbox'),new Option('messages','叙述者正文','Narrator messages'),
-  new Option('chat','聊天','Chat'),new Option('git','Git 摘要','Git summary'),new Option('tasks','计划任务','Scheduled tasks'),new Option('review','知识审核','Knowledge review'),new Option('prefetch','资源预取','Resource prefetch'),
-  new Option('notifyDone','完成提醒','Completion alerts'),new Option('notifyWaiting','等待提醒','Waiting alerts'),new Option('notifyChat','聊天提醒','Chat alerts'),new Option('notifyReview','审核提醒','Review alerts'),new Option('sound','提醒声音','Alert sound'),
-  new Option('cacheMessages','允许缓存正文','Cache message text'),new Option('accelerate','前端资源加速偏好','Prefer frontend acceleration'),new Option('messageBudgetMiB','正文限额（MiB）','Messages cap (MiB)'),new Option('retentionDays','正文保留天数','Retention (days)'),
-  new Option('offlineLeaseMinutes','离线可读分钟数','Offline lease (minutes)'),new Option('hotLimit','热会话上限','Active session limit'),new Option('activityLimit','状态会话上限','Activity limit'),new Option('gitLimit','固定工作区上限','Pinned workspace limit'),
-  new Option('gitIntervalSeconds','Git 采样间隔（秒）','Git interval (seconds)'),new Option('taskIntervalSeconds','任务采样间隔（秒）','Task interval (seconds)')];
+const GENERAL: Option[] = [new Option('restoreSelected','启动时恢复所选服务器','Restore selected servers'),
+  new Option('pauseAll','暂停所有服务器的自动跟踪','Pause automatic tracking for all servers'),
+  new Option('unmeteredOnly','仅在非计量网络自动跟踪','Automatically track only on unmetered networks'),
+  new Option('privateBudgetMiB','本机私有缓存总上限（MiB）','Device private cache limit (MiB)'),
+  new Option('language','界面语言','Interface language',['system','zh-CN','en']),new Option('theme','界面主题','Theme',['system','light','dark'])];
+const SERVICE: Option[] = [new Option('autoFollowActive','自动跟踪活跃叙述者','Auto-follow active narrators'),
+  new Option('cacheMessages','允许缓存正文','Cache message text'),new Option('messageBudgetMiB','正文限额（MiB）','Messages cap (MiB)'),
+  new Option('retentionDays','正文保留天数','Retention (days)'),new Option('offlineLeaseMinutes','离线阅读时限（分钟）','Offline reading limit (minutes)'),
+  new Option('hotLimit','正文跟踪预算','Message tracking budget'),new Option('activityLimit','总跟踪预算','Total tracking budget')];
 
 class PreferenceCategory {
   id: string;
@@ -35,33 +31,71 @@ class PreferenceCategory {
     this.id=id; this.zh=zh; this.en=en; this.hintZh=hintZh; this.hintEn=hintEn; this.keys=keys; this.device=device;
   }
 }
+// Navigation snapshots contain only display metadata and the live scope, never setting values or credentials.
+class PreferenceTarget {
+  category: string; key: string; zh: string; en: string; query: string;
+  group: PreferenceCategory | undefined = undefined;
+  generation: number; layout: number; serverId: string; profile: string; authEpoch: number; selected: boolean; core: Connector | undefined;
+  constructor(category: string, key: string, zh: string, en: string, query: string, generation: number,
+    serverId: string, profile: string, authEpoch: number, selected: boolean, core: Connector | undefined, layout: number) {
+    this.category=category; this.key=key; this.zh=zh; this.en=en; this.query=query; this.generation=generation; this.layout=layout;
+    this.serverId=serverId; this.profile=profile; this.authEpoch=authEpoch; this.selected=selected; this.core=core;
+  }
+}
 const CATEGORIES: PreferenceCategory[] = [
-  new PreferenceCategory('appearance','通用与外观','General and appearance','主题、语言、减少动效','Theme, language and reduced motion',['theme','language','reduceMotion'],true),
+  new PreferenceCategory('appearance','外观','Appearance','主题与语言','Theme and language',['theme','language'],true),
   new PreferenceCategory('connection','连接与代理','Connections and proxy','代理与启动时恢复','Proxy and startup',['restoreSelected'],true),
-  new PreferenceCategory('sync','后台同步','Background sync','同步内容、设备限制与频率','Content, device conditions and frequency',['background','autoFollowActive','status','messages','chat','git','tasks','review','prefetch','pauseAll','unmeteredOnly','chargingOnly','respectPowerSaving','hotLimit','activityLimit','gitLimit','gitIntervalSeconds','taskIntervalSeconds']),
-  new PreferenceCategory('notifications','通知与声音','Notifications and sound','事件提醒、声音与勿扰','Alerts, sound and quiet hours',['notifyDone','notifyWaiting','notifyChat','notifyReview','sound','quietEnabled','quietStart','quietEnd']),
-  new PreferenceCategory('storage','存储与缓存','Storage and cache','公共资源、私有记录与保留期','Public assets, private records and retention',['accelerate','cacheMessages','publicBudgetMiB','privateBudgetMiB','messageBudgetMiB','retentionDays','offlineLeaseMinutes']),
-  new PreferenceCategory('about','诊断与关于','Diagnostics and about','开源组件和第三方许可','Open-source components and third-party notices',[],true)
+  new PreferenceCategory('sync','同步与跟踪','Sync and tracking','前台自动发现、条件与跟踪预算','Foreground automatic discovery, conditions and tracking budgets',['autoFollowActive','pauseAll','unmeteredOnly','hotLimit','activityLimit']),
+  new PreferenceCategory('storage','隐私与存储','Privacy and storage','缓存正文、离线时限、配额与清理','Cached messages, offline time limits, quotas and cleanup',['cacheMessages','privateBudgetMiB','messageBudgetMiB','retentionDays','offlineLeaseMinutes']),
+  new PreferenceCategory('about','关于与维护','About and maintenance','开源组件和第三方许可','Open-source components and third-party notices',[],true)
 ];
 @Component
 export struct PreferencePanel {
   @Prop @Watch('reload') serverId: string = '';
-  @Prop serverName: string = '';
+  @Prop @Watch('invalidateLayout') serverName: string = '';
   @Prop @Watch('reload') profile: string = '';
   @Prop @Watch('reload') authEpoch: number = 0;
   @Prop @Watch('reload') selected: boolean = false;
-  @Prop wide: boolean = false;
+  @Prop @Watch('invalidateLayout') wide: boolean = false;
   @Link @Watch('changeCategory') category: string;
-  @StorageLink('nfLocale') locale: string = 'system';
+  @StorageLink('nfLocale') @Watch('invalidateLayout') locale: string = 'system';
   @StorageLink('nfPrivateVisible') @Watch('conceal') private reveal: boolean = false;
   @State private values: Policy | null = null;
   @State private assets: Assets | null = null;
-  @State private permission: string = 'unavailable';
   @State private message: string = '';
   @State private busy: boolean = false;
   @State private editKey: string = '';
   @State private input: string = '';
   @State private confirm: string = '';
+  @State private policyDrafts: Record<string, Scalar | null> = {};
+  @State private policyStatus: string = '';
+  @State private resetKeys: string[] = [];
+  @State private resetNames: string[] = [];
+  private resetRevision: number = -1;
+  private resetServerId: string = '';
+  private resetGeneration: number = -1;
+  private resetCore: Connector | undefined = undefined;
+  @State private query: string = '';
+  @State private advancedOpen: boolean = false;
+  @State private targetKey: string = '';
+  @State private layoutVersion: number = 0;
+  private readyLayout: number = -1;
+  private advancedCategories: string[] = [];
+  private scroller: Scroller = new Scroller();
+  private directoryTarget: PreferenceTarget | null = null;
+  private directoryOffset: number = 0;
+  private entryTarget: PreferenceTarget | null = null;
+  private pendingTarget: PreferenceTarget | null = null;
+  private pendingFocus: string = '';
+  private pendingOffset: number = -1;
+  private navigationSerial: number = 0;
+  private navigationVisible: boolean = false;
+  private rowPositions: Record<string, number> = {};
+  private contentTop: number | undefined = undefined;
+  @State private chargingConfirm: boolean = false;
+  private chargingRevision: number = -1;
+  private chargingGeneration: number = -1;
+  private chargingCore: Connector | undefined = undefined;
   @State private license: string = '';
   @State private network: NetworkSettings | null = null;
   @State private proxyMode: string = 'direct';
@@ -76,12 +110,17 @@ export struct PreferencePanel {
   private legacyOwner: Server | null = null;
   private generation: number = 0;
   private t(zh: string, en: string): string { return text(this.locale, zh, en); }
-  aboutToAppear(): void { this.reload(); }
-  aboutToDisappear(): void { this.generation++; this.clearProxyCredentialsDraft(); }
+  aboutToAppear(): void { this.navigationVisible=true; this.reload(); }
+  aboutToDisappear(): void {
+    this.navigationVisible=false; this.generation++; this.clearProxyCredentialsDraft(); this.clearCharging(); this.query=''; this.policyDrafts={}; this.policyStatus='';
+    this.clearNavigation();
+  }
   private conceal(): void {
-    this.confirmLegacy = false; this.legacy = null; this.legacyOwner = null;
-    if (!this.reveal) this.clearProxyCredentialsDraft();
-    else this.loadLegacy(this.generation);
+    this.confirmLegacy = false; this.legacy = null; this.legacyOwner = null; this.clearCharging();
+    if (!this.reveal) {
+      this.generation++; this.busy=false; this.values=null; this.assets=null; this.editKey=''; this.input=''; this.confirm=''; this.clearResetDraft();
+      this.clearProxyCredentialsDraft(); this.query=''; this.advancedOpen=false; this.policyDrafts={}; this.policyStatus=''; this.clearNavigation();
+    } else this.reload();
   }
   private clearProxyCredentialsDraft(): void {
     this.proxyUsername = ''; this.proxyPassword = ''; this.removeProxyCredentials = false;
@@ -89,6 +128,7 @@ export struct PreferencePanel {
   private reload(): void {
     const generation = ++this.generation;
     this.values = null; this.assets = null; this.editKey = ''; this.confirm = ''; this.license = ''; this.message = ''; this.busy = false;
+    this.query=''; this.advancedOpen=false; this.clearCharging(); this.clearResetDraft(); this.policyDrafts={}; this.policyStatus=''; this.clearNavigation();
     this.confirmLegacy = false; this.legacy = null; this.legacyOwner = null;
     this.network = null; this.proxyMode = 'direct'; this.proxyHost = ''; this.proxyPort = ''; this.networkMessage = '';
     this.clearProxyCredentialsDraft();
@@ -97,19 +137,19 @@ export struct PreferencePanel {
   private async load(gen: number): Promise<void> {
     const core = host.core; if (!core) return;
     const policy = await core.policy(this.serverId);
-    if (gen !== this.generation) return;
+    if (gen !== this.generation || host.core !== core || !this.policyReply(policy,this.serverId)) return;
     this.values = policy;
+    if (!this.serverId) applyAppearance(policy,this.ctx(),core);
     if (this.serverId) {
       try { const usage = await core.usage(this.serverId); if (gen === this.generation) this.assets = usage; } catch {}
       await this.loadLegacy(gen);
     } else {
-      // Policy/permission refreshes must not replace an unsaved proxy draft.
+      // Policy refreshes must not replace an unsaved proxy draft.
       if (!this.network) {
         try { await this.loadNetwork(gen); }
         catch { if (gen === this.generation) this.networkMessage = this.t('连接设置暂不可用，请重试读取。','Connection settings are unavailable. Retry loading them.'); }
       }
       if (gen !== this.generation) return;
-      const perm = await notificationPermission(); if (gen === this.generation) this.permission = perm;
     }
   }
   private legacyCurrent(gen: number, row?: Server): boolean {
@@ -184,17 +224,117 @@ export struct PreferencePanel {
     this.busy = true; const gen = this.generation;
     job().then(async () => {
       if (gen !== this.generation) return;
-      this.editKey = ''; this.confirm = ''; this.message = ''; await this.load(gen);
-      if (!this.serverId && this.values && gen === this.generation) applyAppearance(this.values, this.ctx());
+      this.editKey = ''; this.confirm = ''; this.clearResetDraft(); this.message = ''; await this.load(gen);
+      if (!this.serverId && this.values && gen === this.generation && host.core) applyAppearance(this.values, this.ctx(),host.core);
     }).catch(async () => {
       if (gen !== this.generation) return;
+      if (this.confirm === 'reset') { this.confirm = ''; this.clearResetDraft(); }
       try { await this.load(gen); } catch {}
       if (gen === this.generation) this.message = this.t('未保存。请检查范围、数值和当前版本。','Not saved. Check the scope, range and current value.');
     }).finally(() => { if (gen === this.generation) this.busy = false; });
   }
   private update(key: string, value: Scalar | null): void {
     const core = host.core, values = this.values;
-    if (core && values) this.run(() => core.setting(this.serverId, values.revision, key, value));
+    if (this.busy || !core || !values || !this.scopeMatches(values)) return;
+    const known = this.serverId ? SERVICE : GENERAL.concat(SERVICE);
+    const opt = known.find((entry: Option) => entry.key === key), setting = values.settings[key];
+    if (!opt||!setting||!this.editable(opt,setting)||setting.override===undefined||value===setting.override) return;
+    if(value!==null) {
+      if(typeof setting.value==='boolean'&&typeof value!=='boolean')return;
+      if(opt.choices.length&&(typeof value!=='string'||!opt.choices.includes(value)))return;
+      if(!opt.choices.length&&typeof setting.value==='number'&&(typeof value!=='number'||!Number.isSafeInteger(value)||value<0))return;
+    }
+    const patch: Record<string,Scalar|null>={};patch[key]=value;this.writePolicy(patch);
+  }
+  private policyReply(values: Policy, id: string): boolean {
+    return !!values&&values.scope===(id?'server':'global')&&values.serverId===(id||null)&&Number.isSafeInteger(values.revision)&&values.revision>=0&&
+      !!values.settings&&typeof values.settings==='object'&&!Array.isArray(values.settings);
+  }
+  private policyMatches(values: Policy, patch: Record<string,Scalar|null>): boolean {
+    return Object.keys(patch).length>0&&Object.keys(patch).every((key: string)=>values.settings[key]?.override===patch[key]);
+  }
+  private allowPolicyPatch(values: Policy, patch: Record<string,Scalar|null>): boolean {
+    if(!this.scopeMatches(values)||!Object.keys(patch).length)return false;
+    const known=this.serverId?SERVICE:GENERAL.concat(SERVICE);
+    return Object.keys(patch).every((key: string)=>{
+      const option=known.find((opt: Option)=>opt.key===key),setting=values.settings[key],value=patch[key];
+      if(!option||!setting||!this.editable(option,setting))return false;
+      if(value===null)return true;
+      if(typeof setting.value==='boolean')return typeof value==='boolean';
+      if(option.choices.length)return typeof value==='string'&&option.choices.includes(value);
+      return typeof value==='number'&&Number.isSafeInteger(value)&&value>=0;
+    });
+  }
+  private rememberPolicy(patch: Record<string,Scalar|null>): void {
+    const drafts: Record<string,Scalar|null>={};
+    for(const key of Object.keys(this.policyDrafts))drafts[key]=this.policyDrafts[key];
+    for(const key of Object.keys(patch))drafts[key]=patch[key];
+    this.policyDrafts=drafts;
+  }
+  private clearPolicy(patch: Record<string,Scalar|null>): void {
+    const drafts: Record<string,Scalar|null>={};
+    for(const key of Object.keys(this.policyDrafts))if(!Object.prototype.hasOwnProperty.call(patch,key)||patch[key]!==this.policyDrafts[key])drafts[key]=this.policyDrafts[key];
+    this.policyDrafts=drafts;
+  }
+  private writePolicy(patch: Record<string,Scalar|null>): Promise<void> {
+    const core=host.core,values=this.values,id=this.serverId,gen=this.generation;
+    if(!this.reveal||this.busy||!core||!values||!this.allowPolicyPatch(values,patch))return Promise.resolve();
+    const revision=values.revision, context=id?null:this.ctx();this.busy=true;this.rememberPolicy(patch);this.policyStatus='saving';
+    const live=()=>this.reveal&&gen===this.generation&&id===this.serverId&&host.core===core;
+    return (async()=>{
+      try {
+        const reply=await core.saveSettings(id,revision,patch);
+        if(!this.policyReply(reply,id)||reply.revision<=revision||!this.policyMatches(reply,patch))throw new Error('UNCONFIRMED_POLICY_WRITE');
+        if(!id&&context&&host.core===core)applyAppearance(reply,context,core);
+        if(!live())return;
+        this.values=reply;this.clearPolicy(patch);this.policyStatus='saved';this.message='';
+        if(this.editKey&&Object.prototype.hasOwnProperty.call(patch,this.editKey)){this.editKey='';this.input='';}
+        this.confirm='';this.clearResetDraft();
+      } catch(error) {
+        if(!live())return;
+        try {
+          const reply=await core.policy(id);if(!live())return;
+          if(!this.policyReply(reply,id)||reply.revision<revision)throw new Error('UNCONFIRMED_POLICY_READ');
+          this.values=reply;
+          if(!id&&context&&host.core===core)applyAppearance(reply,context,core);
+          if((error as Error).message==='revisionConflict')this.policyStatus='conflict';
+          else if(reply.revision>revision&&this.policyMatches(reply,patch)){this.clearPolicy(patch);this.policyStatus='uncertain';}
+          else this.policyStatus='failed';
+        } catch {if(live())this.policyStatus='unavailable';}
+        if(live()){this.confirm='';this.clearResetDraft();}
+      } finally {if(live())this.busy=false;}
+    })();
+  }
+  private applyPolicyDraft(key: string): void {
+    const values=this.values;if(this.busy||!values||!Object.prototype.hasOwnProperty.call(this.policyDrafts,key))return;
+    const patch: Record<string,Scalar|null>={};patch[key]=this.policyDrafts[key];
+    if(!this.allowPolicyPatch(values,patch))return;
+    if(this.policyMatches(values,patch)){this.clearPolicy(patch);this.policyStatus='already';}
+    else this.writePolicy(patch);
+  }
+  private discardPolicyDraft(key: string): void {
+    if(this.busy)return;const patch:Record<string,Scalar|null>={};patch[key]=this.policyDrafts[key];this.clearPolicy(patch);this.policyStatus='';
+  }
+  private policyStatusText(): string {
+    switch(this.policyStatus){
+      case 'saving':return this.t('正在保存设置…','Saving settings…');
+      case 'saved':return this.t('设置已确认保存。','Settings saved and confirmed.');
+      case 'conflict':return this.t('设置已在别处更改，已重新读取；请核对后再应用草稿。','Settings changed elsewhere. Values were reloaded; review them before applying the draft.');
+      case 'failed':return this.t('修改未保存，已核对当前值；草稿保留。','The change was not saved. Current values were checked; the draft is kept.');
+      case 'uncertain':return this.t('当前值包含所选修改，但应用结果未确认；没有重试。','Current values contain the chosen change, but application was not confirmed. No retry was made.');
+      case 'unavailable':return this.t('无法确认当前状态，显示上次读取值；草稿保留。','Current state could not be confirmed. Last-read values and the draft are kept.');
+      case 'already':return this.t('草稿已与当前值一致，没有重复写入。','The draft already matches the current value; no duplicate write was made.');
+      default:return '';
+    }
+  }
+  private inheritedLabel(key: string, setting: Setting): string {
+    const parent=setting.parentValue===undefined?this.t('上级值不可用','Parent value unavailable'):this.label(setting.parentValue,key);
+    return this.serverId?this.t('继承本机：','Inherit device value: ')+parent:this.t('使用内置默认：','Use built-in value: ')+parent;
+  }
+  private selectValue(opt: Option, setting: Setting, index: number): void {
+    const values: Scalar[]=typeof setting.value==='boolean'?[true,false]:opt.choices;
+    if(this.values?.settings[opt.key]!==setting||!Number.isInteger(index)||index<0||index>values.length)return;
+    this.update(opt.key,index===0?null:values[index-1]);
   }
   private timeKey(key: string): boolean { return key === 'quietStart' || key === 'quietEnd'; }
   private label(value: Scalar, key: string = ''): string {
@@ -214,20 +354,294 @@ export struct PreferencePanel {
     if (this.serverId) return setting.override === null ? this.t('继承本机','Inherited from this device') : this.t('本服自定义','Server override');
     return setting.source === 'global' ? this.t('本机自定义','Device override') : this.t('内置默认','Built-in');
   }
-  private changeCategory(): void { this.editKey=''; this.input=''; this.confirm=''; this.confirmLegacy = false; }
-  private groups(): PreferenceCategory[] { return CATEGORIES.filter((group: PreferenceCategory) => !this.serverId || !group.device); }
+  private changeCategory(): void {
+    this.editKey=''; this.input=''; this.confirm='';
+    this.clearResetDraft(); this.clearCharging(); this.confirmLegacy = false; this.invalidateLayout(); this.targetKey='';
+    this.advancedOpen=this.advancedCategories.includes(this.activeGroup()?.id||'');
+    const target=this.entryTarget; this.entryTarget=null;
+    if (target && target.category===this.category && this.currentTarget(target) && this.availableTarget(target)) this.applyLocation(target);
+    else if (!this.wide && !this.category && this.directoryTarget) {
+      const origin=this.directoryTarget, available=this.currentTarget(origin) && this.availableTarget(origin) &&
+        this.visibleGroups().some((group: PreferenceCategory)=>group.id===origin.category);
+      const destination=available?this.layoutTarget(origin):this.target('','','','');
+      this.queueLocation(destination,available?this.directoryId(destination):this.searchId(destination),available?this.directoryOffset:0);
+    }
+  }
+  private target(category: string, key: string, zh: string, en: string, layout: number = this.layoutVersion): PreferenceTarget {
+    const destination=new PreferenceTarget(category,key,zh,en,this.query,this.generation,this.serverId,this.profile,this.authEpoch,this.selected,host.core,layout);
+    destination.group=CATEGORIES.find((group: PreferenceCategory)=>group.id===category); return destination;
+  }
+  private layoutTarget(target: PreferenceTarget): PreferenceTarget {
+    const destination=new PreferenceTarget(target.category,target.key,target.zh,target.en,target.query,target.generation,
+      target.serverId,target.profile,target.authEpoch,target.selected,target.core,this.layoutVersion);
+    destination.group=target.group; return destination;
+  }
+  private currentTarget(target: PreferenceTarget, matchQuery: boolean = true): boolean {
+    return this.navigationVisible && this.reveal && target.generation===this.generation && target.serverId===this.serverId &&
+      target.profile===this.profile && target.authEpoch===this.authEpoch && target.selected===this.selected &&
+      (!matchQuery || target.query===this.query) && !!target.core && target.core===host.core;
+  }
+  private specialTargets(group: PreferenceCategory): PreferenceTarget[] {
+    const result: PreferenceTarget[]=[];
+    if (!this.serverId && group.id==='connection') result.push(this.target(group.id,'proxy','连接代理','Connection proxy'));
+    if (!this.serverId && group.id==='about') result.push(this.target(group.id,'notices','第三方许可','Third-party notices'));
+    if (group.id==='sync' && this.legacyCharging()!==null) result.push(this.target(group.id,'charging','历史充电限制 chargingOnly','Historical charging restriction chargingOnly'));
+    if (group.id==='sync' && this.serverId && this.reveal && this.legacy!==null) result.push(this.target(group.id,'legacy','旧版原生实时连接','Legacy native live connection'));
+    if (group.id==='storage' && this.serverId && this.values && this.scopeMatches(this.values)) result.push(this.target(group.id,'assets','公共资源仓与私有消息清理','Public resources and private message cleanup'));
+    return result;
+  }
+  private availableTarget(target: PreferenceTarget): boolean {
+    if (!target.category) return !target.key;
+    const group=this.groups().find((entry: PreferenceCategory)=>entry.id===target.category);
+    if (!group) return false;
+    if (!target.key) return true;
+    return (!!this.values && this.scopeMatches(this.values) && this.options(group).some((opt: Option)=>opt.key===target.key)) ||
+      this.specialTargets(group).some((entry: PreferenceTarget)=>entry.key===target.key);
+  }
+  private directoryTargets(): PreferenceTarget[] {
+    if (!this.reveal) return [];
+    return this.visibleGroups().map((group: PreferenceCategory)=>this.target(group.id,'',group.zh,group.en));
+  }
+  private searchTargets(group: PreferenceCategory): PreferenceTarget[] {
+    if (!this.reveal) return [];
+    const term=this.query.trim().toLowerCase(), category=[group.id,group.zh,group.en,group.hintZh,group.hintEn].join(' ').toLowerCase();
+    const result=this.visibleOptions(group).map((opt: Option)=>this.target(group.id,opt.key,opt.zh,opt.en));
+    return result.concat(this.specialTargets(group).filter((entry: PreferenceTarget)=>!term || category.includes(term) ||
+      [entry.key,entry.zh,entry.en].join(' ').toLowerCase().includes(term)));
+  }
+  private rowId(target: PreferenceTarget): string { return `nf-settings-${target.generation}-${target.layout}-row-${target.category}-${target.key||'heading'}`; }
+  private directoryId(target: PreferenceTarget): string { return `nf-settings-${target.generation}-${target.layout}-result-${target.category}-${target.key||'category'}`; }
+  private searchId(target: PreferenceTarget): string { return `nf-settings-${target.generation}-search`; }
+  private scrollOffset(): number | undefined {
+    try {
+      const offset=this.scroller.currentOffset();
+      return offset && Number.isFinite(offset.yOffset)?Math.max(0,offset.yOffset):undefined;
+    } catch { return undefined; }
+  }
+  private cancelLocation(): void {
+    this.navigationSerial++; this.pendingTarget=null; this.pendingFocus=''; this.pendingOffset=-1;
+  }
+  private invalidateLayout(): void {
+    this.layoutVersion++; this.readyLayout=-1; this.rowPositions={}; this.cancelLocation();
+  }
+  private clearNavigation(): void {
+    this.invalidateLayout(); this.entryTarget=null; this.directoryTarget=null; this.directoryOffset=0;
+    this.advancedCategories=[]; this.advancedOpen=false; this.targetKey=''; this.contentTop=undefined; this.category='';
+    if (this.scrollOffset()!==undefined) {
+      try { this.scroller.scrollTo({xOffset:0,yOffset:0,animation:false}); } catch { /* The Scroll may not be mounted yet. */ }
+    }
+  }
+  private search(value: string): void {
+    if (value===this.query) return;
+    this.query=value; this.targetKey=''; this.entryTarget=null; this.invalidateLayout();
+  }
+  private toggleAdvanced(): void {
+    const group=this.activeGroup(); if (!group) return;
+    this.advancedOpen=!this.advancedOpen;
+    this.advancedCategories=this.advancedCategories.filter((id: string)=>id!==group.id);
+    if (this.advancedOpen) this.advancedCategories=this.advancedCategories.concat([group.id]);
+    this.invalidateLayout();
+  }
+  private locate(target: PreferenceTarget): void {
+    if (this.busy || target.layout!==this.layoutVersion || !this.currentTarget(target) || !this.availableTarget(target) ||
+      !this.visibleGroups().some((group: PreferenceCategory)=>group.id===target.category)) return;
+    if (!this.wide && !this.category) { this.directoryTarget=target; this.directoryOffset=this.scrollOffset()??-1; }
+    this.entryTarget=target;
+    if (this.category===target.category) { this.entryTarget=null; this.applyLocation(target); }
+    else this.category=target.category;
+  }
+  private applyLocation(target: PreferenceTarget): void {
+    this.targetKey=target.key;
+    if (this.advanced(target.key)) {
+      if (!this.advancedOpen) { this.advancedOpen=true; this.invalidateLayout(); }
+      if (!this.advancedCategories.includes(target.category)) this.advancedCategories=this.advancedCategories.concat([target.category]);
+    }
+    const destination=this.layoutTarget(target);
+    this.queueLocation(destination,this.rowId(destination),-1);
+  }
+  private queueLocation(target: PreferenceTarget, id: string, offset: number): void {
+    this.cancelLocation(); this.pendingTarget=target; this.pendingFocus=id; this.pendingOffset=offset; this.restoreLocation();
+  }
+  private recordContent(scope: PreferenceTarget, area: Area): void {
+    if (!this.currentTarget(scope,false)) return;
+    const offset=this.scrollOffset(); if (offset===undefined) return;
+    const top=offset+Number(area.globalPosition.y);
+    if (Number.isFinite(top)) { this.contentTop=top; this.restoreLocation(); }
+  }
+  private recordLayout(scope: PreferenceTarget, area: Area): void {
+    if (scope.layout!==this.layoutVersion || !this.currentTarget(scope,false) || this.scrollOffset()===undefined ||
+      !Number.isFinite(Number(area.globalPosition.y))) return;
+    this.readyLayout=scope.layout; this.restoreLocation();
+  }
+  private recordPosition(target: PreferenceTarget, id: string, area: Area): void {
+    if (target.layout!==this.layoutVersion || !this.currentTarget(target,false)) return;
+    const offset=this.scrollOffset(); if (offset===undefined) return;
+    const position=offset+Number(area.globalPosition.y);
+    if (!Number.isFinite(position)) return;
+    this.rowPositions[id]=position;
+    if (id===this.pendingFocus) this.restoreLocation();
+  }
+  private restoreLocation(): void {
+    const target=this.pendingTarget, serial=this.navigationSerial, id=this.pendingFocus;
+    if (!target) return;
+    // Layout callbacks have no parent/child ordering guarantee. Defer once, then recheck the complete scope and intent.
+    setTimeout(()=>{
+      if (serial!==this.navigationSerial || target!==this.pendingTarget || target.layout!==this.layoutVersion ||
+        this.readyLayout!==target.layout || !this.currentTarget(target) || !this.availableTarget(target)) return;
+      const position=this.rowPositions[id], searchField=id===this.searchId(target) && !target.category && !target.key && this.pendingOffset===0;
+      if ((!searchField && !Number.isFinite(position)) || this.contentTop===undefined || this.scrollOffset()===undefined) return;
+      const offset=this.pendingOffset>=0?this.pendingOffset:Math.max(0,position-this.contentTop-8);
+      try {
+        this.getUIContext().getFocusController().requestFocus(id);
+        this.scroller.scrollTo({xOffset:0,yOffset:offset,animation:false}); this.pendingTarget=null;
+      } catch { /* A not-yet-mounted row will retry only on a subsequent layout callback. */ }
+    },0);
+  }
+  private groups(): PreferenceCategory[] {
+    return CATEGORIES.filter((group: PreferenceCategory) => {
+      if (this.serverId && group.device) return false;
+      if (!this.values) return true;
+      if (!this.scopeMatches(this.values)) return !this.serverId && (group.id==='connection'||group.id==='about');
+      return group.id==='connection'||group.id==='about'||this.options(group).length>0||(!this.serverId&&group.id==='sync'&&this.legacyCharging()!==null);
+    });
+  }
   private activeGroup(): PreferenceCategory | undefined {
     const groups = this.groups();
-    return groups.find((group: PreferenceCategory) => group.id === this.category) || (this.wide ? groups[0] : undefined);
+    const requested=this.category==='account'?'storage':this.category==='notifications'||this.category==='webLoading'?'about':this.category;
+    return groups.find((group: PreferenceCategory) => group.id === requested) || (this.wide ? groups[0] : undefined);
   }
-  private options(group: PreferenceCategory): Option[] {
+  private scopeMatches(values: Policy): boolean {
+    return !!values && values.scope === (this.serverId ? 'server' : 'global') && values.serverId === (this.serverId || null) &&
+      Number.isSafeInteger(values.revision) && values.revision>=0 && !!values.settings && typeof values.settings==='object' && !Array.isArray(values.settings);
+  }
+  private policyEditable(values: Policy): boolean {
+    return (values.editable === undefined || values.editable === true) && (values.readOnly === undefined || values.readOnly === false);
+  }
+  private editable(opt: Option, setting: Setting, values: Policy | null = this.values): boolean {
+    if (!values || !this.scopeMatches(values) || !this.policyEditable(values)) return false;
+    if ((setting.editable !== undefined && setting.editable !== true) ||
+      (setting.readOnly !== undefined && setting.readOnly !== false) || (this.serverId && setting.scope === 'globalOnly')) return false;
+    if (setting.scope !== undefined && setting.scope !== 'both' && setting.scope !== 'globalOnly') return false;
+    if (typeof setting.value === 'boolean') return setting.type === undefined || setting.type === 'boolean';
+    if (opt.choices.length > 0) return typeof setting.value === 'string' && (setting.type === undefined || setting.type === 'choice');
+    return typeof setting.value === 'number' && Number.isSafeInteger(setting.value) && (setting.type === undefined || setting.type === 'integer');
+  }
+  private options(group: PreferenceCategory, values: Policy | null = this.values): Option[] {
     const known = this.serverId ? SERVICE : GENERAL.concat(SERVICE);
     const result: Option[] = [];
+    if (values && !this.scopeMatches(values)) return result;
     for (const key of group.keys) {
-      const option = known.find((entry: Option) => entry.key === key);
-      if (option) result.push(option);
+      const option = known.find((entry: Option) => entry.key === key), setting = values?.settings[key];
+      if (option && (!values || (setting && (!this.serverId || setting.scope !== 'globalOnly')))) result.push(option);
     }
     return result;
+  }
+  private resettable(values: Policy): Option[] {
+    const result: Option[] = [];
+    if (!this.scopeMatches(values)) return result;
+    for (const group of this.groups()) {
+      for (const opt of this.options(group,values)) {
+        const setting = values.settings[opt.key];
+        if (setting && this.editable(opt,setting,values) && setting.override !== null && setting.override !== undefined) result.push(opt);
+      }
+    }
+    return result;
+  }
+  private clearResetDraft(): void {
+    this.resetKeys = []; this.resetNames = []; this.resetRevision = -1; this.resetServerId = ''; this.resetGeneration = -1; this.resetCore=undefined;
+  }
+  private prepareReset(): void {
+    const values = this.values, core=host.core;
+    if (!core || !this.reveal || !values || this.busy || !this.scopeMatches(values)) return;
+    const options = this.resettable(values);
+    this.resetKeys = options.map((opt: Option) => opt.key);
+    this.resetNames = options.map((opt: Option) => this.t(opt.zh,opt.en));
+    if (this.resetKeys.length === 0) {
+      this.confirm = ''; this.clearResetDraft();
+      this.message = this.serverId ? this.t('本服没有可重置的可用设置覆盖。','This server has no available overrides to reset.') :
+        this.t('本机没有可重置的可用设置覆盖。','This device has no available overrides to reset.'); return;
+    }
+    this.resetRevision = values.revision; this.resetServerId = this.serverId; this.resetGeneration = this.generation; this.resetCore=core;
+    this.message = ''; this.confirm = 'reset';
+  }
+  private canReset(): boolean {
+    const values=this.values;
+    return !!host.core && this.reveal && !this.busy && !!values && this.resettable(values).length>0;
+  }
+  private resetDescription(): string {
+    return this.serverId ? this.t(`仅清除“${this.serverName || this.serverId}”的以下可用覆盖，恢复继承本机默认：`,
+      `Remove only these available overrides for ${this.serverName || this.serverId} and inherit device defaults: `) :
+      this.t('仅清除以下本机可用覆盖，恢复内置默认值；继承这些值的服务器也将随之更改：',
+        'Restore only these available device settings to built-in defaults. Servers inheriting them will also change: ');
+  }
+  private resetVisible(): void {
+    const core = host.core, values = this.values, id = this.resetServerId, revision = this.resetRevision;
+    if (!core || core !== this.resetCore || !this.reveal || !values || this.busy || this.confirm !== 'reset' || id !== this.serverId ||
+      this.resetGeneration !== this.generation || !this.scopeMatches(values) || !this.policyEditable(values) ||
+      values.revision !== revision || this.resetKeys.length === 0) return;
+    const currentKeys = this.resettable(values).map((opt: Option) => opt.key);
+    if (!this.resetKeys.every((key: string) => currentKeys.includes(key))) return;
+    const patch: Record<string, Scalar | null> = {};
+    for (const key of this.resetKeys) patch[key] = null;
+    this.writePolicy(patch);
+  }
+  private legacyCharging(values: Policy | null = this.values): Setting | null {
+    if (this.serverId || !values || !this.scopeMatches(values)) return null;
+    const setting=values.settings['chargingOnly'];
+    return setting && setting.type==='boolean' && setting.scope==='globalOnly' && setting.value===true &&
+      setting.override===true && setting.source==='global' && setting.parentValue===false ? setting : null;
+  }
+  private canRecoverCharging(values: Policy | null = this.values): boolean {
+    if (!values || !this.policyEditable(values)) return false;
+    const setting=this.legacyCharging(values);
+    return !!setting && (setting.editable===undefined||setting.editable===true) && (setting.readOnly===undefined||setting.readOnly===false);
+  }
+  private clearCharging(): void {
+    this.chargingConfirm=false; this.chargingRevision=-1; this.chargingGeneration=-1; this.chargingCore=undefined;
+  }
+  private prepareCharging(): void {
+    const core=host.core, values=this.values;
+    if (!core||this.busy||!values||!this.canRecoverCharging(values)) return;
+    this.chargingCore=core; this.chargingRevision=values.revision; this.chargingGeneration=this.generation; this.chargingConfirm=true;
+  }
+  private recoverCharging(): void {
+    const core=host.core, values=this.values, revision=this.chargingRevision;
+    if (!this.chargingConfirm||this.busy||!core||core!==this.chargingCore||!values||
+      this.chargingGeneration!==this.generation||values.revision!==revision||!this.canRecoverCharging(values)) return;
+    this.clearCharging(); this.run(()=>core.patchSettings('',revision,{chargingOnly:null}));
+  }
+  private advanced(key: string): boolean {
+    return ['pauseAll','unmeteredOnly','hotLimit','activityLimit','privateBudgetMiB','messageBudgetMiB','retentionDays'].includes(key);
+  }
+  private visibleOptions(group: PreferenceCategory): Option[] {
+    if (!this.reveal || !this.values || !this.scopeMatches(this.values)) return [];
+    const term=(this.query||'').trim().toLowerCase(), all=this.options(group);
+    const category=[group.id,group.zh,group.en,group.hintZh,group.hintEn].join(' ').toLowerCase();
+    if (!term||category.includes(term)) return all;
+    return all.filter((opt: Option)=>[opt.key,opt.zh,opt.en,this.advanced(opt.key)?'高级 advanced':''].join(' ').toLowerCase().includes(term));
+  }
+  private visibleGroups(): PreferenceCategory[] {
+    if (!this.reveal) return [];
+    const term=(this.query||'').trim().toLowerCase();
+    if (!term) return this.groups();
+    return this.groups().filter((group: PreferenceCategory)=>this.searchTargets(group).length>0 ||
+      ((!!this.values && this.scopeMatches(this.values)) || this.specialTargets(group).length>0) &&
+      [group.id,group.zh,group.en,group.hintZh,group.hintEn].join(' ').toLowerCase().includes(term));
+  }
+  private foregroundReasons(): string[] {
+    if (!this.values||!this.scopeMatches(this.values)||!Array.isArray(this.values.blockedReasons)) return [];
+    return this.values.blockedReasons.filter((code: string)=>typeof code==='string'&&
+      !['backgroundOff','ineligible','powerSaving','gitLimitZero','accelerationOff','publicBudgetZero','notificationPermissionDenied','quietHours'].includes(code));
+  }
+  private trackingHint(): string {
+    const cap=this.t('移动端运行上限：正文 6 个会话，总跟踪 16 个。状态总量至少包含正文预算。','Mobile runtime caps: 6 message sessions and 16 total tracked sessions. The total includes the message budget.');
+    const values=this.values;
+    if (!values||!this.scopeMatches(values)) return cap;
+    const hot=values.settings['hotLimit'], total=values.settings['activityLimit'];
+    if (!hot||!total||typeof hot.value!=='number'||typeof total.value!=='number'||!Number.isSafeInteger(hot.value)||!Number.isSafeInteger(total.value)||
+      hot.value<0||total.value<0||(hot.type!==undefined&&hot.type!=='integer')||(total.type!==undefined&&total.type!=='integer')) return cap;
+    const messages=Math.min(hot.value,6), tracking=Math.min(Math.max(total.value,hot.value),16);
+    return cap+' '+this.t(`当前运行预算：正文 ${messages} 个，总跟踪 ${tracking} 个。`,`Current runtime budget: ${messages} message sessions and ${tracking} total tracked sessions.`);
   }
   private reason(code: string): string {
     switch (code) {
@@ -262,9 +676,16 @@ export struct PreferencePanel {
     Button(label,{ type: ButtonType.Normal }).height(40).borderRadius(4).fontSize(14).backgroundColor($r('app.color.tint')).fontColor($r('app.color.signal')).enabled(!this.busy).onClick(click)
   }
   @Builder
+  locationTitle(target: PreferenceTarget, size: number, strong: boolean = false) {
+    Text(this.t(target.zh,target.en)).fontSize(size).fontWeight(strong?FontWeight.Medium:FontWeight.Normal)
+      .fontColor(target.key && this.targetKey===target.key?$r('app.color.signal'):$r('app.color.ink'))
+      .id(this.rowId(target)).focusable(true)
+      .onAreaChange((_old: Area, area: Area)=>this.recordPosition(target,this.rowId(target),area))
+  }
+  @Builder
   networkOptions() {
     Column({ space: 8 }) {
-      Text(this.t('连接代理','Connection proxy')).fontSize(19).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+      this.locationTitle(this.target('connection','proxy','连接代理','Connection proxy'),19,true)
       Text(this.t('用于本应用的原生连接。HTTP 和 SOCKS5 可选账号密码认证。','Used by native connections. HTTP and SOCKS5 support optional username and password authentication.')).fontSize(14).fontColor($r('app.color.muted'))
       if (this.network) {
         Text(this.t('当前生效：','Active now: ') + this.proxyLabel(this.network.activeProxy)).fontSize(14).fontColor($r('app.color.ink'))
@@ -320,37 +741,57 @@ export struct PreferencePanel {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
   @Builder
-  option(opt: Option, setting: Setting) {
+  option(opt: Option, setting: Setting, category: string) {
     Column({ space: 5 }) {
       Row({ space: 10 }) {
         Column({ space: 3 }) {
-          Text(this.t(opt.zh,opt.en)).fontSize(16).fontColor($r('app.color.ink'))
+          this.locationTitle(this.target(category,opt.key,opt.zh,opt.en),16)
           Text(this.source(setting) + '  /  ' + this.label(setting.value,opt.key) + (setting.active === false && setting.value === true ? this.t('（当前暂停）',' (paused)') : '')).fontSize(13).fontColor($r('app.color.muted'))
           if (this.serverId && setting.parentValue !== undefined) {
             Text(this.t('本机默认：','Device default: ') + this.label(setting.parentValue,opt.key)).fontSize(12).fontColor($r('app.color.muted'))
+          }
+          if (opt.key==='hotLimit'||opt.key==='activityLimit') {
+            Text(this.trackingHint()).fontSize(12).fontColor($r('app.color.muted'))
+          }
+          if (opt.key==='privateBudgetMiB'||opt.key==='messageBudgetMiB') {
+            Text(this.t('配额是上限，不会预分配空间；单服缓存也受本机私有缓存总上限约束。','Quotas are ceilings, not preallocated space. Per-server caches also obey the device private-cache limit.')).fontSize(12).fontColor($r('app.color.muted'))
           }
           if (opt.key === 'background') {
             Text(this.t('允许不等于已经在同步。','Permission does not mean syncing has started.')).fontSize(12).fontColor($r('app.color.muted'))
           }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        if (typeof setting.value === 'boolean') {
+        if (!this.editable(opt,setting)) {
+          Text(this.t('只读','Read-only')).fontSize(13).fontColor($r('app.color.muted'))
+        } else if (typeof setting.value === 'boolean') {
           if (this.serverId) {
-            Select([{ value: this.t('继承','Inherit') },{ value: this.t('开启','On') },{ value: this.t('关闭','Off') }])
+            Select([{ value: this.inheritedLabel(opt.key,setting) },{ value: this.t('开启','On') },{ value: this.t('关闭','Off') }])
               .selected(setting.override === null ? 0 : (setting.override === true ? 1 : 2)).enabled(!this.busy)
-              .onSelect((i: number) => this.update(opt.key, i === 0 ? null : i === 1))
+              .onSelect((i: number) => this.selectValue(opt,setting,i))
           } else {
             Toggle({ type: ToggleType.Switch, isOn: setting.value === true }).enabled(!this.busy)
-              .accessibilityText(this.t(opt.zh,opt.en)).onChange((on: boolean) => { if (on !== setting.value) this.update(opt.key,on); })
+              .accessibilityText(this.t(opt.zh,opt.en)).onChange((on: boolean) => { if (this.values?.settings[opt.key]===setting&&on!==setting.value) this.update(opt.key,on); })
           }
         } else if (opt.choices.length) {
-          Select(opt.choices.map((v: string): SelectOption => ({ value: this.label(v,opt.key) }))).value(this.label(setting.value,opt.key)).enabled(!this.busy)
-            .onSelect((i: number) => this.update(opt.key,opt.choices[i]))
+          Select([{value:this.inheritedLabel(opt.key,setting)}].concat(opt.choices.map((v: string): SelectOption=>({value:this.label(v,opt.key)}))))
+            .selected(setting.override===null?0:opt.choices.indexOf(setting.override as string)+1)
+            .value(setting.override===null?this.inheritedLabel(opt.key,setting):this.label(setting.override,opt.key)).enabled(!this.busy)
+            .onSelect((i: number)=>this.selectValue(opt,setting,i))
         } else {
           this.small(this.t('修改','Edit'), () => { this.editKey = opt.key; this.input = this.label(setting.value,opt.key); })
         }
       }.width('100%')
-      if (this.editKey === opt.key) {
-        TextInput({ text: this.input, placeholder: this.timeKey(opt.key) ? '22:30' : '' }).type(this.timeKey(opt.key) ? InputType.Normal : InputType.Number)
+      if (!this.serverId&&typeof setting.value==='boolean'&&setting.override!==null&&setting.override!==undefined&&this.editable(opt,setting)) {
+        this.small(this.t('恢复内置默认','Restore built-in default'),()=>{if(this.values?.settings[opt.key]===setting)this.update(opt.key,null);})
+      }
+      if(Object.prototype.hasOwnProperty.call(this.policyDrafts,opt.key)) {
+        Text(this.t('未保存：','Unsaved: ')+(this.policyDrafts[opt.key]===null?this.t('恢复继承/默认','Restore inheritance/default'):this.label(this.policyDrafts[opt.key] as Scalar,opt.key))).fontSize(13).fontColor($r('app.color.caution'))
+        Row({space:8}) {
+          this.small(this.t('应用草稿','Apply draft'),()=>this.applyPolicyDraft(opt.key))
+          this.small(this.t('丢弃草稿','Discard draft'),()=>this.discardPolicyDraft(opt.key))
+        }
+      }
+      if (this.editKey === opt.key && this.editable(opt,setting)) {
+        TextInput({ text: this.input, placeholder: this.timeKey(opt.key) ? '22:30' : '' }).enabled(!this.busy).type(this.timeKey(opt.key) ? InputType.Normal : InputType.Number)
           .maxLength(this.timeKey(opt.key) ? 5 : 12).accessibilityText(this.t(opt.zh,opt.en)).onChange((v: string) => { this.input = v; })
         Row({ space: 8 }) {
           this.small(this.t('保存','Save'),() => this.numbers(opt.key))
@@ -365,55 +806,102 @@ export struct PreferencePanel {
   directory(compact: boolean) {
     Column({space:8}) {
       Text(this.t('设置分类','Settings categories')).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.muted'))
-      ForEach(this.groups(),(group: PreferenceCategory) => {
+      ForEach(this.directoryTargets(),(target: PreferenceTarget) => {
         Button({ type: ButtonType.Normal }) {
           Row({space:8}) {
             Column({space:3}) {
-              Text(this.t(group.zh,group.en)).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).width('100%')
-              if (!compact) { Text(this.t(group.hintZh,group.hintEn)).fontSize(12).fontColor($r('app.color.muted')).width('100%') }
+              Text(this.t(target.zh,target.en)).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).width('100%')
+              if (!compact && target.group) { Text(this.t(target.group.hintZh,target.group.hintEn)).fontSize(12).fontColor($r('app.color.muted')).width('100%') }
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             Text('›').fontSize(18).fontColor($r('app.color.signal'))
           }.width('100%').padding({left:12,right:11,top:8,bottom:8})
         }.width('100%').constraintSize({minHeight:48}).borderRadius(8).enabled(!this.busy)
-          .backgroundColor(this.activeGroup()?.id === group.id ? $r('app.color.tint') : $r('app.color.surface'))
-          .onClick(() => { this.category=group.id; })
-      },(group: PreferenceCategory): string => group.id)
+          .backgroundColor(this.activeGroup()?.id === target.category ? $r('app.color.tint') : $r('app.color.surface'))
+          .id(this.directoryId(target)).onClick(() => this.locate(target))
+          .onAreaChange((_old: Area, area: Area)=>this.recordPosition(target,this.directoryId(target),area))
+        if (!!this.query.trim() && target.group) {
+          ForEach(this.searchTargets(target.group),(result: PreferenceTarget)=>{
+            Button({type:ButtonType.Normal}) {
+              Column({space:3}) {
+                Text(this.t(result.zh,result.en)+(this.advanced(result.key)?this.t(' · 高级',' · Advanced'):'')).fontSize(14).fontColor($r('app.color.ink')).width('100%')
+                Text(this.t('定位查看，不修改设置','Locate and view; no settings change')).fontSize(12).fontColor($r('app.color.muted')).width('100%')
+              }.alignItems(HorizontalAlign.Start).padding(10).width('100%')
+            }.width('100%').constraintSize({minHeight:48}).borderRadius(8).backgroundColor($r('app.color.surface')).enabled(!this.busy)
+              .id(this.directoryId(result)).onClick(()=>this.locate(result))
+              .onAreaChange((_old: Area, area: Area)=>this.recordPosition(result,this.directoryId(result),area))
+          },(result: PreferenceTarget):string=>this.directoryId(result)+':'+result.query)
+        }
+      },(target: PreferenceTarget): string => this.directoryId(target)+':'+target.query)
+      if (!!this.query.trim() && !this.directoryTargets().length) { Text(this.t('没有匹配的可用设置','No matching available settings')).fontSize(14).fontColor($r('app.color.muted')) }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
   @Builder
   clearControls() {
     if (this.confirm) {
-      Text(this.confirm === 'assets' ? this.t('只清本服公共资源；不动登录、凭据和网站数据。','Clear this server’s public resources only. Site data and sign-in stay intact.') : (this.confirm === 'reader' ? this.t('只清本服私有阅读数据，不清登录或网站存储。','Clear this server’s private reader data only. Sign-in and site storage stay intact.') : this.t('移除本服所有策略覆盖；不影响账号与缓存。','Remove this server’s policy overrides; account and cache are kept.'))).fontColor($r('app.color.caution'))
+      Text(this.confirm === 'assets' ? this.t('只清本服公共资源；不动登录、凭据和网站数据。','Clear this server’s public resources only. Site data and sign-in stay intact.') : (this.confirm === 'reader' ? this.t('只清本服私有阅读数据，不清登录或网站存储。','Clear this server’s private reader data only. Sign-in and site storage stay intact.') : this.resetDescription() + this.resetNames.join(this.t('、',', ')) + this.t('。不执行清理，保留登录与网站存储；未列出、隐藏或只读的覆盖不动。缓存仍按恢复后的配额和期限管理。','. No cleanup is requested; sign-in and site storage are kept. Unlisted, hidden or read-only overrides are untouched. Cached data remains subject to the restored quotas and retention periods.'))).fontColor($r('app.color.caution'))
       Row({ space: 8 }) {
-        this.small(this.t('确认','Confirm'), () => { const core = host.core, p = this.values, id = this.serverId; if (core && p && id) this.run(() => this.confirm === 'assets' ? core.clearPublic(id) : (this.confirm === 'reader' ? core.clearReader(id) : core.reset(id,p.revision))); })
-        this.small(this.t('取消','Cancel'), () => { this.confirm = ''; })
+        this.small(this.t('确认','Confirm'), () => {
+          if (this.confirm === 'reset') { this.resetVisible(); return; }
+          const core = host.core, id = this.serverId, action = this.confirm;
+          if (core && id && (action === 'assets' || action === 'reader')) this.run(() => action === 'assets' ? core.clearPublic(id) : core.clearReader(id));
+        })
+        this.small(this.t('取消','Cancel'), () => { this.confirm = ''; this.clearResetDraft(); })
       }
     }
   }
   @Builder
+  chargingControls() {
+    Column({space:8}) {
+      this.locationTitle(this.target('sync','charging','历史充电限制','Historical charging restriction'),16)
+      Text(this.t('旧设置已开启“仅充电时自动跟踪”，但此端不能读取充电状态，可能使自动跟踪暂停；手动阅读不受这个条件影响。不会自动清除旧值。','An older setting requires charging for automatic tracking, but this host cannot observe charging. Automatic tracking may pause; manual reading is unaffected. The old value is never cleared automatically.')).fontSize(13).fontColor($r('app.color.muted'))
+      if (this.chargingConfirm) {
+        Text(this.t('只清除本机旧充电限制覆盖，恢复内置默认关闭；不改变其他设置、系统权限或旧版实时连接许可。','Clear only the device charging restriction override and restore its built-in off value. Other settings, system permissions and legacy live connection consent are unchanged.')).fontSize(13).fontColor($r('app.color.caution'))
+        Row({space:8}) {
+          this.small(this.t('确认恢复','Confirm restore'),()=>this.recoverCharging())
+          this.small(this.t('取消','Cancel'),()=>this.clearCharging())
+        }
+      } else {
+        Button(this.t('恢复内置充电限制','Restore built-in charging restriction'),{type:ButtonType.Normal}).height(40).fontSize(14)
+          .enabled(!this.busy&&this.canRecoverCharging()).onClick(()=>this.prepareCharging())
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+  @Builder
   categoryDetail(group: PreferenceCategory) {
     Column({space:11}) {
-      Text(this.t(group.zh,group.en)).fontSize(21).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).width('100%')
+      this.locationTitle(this.target(group.id,'',group.zh,group.en),21,true)
       Text(this.t(group.hintZh,group.hintEn)).fontSize(13).fontColor($r('app.color.muted')).width('100%')
       if (group.id === 'connection' && !this.serverId) { this.networkOptions() }
       if (group.id === 'sync') {
-        Text(this.t('后台资格未获验证，后台任务暂停。','Background eligibility is unverified. Background work is paused.')).fontSize(14).fontColor($r('app.color.caution'))
-        if (this.values && this.values.blockedReasons.length > 0) {
-          Text(this.values.blockedReasons.map((v: string) => this.reason(v)).join(' / ')).fontSize(13).fontColor($r('app.color.muted'))
+        Text(this.t('此版本只在前台自动发现与跟踪，不运行原生消息后台同步或提醒。运行条件不阻断手动阅读，网页和旧版连接许可保持独立。','This edition discovers and tracks in the foreground only; native message background sync and alerts are unavailable. Run conditions do not block manual reading. Web and legacy connection consent remain separate.')).fontSize(14).fontColor($r('app.color.muted'))
+        if (this.foregroundReasons().length>0) {
+          Text(this.foregroundReasons().map((v: string)=>this.reason(v)).join(' / ')).fontSize(13).fontColor($r('app.color.muted'))
         }
-        if (this.values?.settings['autoFollowActive']) {
-          Text(this.t('自动跟踪只控制自动发现，不影响打开的阅读窗格或最近人工查看。','Auto-follow controls automatic discovery, not open readers or recent manual views.')).fontSize(14).fontColor($r('app.color.muted'))
-        }
+        if (!this.serverId&&this.legacyCharging()!==null) { this.chargingControls() }
       }
       if (this.values) {
-        ForEach(this.options(group),(opt: Option) => {
-          if (this.values && this.values.settings[opt.key]) { this.option(opt,this.values.settings[opt.key]) }
-        },(opt: Option):string => opt.key)
+        ForEach(this.visibleOptions(group).filter((opt: Option)=>!this.advanced(opt.key)),(opt: Option)=>{
+          if (this.values&&this.values.settings[opt.key]) { this.option(opt,this.values.settings[opt.key],group.id) }
+        },(opt: Option):string=>opt.key)
+        if (this.visibleOptions(group).some((opt: Option)=>this.advanced(opt.key))) {
+          if (!!this.query.trim()) {
+            Text(this.t('高级设置（搜索匹配）','Advanced settings matching search')).fontSize(14).fontColor($r('app.color.muted'))
+          } else if (this.advanced(this.editKey)) {
+            Text(this.t('正在编辑高级设置','Editing an advanced setting')).fontSize(14).fontColor($r('app.color.muted'))
+          } else {
+            this.small(this.advancedOpen?this.t('收起高级设置','Collapse advanced settings'):this.t('高级设置','Advanced settings'),()=>this.toggleAdvanced())
+          }
+          if (this.advancedOpen||!!this.query.trim()||this.advanced(this.editKey)) {
+            ForEach(this.visibleOptions(group).filter((opt: Option)=>this.advanced(opt.key)),(opt: Option)=>{
+              if (this.values&&this.values.settings[opt.key]) { this.option(opt,this.values.settings[opt.key],group.id) }
+            },(opt: Option):string=>opt.key)
+          }
+        }
       } else if (!this.message && group.id !== 'about') {
         Text(this.t('正在读取设置…','Loading settings…')).fontSize(13).fontColor($r('app.color.muted'))
       }
       if (group.id === 'sync' && this.reveal && this.legacy !== null) {
-        Text(this.t('旧版原生实时连接','Legacy native live connection')).fontSize(19).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        this.locationTitle(this.target('sync','legacy','旧版原生实时连接','Legacy native live connection'),19,true)
         if (this.legacy) {
           this.small(this.t('撤销许可','Revoke consent'),() => this.updateLegacy(false))
         } else if (this.confirmLegacy) {
@@ -427,38 +915,31 @@ export struct PreferencePanel {
           this.small(this.t('允许旧版实时连接…','Allow legacy live connection…'),() => { this.confirmLegacy = true; })
         }
       }
-      if (group.id === 'storage' && this.serverId && this.values) {
-        Text(this.t('公共资源仓','Public resources')).fontSize(19).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+      if (group.id === 'storage' && this.serverId && this.values && this.scopeMatches(this.values)) {
+        this.locationTitle(this.target('storage','assets','公共资源仓','Public resources'),19,true)
         Text(this.assets ? `${this.assets.items} / ${this.assets.bytes} B` : this.t('用量未知','Usage unknown')).fontColor($r('app.color.muted'))
         Text(this.t('未验证资源加速能力；网络响应仍由原站提供。','Resource acceleration is not verified. Responses still come from the original site.')).fontSize(14).fontColor($r('app.color.muted'))
         Flex({wrap:FlexWrap.Wrap}) {
           this.small(this.t('清公共资源','Clear public assets'),() => { this.confirm='assets'; })
           this.small(this.t('清私有消息','Clear private messages'),() => { this.confirm='reader'; })
-          this.small(this.t('请求重建索引','Request rebuild'),() => { const c=host.core; if(c) this.run(() => c.rebuild(this.serverId)); })
         }
       }
-      if (group.id === 'notifications' && !this.serverId) {
-        Text(this.t('系统通知','System notifications')).fontSize(19).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-        Text(this.permission === 'enabled' ? this.t('已允许','Allowed') : (this.permission === 'disabled' ? this.t('未允许','Not allowed') : this.t('权限状态未知','Permission unknown'))).fontColor($r('app.color.muted'))
-        this.small(this.t('请求系统许可','Request permission'),() => { this.run(async () => { await requestNotificationPermission(this.ctx()); await host.recheck(); }); })
-      }
       if (group.id === 'about' && !this.serverId) {
-        Text('NarraFork Connector').fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        this.locationTitle(this.target('about','notices','NarraFork Connector','NarraFork Connector'),17,true)
         this.small(this.t('第三方许可','Third-party notices'),() => this.licenseText())
         if (this.license) { Text(this.license).fontSize(13).fontColor($r('app.color.ink')).copyOption(CopyOptions.InApp) }
       }
-      if (this.serverId && this.values) {
-        this.small(this.t('重置本服覆盖','Reset overrides'),() => { this.confirm='reset'; })
+      if (this.values && group.id !== 'about') {
+        Button(this.serverId ? this.t('重置本服可用覆盖','Reset available server overrides') :
+          this.t('恢复本机可用默认值','Restore available device defaults'),{type:ButtonType.Normal}).height(40).fontSize(14)
+          .enabled(this.canReset()).onClick(() => this.prepareReset())
         this.clearControls()
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
-  build() {
+  @Builder
+  body(scope: PreferenceTarget) {
     Column({space:12}) {
-      Text(this.t('设置','Settings')).fontSize(23).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-      Text(this.serverId ? this.t(`仅此服务器：${this.serverName}`,`This server only: ${this.serverName}`) : this.t('本机默认值 · 不修改原站设置','Device defaults · Does not change original site settings'))
-        .fontSize(14).padding(10).borderRadius(8).width('100%').backgroundColor($r('app.color.tint')).fontColor($r('app.color.ink'))
-      if (this.message) { Text(this.message).fontColor($r('app.color.caution')) }
       if (this.wide) {
         Row({space:18}) {
           Column() { this.directory(true) }.width(214)
@@ -471,5 +952,35 @@ export struct PreferencePanel {
         this.categoryDetail(this.activeGroup()!)
       } else { this.directory(false) }
     }.width('100%').alignItems(HorizontalAlign.Start)
+      .onAreaChange((_old: Area, area: Area)=>this.recordLayout(scope,area))
+  }
+  @Builder
+  preferences(scope: PreferenceTarget) {
+    Column({space:12}) {
+      Text(this.t('设置','Settings')).fontSize(23).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+      Text(this.serverId ? this.t(`仅此服务器：${this.serverName}`,`This server only: ${this.serverName}`) : this.t('本机默认值 · 不修改原站设置','Device defaults · Does not change original site settings'))
+        .fontSize(14).padding(10).borderRadius(8).width('100%').backgroundColor($r('app.color.tint')).fontColor($r('app.color.ink'))
+      if (this.message) { Text(this.message).fontColor($r('app.color.caution')) }
+      if(this.policyStatus) { Text(this.policyStatusText()).fontSize(13).fontColor($r('app.color.caution')) }
+      TextInput({text:this.query,placeholder:this.t('搜索设置，包括高级项','Search settings, including advanced items')}).maxLength(128).enableAutoFill(false)
+        .accessibilityText(this.t('搜索设置','Search settings')).id(this.searchId(scope)).onChange((value: string)=>this.search(value))
+      if (!!this.query.trim()) { this.small(this.t('清除搜索','Clear search'),()=>this.search('')) }
+      // Keep the search field mounted; a new layout key recreates only results/details and their area callbacks.
+      ForEach([this.layoutVersion],(layout: number)=>{ this.body(this.target('','','','',layout)) },(layout: number):string=>String(layout))
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(20)
+      .onAreaChange((_old: Area, area: Area)=>this.recordContent(scope,area))
+  }
+  build() {
+    Scroll(this.scroller) {
+      if (!this.reveal) {
+        Column({space:12}) {
+          Text(this.t('设置','Settings')).fontSize(23).fontColor($r('app.color.ink'))
+          Text(this.t('解锁后查看当前范围的设置。','Unlock to view settings for the current scope.')).fontSize(14).fontColor($r('app.color.muted'))
+        }.width('100%').alignItems(HorizontalAlign.Start).padding(20)
+      } else {
+        // Recreate the display-only subtree on a scope generation, so layout callbacks cannot belong to an old scope.
+        ForEach([this.generation],(_gen: number)=>{ this.preferences(this.target('','','','')) },(gen: number):string=>String(gen))
+      }
+    }.width('100%').height('100%').align(Alignment.Top)
   }
 }

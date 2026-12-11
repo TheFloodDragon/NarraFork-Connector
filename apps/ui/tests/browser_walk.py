@@ -240,12 +240,12 @@ def settings_fixture(page, output):
     expect(page.locator('.server-table tbody tr')).to_have_count(2)
     page.get_by_role('button', name='Settings for Studio A').click()
     page.locator('[data-setting-category="sync"]').click()
-    expect(page.get_by_role('button', name='Edit Allow background sync')).to_be_visible()
+    expect(page.get_by_role('combobox', name='Allow background sync', exact=True)).to_be_visible()
+    expect(page.get_by_role('button', name='Edit Allow background sync')).to_have_count(0)
+    expect(page.get_by_role('button', name='Save', exact=True)).to_have_count(0)
     expect(page.locator('#network-mode')).to_have_count(0)
     capture(page, output, 'synthetic-instance-settings')
-    page.get_by_role('button', name='Edit Allow background sync').click()
     page.get_by_role('combobox', name='Allow background sync', exact=True).select_option('true')
-    page.get_by_role('button', name='Save', exact=True).click()
     page.wait_for_function("window.lastPolicyRequest?.patch?.background === true")
     assert page.evaluate('lastPolicyRequest') == {'op': 'policy.set', 'scope': 'server', 'serverId': 'a'*32, 'expectedRevision': 1, 'patch': {'background': True}}
     expect(page.get_by_text('Effective value: On', exact=True).first).to_be_visible()
@@ -256,10 +256,45 @@ def settings_fixture(page, output):
     page.locator('#nav-servers').click()
     page.get_by_role('button', name='Settings for Studio A').click()
     page.locator('[data-setting-category="sync"]').click()
-    page.get_by_role('button', name='Restore inheritance: Allow background sync').click()
+    page.get_by_role('combobox', name='Allow background sync', exact=True).select_option('')
     page.wait_for_function("window.lastPolicyRequest?.patch?.background === null")
     assert page.evaluate('lastPolicyRequest.expectedRevision') == 2
     check_width(page)
+
+
+def settings_search_fixture(page, output):
+    """Read-only results, narrow back-focus and reduced-motion gate on the same native fixture."""
+    page.set_viewport_size({'width': 1180, 'height': 780})
+    page.locator('#nav-servers').click()
+    page.get_by_role('button', name='Settings for Studio A').click()
+    search = page.locator('#settings-search')
+    writes = page.evaluate("fixtureCalls.filter(op=>op==='policy.set').length")
+    search.fill('cacheMessages')
+    result = page.locator('[data-setting-result="cacheMessages"]')
+    expect(result).to_be_visible()
+    result.click()
+    expect(page.locator('[data-setting-category="storage"]')).to_have_attribute('aria-current', 'page')
+    expect(page.get_by_role('combobox', name='Cache message bodies', exact=True)).to_be_focused()
+    assert page.evaluate("fixtureCalls.filter(op=>op==='policy.set').length") == writes
+    page.set_viewport_size({'width': 360, 'height': 740})
+    page.locator('#settings-back').click()
+    expect(search).to_have_value('cacheMessages')
+    expect(result).to_be_focused()
+    expect(page.locator('.settings-detail')).not_to_be_visible()
+    page.emulate_media(reduced_motion='reduce')
+    result.click()
+    expect(page.locator('.settings-detail')).to_be_visible()
+    assert page.locator('.settings-detail').evaluate('e=>getComputedStyle(e).animationName') == 'none'
+    check_width(page)
+    capture(page, output, 'synthetic-settings-readonly-search')
+    page.locator('#settings-back').click()
+    search.fill('not-an-available-setting')
+    expect(page.locator('.settings-directory')).to_contain_text('No available settings match in this scope.')
+    expect(page.locator('[data-setting-result]')).to_have_count(0)
+    assert page.evaluate("fixtureCalls.filter(op=>op==='policy.set').length") == writes
+    search.fill('')
+    page.emulate_media(reduced_motion='no-preference')
+    page.set_viewport_size({'width': 1180, 'height': 780})
 
 
 def desktop_tabs_fixture(page, output):
@@ -344,6 +379,7 @@ def management_fixture(browser, output):
     assert page.evaluate("fixtureCalls.filter(x=>x==='downloads.cancel').length") == 1
     diagnostics_fixture(page, output)
     settings_fixture(page, output)
+    settings_search_fixture(page, output)
     network_fixture(page, output)
     page.locator('#nav-layout').click()
     page.get_by_role('button', name='Apply split ratio 2:1').click()

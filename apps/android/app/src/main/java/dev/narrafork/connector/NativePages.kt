@@ -21,6 +21,11 @@ internal class NativePages(private val a: MainActivity) {
     private var token = 0L
     private var currentBody: LinearLayout? = null
     private var settingsView: NativeSettings? = null
+    private var settingsBinding: String? = null
+    private var settingsCore: CoreClient? = null
+    private var settingsState = NativeSettings.ViewState()
+    private var settingsRoute: String? = null
+    private var settingsVisit = -1L
     private class ReadRoute(val server: Server, val topic: String, val generation: Long) {
         var before: Long? = null
         var busy = false
@@ -35,6 +40,7 @@ internal class NativePages(private val a: MainActivity) {
     private var readerStatus: android.widget.TextView? = null
     private var networkStatus: android.widget.TextView? = null
     private var networkRetry: android.widget.Button? = null
+    private var clearNetworkCredentials: (() -> Unit)? = null
     private val timer = android.os.Handler(android.os.Looper.getMainLooper())
     private var expire: Runnable? = null
 
@@ -50,6 +56,7 @@ internal class NativePages(private val a: MainActivity) {
         settingsView?.close()
         settingsView = null
         token++
+        clearNetworkCredentials?.invoke(); clearNetworkCredentials = null
         currentBody?.removeAllViews()
         currentBody = null
         actionSequence++
@@ -61,13 +68,38 @@ internal class NativePages(private val a: MainActivity) {
         readerStatus = null
         networkStatus = null
         networkRetry = null
+        discardChangedSettingsScope()
+        // navigate() advances its route after invalidate(); check the resulting scope on the next UI turn.
+        timer.post { discardChangedSettingsScope() }
+    }
+
+    private fun settingsScope(s: Server?): String = JSONObject().put("lifecycle", a.policyGeneration)
+        .put("server", a.current).put("profile", s?.profile).put("epoch", s?.epoch).put("user", s?.user)
+        .put("url", s?.url).put("selected", s?.selected).put("cleanup", s?.cleanup).toString()
+
+    private fun discardChangedSettingsScope() {
+        if (settingsBinding != null && (!a.ready || settingsCore !== a.core ||
+                settingsBinding != settingsScope(a.current?.let(a.servers::get)))) {
+            settingsState.clear(); settingsState = NativeSettings.ViewState(); settingsBinding = null; settingsCore = null
+            settingsRoute = null; settingsVisit = -1L
+        }
     }
 
     fun settings(box: LinearLayout, s: Server?, categoryKey: String? = null) {
+        clearNetworkCredentials?.invoke(); clearNetworkCredentials = null
         val stamp = ++token
         settingsView?.close()
         currentBody = box
-        settingsView = NativeSettings(a, box, s, categoryKey) { token == stamp && currentBody === box }
+        val binding = settingsScope(s)
+        val sameScope = settingsBinding == binding && settingsCore === a.core
+        val route = SettingsGroup.fromKey(categoryKey)?.key
+        // Navigation generation is a motion trigger only, never part of the retained scope identity.
+        val navigationMotion = sameScope && settingsVisit >= 0 && settingsVisit != a.generation && settingsRoute != route
+        if (settingsBinding != binding || settingsCore !== a.core) {
+            settingsState.clear(); settingsState = NativeSettings.ViewState(); settingsBinding = binding; settingsCore = a.core
+        }
+        settingsRoute = route; settingsVisit = a.generation
+        settingsView = NativeSettings(a, box, s, categoryKey, settingsState, navigationMotion) { token == stamp && currentBody === box }
             .also { it.show() }
     }
 
@@ -84,6 +116,7 @@ internal class NativePages(private val a: MainActivity) {
     }
 
     fun network(box: LinearLayout) {
+        clearNetworkCredentials?.invoke(); clearNetworkCredentials = null
         val stamp = ++token
         currentBody = box
         box.addView(ui.heading(t("网络与代理", "Network and proxy")))
@@ -200,7 +233,7 @@ internal class NativePages(private val a: MainActivity) {
                 t("无认证时留空", "Leave blank for no authentication"),
                 type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
                 max = 255,
-            ).apply { id = View.generateViewId() }
+            ).apply { id = View.generateViewId(); isSaveEnabled = false }
             val password = ui.field(
                 t("无认证时留空", "Leave blank for no authentication"),
                 type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
@@ -208,6 +241,7 @@ internal class NativePages(private val a: MainActivity) {
             ).apply {
                 id = View.generateViewId()
                 transformationMethod = PasswordTransformationMethod.getInstance()
+                isSaveEnabled = false
             }
             fields.addView(ui.text(t("代理账号", "Proxy username"), 15, true).apply { labelFor = username.id })
             fields.addView(username)
@@ -225,6 +259,7 @@ internal class NativePages(private val a: MainActivity) {
                 username.text.clear()
                 password.text.clear()
             }
+            clearNetworkCredentials = ::clearCredentialInputs
             remove.setOnCheckedChangeListener { _, checked ->
                 if (checked) clearCredentialInputs()
                 username.isEnabled = !checked

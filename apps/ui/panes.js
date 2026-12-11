@@ -163,8 +163,7 @@
       if (s.blocked) { note.textContent = t("有布局因身份未核验而隐藏。重新验证账号后才能更改或恢复布局。", "Some layout information is withheld. Verify the accounts before changing or restoring it."); return; }
       const notes = [s.count ? t(`已保存 ${s.count} 个窗格。`, `${s.count} saved ${s.count === 1 ? "pane" : "panes"}.`) : t("尚无已保存布局。", "No saved layout.")];
       if (known && ctx.panes.length && !savable) notes.push(t("当前窗格尚未就绪或身份未核验，不能保存。", "Saving requires ready panes with verified identities."));
-      if (s.count && !ctx.restoreEnabled) notes.push(t("本机已关闭布局恢复。", "Layout restore is turned off on this device."));
-      else if (s.count > ctx.maxPanes) notes.push(t("已保存布局超过本机窗格上限。", "The saved layout exceeds the device pane limit."));
+      if (s.count > ctx.maxPanes) notes.push(t("已保存布局超过本机窗格上限。", "The saved layout exceeds the device pane limit."));
       else if (s.count && known && ctx.panes.length) notes.push(t("恢复需要空工作区。请先保存草稿并关闭窗格。", "Restore needs an empty workspace. Save any drafts and close the open panes first."));
       note.textContent = notes.join(" ");
     }
@@ -179,7 +178,7 @@
       return true;
     }
     const can = op => state && !state.blocked && (op === "layout.save" ? savable && validRatio(p.ratio) : state.count > 0 && (op === "layout.reset" ||
-      (known && !ctx.panes.length && ctx.restoreEnabled === true && state.count <= ctx.maxPanes)));
+      (known && !ctx.panes.length && state.count <= ctx.maxPanes)));
     function execute(op) { return p.run(async () => {
       const revision = state.revision;
       if (op === "layout.reset" && (!await ctx.confirm("清除已保存布局？已打开的窗格不会关闭。", "Clear the saved layout? Open panes will stay open.") || !current())) return;

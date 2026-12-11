@@ -130,8 +130,10 @@ impl Core {
         let (foreground, locked, online) = p.device_state();
         let visible = p.visible_panes(id) > 0;
         let messages = p.allowed(id, "messages");
+        // Compatibility settings without a production executor must not keep
+        // an authenticated connection alive after the foreground is gone.
         let background = messages
-            || ["status", "chat", "git", "tasks", "review", "prefetch"]
+            || ["status", "chat", "review"]
                 .iter()
                 .any(|d| p.allowed(id, d));
         Ok(Facts {

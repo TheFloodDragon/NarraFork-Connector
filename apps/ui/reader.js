@@ -504,14 +504,12 @@
     note.setAttribute("role", "status");
     let data = null, busy = false;
     const refresh = button(doc, t("刷新占用", "Refresh usage"), "refresh-cw", () => run("usage"));
-    const rebuild = button(doc, t("重建公共索引", "Request index rebuild"), "archive-restore", () => run("rebuild"));
     const clear = button(doc, t("清除此 NF 的公共索引", "Clear this server index"), "trash-2", () => run("clear"));
     const gc = button(doc, t("回收未引用资源", "Reclaim unused assets"), "hard-drive", () => run("gc"));
-    actions.append(refresh, rebuild, clear, gc);
+    actions.append(refresh, clear, gc);
     frame.append(title, facts, node(doc, "p", "subtle", t("公共资源与原站浏览器数据分开保存。清理不会删除登录状态、站点数据或私有消息。", "Public assets are separate from the site profile. Clearing them keeps logins, site data and private messages.")), actions, note);
     function controls() {
       refresh.disabled = busy; gc.disabled = busy || !data;
-      rebuild.disabled = busy || !data?.enabled;
       clear.disabled = busy || !data || (!data.current && !data.rebuildPending);
       facts.setAttribute("aria-busy", String(busy));
     }
@@ -535,7 +533,7 @@
         fact(t("路由覆盖", "Route coverage"), cover),
         fact(t("原生资源替换", "Native asset replacement"), t("未启用；原站仍提供资源", "Not enabled; the original site serves its assets"))
       );
-      if (d.rebuildPending === true) facts.append(fact(t("重建请求", "Rebuild request"), t("已登记，等待新索引", "Registered; waiting for a new index")));
+      if (d.rebuildPending === true) facts.append(fact(t("旧版重建记录", "Legacy rebuild record"), t("未执行，可清理", "Not executed; can be cleared")));
     }
     async function run(action) {
       if (!live() || busy || (action !== "usage" && !data)) return;
@@ -559,8 +557,7 @@
         }
         draw(usage(result, scope.id));
         const success = {usage: ["", ""], clear: ["已清除此 NF 的公共索引。", "This server’s public index was cleared."],
-          gc: ["本轮回收已结束。仍被引用的资源保留。", "This collection pass finished. Referenced assets were retained."],
-          rebuild: ["已登记重建请求；尚未确认预取完成。", "Rebuild requested. Prefetch completion is not confirmed."]};
+          gc: ["本轮回收已结束。仍被引用的资源保留。", "This collection pass finished. Referenced assets were retained."]};
         note.textContent = t(...success[action]);
       } catch (e) {
         if (!live()) return;

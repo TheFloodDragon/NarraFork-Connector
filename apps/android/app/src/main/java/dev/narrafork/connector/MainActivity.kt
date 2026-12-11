@@ -112,6 +112,8 @@ internal class MainActivity : Activity(), SitePane.Events {
     private val network by lazy { getSystemService(ConnectivityManager::class.java) }
     private val wide
         get() = resources.configuration.screenWidthDp >= 720
+    internal val settingsCapabilities
+        get() = SettingsCapabilities.android(bundledBrowser = BrowserEdition.bundled, wideLayout = wide)
 
     private val prefs by lazy { getSharedPreferences("pane-layout-v1", MODE_PRIVATE) }
     private val ticks =
@@ -731,8 +733,11 @@ internal class MainActivity : Activity(), SitePane.Events {
         maybeAutomaticPreload()
     }
 
-    internal fun policyChanged(enablePreload: Boolean = false) {
-        val pass = restorePass
+    internal val policyGeneration get() = restorePass
+
+    internal fun policyChanged(enablePreload: Boolean = false, expectedGeneration: Long = restorePass) {
+        if (expectedGeneration != restorePass) return
+        val pass = expectedGeneration
         core.request(cmd("policy.get", "scope" to "global")) { r ->
             if (r.optBoolean("ok") && ready && restorePass == pass) {
                 applyGlobal(r.getJSONObject("data").getJSONObject("settings"), enablePreload)

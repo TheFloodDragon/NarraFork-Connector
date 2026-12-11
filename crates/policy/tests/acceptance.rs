@@ -1025,3 +1025,95 @@ fn ui_cannot_forge_native_facts_actions_or_urls() {
     scope(&mut p, A, "other-user", 8, 1);
     assert_eq!(view(&mut p, &a)["status"], "disabled");
 }
+
+#[test]
+fn hidden_compatibility_settings_survive_reopen_and_selective_reset() {
+    let (dir, mut p) = rig();
+    let global = json!({"git":true,"tasks":true,"prefetch":true,"gitLimit":2,
+        "gitIntervalSeconds":600,"taskIntervalSeconds":900,"publicBudgetMiB":256,"accelerate":false,
+        "notifyDone":false,"notifyReview":false,"allowApprove":true,
+        "soundVolumeDone":20,"soundToneDone":"bell","soundVolumeReview":30,"soundToneReview":"pulse"});
+    set(&mut p, "", global.clone());
+    set(&mut p, "", json!({"messages":false}));
+    let server = json!({"git":false,"tasks":false,"prefetch":false,"gitLimit":1,
+        "gitIntervalSeconds":1200,"taskIntervalSeconds":1800,"accelerate":true,
+        "notifyDone":true,"notifyReview":true,"allowApprove":false,
+        "soundVolumeDone":40,"soundToneDone":"pulse","soundVolumeReview":50,"soundToneReview":"chime"});
+    set(&mut p, A, server.clone());
+    set(&mut p, A, json!({"messages":false,"sound":false}));
+    set(&mut p, B, json!({"messages":true}));
+    drop(p);
+    let mut p = PolicyStore::open(dir.path()).unwrap();
+    let reset = set(&mut p, A, json!({"messages":null,"sound":null}));
+    assert_eq!(reset["settings"]["messages"]["override"], Value::Null);
+    assert_eq!(reset["settings"]["sound"]["override"], Value::Null);
+    for (key, value) in server.as_object().unwrap() {
+        assert_eq!(
+            &reset["settings"][key]["override"], value,
+            "hidden server setting {key}"
+        );
+    }
+    set(&mut p, "", json!({"messages":null}));
+    drop(p);
+    let mut p = PolicyStore::open(dir.path()).unwrap();
+    let device = get(&mut p, "");
+    for (key, value) in global.as_object().unwrap() {
+        assert_eq!(
+            &device["settings"][key]["override"], value,
+            "hidden device setting {key}"
+        );
+    }
+    let other = get(&mut p, B);
+    assert_eq!(other["settings"]["messages"]["override"], true);
+    let local = get(&mut p, A);
+    for (key, value) in server.as_object().unwrap() {
+        assert_eq!(
+            &local["settings"][key]["override"], value,
+            "hidden server setting {key} after reopen"
+        );
+    }
+}
+
+#[test]
+fn desktop_close_pair_is_atomic_device_only_and_revision_guarded() {
+    let (_dir, mut p) = rig();
+    for (ask, keep) in [(true, false), (false, false), (false, true)] {
+        let old = get(&mut p, "");
+        let saved = set(
+            &mut p,
+            "",
+            json!({"askOnClose":ask,"keepRunningOnClose":keep}),
+        );
+        assert_eq!(
+            saved["revision"].as_u64().unwrap(),
+            old["revision"].as_u64().unwrap() + 1
+        );
+        assert_eq!(saved["settings"]["askOnClose"]["value"], ask);
+        assert_eq!(saved["settings"]["keepRunningOnClose"]["value"], keep);
+        // A write reply also carries schedule metadata; compare stable policy reads for rollback.
+        let committed = get(&mut p, "");
+        assert_eq!(committed["revision"], saved["revision"]);
+        assert_eq!(committed["settings"], saved["settings"]);
+        assert!(p
+            .dispatch(
+                &json!({"op":"policy.set","scope":"global","expectedRevision":old["revision"],
+            "patch":{"askOnClose":!ask,"keepRunningOnClose":!keep}})
+            )
+            .is_err());
+        assert_eq!(get(&mut p, ""), committed);
+        assert!(p
+            .dispatch(
+                &json!({"op":"policy.set","scope":"global","expectedRevision":saved["revision"],
+            "patch":{"askOnClose":!ask,"keepRunningOnClose":"invalid"}})
+            )
+            .is_err());
+        assert_eq!(
+            get(&mut p, ""),
+            committed,
+            "rejecting the second boolean rolls back the entire pair"
+        );
+        assert!(p.dispatch(&json!({"op":"policy.set","scope":"server","serverId":A,"expectedRevision":saved["revision"],
+            "patch":{"askOnClose":!ask,"keepRunningOnClose":!keep}})).is_err());
+        assert_eq!(get(&mut p, ""), committed);
+    }
+}

@@ -1,5 +1,6 @@
 package dev.narrafork.connector
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
@@ -21,6 +22,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.animation.DecelerateInterpolator
 import android.widget.*
 import java.util.Locale
 
@@ -67,6 +69,23 @@ internal class NativeUi(val a: Activity) {
     val controlContext: Context get() = if (dark) darkControls else lightControls
 
     fun dp(n: Int) = (a.resources.displayMetrics.density * n + 0.5f).toInt()
+
+    fun finishSettingsMotion(view: View) {
+        view.animate().cancel()
+        view.animate().withStartAction(null).withEndAction(null).setListener(null)
+        view.alpha = 1f; view.translationY = 0f
+    }
+
+    /** Drawing properties only: no hiding, focus changes, layout animation or accessibility-tree changes. */
+    fun settingsMotion(view: View, userAction: Boolean, confirmedSaved: Boolean, reduceMotionNow: Boolean, current: () -> Boolean) {
+        finishSettingsMotion(view)
+        if (!current() || !view.isAttachedToWindow || !view.isShown) return
+        val systemAnimations = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(false)
+        if (!SettingsCatalog.motionAllowed(userAction, confirmedSaved, reduceMotion || reduceMotionNow, systemAnimations)) return
+        view.alpha = 0.94f; view.translationY = dp(4).toFloat()
+        view.animate().alpha(1f).translationY(0f).setDuration(150L).setInterpolator(DecelerateInterpolator())
+            .withEndAction { view.alpha = 1f; view.translationY = 0f }.start()
+    }
 
     private fun shape(fill: Int, radius: Int, stroke: Int? = null, width: Int = 1) =
         GradientDrawable().apply {

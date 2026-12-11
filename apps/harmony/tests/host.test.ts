@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { Connector, displayLeaseMs, displayPage, isPlainHttp, lockedPage, proxyCredentialInput, proxyInput, validId } from '../entry/src/main/ets/host/Connector';
-import type { Bridge, Isolation, NetworkSettings, ProxyConfig, ProxyStatus, ReaderPage, Server } from '../entry/src/main/ets/host/Connector';
+import type { Bridge, Isolation, NetworkSettings, Policy, ProxyConfig, ProxyStatus, ReaderPage, Scalar, Server, Setting } from '../entry/src/main/ets/host/Connector';
 const A='a'.repeat(32), B='b'.repeat(32), P='1'.repeat(32), Q='2'.repeat(32), NEXT='3'.repeat(32);
 const record=(id=A,p=P,url='https://same.invalid/a/'):Server=>({id,profile:p,name:'NF',url,selected:false,authEpoch:1,userId:null,cleanup:null});
 class EngineStub implements Bridge {
@@ -257,10 +257,671 @@ test('Huawei settings catalogue assigns every existing option exactly once and h
   const ui=await Bun.file(new URL('../entry/src/main/ets/pages/PreferencePanel.ets',import.meta.url)).text();
   const keys=[...ui.matchAll(/new Option\('([^']+)'/g)].map(row=>row[1]);
   const categories=[...ui.matchAll(/new PreferenceCategory\('([^']+)'.*?\[(.*?)\](,true)?\)/g)];
-  expect(categories.map(row=>row[1])).toEqual(['appearance','connection','sync','notifications','storage','about']);
-  expect(categories.filter(row=>!row[3]).map(row=>row[1])).toEqual(['sync','notifications','storage']);
+  expect(categories.map(row=>row[1])).toEqual(['appearance','connection','sync','storage','about']);
+  expect(categories.filter(row=>!row[3]).map(row=>row[1])).toEqual(['sync','storage']);
   const placed=categories.flatMap(row=>[...row[2].matchAll(/'([^']+)'/g)].map(key=>key[1]));
   expect(placed.sort()).toEqual(keys.sort());
   expect(new Set(placed).size).toBe(keys.length);
   expect(ui).toContain("if (group.id === 'connection' && !this.serverId)");
+});
+
+const preferenceSource=()=>Bun.file(new URL('../entry/src/main/ets/pages/PreferencePanel.ets',import.meta.url)).text();
+// Execute the actual snapshot/reset helpers without importing ArkUI or claiming SDK build evidence.
+function preferenceHarness(ui:string,core:Connector, exerciseWrites=false) {
+  const methods=['groups','activeGroup','scopeMatches','policyEditable','editable','options','resettable','clearResetDraft','prepareReset','resetVisible','canReset','resetDescription','update',
+    'legacyCharging','canRecoverCharging','clearCharging','prepareCharging','recoverCharging','advanced','visibleOptions','visibleGroups','foregroundReasons','trackingHint','changeCategory','inheritedLabel','selectValue','label','timeKey',
+    'policyReply','policyMatches','allowPolicyPatch','rememberPolicy','clearPolicy','writePolicy','applyPolicyDraft','discardPolicyDraft','policyStatusText','conceal','clearProxyCredentialsDraft',
+    'target','layoutTarget','currentTarget','specialTargets','availableTarget','directoryTargets','searchTargets','rowId','directoryId','searchId','scrollOffset','cancelLocation','invalidateLayout','clearNavigation',
+    'search','toggleAdvanced','locate','applyLocation','queueLocation','recordContent','recordLayout','recordPosition','restoreLocation','reload','aboutToDisappear'];
+  const declarations=methods.map(name=>{
+    const start=ui.indexOf(name==='aboutToDisappear'?`  ${name}(`:`  private ${name}(`);expect(start).toBeGreaterThanOrEqual(0);
+    const open=ui.indexOf('{',start);let end=open+1,depth=1;
+    while(depth>0&&end<ui.length){if(ui[end]==='{')depth++;else if(ui[end]==='}')depth--;end++;}
+    expect(depth).toBe(0);return ui.slice(start,end);
+  });
+  const catalogue=ui.slice(ui.indexOf('class Option {'),ui.indexOf('@Component'));
+  const js=new Bun.Transpiler({loader:'ts'}).transformSync(`${catalogue}\nclass PreferenceModel {\n${declarations.join('\n')}\n}`);
+  const liveHost:{core:Connector|undefined}={core};
+  const appearances:Policy[]=[],frames:(()=>void)[]=[],focus:string[]=[],scroll:{xOffset:number,yOffset:number,animation:boolean}[]=[];
+  const panel=new Function('host','applyAppearance','setTimeout',`${js}\nreturn new PreferenceModel();`)(liveHost,
+    (policy:Policy,_context:unknown,owner:Connector)=>{if(owner.acceptGlobalAppearance(policy))appearances.push(policy);},
+    (job:()=>void)=>{frames.push(job);return frames.length;});
+  const pending:Promise<void>[]=[];
+  Object.assign(panel,{serverId:A,profile:'',authEpoch:0,selected:false,generation:1,values:null,busy:false,confirm:'',message:'',resetKeys:[],resetNames:[],query:'',advancedOpen:false,category:'',wide:false,
+    targetKey:'',layoutVersion:0,readyLayout:-1,advancedCategories:[],directoryTarget:null,directoryOffset:0,entryTarget:null,pendingTarget:null,pendingFocus:'',pendingOffset:-1,navigationSerial:0,navigationVisible:true,rowPositions:{},contentTop:undefined,legacy:null,
+    chargingConfirm:false,chargingRevision:-1,chargingGeneration:-1,chargingCore:undefined,
+    resetRevision:-1,resetServerId:'',resetGeneration:-1,resetCore:undefined,t:(zh:string,_en:string)=>zh,run:(job:()=>Promise<void>)=>{pending.push(job());}});
+  let scrollY=0;
+  panel.scroller={currentOffset:()=>({xOffset:0,yOffset:scrollY}),scrollTo:(options:{xOffset:number,yOffset:number,animation:boolean})=>{scroll.push(options);scrollY=options.yOffset;}};
+  panel.getUIContext=()=>({getFocusController:()=>({requestFocus:(id:string)=>{focus.push(id);}})});
+  panel.policyDrafts={};panel.policyStatus='';panel.ctx=()=>({});panel.reveal=true;
+  const reads:number[]=[];panel.load=async(gen:number)=>{reads.push(gen);};const actualReload=panel.reload.bind(panel);
+  panel.reloadCalls=0;panel.reload=()=>{panel.reloadCalls++;panel.generation++;};
+  if(exerciseWrites){const write=panel.writePolicy.bind(panel);panel.writePolicy=(patch:Record<string,Scalar|null>)=>{const job=write(patch);pending.push(job);return job;};}
+  else panel.writePolicy=(patch:Record<string,Scalar|null>)=>{const job=core.patchSettings(panel.serverId,panel.values.revision,patch);pending.push(job);return job;};
+  return {panel,pending,liveHost,appearances,frames,focus,scroll,reads,actualReload,setScroll:(value:number)=>{scrollY=value;},flushFrames:()=>{while(frames.length)frames.shift()!();}};
+}
+const policySetting=(value:Scalar,override:Scalar|null=value,metadata:Partial<Setting>={}):Setting=>
+  ({value,override,source:override===null?'global':'server',...metadata});
+const serverPolicy=(settings:Record<string,Setting>,revision=21):Policy=>({revision,scope:'server',serverId:A,settings,blockedReasons:[]});
+
+describe('Huawei executable preferences and preservation of hidden historical overrides',()=>{
+  test('retired shared settings and rebuild have no UI entry; unsupported host settings never become editing entries',async()=>{
+    const ui=await preferenceSource(),keys=[...ui.matchAll(/new Option\('([^']+)'/g)].map(row=>row[1]);
+    for(const key of ['git','tasks','prefetch','gitLimit','gitIntervalSeconds','taskIntervalSeconds','publicBudgetMiB','accelerate','notifyDone','notifyReview','allowApprove']) {
+      expect(keys).not.toContain(key);expect(ui).not.toContain(`'${key}'`);
+    }
+    for(const key of ['background','status','messages','chat','review','notifyWaiting','notifyChat','sound','quietEnabled','quietStart','quietEnd','reduceMotion','chargingOnly','respectPowerSaving'])expect(keys).not.toContain(key);
+    for(const key of ['autoFollowActive','pauseAll','unmeteredOnly','cacheMessages','offlineLeaseMinutes','hotLimit','activityLimit'])expect(keys).toContain(key);
+    expect(ui).not.toMatch(/notificationPermission\(\)|requestNotificationPermission\(/);
+    expect(ui).not.toMatch(/Request rebuild|请求重建索引|\.rebuild\s*\(|\.reset\s*\(|policy\.reset/);
+    expect(ui).toContain('this.prepareReset()');expect(ui).toContain('this.resetNames.join');
+    expect(ui).toContain('this.writePolicy(patch)');expect(ui).toContain('core.saveSettings(id,revision,patch)');
+    expect(ui).toContain('core.setLegacyConsent');expect(ui).toContain('core.usage(this.serverId)');
+    expect(ui).toContain('THIRD-PARTY-NOTICES.txt');
+    const controls=ui.slice(ui.indexOf('  clearControls()'),ui.indexOf('  categoryDetail('));
+    expect(controls).toContain('core.clearPublic(id)');expect(controls).toContain('core.clearReader(id)');
+    expect(controls).toContain('登录');expect(controls).toContain('Sign-in');
+    expect(controls).toContain('不执行清理');expect(controls).toContain('缓存仍按恢复后的配额和期限管理');
+    expect(controls).toContain('Unlisted, hidden or read-only overrides');
+    expect(controls).not.toContain('账号与缓存保持不变');expect(controls).not.toContain('account and cache stay intact');
+    expect(controls).not.toMatch(/cleanup\(|logout|clearSecrets|clearAlerts|clearAllCookies|deleteAllData/);
+  });
+  test('batch patches use a single existing policy.set with the supplied revision, never a site eraser',async()=>{
+    const {c,e,s}=await create();e.requests=[];
+    await c.patchSettings(A,21,{background:null,chat:null});await c.patchSettings('',22,{background:false,activityLimit:0});
+    expect(e.requests).toEqual([
+      {op:'policy.set',scope:'server',serverId:A,expectedRevision:21,patch:{background:null,chat:null}},
+      {op:'policy.set',scope:'global',expectedRevision:22,patch:{background:false,activityLimit:0}}
+    ]);expect(s.log).toEqual([]);
+  });
+  test('reset names only available editable local overrides, preserving unsupported, unknown and readonly rows',async()=>{
+    const {c,e,s}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c);
+    const snapshot:Policy&{resetKeys:string[]}=Object.assign(serverPolicy({
+      autoFollowActive:policySetting(true,true,{type:'boolean',scope:'both',editable:true,readOnly:false}),
+      activityLimit:policySetting(0,0,{type:'integer'}),retentionDays:policySetting(0,0,{type:'integer'}),
+      cacheMessages:policySetting(true,true,{readOnly:true}),messageBudgetMiB:policySetting(32,32,{editable:false}),
+      hotLimit:policySetting(6,6,{type:'futureInteger'}),offlineLeaseMinutes:{value:15,source:'server'} as Setting,
+      pauseAll:policySetting(true,true,{scope:'globalOnly'}),chargingOnly:policySetting(true,true,{scope:'globalOnly'}),
+      background:policySetting(true),chat:policySetting(true),sound:policySetting(true),
+      keySave:policySetting('Ctrl+S','Ctrl+S',{type:'shortcut'}),git:policySetting(true),futureHidden:policySetting(true)
+    }),{resetKeys:['futureHidden','git','sound','messages','keySave']});
+    panel.values=snapshot;panel.prepareReset();
+    expect(panel.confirm).toBe('reset');expect(panel.resetRevision).toBe(21);expect(panel.resetServerId).toBe(A);
+    expect(panel.resetKeys).toEqual(['autoFollowActive','activityLimit','retentionDays']);
+    expect(panel.resetNames).toEqual(['自动跟踪活跃叙述者','总跟踪预算','正文保留天数']);expect(e.requests).toEqual([]);
+    panel.resetVisible();await Promise.all(pending);
+    expect(e.requests).toEqual([{op:'policy.set',scope:'server',serverId:A,expectedRevision:21,patch:{autoFollowActive:null,activityLimit:null,retentionDays:null}}]);
+    for(const key of ['futureHidden','git','sound','background','chat','cacheMessages','messageBudgetMiB','chargingOnly','keySave'])expect(snapshot.settings[key].override).not.toBeNull();
+    expect(s.log).toEqual([]);
+    panel.update('futureHidden',null);panel.update('git',null);panel.update('cacheMessages',null);panel.update('pauseAll',null);panel.update('chargingOnly',null);
+    expect(e.requests).toHaveLength(1);
+  });
+  test('setting and whole-policy permission hints are boolean and fail closed when malformed, while absence stays compatible',async()=>{
+    const ui=await preferenceSource(),{c,e}=await create();e.requests=[];
+    for(const location of ['setting','policy'])for(const field of ['editable','readOnly']) {
+      for(const value of [undefined,true,false,null,0,1,'true','false',{},[]]) {
+        const {panel,pending}=preferenceHarness(ui,c);
+        const setting=(location==='setting'?{...policySetting(true),[field]:value}:policySetting(true)) as unknown as Setting;
+        const snapshot=serverPolicy({autoFollowActive:setting});
+        panel.values=location==='policy'?{...snapshot,[field]:value}:snapshot;panel.prepareReset();
+        const allowed=value===undefined||(field==='editable'?value===true:value===false);
+        expect(panel.resetKeys).toEqual(allowed?['autoFollowActive']:[]);
+        expect(panel.options(panel.groups().find((group:any)=>group.id==='sync')).map((opt:any)=>opt.key)).toContain('autoFollowActive');
+        panel.update('autoFollowActive',false);await Promise.all(pending);
+        expect(e.requests.length).toBe(allowed?1:0);e.requests=[];
+      }
+    }
+  });
+  test('snapshot scope requires an exact server ID or explicit global null, never a missing legacy field',async()=>{
+    const ui=await preferenceSource(),{c,e}=await create();e.requests=[];
+    for(const id of [undefined,null,'',B]) {
+      const {panel,pending}=preferenceHarness(ui,c);panel.values={...serverPolicy({autoFollowActive:policySetting(true)}),serverId:id};
+      panel.prepareReset();panel.resetVisible();panel.update('autoFollowActive',false);
+      expect(panel.resetKeys).toEqual([]);expect(pending).toEqual([]);
+    }
+    const {panel}=preferenceHarness(ui,c);panel.serverId='';
+    const global:Policy={revision:21,scope:'global',serverId:null,settings:{autoFollowActive:policySetting(true)},blockedReasons:[]};
+    expect(panel.scopeMatches(global)).toBe(true);expect(panel.resettable(global).map((opt:any)=>opt.key)).toEqual(['autoFollowActive']);
+    for(const id of [undefined,'',A])expect(panel.scopeMatches({...global,serverId:id})).toBe(false);
+    expect(e.requests).toEqual([]);
+  });
+  test('a changed scope, revision, generation or confirmation cannot send the frozen reset draft',async()=>{
+    const ui=await preferenceSource(),{c,e}=await create();e.requests=[];
+    for(const change of [
+      (panel:any)=>{panel.serverId=B;},(panel:any)=>{panel.generation++;},
+      (panel:any)=>{panel.values={...panel.values,revision:22};},(panel:any)=>{panel.confirm='';},
+      (panel:any)=>{panel.values={...panel.values,serverId:B};},(panel:any)=>{delete panel.values.serverId;},(panel:any)=>{panel.busy=true;},
+      (panel:any)=>{panel.values.readOnly=true;},(panel:any)=>{panel.values.editable=false;},
+      (panel:any)=>{panel.values.readOnly='false';},(panel:any)=>{panel.values.editable=null;}
+    ]) {
+      const {panel,pending}=preferenceHarness(ui,c);panel.values=serverPolicy({autoFollowActive:policySetting(true)});
+      panel.prepareReset();change(panel);panel.resetVisible();expect(pending).toEqual([]);
+    }
+    const {panel,pending}=preferenceHarness(ui,c);panel.values=serverPolicy({status:policySetting(true,null),futureHidden:policySetting(true)});
+    panel.prepareReset();panel.resetVisible();expect(panel.confirm).toBe('');expect(panel.resetKeys).toEqual([]);expect(pending).toEqual([]);
+    expect(e.requests).toEqual([]);
+  });
+  test('every confirmed key must remain visible, editable and overridden even when the revision is unchanged',async()=>{
+    const ui=await preferenceSource(),{c,e}=await create();e.requests=[];
+    for(const change of [
+      (panel:any)=>{panel.values.settings.autoFollowActive.readOnly=true;},(panel:any)=>{panel.values.settings.autoFollowActive.editable=false;},
+      (panel:any)=>{panel.values.settings.autoFollowActive.readOnly='false';},(panel:any)=>{panel.values.settings.autoFollowActive.override=null;},
+      (panel:any)=>{delete panel.values.settings.autoFollowActive.override;},(panel:any)=>{panel.values.settings.autoFollowActive.scope='globalOnly';},
+      (panel:any)=>{delete panel.values.settings.autoFollowActive;},(panel:any)=>{panel.values.settings.autoFollowActive.type='unknown';}
+    ]) {
+      const {panel,pending}=preferenceHarness(ui,c);panel.values=serverPolicy({autoFollowActive:policySetting(true),cacheMessages:policySetting(false)});
+      panel.prepareReset();expect(panel.resetKeys).toEqual(['autoFollowActive','cacheMessages']);change(panel);
+      expect(panel.values.revision).toBe(21);panel.resetVisible();expect(pending).toEqual([]);
+    }
+    expect(e.requests).toEqual([]);
+  });
+  test('later resettable keys never expand the list already named in the reset confirmation',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c);
+    panel.values=serverPolicy({autoFollowActive:policySetting(true),cacheMessages:policySetting(true,null)});panel.prepareReset();
+    expect(panel.resetKeys).toEqual(['autoFollowActive']);expect(panel.resetNames).toEqual(['自动跟踪活跃叙述者']);
+    panel.values.settings.cacheMessages.override=true;panel.values.settings.cacheMessages.source='server';panel.values.settings.activityLimit=policySetting(0);
+    expect(panel.values.revision).toBe(21);panel.resetVisible();await Promise.all(pending);
+    expect(e.requests).toEqual([{op:'policy.set',scope:'server',serverId:A,expectedRevision:21,patch:{autoFollowActive:null}}]);
+    expect(panel.resetKeys).toEqual(['autoFollowActive']);expect(panel.resetNames).toEqual(['自动跟踪活跃叙述者']);
+  });
+  test('revision conflicts remain rejected without rebasing or retrying the null patch',async()=>{
+    class ConflictStub extends EngineStub {
+      exec(native:boolean,handle:string,raw:string) {
+        const result=super.exec(native,handle,raw);
+        return JSON.parse(raw).op==='policy.set'?JSON.stringify({ok:false,error:'revisionConflict'}):result;
+      }
+    }
+    const {c,e,s}=await create(new ConflictStub());e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c);
+    panel.values=serverPolicy({autoFollowActive:policySetting(true)});panel.prepareReset();panel.resetVisible();
+    await expect(pending[0]).rejects.toThrow('revisionConflict');
+    expect(e.requests).toEqual([{op:'policy.set',scope:'server',serverId:A,expectedRevision:21,patch:{autoFollowActive:null}}]);expect(s.log).toEqual([]);
+  });
+  test('clearing public or private reader caches leaves login, credentials and site storage intact',async()=>{
+    const {c,e,s}=await create();e.requests=[];await c.clearPublic(A);await c.clearReader(A);
+    expect(e.requests).toEqual([{op:'assets.clear',serverId:A},{op:'assets.gc',serverId:A},{op:'reader.clear',serverId:A}]);expect(s.log).toEqual([]);
+  });
+});
+
+const globalPolicy=(settings:Record<string,Setting>,revision=21):Policy=>({revision,scope:'global',serverId:null,settings,blockedReasons:[]});
+const chargingSetting=(metadata:Partial<Setting>={}):Setting=>({value:true,override:true,parentValue:false,source:'global',scope:'globalOnly',type:'boolean',...metadata});
+
+describe('Huawei host capabilities, explicit legacy charging recovery and advanced presentation',()=>{
+  test('only an actual saved global charging override qualifies; inactive or malformed rows never do',async()=>{
+    const {c,e}=await create();e.requests=[];const ui=await preferenceSource();
+    for(const metadata of [{},{value:false},{value:'true'},{override:null},{override:false},{source:'builtin'},{source:'server'},
+      {type:'choice'},{scope:'both'},{parentValue:true},{parentValue:undefined}]) {
+      const {panel,pending}=preferenceHarness(ui,c);panel.serverId='';panel.values=globalPolicy({chargingOnly:chargingSetting(metadata as Partial<Setting>)});
+      expect(panel.legacyCharging()!==null).toBe(Object.keys(metadata).length===0);expect(pending).toEqual([]);
+    }
+    const {panel}=preferenceHarness(ui,c);panel.serverId='';
+    for(const values of [globalPolicy({}),{...globalPolicy({chargingOnly:chargingSetting()}),serverId:A},
+      {...globalPolicy({chargingOnly:chargingSetting()}),revision:-1},{...globalPolicy({chargingOnly:chargingSetting()}),revision:1.5},
+      {...globalPolicy({chargingOnly:chargingSetting()}),settings:null}]) {panel.values=values;expect(panel.legacyCharging()).toBeNull();}
+    panel.values=globalPolicy({chargingOnly:chargingSetting()});panel.serverId=A;expect(panel.legacyCharging()).toBeNull();expect(e.requests).toEqual([]);
+  });
+  test('inspection and preparation never write; explicit confirmation clears only charging with the captured revision',async()=>{
+    const {c,e,s}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c);panel.serverId='';
+    const before=globalPolicy({chargingOnly:chargingSetting(),autoFollowActive:policySetting(true,true,{source:'global'}),reduceMotion:policySetting(true)});
+    panel.values=before;expect(panel.legacyCharging()).not.toBeNull();expect(panel.canRecoverCharging()).toBe(true);
+    panel.query='chargingOnly';expect(panel.visibleGroups().map((group:any)=>group.id)).toEqual(['sync']);
+    expect(panel.visibleOptions(panel.groups().find((group:any)=>group.id==='sync'))).toEqual([]);expect(e.requests).toEqual([]);
+    panel.prepareCharging();expect(panel.chargingConfirm).toBe(true);expect(panel.chargingRevision).toBe(21);expect(pending).toEqual([]);expect(e.requests).toEqual([]);
+    panel.recoverCharging();await Promise.all(pending);panel.recoverCharging();
+    expect(e.requests).toEqual([{op:'policy.set',scope:'global',expectedRevision:21,patch:{chargingOnly:null}}]);
+    expect(panel.chargingConfirm).toBe(false);expect(before.settings.autoFollowActive.value).toBe(true);expect(before.settings.reduceMotion.value).toBe(true);expect(s.log).toEqual([]);
+  });
+  test('cancelling or changing scope, generation, revision, permission, saved row or core suppresses recovery',async()=>{
+    const {c,e}=await create();e.requests=[];const ui=await preferenceSource();
+    const changes=[(p:any)=>p.clearCharging(),(p:any)=>{p.serverId=A;},(p:any)=>{p.generation++;},(p:any)=>{p.values.revision++;},
+      (p:any)=>{p.values.serverId=A;},(p:any)=>{p.values.scope='server';},(p:any)=>{p.values.readOnly=true;},(p:any)=>{p.values.editable=false;},
+      (p:any)=>{p.values.settings.chargingOnly.readOnly=true;},(p:any)=>{p.values.settings.chargingOnly.editable='true';},
+      (p:any)=>{p.values.settings.chargingOnly.value=false;},(p:any)=>{p.values.settings.chargingOnly.override=null;},
+      (p:any)=>{p.values.settings.chargingOnly.source='builtin';},(p:any)=>{p.values.settings.chargingOnly.parentValue=true;},
+      (p:any)=>{delete p.values.settings.chargingOnly;},(p:any)=>{p.busy=true;},(_p:any,h:any)=>{h.core=undefined;}];
+    for(const change of changes){const {panel,pending,liveHost}=preferenceHarness(ui,c);panel.serverId='';panel.values=globalPolicy({chargingOnly:chargingSetting()});
+      panel.prepareCharging();change(panel,liveHost);panel.recoverCharging();expect(pending).toEqual([]);}
+    expect(e.requests).toEqual([]);
+  });
+  test('readonly and malformed permission flags still show the saved restriction but cannot clear it',async()=>{
+    const {c,e}=await create();e.requests=[];const ui=await preferenceSource();
+    for(const location of ['row','policy'])for(const [key,blocked] of [['editable',false],['readOnly',true],['editable','true'],['readOnly','false'],['editable',null],['readOnly',null]]) {
+      const {panel,pending}=preferenceHarness(ui,c);panel.serverId='';panel.values=globalPolicy({chargingOnly:chargingSetting()});
+      if(location==='row')panel.values.settings.chargingOnly[key]=blocked;else panel.values[key]=blocked;
+      expect(panel.legacyCharging()).not.toBeNull();expect(panel.canRecoverCharging()).toBe(false);panel.prepareCharging();panel.recoverCharging();expect(pending).toEqual([]);
+    }
+    expect(e.requests).toEqual([]);
+  });
+  test('hidden charging and unsupported settings never enter generic editors or bulk resets',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c);panel.serverId='';
+    panel.values=globalPolicy({chargingOnly:chargingSetting(),autoFollowActive:policySetting(true,true,{source:'global'}),sound:policySetting(true),reduceMotion:policySetting(true)});
+    panel.query='chargingOnly';expect(panel.resettable(panel.values).map((opt:any)=>opt.key)).toEqual(['autoFollowActive']);
+    panel.update('chargingOnly',false);panel.update('sound',false);panel.update('reduceMotion',false);expect(pending).toEqual([]);expect(e.requests).toEqual([]);
+  });
+  test('legacy charging CAS conflicts cannot replay or silently remove another setting',async()=>{
+    class ConflictStub extends EngineStub {exec(native:boolean,handle:string,raw:string){const result=super.exec(native,handle,raw);
+      return JSON.parse(raw).op==='policy.set'?JSON.stringify({ok:false,error:'revisionConflict'}):result;}}
+    const {c,e,s}=await create(new ConflictStub());e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c);panel.serverId='';
+    panel.values=globalPolicy({chargingOnly:chargingSetting()});panel.prepareCharging();panel.recoverCharging();await expect(pending[0]).rejects.toThrow('revisionConflict');
+    panel.recoverCharging();expect(e.requests).toEqual([{op:'policy.set',scope:'global',expectedRevision:21,patch:{chargingOnly:null}}]);expect(s.log).toEqual([]);
+  });
+  test('changing category invalidates charging confirmation without persisting the search input',async()=>{
+    const {c,e}=await create();e.requests=[];const ui=await preferenceSource();const {panel,pending}=preferenceHarness(ui,c);panel.serverId='';
+    panel.values=globalPolicy({chargingOnly:chargingSetting()});panel.query='chargingOnly';panel.prepareCharging();panel.changeCategory();panel.recoverCharging();
+    expect(panel.chargingConfirm).toBe(false);expect(pending).toEqual([]);expect(e.requests).toEqual([]);
+    expect(ui).toContain("this.clearProxyCredentialsDraft(); this.clearCharging(); this.query='';");
+    expect(ui).toContain("this.query=''; this.advancedOpen=false; this.clearCharging();");
+    expect(ui).toContain('The old value is never cleared automatically.');
+  });
+  test('only available category subsets are shown and historical category aliases stay nonmutating',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel}=preferenceHarness(await preferenceSource(),c);panel.serverId='';panel.wide=true;
+    panel.values=globalPolicy({theme:policySetting('system'),language:policySetting('system'),autoFollowActive:policySetting(true),cacheMessages:policySetting(true)});
+    expect(panel.groups().map((group:any)=>group.id)).toEqual(['appearance','connection','sync','storage','about']);
+    expect(panel.groups().map((group:any)=>group.zh)).toEqual(['外观','连接与代理','同步与跟踪','隐私与存储','关于与维护']);
+    panel.category='account';expect(panel.activeGroup().id).toBe('storage');panel.category='notifications';expect(panel.activeGroup().id).toBe('about');
+    panel.serverId=A;panel.values=serverPolicy({autoFollowActive:policySetting(true),cacheMessages:policySetting(true)});
+    expect(panel.groups().map((group:any)=>group.id)).toEqual(['sync','storage']);expect(e.requests).toEqual([]);
+  });
+  test('search finds advanced preferences but cannot shrink the available-reset inventory',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel}=preferenceHarness(await preferenceSource(),c);
+    panel.values=serverPolicy({autoFollowActive:policySetting(true),cacheMessages:policySetting(true),messageBudgetMiB:policySetting(32),retentionDays:policySetting(30),offlineLeaseMinutes:policySetting(15)});
+    panel.query='messageBudgetMiB';expect(panel.visibleGroups().map((group:any)=>group.id)).toEqual(['storage']);
+    const storage=panel.groups().find((group:any)=>group.id==='storage');expect(panel.visibleOptions(storage).map((opt:any)=>opt.key)).toEqual(['messageBudgetMiB']);
+    expect(panel.advanced('messageBudgetMiB')).toBe(true);expect(panel.advanced('offlineLeaseMinutes')).toBe(false);
+    expect(panel.resettable(panel.values).map((opt:any)=>opt.key)).toEqual(['autoFollowActive','cacheMessages','messageBudgetMiB','retentionDays','offlineLeaseMinutes']);expect(e.requests).toEqual([]);
+  });
+  test('the advanced classifier preserves main privacy and discovery controls and excludes dead host settings',async()=>{
+    const {c}=await create();const ui=await preferenceSource(),{panel}=preferenceHarness(ui,c);
+    for(const key of ['pauseAll','unmeteredOnly','hotLimit','activityLimit','privateBudgetMiB','messageBudgetMiB','retentionDays'])expect(panel.advanced(key)).toBe(true);
+    for(const key of ['autoFollowActive','cacheMessages','offlineLeaseMinutes','theme','language','restoreSelected','chargingOnly'])expect(panel.advanced(key)).toBe(false);
+    expect(ui).toContain('this.advancedOpen||!!this.query.trim()||this.advanced(this.editKey)');
+    expect(ui).toContain('Search settings, including advanced items');expect(ui).toContain('Quotas are ceilings, not preallocated space.');
+  });
+  test('foreground explanations discard unavailable background conditions but retain actual network and old charge constraints',async()=>{
+    const {c}=await create();const {panel}=preferenceHarness(await preferenceSource(),c);panel.serverId='';
+    panel.values={...globalPolicy({autoFollowActive:policySetting(true)}),blockedReasons:['backgroundOff','ineligible','powerSaving','notificationPermissionDenied','quietHours','pausedAll','metered','notCharging','offline']};
+    expect(panel.foregroundReasons()).toEqual(['pausedAll','metered','notCharging','offline']);
+  });
+  test('tracking explanations calculate real mobile caps and the union with message demand',async()=>{
+    const {c}=await create();const ui=await preferenceSource();
+    for(const [hot,total,messages,tracking] of [[50,0,6,16],[3,0,3,3],[2,99,2,16],[1,1,1,1]]) {
+      const {panel}=preferenceHarness(ui,c);panel.t=(_zh:string,en:string)=>en;
+      panel.values=serverPolicy({hotLimit:policySetting(hot),activityLimit:policySetting(total)});
+      expect(panel.trackingHint()).toContain('6 message sessions and 16 total tracked sessions');
+      expect(panel.trackingHint()).toContain(`Current runtime budget: ${messages} message sessions and ${tracking} total tracked sessions.`);
+    }
+  });
+  test('missing, noninteger or malformed tracking rows never invent a current budget',async()=>{
+    const {c}=await create();const ui=await preferenceSource();
+    for(const settings of [{hotLimit:policySetting(50)},{activityLimit:policySetting(0)},
+      {hotLimit:policySetting(6.5),activityLimit:policySetting(16)}, {hotLimit:policySetting(-1),activityLimit:policySetting(16)},
+      {hotLimit:policySetting(6),activityLimit:policySetting('16')},{hotLimit:policySetting(6,6,{type:'boolean'}),activityLimit:policySetting(16)}]) {
+      const {panel}=preferenceHarness(ui,c);panel.t=(_zh:string,en:string)=>en;panel.values=serverPolicy(settings);
+      expect(panel.trackingHint()).toContain('Mobile runtime caps');expect(panel.trackingHint()).not.toContain('Current runtime budget');
+    }
+  });
+});
+
+describe('Huawei scoped read-only search navigation; extracted helpers, not ArkUI SDK evidence',()=>{
+  const area=(y:number)=>({globalPosition:{y}});
+  const group=(panel:any,id:string)=>panel.groups().find((entry:any)=>entry.id===id);
+  const result=(panel:any,id:string,key:string)=>panel.searchTargets(group(panel,id)).find((entry:any)=>entry.key===key);
+  const enter=(panel:any,target:any)=>{const previous=panel.category;panel.locate(target);if(panel.category!==previous)panel.changeCategory();};
+  const layout=(h:ReturnType<typeof preferenceHarness>,target:any,position=540,directory=false)=>{
+    const offset=h.panel.scrollOffset()??0,scope=h.panel.target('','','',''),row=h.panel.layoutTarget(target);
+    h.panel.recordContent(scope,area(70-offset));h.panel.recordLayout(scope,area(140-offset));
+    h.panel.recordPosition(row,directory?h.panel.directoryId(row):h.panel.rowId(row),area(70+position-offset));return row;
+  };
+  test('search includes current categories, keys, translated names and advanced readonly rows, but not unavailable or hidden settings',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c);panel.serverId='';
+    panel.values=globalPolicy({theme:policySetting('system',null,{readOnly:true}),language:policySetting('en'),restoreSelected:policySetting(true),autoFollowActive:policySetting(true),
+      pauseAll:policySetting(false),cacheMessages:policySetting(true),messageBudgetMiB:policySetting(32,32,{readOnly:true}),futureHidden:policySetting(true),sound:policySetting(true)});
+    for(const term of [' Appearance ','外观','Theme and language']) {
+      panel.search(term);expect(panel.directoryTargets().map((entry:any)=>entry.category)).toEqual(['appearance']);
+      expect(panel.searchTargets(group(panel,'appearance')).map((entry:any)=>entry.key)).toEqual(['theme','language']);
+    }
+    panel.search('界面语言');expect(result(panel,'appearance','language')).toBeDefined();panel.search('messagebudgetmib');
+    const readonly=result(panel,'storage','messageBudgetMiB');expect(readonly).toBeDefined();expect(panel.availableTarget(readonly)).toBe(true);
+    panel.search('advanced');expect(panel.visibleGroups().map((entry:any)=>entry.id)).toEqual(['sync','storage']);
+    panel.search('futureHidden');expect(panel.directoryTargets()).toEqual([]);panel.search('sound');expect(panel.directoryTargets()).toEqual([]);
+    panel.serverId=A;panel.values=serverPolicy({autoFollowActive:policySetting(true),cacheMessages:policySetting(true),messageBudgetMiB:policySetting(32),activityLimit:policySetting(16,16,{scope:'globalOnly'}),theme:policySetting('dark')});
+    panel.search('advanced');expect(panel.visibleGroups().map((entry:any)=>entry.id)).toEqual(['storage']);
+    for(const term of ['theme','activityLimit','proxy','notices']){panel.search(term);expect(panel.directoryTargets()).toEqual([]);}
+    panel.search('messageBudgetMiB');panel.values=null;expect(panel.directoryTargets()).toEqual([]);
+    panel.values={...serverPolicy({messageBudgetMiB:policySetting(32)}),serverId:B};expect(panel.directoryTargets()).toEqual([]);
+    expect(pending).toEqual([]);expect(e.requests).toEqual([]);
+  });
+  test('a concrete advanced readonly result focuses its display row after layout without editing, saving or clearing',async()=>{
+    const {c,e,s}=await create();e.requests=[];const h=preferenceHarness(await preferenceSource(),c,true),{panel,pending}=h;
+    panel.values=serverPolicy({cacheMessages:policySetting(true),messageBudgetMiB:policySetting(32,32,{readOnly:true})});panel.search('messageBudgetMiB');
+    panel.policyDrafts={cacheMessages:false};h.setScroll(144);const target=result(panel,'storage','messageBudgetMiB');enter(panel,target);
+    expect(panel.category).toBe('storage');expect(panel.query).toBe('messageBudgetMiB');expect(panel.advancedOpen).toBe(true);expect(panel.targetKey).toBe('messageBudgetMiB');
+    expect(panel.editKey).toBe('');expect(panel.confirm).toBe('');expect(panel.policyDrafts).toEqual({cacheMessages:false});
+    h.flushFrames();expect(h.focus).toEqual([]);expect(h.scroll).toEqual([]); // A timer alone is not proof that a row exists.
+    const destination=layout(h,target);h.flushFrames();expect(h.focus).toEqual([panel.rowId(destination)]);expect(h.scroll).toEqual([{xOffset:0,yOffset:532,animation:false}]);
+    expect(panel.pendingTarget).toBeNull();expect(pending).toEqual([]);expect(e.requests).toEqual([]);expect(s.log).toEqual([]);
+  });
+  test('by-value layout callbacks may retain the initial query in the same scope, but their old focus intent remains rejected',async()=>{
+    const {c,e}=await create();e.requests=[];const h=preferenceHarness(await preferenceSource(),c),{panel}=h;
+    panel.values=serverPolicy({messageBudgetMiB:policySetting(32)});panel.category='storage';
+    const originalScope=panel.target('','','',''),originalRow=result(panel,'storage','messageBudgetMiB');
+    panel.search('messageBudgetMiB');const current=result(panel,'storage','messageBudgetMiB');panel.locate(current);
+    expect(panel.currentTarget(originalRow)).toBe(false);expect(panel.currentTarget(originalRow,false)).toBe(true);
+    panel.recordContent(originalScope,area(70));panel.recordPosition(originalRow,panel.rowId(originalRow),area(610));h.flushFrames();
+    expect(h.focus).toEqual([]);expect(h.scroll).toEqual([]);expect(panel.rowPositions).toEqual({});
+    const destination=layout(h,current);h.flushFrames();expect(h.focus).toEqual([panel.rowId(destination)]);expect(h.scroll.map(entry=>entry.yOffset)).toEqual([532]);expect(e.requests).toEqual([]);
+  });
+  test('narrow category round trips retain query, per-category expansion, result focus and the directory scroll offset',async()=>{
+    const {c,e}=await create();e.requests=[];const h=preferenceHarness(await preferenceSource(),c),{panel}=h;
+    panel.values=serverPolicy({cacheMessages:policySetting(true),messageBudgetMiB:policySetting(32)});panel.search('messageBudgetMiB');h.setScroll(144);
+    const target=result(panel,'storage','messageBudgetMiB');layout(h,target,280,true);enter(panel,target);const detail=layout(h,target);h.flushFrames();
+    panel.category='';panel.changeCategory();const directory=layout(h,target,280,true);h.flushFrames();
+    expect(panel.query).toBe('messageBudgetMiB');expect(panel.advancedCategories).toEqual(['storage']);expect(panel.advancedOpen).toBe(false);
+    expect(h.focus).toEqual([panel.rowId(detail),panel.directoryId(directory)]);expect(h.scroll.map(entry=>entry.yOffset)).toEqual([532,144]);
+    const category=panel.directoryTargets()[0];enter(panel,category);expect(panel.category).toBe('storage');expect(panel.advancedOpen).toBe(true);
+    const heading=layout(h,category,140);h.flushFrames();expect(h.focus.at(-1)).toBe(panel.rowId(heading));expect(e.requests).toEqual([]);
+  });
+  test('explicit expansion is remembered separately for each available category, and changing categories still cancels confirmations',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel}=preferenceHarness(await preferenceSource(),c);panel.serverId='';
+    panel.values=globalPolicy({autoFollowActive:policySetting(true),hotLimit:policySetting(6),cacheMessages:policySetting(true),messageBudgetMiB:policySetting(32)});panel.query='budget';
+    panel.category='sync';panel.changeCategory();panel.toggleAdvanced();expect(panel.advancedOpen).toBe(true);
+    panel.category='storage';panel.changeCategory();expect(panel.advancedOpen).toBe(false);panel.toggleAdvanced();
+    panel.confirm='reset';panel.chargingConfirm=true;panel.category='sync';panel.changeCategory();expect(panel.advancedOpen).toBe(true);expect(panel.confirm).toBe('');expect(panel.chargingConfirm).toBe(false);
+    panel.toggleAdvanced();panel.category='storage';panel.changeCategory();expect(panel.advancedOpen).toBe(true);expect(panel.advancedCategories).toEqual(['storage']);expect(panel.query).toBe('budget');expect(e.requests).toEqual([]);
+  });
+  test('scope, profile, auth epoch, selection, generation, core, visibility and query changes reject old clicks and queued focus or area callbacks',async()=>{
+    const {c,e}=await create(),{c:other,e:otherEngine}=await create();e.requests=[];otherEngine.requests=[];const ui=await preferenceSource();
+    const changes=[(p:any)=>{p.serverId=B;},(p:any)=>{p.profile='rotated-profile';},(p:any)=>{p.authEpoch++;},(p:any)=>{p.selected=!p.selected;},
+      (p:any)=>{p.generation++;},(p:any)=>{p.reveal=false;},(p:any)=>{p.navigationVisible=false;},(_p:any,h:any)=>{h.core=other;},(p:any)=>{p.query='cacheMessages';}];
+    for(const [index,change] of changes.entries())for(const queued of [false,true]) {
+      const h=preferenceHarness(ui,c),{panel}=h;panel.values=serverPolicy({cacheMessages:policySetting(true),messageBudgetMiB:policySetting(32)});panel.search('messageBudgetMiB');
+      const target=result(panel,'storage','messageBudgetMiB');if(queued){enter(panel,target);layout(h,target);}
+      change(panel,h.liveHost);panel.locate(target);const positions={...panel.rowPositions},top=panel.contentTop;
+      panel.recordPosition(target,panel.rowId(target),area(999));panel.recordContent(target,area(999));h.flushFrames();
+      if(index<changes.length-1){expect(panel.rowPositions).toEqual(positions);expect(panel.contentTop).toBe(top);} // Query-independent geometry may update within the same scope, never its old focus intent.
+      expect(h.focus).toEqual([]);expect(h.scroll).toEqual([]);if(!queued)expect(panel.category).toBe('');expect(h.pending).toEqual([]);
+    }
+    expect(e.requests).toEqual([]);expect(otherEngine.requests).toEqual([]);
+  });
+  test('actual reload, conceal and disappearance clear the display-only navigation cache and proxy credentials, invalidating old work',async()=>{
+    const {c,e}=await create();e.requests=[];const ui=await preferenceSource();
+    for(const event of ['scope','profile','authEpoch','selected','lock','disappear']) {
+      const h=preferenceHarness(ui,c),{panel}=h;panel.values=serverPolicy({messageBudgetMiB:policySetting(32)});panel.search('messageBudgetMiB');h.setScroll(144);
+      const target=result(panel,'storage','messageBudgetMiB');layout(h,target,280,true);enter(panel,target);layout(h,target);panel.proxyUsername='draft-user';panel.proxyPassword='draft-secret';
+      const generation=panel.generation;
+      if(event==='lock'){panel.reveal=false;panel.conceal();}else if(event==='disappear')panel.aboutToDisappear();else {
+        if(event==='scope')panel.serverId=B;else if(event==='profile')panel.profile='rotated-profile';else if(event==='authEpoch')panel.authEpoch++;else panel.selected=!panel.selected;
+        h.actualReload();expect(h.reads).toEqual([generation+1]);
+      }
+      h.flushFrames();expect(panel.generation).toBe(generation+1);expect(panel.query).toBe('');expect(panel.category).toBe('');expect(panel.advancedOpen).toBe(false);expect(panel.advancedCategories).toEqual([]);
+      expect(panel.targetKey).toBe('');expect(panel.rowPositions).toEqual({});expect(panel.directoryTarget).toBeNull();expect(panel.pendingTarget).toBeNull();expect(panel.directoryOffset).toBe(0);
+      expect(panel.proxyUsername).toBe('');expect(panel.proxyPassword).toBe('');expect(h.focus).toEqual([]);expect(h.scroll.every(entry=>entry.yOffset===0)).toBe(true);expect(h.pending).toEqual([]);
+      if(event==='lock')expect(panel.directoryTargets()).toEqual([]);if(event==='disappear')expect(panel.navigationVisible).toBe(false);
+    }
+    expect(e.requests).toEqual([]);
+  });
+  test('unbound or invalid Scrollers and missing focus nodes safely wait for a fresh layout rather than scroll or retry in a loop',async()=>{
+    const {c,e}=await create();e.requests=[];const ui=await preferenceSource();
+    for(const offset of [undefined,NaN,Infinity]) {
+      const h=preferenceHarness(ui,c),{panel}=h;panel.values=serverPolicy({messageBudgetMiB:policySetting(32)});panel.category='storage';panel.search('messageBudgetMiB');
+      const target=result(panel,'storage','messageBudgetMiB');panel.scroller.currentOffset=()=>offset===undefined?undefined:{xOffset:0,yOffset:offset};panel.locate(target);layout(h,target);h.flushFrames();
+      expect(h.focus).toEqual([]);expect(h.scroll).toEqual([]);expect(h.frames).toEqual([]);expect(panel.rowPositions).toEqual({});
+    }
+    const h=preferenceHarness(ui,c),{panel}=h;panel.values=serverPolicy({messageBudgetMiB:policySetting(32)});panel.category='storage';panel.search('messageBudgetMiB');
+    const target=result(panel,'storage','messageBudgetMiB');panel.getUIContext=()=>({getFocusController:()=>({requestFocus:()=>{throw new Error('150003: not on tree');}})});
+    panel.locate(target);const destination=layout(h,target);h.flushFrames();expect(h.scroll).toEqual([]);expect(panel.pendingTarget).toEqual(destination);expect(h.frames).toEqual([]);
+    panel.getUIContext=()=>({getFocusController:()=>({requestFocus:(id:string)=>h.focus.push(id)})});layout(h,target);h.flushFrames();expect(h.focus).toEqual([panel.rowId(destination)]);expect(h.scroll[0].animation).toBe(false);expect(e.requests).toEqual([]);
+  });
+  test('a later intent cancels earlier focus, and changing search in a detail returns to the current search field rather than an obsolete result',async()=>{
+    const {c,e}=await create();e.requests=[];const h=preferenceHarness(await preferenceSource(),c),{panel}=h;
+    panel.values=serverPolicy({autoFollowActive:policySetting(true),cacheMessages:policySetting(true),messageBudgetMiB:policySetting(32)});
+    panel.category='storage';const old=result(panel,'storage','messageBudgetMiB');panel.locate(old);layout(h,old);
+    const next=result(panel,'sync','autoFollowActive');enter(panel,next);const nextRow=layout(h,next,220);h.flushFrames();expect(h.focus).toEqual([panel.rowId(nextRow)]);expect(h.scroll.map(entry=>entry.yOffset)).toEqual([212]);
+    panel.category='';panel.changeCategory();panel.search('messageBudgetMiB');h.setScroll(144);const origin=result(panel,'storage','messageBudgetMiB');enter(panel,origin);
+    panel.search('cacheMessages');panel.category='';panel.changeCategory();const search=panel.target('','','','');panel.recordContent(search,area(70-144));panel.recordLayout(search,area(70+80-144));h.flushFrames();
+    expect(panel.query).toBe('cacheMessages');expect(h.focus.at(-1)).toBe(panel.searchId(search));expect(h.scroll.at(-1)?.yOffset).toBe(0);expect(panel.advancedCategories).toEqual(['storage']);expect(e.requests).toEqual([]);
+  });
+  test('available proxy, notices, legacy charging and server cleanup section results remain read-only navigation destinations',async()=>{
+    const {c,e,s}=await create();e.requests=[];const ui=await preferenceSource();
+    for(const [term,category,key] of [['proxy','connection','proxy'],['notices','about','notices'],['chargingOnly','sync','charging']]) {
+      const h=preferenceHarness(ui,c),{panel}=h;panel.serverId='';panel.values=globalPolicy({chargingOnly:chargingSetting(),autoFollowActive:policySetting(true)});panel.proxyUsername='draft-user';panel.proxyPassword='draft-secret';panel.search(term);
+      const target=result(panel,category,key);expect(target).toBeDefined();enter(panel,target);const destination=layout(h,target);h.flushFrames();
+      expect(h.focus).toEqual([panel.rowId(destination)]);expect(panel.chargingConfirm).toBe(false);expect(panel.confirm).toBe('');expect(panel.license).toBeUndefined();
+      expect(panel.proxyUsername).toBe('draft-user');expect(panel.proxyPassword).toBe('draft-secret');expect(Object.keys(target)).not.toContain('proxyUsername');expect(Object.keys(target)).not.toContain('values');expect(h.pending).toEqual([]);
+    }
+    const h=preferenceHarness(ui,c),{panel}=h;panel.values=serverPolicy({autoFollowActive:policySetting(true),cacheMessages:policySetting(true)});panel.legacy=false;panel.search('legacy');
+    const legacy=result(panel,'sync','legacy');enter(panel,legacy);layout(h,legacy);h.flushFrames();expect(panel.confirmLegacy).toBe(false);
+    panel.search('公共资源');const assets=result(panel,'storage','assets');enter(panel,assets);const assetsRow=layout(h,assets);h.flushFrames();expect(h.focus.at(-1)).toBe(panel.rowId(assetsRow));expect(panel.confirm).toBe('');expect(h.pending).toEqual([]);expect(e.requests).toEqual([]);expect(s.log).toEqual([]);
+  });
+  for(const change of ['query','category','advanced'])test(`cached geometry is not consumed after ${change} changes until the new subtree and target report fresh areas`,async()=>{
+    const {c,e,s}=await create();e.requests=[];const h=preferenceHarness(await preferenceSource(),c),{panel}=h;
+    panel.values=serverPolicy({autoFollowActive:policySetting(true),cacheMessages:policySetting(true),messageBudgetMiB:policySetting(32),retentionDays:policySetting(30)});
+    panel.wide=true;panel.category='storage';panel.changeCategory();panel.toggleAdvanced();
+    const old=result(panel,'storage','messageBudgetMiB'),oldScope=panel.target('','','','');layout(h,old,840);layout(h,result(panel,'storage','cacheMessages'),180);
+    const oldId=panel.rowId(old);expect(panel.rowPositions[oldId]).toBe(910);expect(panel.readyLayout).toBe(old.layout);
+    if(change==='query')panel.search('messageBudgetMiB');else if(change==='category') {
+      panel.category='sync';panel.changeCategory();panel.category='storage';panel.changeCategory();
+    }else panel.toggleAdvanced();
+    expect(panel.rowPositions).toEqual({});expect(panel.readyLayout).toBe(-1);panel.locate(old);expect(panel.pendingTarget).toBeNull();
+    const current=result(panel,'storage','messageBudgetMiB');panel.locate(current);const destination=panel.pendingTarget;
+    expect(destination).not.toBeNull();expect(panel.rowId(destination)).not.toBe(oldId);h.flushFrames();
+    expect(h.focus).toEqual([]);expect(h.scroll).toEqual([]);expect(panel.pendingTarget).toBe(destination);
+    panel.recordLayout(oldScope,area(140));panel.recordPosition(old,oldId,area(910));h.flushFrames();
+    expect(panel.readyLayout).toBe(-1);expect(panel.rowPositions).toEqual({});expect(h.focus).toEqual([]);expect(h.scroll).toEqual([]);
+    // A current subtree area alone cannot substitute for a fresh target-row area.
+    panel.recordLayout(panel.target('','','',''),area(140));h.flushFrames();expect(h.focus).toEqual([]);expect(h.scroll).toEqual([]);expect(panel.pendingTarget).toBe(destination);
+    panel.recordPosition(destination,panel.rowId(destination),area(230));h.flushFrames();
+    expect(h.focus).toEqual([panel.rowId(destination)]);expect(h.scroll).toEqual([{xOffset:0,yOffset:152,animation:false}]);expect(panel.pendingTarget).toBeNull();
+    expect(h.pending).toEqual([]);expect(e.requests).toEqual([]);expect(s.log).toEqual([]);
+  });
+  test('source binds focus to noninteractive display text and a dedicated Scroll, preserving parent back and all scope watches without animations',async()=>{
+    const ui=await preferenceSource(),index=await Bun.file(new URL('../entry/src/main/ets/pages/Index.ets',import.meta.url)).text();
+    const title=ui.slice(ui.indexOf('  locationTitle('),ui.indexOf('  networkOptions('));expect(title).toContain('.focusable(true)');expect(title).not.toMatch(/\.onClick\(|\.onChange\(/);
+    const navigation=ui.slice(ui.indexOf('  private locate('),ui.indexOf('  private groups('));expect(navigation).not.toMatch(/writePolicy\(|\.update\(|\.saveSettings\(|\.clearPublic\(|\.clearReader\(|\.setLegacyConsent\(/);
+    expect(navigation).toContain('getFocusController().requestFocus(id)');expect(navigation).toContain('scrollTo({xOffset:0,yOffset:offset,animation:false})');expect(navigation).toContain('serial!==this.navigationSerial');
+    for(const prop of ['serverId','profile','authEpoch','selected'])expect(ui).toMatch(new RegExp(`@Prop @Watch\\('reload'\\) ${prop}:`));
+    const guard=ui.slice(ui.indexOf('  private currentTarget('),ui.indexOf('  private specialTargets('));for(const field of ['generation','serverId','profile','authEpoch','selected','query'])expect(guard).toContain(`target.${field}===this.${field}`);
+    expect(guard).toContain('this.reveal');expect(guard).toContain('target.core===host.core');expect(ui).toContain('Scroll(this.scroller)');expect(ui).toContain('ForEach([this.generation]');
+    expect(ui).toContain('ForEach([this.layoutVersion]');expect(ui).toContain('this.recordLayout(scope,area)');expect(navigation).toContain('this.readyLayout!==target.layout');
+    expect(navigation).toContain('target.layout!==this.layoutVersion');expect(ui).toContain('${target.generation}-${target.layout}-row-');
+    for(const name of ['search','changeCategory','toggleAdvanced']){
+      const method=ui.slice(ui.indexOf(`  private ${name}(`));expect(method.slice(0,method.indexOf('\n  private ',1))).toContain('this.invalidateLayout()');
+    }
+    expect(ui).toContain('Unlock to view settings for the current scope.');expect(ui).not.toMatch(/animateTo\(|\.transition\(|\.animation\(/);
+    expect(index).toContain("this.widthVp < 720 && ['global','policy'].includes(this.screen) && this.settingsCategory");
+    expect(index).toMatch(/if \(this.screen === 'global' \|\| this.screen === 'policy'\) \{[\s\S]*?Column\(\) \{ this.content\(\) \}/);
+  });
+});
+
+describe('Huawei common controls preserve immediate, explicit and inherited edits',()=>{
+  test('global boolean defaults are restored with a separate null action, while repeated values do not write',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c);panel.serverId='';
+    panel.values=globalPolicy({cacheMessages:policySetting(false,false,{parentValue:true,source:'global',scope:'both',type:'boolean'})});
+    panel.update('cacheMessages',false);expect(pending).toEqual([]);
+    panel.update('cacheMessages',null);await Promise.all(pending);
+    expect(e.requests).toEqual([{op:'policy.set',scope:'global',expectedRevision:21,patch:{cacheMessages:null}}]);
+    const ui=await preferenceSource();expect(ui).toContain("this.t('恢复内置默认','Restore built-in default')");
+    expect(ui).toContain("this.values?.settings[opt.key]===setting");
+  });
+  test('enum choices include an inherited default, and an explicit equal choice remains a real override',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c);panel.serverId='';panel.t=(_zh:string,en:string)=>en;
+    const inherited=policySetting('system',null,{parentValue:'system',source:'builtin',scope:'globalOnly',type:'choice'});
+    panel.values=globalPolicy({theme:inherited});const opt=panel.options(panel.groups().find((g:any)=>g.id==='appearance')).find((o:any)=>o.key==='theme');
+    expect(panel.inheritedLabel('theme',inherited)).toBe('Use built-in value: Follow system');
+    panel.selectValue(opt,inherited,0);expect(pending).toEqual([]);panel.selectValue(opt,inherited,1);await Promise.all(pending);
+    expect(e.requests).toEqual([{op:'policy.set',scope:'global',expectedRevision:21,patch:{theme:'system'}}]);
+    const explicit=policySetting('system','system',{parentValue:'system',source:'global',scope:'globalOnly',type:'choice'});
+    panel.values=globalPolicy({theme:explicit},22);panel.selectValue(opt,explicit,1);expect(e.requests).toHaveLength(1);
+    panel.selectValue(opt,explicit,0);await Promise.all(pending);expect(e.requests[1]).toEqual({op:'policy.set',scope:'global',expectedRevision:22,patch:{theme:null}});
+  });
+  test('server boolean selection ignores current and invalid indices but keeps explicit false distinct from inheritance',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c);
+    const inherited=policySetting(false,null,{parentValue:false,source:'global',scope:'both',type:'boolean'});
+    panel.values=serverPolicy({autoFollowActive:inherited});const opt=panel.options(panel.groups().find((g:any)=>g.id==='sync')).find((o:any)=>o.key==='autoFollowActive');
+    for(const index of [0,-1,99,1.5])panel.selectValue(opt,inherited,index);expect(pending).toEqual([]);
+    panel.selectValue(opt,inherited,2);await Promise.all(pending);expect(e.requests[0]).toEqual({op:'policy.set',scope:'server',serverId:A,expectedRevision:21,patch:{autoFollowActive:false}});
+    const explicit=policySetting(false,false,{parentValue:false,source:'server',scope:'both',type:'boolean'});panel.values=serverPolicy({autoFollowActive:explicit},22);
+    panel.selectValue(opt,explicit,2);expect(e.requests).toHaveLength(1);panel.selectValue(opt,explicit,0);await Promise.all(pending);
+    expect(e.requests[1]).toEqual({op:'policy.set',scope:'server',serverId:A,expectedRevision:22,patch:{autoFollowActive:null}});
+  });
+  test('superseded controls, readonly state, busy edits and wrong types cannot write another scope or change dependencies',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c);
+    const old=policySetting(true,true,{type:'boolean'});panel.values=serverPolicy({autoFollowActive:old});
+    const opt=panel.options(panel.groups().find((g:any)=>g.id==='sync')).find((o:any)=>o.key==='autoFollowActive');
+    const current=policySetting(true,true,{type:'boolean'});panel.serverId=B;panel.values={...serverPolicy({autoFollowActive:current}),serverId:B};
+    panel.selectValue(opt,old,2);expect(pending).toEqual([]);current.readOnly=true;panel.selectValue(opt,current,2);expect(pending).toEqual([]);
+    panel.serverId=A;panel.values=serverPolicy({autoFollowActive:old,pauseAll:policySetting(true,true,{scope:'globalOnly'}),cacheMessages:policySetting(false)});
+    panel.update('autoFollowActive','false');panel.busy=true;panel.selectValue(opt,old,2);expect(pending).toEqual([]);panel.busy=false;
+    panel.selectValue(opt,old,2);await Promise.all(pending);
+    expect(e.requests).toEqual([{op:'policy.set',scope:'server',serverId:A,expectedRevision:21,patch:{autoFollowActive:false}}]);
+    expect(panel.values.settings.pauseAll.value).toBe(true);expect(panel.values.settings.cacheMessages.value).toBe(false);
+  });
+});
+
+describe('Huawei confirmed write snapshots, readback and scoped drafts',()=>{
+  test('a returned write snapshot is applied without another read or loss of unrelated editor state',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c,true);
+    const before=serverPolicy({autoFollowActive:policySetting(true),cacheMessages:policySetting(true)}),after=serverPolicy({autoFollowActive:policySetting(false),cacheMessages:policySetting(true)},22);
+    e.replies.set('policy.set',after);panel.values=before;panel.query='budget';panel.advancedOpen=true;panel.editKey='activityLimit';panel.input='3';
+    panel.update('autoFollowActive',false);expect(panel.busy).toBe(true);expect(panel.policyDrafts).toEqual({autoFollowActive:false});await Promise.all(pending);
+    expect(panel.values).toEqual(after);expect(panel.busy).toBe(false);expect(panel.policyStatus).toBe('saved');expect(panel.policyDrafts).toEqual({});
+    expect(panel.query).toBe('budget');expect(panel.advancedOpen).toBe(true);expect(panel.editKey).toBe('activityLimit');expect(panel.input).toBe('3');
+    expect(e.requests).toEqual([{op:'policy.set',scope:'server',serverId:A,expectedRevision:21,patch:{autoFollowActive:false}}]);
+  });
+  test('ordinary failures read current values and preserve the attempted preference and editor for explicit retry',async()=>{
+    class Failed extends EngineStub {exec(native:boolean,handle:string,raw:string){const value=super.exec(native,handle,raw);return JSON.parse(raw).op==='policy.set'?JSON.stringify({ok:false,error:'invalidSettingValue'}):value;}}
+    const {c,e}=await create(new Failed());e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c,true);
+    const before=serverPolicy({autoFollowActive:policySetting(true)});e.replies.set('policy.get',before);panel.values=before;panel.editKey='hotLimit';panel.input='50';
+    panel.update('autoFollowActive',false);await Promise.all(pending);
+    expect(panel.values).toEqual(before);expect(panel.policyDrafts).toEqual({autoFollowActive:false});expect(panel.policyStatus).toBe('failed');expect(panel.input).toBe('50');expect(panel.editKey).toBe('hotLimit');
+    expect(e.requests.map(r=>r.op)).toEqual(['policy.set','policy.get']);expect(panel.busy).toBe(false);
+  });
+  test('postcommit errors find persisted overrides without replay or claiming runtime application',async()=>{
+    class AppliedError extends EngineStub {exec(native:boolean,handle:string,raw:string){const value=super.exec(native,handle,raw);return JSON.parse(raw).op==='policy.set'?JSON.stringify({ok:false,error:'serviceUnavailable'}):value;}}
+    const {c,e}=await create(new AppliedError());e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c,true);
+    panel.values=serverPolicy({autoFollowActive:policySetting(true)});const read=serverPolicy({autoFollowActive:policySetting(false)},22);e.replies.set('policy.get',read);
+    panel.update('autoFollowActive',false);await Promise.all(pending);expect(panel.values).toEqual(read);expect(panel.policyStatus).toBe('uncertain');expect(panel.policyDrafts).toEqual({});
+    expect(e.requests.map(r=>r.op)).toEqual(['policy.set','policy.get']);
+  });
+  test('revision conflict remains a reviewed draft even when the new current value matches it',async()=>{
+    class Conflict extends EngineStub {exec(native:boolean,handle:string,raw:string){const value=super.exec(native,handle,raw);return JSON.parse(raw).op==='policy.set'?JSON.stringify({ok:false,error:'revisionConflict'}):value;}}
+    const {c,e}=await create(new Conflict());e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c,true);
+    panel.values=serverPolicy({autoFollowActive:policySetting(true)});const read=serverPolicy({autoFollowActive:policySetting(false)},22);e.replies.set('policy.get',read);
+    panel.update('autoFollowActive',false);await Promise.all(pending);expect(panel.policyStatus).toBe('conflict');expect(panel.policyDrafts).toEqual({autoFollowActive:false});
+    panel.applyPolicyDraft('autoFollowActive');expect(panel.policyDrafts).toEqual({});expect(panel.policyStatus).toBe('already');expect(e.requests.map(r=>r.op)).toEqual(['policy.set','policy.get']);
+  });
+  test('missing, wrong-scope or stale readback never overwrites the last confirmed snapshot',async()=>{
+    class Failure extends EngineStub {exec(native:boolean,handle:string,raw:string){const value=super.exec(native,handle,raw);return JSON.parse(raw).op==='policy.set'?JSON.stringify({ok:false,error:'CORE_ERROR'}):value;}}
+    for(const read of [null,{...serverPolicy({autoFollowActive:policySetting(false)},22),serverId:B},serverPolicy({autoFollowActive:policySetting(false)},20)]){
+      const {c,e}=await create(new Failure());e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c,true);const before=serverPolicy({autoFollowActive:policySetting(true)});
+      panel.values=before;e.replies.set('policy.get',read);panel.update('autoFollowActive',false);await Promise.all(pending);
+      expect(panel.values).toBe(before);expect(panel.policyStatus).toBe('unavailable');expect(panel.policyDrafts).toEqual({autoFollowActive:false});expect(e.requests.map(r=>r.op)).toEqual(['policy.set','policy.get']);
+    }
+  });
+  test('a late global confirmation applies the device policy but cannot replace another scope or its draft state',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending,appearances}=preferenceHarness(await preferenceSource(),c,true);panel.serverId='';
+    panel.values=globalPolicy({theme:policySetting('system',null,{parentValue:'system',scope:'globalOnly',type:'choice'})});
+    const saved=globalPolicy({theme:policySetting('dark','dark',{parentValue:'system',source:'global',scope:'globalOnly',type:'choice'})},22);e.replies.set('policy.set',saved);
+    let finish=()=>{};const pause=new Promise<void>(r=>{finish=r;}),old=e.call.bind(e);e.call=async(h,raw)=>{const value=await old(h,raw);if(JSON.parse(raw).op==='policy.set')await pause;return value;};
+    panel.update('theme','dark');const other={...serverPolicy({autoFollowActive:policySetting(true)}),serverId:B};panel.generation++;panel.serverId=B;panel.values=other;panel.busy=false;panel.policyDrafts={};
+    finish();await Promise.all(pending);expect(panel.values).toBe(other);expect(panel.policyDrafts).toEqual({});expect(appearances).toEqual([saved]);expect(e.requests).toHaveLength(1);
+  });
+  test('all failed keys remain independent and discarding one draft never writes or erases another',async()=>{
+    class Failure extends EngineStub {exec(native:boolean,handle:string,raw:string){const value=super.exec(native,handle,raw);return JSON.parse(raw).op==='policy.set'?JSON.stringify({ok:false,error:'CORE_ERROR'}):value;}}
+    const {c,e}=await create(new Failure());e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c,true);
+    const before=serverPolicy({autoFollowActive:policySetting(true),cacheMessages:policySetting(true)});e.replies.set('policy.get',before);panel.values=before;
+    panel.update('autoFollowActive',false);await Promise.all(pending);panel.update('cacheMessages',false);await Promise.all(pending);
+    expect(panel.policyDrafts).toEqual({autoFollowActive:false,cacheMessages:false});panel.discardPolicyDraft('cacheMessages');expect(panel.policyDrafts).toEqual({autoFollowActive:false});expect(e.requests.filter(r=>r.op==='policy.set')).toHaveLength(2);
+  });
+});
+
+describe('Huawei visibility generations invalidate settings callbacks without suppressing confirmed global application',()=>{
+  test('locking during a global save clears drafts and stale UI, but still applies a verified confirmation independently',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending,appearances}=preferenceHarness(await preferenceSource(),c,true);panel.serverId='';
+    panel.values=globalPolicy({theme:policySetting('system',null,{parentValue:'system',scope:'globalOnly',type:'choice'})});panel.proxyUsername='sample';panel.proxyPassword='temporary';
+    const saved=globalPolicy({theme:policySetting('dark','dark',{parentValue:'system',source:'global',scope:'globalOnly',type:'choice'})},22);e.replies.set('policy.set',saved);
+    let finish=()=>{};const pause=new Promise<void>(r=>{finish=r;}),old=e.call.bind(e);e.call=async(h,raw)=>{const value=await old(h,raw);if(JSON.parse(raw).op==='policy.set')await pause;return value;};
+    panel.update('theme','dark');const generation=panel.generation;panel.reveal=false;panel.conceal();
+    expect(panel.generation).toBe(generation+1);expect(panel.values).toBeNull();expect(panel.busy).toBe(false);expect(panel.policyDrafts).toEqual({});expect(panel.proxyUsername).toBe('');expect(panel.proxyPassword).toBe('');
+    finish();await Promise.all(pending);expect(panel.values).toBeNull();expect(panel.policyStatus).toBe('');expect(appearances).toEqual([saved]);expect(e.requests).toHaveLength(1);
+    panel.reveal=true;panel.conceal();expect(panel.reloadCalls).toBe(1);expect(panel.generation).toBe(generation+2);
+  });
+  test('a pre-lock readback cannot replace newly loaded values after unlock',async()=>{
+    class Failure extends EngineStub {exec(native:boolean,handle:string,raw:string){const value=super.exec(native,handle,raw);return JSON.parse(raw).op==='policy.set'?JSON.stringify({ok:false,error:'CORE_ERROR'}):value;}}
+    const {c,e}=await create(new Failure());e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c,true);panel.values=serverPolicy({autoFollowActive:policySetting(true)});
+    e.replies.set('policy.get',serverPolicy({autoFollowActive:policySetting(false)},22));let finish=()=>{},started=()=>{};
+    const pause=new Promise<void>(r=>{finish=r;}),reading=new Promise<void>(r=>{started=r;}),old=e.call.bind(e);e.call=async(h,raw)=>{const value=await old(h,raw);if(JSON.parse(raw).op==='policy.get'){started();await pause;}return value;};
+    panel.update('autoFollowActive',false);await reading;panel.reveal=false;panel.conceal();panel.reveal=true;panel.conceal();
+    const fresh=serverPolicy({autoFollowActive:policySetting(true)},35);panel.values=fresh;finish();await Promise.all(pending);
+    expect(panel.values).toBe(fresh);expect(panel.policyStatus).toBe('');expect(panel.policyDrafts).toEqual({});expect(panel.reloadCalls).toBe(1);expect(e.requests.map(r=>r.op)).toEqual(['policy.set','policy.get']);
+  });
+  test('a hidden panel cannot write even with an otherwise valid old snapshot',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c,true);panel.values=serverPolicy({autoFollowActive:policySetting(true)});panel.reveal=false;
+    panel.update('autoFollowActive',false);await Promise.all(pending);expect(e.requests).toEqual([]);expect(panel.policyDrafts).toEqual({});expect(panel.busy).toBe(false);
+  });
+});
+
+describe('Huawei global appearance ordering is owned by the live connector, not a settings view',()=>{
+  test('the shared application gate rejects old, malformed, server and closed-host policies and resets with a new core',async()=>{
+    const {c}=await create();const saved=globalPolicy({theme:policySetting('light')},23);
+    for(const wrong of [serverPolicy({theme:policySetting('dark')},24),{...saved,serverId:undefined},{...saved,revision:-1},{...saved,revision:1.5}])expect(c.acceptGlobalAppearance(wrong)).toBe(false);
+    expect(c.acceptGlobalAppearance(saved)).toBe(true);expect(c.acceptGlobalAppearance({...saved,revision:22})).toBe(false);expect(c.acceptGlobalAppearance(saved)).toBe(true);
+    await c.stop();expect(c.acceptGlobalAppearance({...saved,revision:24})).toBe(false);const {c:fresh}=await create();expect(fresh.acceptGlobalAppearance({...saved,revision:22})).toBe(true);
+    const appearance=await Bun.file(new URL('../entry/src/main/ets/host/Appearance.ets',import.meta.url)).text();expect(appearance).toContain('if (!core.acceptGlobalAppearance(policy)) return;');
+  });
+  test('a late old global acknowledgement cannot undo a newer successful write after lock and unlock',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending,appearances}=preferenceHarness(await preferenceSource(),c,true);panel.serverId='';
+    panel.values=globalPolicy({theme:policySetting('system',null,{parentValue:'system',scope:'globalOnly',type:'choice'})});
+    const dark=globalPolicy({theme:policySetting('dark','dark',{parentValue:'system',source:'global',scope:'globalOnly',type:'choice'})},22),light=globalPolicy({theme:policySetting('light','light',{parentValue:'system',source:'global',scope:'globalOnly',type:'choice'})},23);
+    e.replies.set('policy.set',dark);let finish=()=>{};const pause=new Promise<void>(r=>{finish=r;}),old=e.call.bind(e);e.call=async(h,raw)=>{const value=await old(h,raw);if(JSON.parse(raw).patch?.theme==='dark')await pause;return value;};
+    panel.update('theme','dark');panel.reveal=false;panel.conceal();panel.reveal=true;panel.conceal();e.replies.set('policy.get',dark);panel.values=await c.policy();
+    e.replies.set('policy.set',light);panel.update('theme','light');await Promise.all(pending.slice(1));expect(appearances).toEqual([light]);expect(panel.values).toEqual(light);
+    finish();await Promise.all(pending);expect(appearances).toEqual([light]);expect(panel.values).toEqual(light);expect(panel.policyStatus).toBe('saved');expect(panel.policyDrafts).toEqual({});
+    expect(e.requests.map(r=>r.op)).toEqual(['policy.set','policy.get','policy.set']);expect(e.requests.filter(r=>r.op==='policy.set').map(r=>r.expectedRevision)).toEqual([21,22]);
+  });
+});
+
+describe('Huawei available override resets cover both scopes with a frozen core-bound confirmation',()=>{
+  test('device reset names its editable available overrides and writes one exact null patch, preserving hidden and readonly settings',async()=>{
+    const {c,e,s}=await create();e.requests=[];const {panel,pending,appearances}=preferenceHarness(await preferenceSource(),c,true);panel.serverId='';panel.serverName='';
+    const before=globalPolicy({theme:policySetting('dark','dark',{type:'choice',scope:'globalOnly',parentValue:'system'}),language:policySetting('en','en',{type:'choice',scope:'globalOnly',readOnly:true}),
+      pauseAll:policySetting(true),cacheMessages:policySetting(false),privateBudgetMiB:policySetting(32,32,{type:'integer',scope:'globalOnly'}),
+      chargingOnly:policySetting(true),keySave:policySetting('Ctrl+S'),background:policySetting(true),futureHidden:policySetting(true)});
+    panel.values=before;expect(panel.canReset()).toBe(true);panel.prepareReset();expect(panel.resetCore).toBe(c);expect(panel.resetServerId).toBe('');expect(panel.resetRevision).toBe(21);
+    expect(panel.resetKeys).toEqual(['theme','pauseAll','cacheMessages','privateBudgetMiB']);expect(panel.resetNames).toEqual(['界面主题','暂停所有服务器的自动跟踪','允许缓存正文','本机私有缓存总上限（MiB）']);expect(panel.resetDescription()).toContain('内置默认值');expect(panel.resetDescription()).toContain('继承这些值的服务器');
+    const after=globalPolicy({...before.settings,theme:policySetting('system',null,{type:'choice',scope:'globalOnly',parentValue:'system'}),pauseAll:policySetting(false,null),cacheMessages:policySetting(true,null),privateBudgetMiB:policySetting(64,null,{type:'integer',scope:'globalOnly'})},22);
+    e.replies.set('policy.set',after);panel.resetVisible();await Promise.all(pending);
+    expect(e.requests).toEqual([{op:'policy.set',scope:'global',expectedRevision:21,patch:{theme:null,pauseAll:null,cacheMessages:null,privateBudgetMiB:null}}]);expect(s.log).toEqual([]);expect(panel.values).toEqual(after);expect(panel.policyDrafts).toEqual({});expect(appearances).toEqual([after]);
+    for(const key of ['language','chargingOnly','keySave','background','futureHidden'])expect(before.settings[key].override).not.toBeNull();
+  });
+  test('confirmations in either scope cannot be reused with another core or after scope, revision, visibility or permission changes',async()=>{
+    const {c,e}=await create(),{c:other,e:otherEngine}=await create();e.requests=[];otherEngine.requests=[];const ui=await preferenceSource();
+    for(const global of [false,true])for(const change of [
+      (panel:any,host:any)=>{host.core=other;},(panel:any)=>{panel.serverId=global?A:'';},(panel:any)=>{panel.generation++;},
+      (panel:any)=>{panel.values={...panel.values,revision:22};},(panel:any)=>{panel.confirm='';},(panel:any)=>{panel.reveal=false;},
+      (panel:any)=>{panel.values={...panel.values,readOnly:true};},(panel:any)=>{panel.busy=true;}
+    ]) {
+      const {panel,pending,liveHost}=preferenceHarness(ui,c,true);panel.serverId=global?'':A;panel.serverName='A';panel.values=global?globalPolicy({cacheMessages:policySetting(false)}):serverPolicy({cacheMessages:policySetting(false)});
+      panel.prepareReset();expect(panel.resetKeys).toEqual(['cacheMessages']);change(panel,liveHost);panel.resetVisible();await Promise.all(pending);expect(panel.policyDrafts).toEqual({});
+    }
+    expect(e.requests).toEqual([]);expect(otherEngine.requests).toEqual([]);
+  });
+  test('a device with only unavailable, unknown, inherited or readonly overrides has no reset and no write',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c,true);panel.serverId='';
+    panel.values=globalPolicy({theme:policySetting('system',null,{type:'choice',scope:'globalOnly'}),language:policySetting('en','en',{type:'choice',readOnly:true}),chargingOnly:policySetting(true),sound:policySetting(true),futureHidden:policySetting(true)});
+    expect(panel.canReset()).toBe(false);panel.prepareReset();expect(panel.resetKeys).toEqual([]);expect(panel.confirm).toBe('');expect(panel.resetCore).toBeUndefined();expect(panel.message).toContain('本机');panel.resetVisible();await Promise.all(pending);expect(e.requests).toEqual([]);
+  });
+  test('search or collapsed advanced presentation never grows the frozen list and omitted keys remain overridden',async()=>{
+    const {c,e,s}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c,true);panel.serverId='';panel.query='not-a-match';panel.advancedOpen=false;
+    panel.values=globalPolicy({autoFollowActive:policySetting(true),activityLimit:policySetting(0),cacheMessages:policySetting(true,null),futureHidden:policySetting(true)});panel.prepareReset();
+    expect(panel.resetKeys).toEqual(['autoFollowActive','activityLimit']);expect(panel.resetNames).toEqual(['自动跟踪活跃叙述者','总跟踪预算']);panel.values.settings.cacheMessages=policySetting(false);panel.values.settings.retentionDays=policySetting(1);
+    const after=globalPolicy({...panel.values.settings,autoFollowActive:policySetting(true,null),activityLimit:policySetting(3,null)},22);e.replies.set('policy.set',after);panel.resetVisible();await Promise.all(pending);
+    expect(e.requests).toEqual([{op:'policy.set',scope:'global',expectedRevision:21,patch:{autoFollowActive:null,activityLimit:null}}]);expect(panel.values.settings.cacheMessages.override).toBe(false);expect(panel.values.settings.retentionDays.override).toBe(1);expect(s.log).toEqual([]);
+  });
+  test('device reset conflicts read current state once, keep only confirmed drafts and never replay or invoke cleanup',async()=>{
+    class Conflict extends EngineStub {exec(native:boolean,handle:string,raw:string){const value=super.exec(native,handle,raw);return JSON.parse(raw).op==='policy.set'?JSON.stringify({ok:false,error:'revisionConflict'}):value;}}
+    const {c,e,s}=await create(new Conflict());e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c,true);panel.serverId='';const before=globalPolicy({cacheMessages:policySetting(false),retentionDays:policySetting(1),futureHidden:policySetting(true)});panel.values=before;
+    e.replies.set('policy.get',{...before,revision:22});panel.prepareReset();panel.resetVisible();await Promise.all(pending);
+    expect(e.requests).toEqual([{op:'policy.set',scope:'global',expectedRevision:21,patch:{cacheMessages:null,retentionDays:null}},{op:'policy.get',scope:'global'}]);expect(panel.policyStatus).toBe('conflict');expect(panel.policyDrafts).toEqual({cacheMessages:null,retentionDays:null});expect(s.log).toEqual([]);expect(panel.confirm).toBe('');
+  });
 });

@@ -19,7 +19,7 @@
     restoreLayout: ['revision'], 'network.get': [], 'network.set': ['proxy','credentials'], 'policy.get': ['scope','serverId'],
     'policy.set': ['scope','serverId','expectedRevision','patch'], 'policy.reset': ['scope','serverId','expectedRevision'],
     'inbox.list': ['serverId'], 'inbox.view': ['actionId'], 'assets.usage': ['serverId'], 'assets.clear': ['serverId'],
-    'assets.gc': ['serverId'], 'assets.rebuild': ['serverId'], 'service.status':['serverId'],
+    'assets.gc': ['serverId'], 'service.status':['serverId'],
     'reader.open':['serverId','narratorId','manual'], 'reader.view':['serverId','narratorId','paneHandle','beforeSeq'],
     'reader.page':['serverId','narratorId','paneHandle','beforeSeq'], 'reader.preview':['serverId','narratorId','paneHandle','beforeSeq'],
     'reader.release':['serverId','narratorId','paneHandle'], 'reader.recent':['serverId'], 'reader.forget':['serverId','narratorId'],

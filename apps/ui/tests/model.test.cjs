@@ -15,7 +15,7 @@ test('only the exact bundled top-level document may acquire the native client',(
 test('native DTO stays nested, no arbitrary bridge, secrets or native lifecycle/cleanup',async()=>{
   const calls=[];const f=m.client(async(cmd,args)=>{calls.push({cmd,args});return {ok:true,data:[]};});
   assert.deepEqual(await f('panes'),[]);assert.deepEqual(calls,[{cmd:'connector',args:{request:{op:'panes'}}}]);
-  for(const [op,args] of [['cleaned',{serverId:A}],['device.scope',{serverId:A}],['open',{serverId:A,profile:X}],['open',{serverId:A,url:'https://else.invalid/'}],['nativeLogin',{serverId:A,password:'fixture'}],['policy.set',{scope:'global',op:'remove'}],['toString',{}],['back',{paneId:'wrong'}],['movePane',{paneId:X,slot:'other'}],['tile',{ratio:99}],['restoreLayout',{revision:-1}]])await assert.rejects(f(op,args));
+  for(const [op,args] of [['cleaned',{serverId:A}],['assets.rebuild',{serverId:A}],['device.scope',{serverId:A}],['open',{serverId:A,profile:X}],['open',{serverId:A,url:'https://else.invalid/'}],['nativeLogin',{serverId:A,password:'fixture'}],['policy.set',{scope:'global',op:'remove'}],['toString',{}],['back',{paneId:'wrong'}],['movePane',{paneId:X,slot:'other'}],['tile',{ratio:99}],['restoreLayout',{revision:-1}]])await assert.rejects(f(op,args));
   assert.equal(calls.length,1);await assert.rejects(m.client(null)('list'),{code:'preview'});
 });
 test('reader management IPC requires scoped positive handles and keeps host consent native', async()=>{

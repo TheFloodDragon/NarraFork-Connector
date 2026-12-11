@@ -163,12 +163,12 @@ test("read exceptions are unknown, not empty; reload is explicit; revision confl
   assert.deepEqual(ops(h), ["layout.get","layout.get","layout.get","layout.get"]);
 });
 
-test("restore is only an explicit host command with the verified revision; obey device settings and pane limits", async () => {
-  const h = fixture({ panes:[] }); h.snapshot = stored(); await renderLayout(h.ctx);
+test("manual restore needs a verified empty workspace and pane limits, not the legacy restore toggle", async () => {
+  const h = fixture({ panes:[], restoreEnabled:false }); h.snapshot = stored(); await renderLayout(h.ctx);
   assert.deepEqual(ops(h), ["layout.get"]); await click(h, "Restore layout");
   assert.deepEqual(h.calls, [["layout.get",{}],["layout.get",{}],["restoreLayout", { revision:3 }]]);
   assert.equal(h.refreshes, 1); assert.deepEqual(h.messages, []);
-  for (const options of [{ restoreEnabled:false }, { maxPanes:1 }, { panes:[left] }]) {
+  for (const options of [{ maxPanes:1 }, { panes:[left] }]) {
     const g = fixture({ panes:[], ...options }); g.snapshot = snapshot(model.layoutFromPanes([left,right], [a,b], 50)); await renderLayout(g.ctx);
     assert.ok(g.button("Restore layout").disabled); await click(g, "Restore layout"); assert.deepEqual(ops(g), ["layout.get"]);
   }

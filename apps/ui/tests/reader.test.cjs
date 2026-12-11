@@ -297,13 +297,15 @@ test("legacy streaming is not automatic; native cancellation and verification ga
   await click(f,"Refresh streaming status");assert.equal(match(f,"button","Allow legacy streaming"),undefined);
 });
 
-test("asset index scopes usage and attributes only verified coverage; rebuild is a request",async()=>{
+test("asset index scopes usage and never offers an unimplemented rebuild",async()=>{
   const f=fixture(),h=f.context();h.responses.push(asset());await f.api.renderAssets(h.ctx);
   assert.deepEqual(h.calls,[["assets.usage",{serverId:A.id}]]);
   for(const label of ["12 items, 2 KiB","7 KiB","First screen only","other routes not verified","Not enabled","private messages"])assert.ok(text(f).includes(label));
-  h.responses.push(asset({rebuildPending:true,current:"https://host.invalid/?ticket=private"}));await click(f,"Request index rebuild");
-  assert.deepEqual(h.calls.at(-1),["assets.rebuild",{serverId:A.id}]);assert.doesNotMatch(text(f),/private\b.*ticket|ticket=/);
-  assert.match(text(f),/Rebuild requested\. Prefetch completion is not confirmed\./);
+  assert.equal(match(f,"button","Request index rebuild"),undefined);
+  h.responses.push(asset({rebuildPending:true,current:"https://host.invalid/?ticket=private"}));await click(f,"Refresh usage");
+  assert.deepEqual(h.calls.at(-1),["assets.usage",{serverId:A.id}]);assert.doesNotMatch(text(f),/private\b.*ticket|ticket=/);
+  assert.match(text(f),/Not executed; can be cleared/);
+  assert.ok(h.calls.every(([op])=>op!=="assets.rebuild"));
   h.responses.push(asset({serverId:B.id,bytes:85000}));await click(f,"Refresh usage");
   assert.match(text(f),/invalidCoreReply/);assert.doesNotMatch(text(f),/2 KiB|85|12 items/);
   assert.equal(match(f,"button","Clear this server index").disabled,true);
