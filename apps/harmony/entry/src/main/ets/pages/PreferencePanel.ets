@@ -11,7 +11,7 @@ class Option {
 }
 const GENERAL: Option[] = [new Option('restoreSelected','启动时恢复所选服务器','Restore selected servers'),new Option('pauseAll','暂停全部后台任务','Pause all background work'),
   new Option('unmeteredOnly','仅非计量网络','Unmetered networks only'),new Option('chargingOnly','仅充电时','Only while charging'),new Option('respectPowerSaving','遵从省电模式','Respect power saving'),
-  new Option('quietEnabled','设备勿扰时段','Use quiet hours'),new Option('quietStart','勿扰开始（自午夜起的分钟）','Quiet start (minutes from midnight)'),new Option('quietEnd','勿扰结束（自午夜起的分钟）','Quiet end (minutes from midnight)'),
+  new Option('quietEnabled','设备勿扰时段','Use quiet hours'),new Option('quietStart','勿扰开始时间','Quiet hours start'),new Option('quietEnd','勿扰结束时间','Quiet hours end'),
   new Option('publicBudgetMiB','公共仓总限额（MiB）','Public store cap (MiB)'),new Option('privateBudgetMiB','私有仓总限额（MiB）','Private store cap (MiB)'),
   new Option('language','壳语言','App language',['system','zh-CN','en']),new Option('theme','壳外观','App appearance',['system','light','dark']),new Option('reduceMotion','减少动态效果','Reduce motion')];
 const SERVICE: Option[] = [new Option('background','允许后台同步','Background sync'),new Option('status','状态与收件箱','Status and inbox'),new Option('messages','叙述者正文','Narrator messages'),
@@ -21,9 +21,32 @@ const SERVICE: Option[] = [new Option('background','允许后台同步','Backgro
   new Option('offlineLeaseMinutes','离线可读分钟数','Offline lease (minutes)'),new Option('hotLimit','热会话上限','Active session limit'),new Option('activityLimit','状态会话上限','Activity limit'),new Option('gitLimit','固定工作区上限','Pinned workspace limit'),
   new Option('gitIntervalSeconds','Git 采样间隔（秒）','Git interval (seconds)'),new Option('taskIntervalSeconds','任务采样间隔（秒）','Task interval (seconds)')];
 
+class PreferenceCategory {
+  id: string;
+  zh: string;
+  en: string;
+  hintZh: string;
+  hintEn: string;
+  keys: string[];
+  device: boolean;
+  constructor(id: string, zh: string, en: string, hintZh: string, hintEn: string, keys: string[], device: boolean = false) {
+    this.id=id; this.zh=zh; this.en=en; this.hintZh=hintZh; this.hintEn=hintEn; this.keys=keys; this.device=device;
+  }
+}
+const CATEGORIES: PreferenceCategory[] = [
+  new PreferenceCategory('appearance','通用与外观','General and appearance','主题、语言、减少动效','Theme, language and reduced motion',['theme','language','reduceMotion'],true),
+  new PreferenceCategory('connection','连接与代理','Connections and proxy','代理与启动时恢复','Proxy and startup',['restoreSelected'],true),
+  new PreferenceCategory('sync','后台同步','Background sync','同步内容、设备限制与频率','Content, device conditions and frequency',['background','status','messages','chat','git','tasks','review','prefetch','pauseAll','unmeteredOnly','chargingOnly','respectPowerSaving','hotLimit','activityLimit','gitLimit','gitIntervalSeconds','taskIntervalSeconds']),
+  new PreferenceCategory('notifications','通知与声音','Notifications and sound','事件提醒、声音与勿扰','Alerts, sound and quiet hours',['notifyDone','notifyWaiting','notifyChat','notifyReview','sound','quietEnabled','quietStart','quietEnd']),
+  new PreferenceCategory('storage','存储与缓存','Storage and cache','公共资源、私有记录与保留期','Public assets, private records and retention',['accelerate','cacheMessages','publicBudgetMiB','privateBudgetMiB','messageBudgetMiB','retentionDays','offlineLeaseMinutes']),
+  new PreferenceCategory('about','诊断与关于','Diagnostics and about','开源组件和第三方许可','Open-source components and third-party notices',[],true)
+];
 @Component
 export struct PreferencePanel {
   @Prop @Watch('reload') serverId: string = '';
+  @Prop serverName: string = '';
+  @Prop wide: boolean = false;
+  @Link @Watch('changeCategory') category: string;
   @StorageLink('nfLocale') locale: string = 'system';
   @State private values: Policy | null = null;
   @State private assets: Assets | null = null;
@@ -111,12 +134,38 @@ export struct PreferencePanel {
     const core = host.core, values = this.values;
     if (core && values) this.run(() => core.setting(this.serverId, values.revision, key, value));
   }
-  private label(value: Scalar): string {
-    if (value === true) return this.t('开','On'); if (value === false) return this.t('关','Off'); return String(value);
+  private timeKey(key: string): boolean { return key === 'quietStart' || key === 'quietEnd'; }
+  private label(value: Scalar, key: string = ''): string {
+    if (value === true) return this.t('开启','On');
+    if (value === false) return this.t('关闭','Off');
+    if (this.timeKey(key) && typeof value === 'number') {
+      return String(Math.floor(value / 60)).padStart(2,'0') + ':' + String(value % 60).padStart(2,'0');
+    }
+    if (value === 'system') return this.t('跟随系统','Follow system');
+    if (value === 'light') return this.t('浅色','Light');
+    if (value === 'dark') return this.t('深色','Dark');
+    if (value === 'zh-CN') return '简体中文';
+    if (value === 'en') return 'English';
+    return String(value);
   }
   private source(setting: Setting): string {
-    if (setting.source === 'server') return this.t('本服覆盖','Server override');
-    return setting.source === 'global' ? this.t('本机全局','Device setting') : this.t('内置默认','Built-in');
+    if (this.serverId) return setting.override === null ? this.t('继承本机','Inherited from this device') : this.t('本服自定义','Server override');
+    return setting.source === 'global' ? this.t('本机自定义','Device override') : this.t('内置默认','Built-in');
+  }
+  private changeCategory(): void { this.editKey=''; this.input=''; this.confirm=''; }
+  private groups(): PreferenceCategory[] { return CATEGORIES.filter((group: PreferenceCategory) => !this.serverId || !group.device); }
+  private activeGroup(): PreferenceCategory | undefined {
+    const groups = this.groups();
+    return groups.find((group: PreferenceCategory) => group.id === this.category) || (this.wide ? groups[0] : undefined);
+  }
+  private options(group: PreferenceCategory): Option[] {
+    const known = this.serverId ? SERVICE : GENERAL.concat(SERVICE);
+    const result: Option[] = [];
+    for (const key of group.keys) {
+      const option = known.find((entry: Option) => entry.key === key);
+      if (option) result.push(option);
+    }
+    return result;
   }
   private reason(code: string): string {
     switch (code) {
@@ -129,8 +178,13 @@ export struct PreferencePanel {
     }
   }
   private numbers(key: string): void {
-    const n = Number(this.input);
-    if (!/^\d+$/.test(this.input) || !Number.isSafeInteger(n)) { this.message = this.t('请输入有效的非负整数。','Enter a nonnegative whole number.'); return; }
+    const input = this.input.trim();
+    if (this.timeKey(key)) {
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(input)) { this.message=this.t('请输入 24 小时制时间，例如 22:30。','Enter a 24-hour time, for example 22:30.'); return; }
+      this.update(key,Number(input.slice(0,2))*60+Number(input.slice(3))); return;
+    }
+    const n = Number(input);
+    if (!/^\d+$/.test(input) || !Number.isSafeInteger(n)) { this.message = this.t('请输入有效的非负整数。','Enter a nonnegative whole number.'); return; }
     this.update(key,n);
   }
   private licenseText(): void {
@@ -184,7 +238,13 @@ export struct PreferencePanel {
       Row({ space: 10 }) {
         Column({ space: 3 }) {
           Text(this.t(opt.zh,opt.en)).fontSize(16).fontColor($r('app.color.ink'))
-          Text(this.source(setting) + '  /  ' + this.label(setting.value) + (setting.active === false && setting.value === true ? this.t('（当前暂停）',' (paused)') : '')).fontSize(13).fontColor($r('app.color.muted'))
+          Text(this.source(setting) + '  /  ' + this.label(setting.value,opt.key) + (setting.active === false && setting.value === true ? this.t('（当前暂停）',' (paused)') : '')).fontSize(13).fontColor($r('app.color.muted'))
+          if (this.serverId && setting.parentValue !== undefined) {
+            Text(this.t('本机默认：','Device default: ') + this.label(setting.parentValue,opt.key)).fontSize(12).fontColor($r('app.color.muted'))
+          }
+          if (opt.key === 'background') {
+            Text(this.t('允许不等于已经在同步。','Permission does not mean syncing has started.')).fontSize(12).fontColor($r('app.color.muted'))
+          }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         if (typeof setting.value === 'boolean') {
           if (this.serverId) {
@@ -196,14 +256,15 @@ export struct PreferencePanel {
               .accessibilityText(this.t(opt.zh,opt.en)).onChange((on: boolean) => { if (on !== setting.value) this.update(opt.key,on); })
           }
         } else if (opt.choices.length) {
-          Select(opt.choices.map((v: string): SelectOption => ({ value: v }))).value(String(setting.value)).enabled(!this.busy)
+          Select(opt.choices.map((v: string): SelectOption => ({ value: this.label(v,opt.key) }))).value(this.label(setting.value,opt.key)).enabled(!this.busy)
             .onSelect((i: number) => this.update(opt.key,opt.choices[i]))
         } else {
-          this.small(this.t('修改','Edit'), () => { this.editKey = opt.key; this.input = String(setting.value); })
+          this.small(this.t('修改','Edit'), () => { this.editKey = opt.key; this.input = this.label(setting.value,opt.key); })
         }
       }.width('100%')
       if (this.editKey === opt.key) {
-        TextInput({ text: this.input }).type(InputType.Number).maxLength(12).accessibilityText(this.t(opt.zh,opt.en)).onChange((v: string) => { this.input = v; })
+        TextInput({ text: this.input, placeholder: this.timeKey(opt.key) ? '22:30' : '' }).type(this.timeKey(opt.key) ? InputType.Normal : InputType.Number)
+          .maxLength(this.timeKey(opt.key) ? 5 : 12).accessibilityText(this.t(opt.zh,opt.en)).onChange((v: string) => { this.input = v; })
         Row({ space: 8 }) {
           this.small(this.t('保存','Save'),() => this.numbers(opt.key))
           if (this.serverId) { this.small(this.t('恢复继承','Inherit'),() => this.update(opt.key,null)) }
@@ -213,44 +274,97 @@ export struct PreferencePanel {
       Divider().color($r('app.color.rule'))
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: 6, bottom: 6 })
   }
-  build() {
-    Column({ space: 12 }) {
-      Text(this.serverId ? this.t('此服务器的设置','Server settings') : this.t('本机全局设置','Device settings')).fontSize(23).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-      Text(this.t('后台资格未获验证，后台任务暂停。','Background eligibility is unverified. Background work is paused.')).fontSize(14).fontColor($r('app.color.caution'))
-      if (this.message) { Text(this.message).fontColor($r('app.color.caution')) }
+  @Builder
+  directory(compact: boolean) {
+    Column({space:8}) {
+      Text(this.t('设置分类','Settings categories')).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.muted'))
+      ForEach(this.groups(),(group: PreferenceCategory) => {
+        Button({ type: ButtonType.Normal }) {
+          Row({space:8}) {
+            Column({space:3}) {
+              Text(this.t(group.zh,group.en)).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).width('100%')
+              if (!compact) { Text(this.t(group.hintZh,group.hintEn)).fontSize(12).fontColor($r('app.color.muted')).width('100%') }
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            Text('›').fontSize(18).fontColor($r('app.color.signal'))
+          }.width('100%').padding({left:12,right:11,top:8,bottom:8})
+        }.width('100%').constraintSize({minHeight:48}).borderRadius(8).enabled(!this.busy)
+          .backgroundColor(this.activeGroup()?.id === group.id ? $r('app.color.tint') : $r('app.color.surface'))
+          .onClick(() => { this.category=group.id; })
+      },(group: PreferenceCategory): string => group.id)
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+  @Builder
+  clearControls() {
+    if (this.confirm) {
+      Text(this.confirm === 'assets' ? this.t('只清本服公共资源；不动登录、凭据和网站数据。','Clear this server’s public resources only. Site data and sign-in stay intact.') : (this.confirm === 'reader' ? this.t('只清本服私有阅读数据，不清登录或网站存储。','Clear this server’s private reader data only. Sign-in and site storage stay intact.') : this.t('移除本服所有策略覆盖；不影响账号与缓存。','Remove this server’s policy overrides; account and cache are kept.'))).fontColor($r('app.color.caution'))
+      Row({ space: 8 }) {
+        this.small(this.t('确认','Confirm'), () => { const core = host.core, p = this.values, id = this.serverId; if (core && p && id) this.run(() => this.confirm === 'assets' ? core.clearPublic(id) : (this.confirm === 'reader' ? core.clearReader(id) : core.reset(id,p.revision))); })
+        this.small(this.t('取消','Cancel'), () => { this.confirm = ''; })
+      }
+    }
+  }
+  @Builder
+  categoryDetail(group: PreferenceCategory) {
+    Column({space:11}) {
+      Text(this.t(group.zh,group.en)).fontSize(21).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).width('100%')
+      Text(this.t(group.hintZh,group.hintEn)).fontSize(13).fontColor($r('app.color.muted')).width('100%')
+      if (group.id === 'connection' && !this.serverId) { this.networkOptions() }
+      if (group.id === 'sync') {
+        Text(this.t('后台资格未获验证，后台任务暂停。','Background eligibility is unverified. Background work is paused.')).fontSize(14).fontColor($r('app.color.caution'))
+        if (this.values && this.values.blockedReasons.length > 0) {
+          Text(this.values.blockedReasons.map((v: string) => this.reason(v)).join(' / ')).fontSize(13).fontColor($r('app.color.muted'))
+        }
+      }
       if (this.values) {
-        if (this.values.blockedReasons.length > 0) {
-          Text(this.values.blockedReasons.map((v: string): string => this.reason(v)).join(' / ')).fontColor($r('app.color.muted')).fontSize(13)
-        }
-        if (!this.serverId) { this.networkOptions() }
-        ForEach(this.serverId ? SERVICE : GENERAL.concat(SERVICE), (opt: Option) => {
+        ForEach(this.options(group),(opt: Option) => {
           if (this.values && this.values.settings[opt.key]) { this.option(opt,this.values.settings[opt.key]) }
-        }, (opt: Option): string => opt.key)
-        if (this.serverId) {
-          Text(this.t('公共资源仓','Public resources')).fontWeight(FontWeight.Medium).fontSize(19).fontColor($r('app.color.ink'))
-          Text(this.assets ? `${this.assets.items} / ${this.assets.bytes} B` : this.t('用量未知','Usage unknown')).fontColor($r('app.color.muted'))
-          Text(this.t('没有服务工作线程归属及加速证据，未替换网络响应。','Responses are not replaced: worker ownership and performance remain unverified.')).fontSize(14).fontColor($r('app.color.muted'))
-          Flex({ wrap: FlexWrap.Wrap }) {
-            this.small(this.t('清公共资源','Clear public assets'), () => { this.confirm = 'assets'; })
-            this.small(this.t('清私有消息','Clear private messages'), () => { this.confirm = 'reader'; })
-            this.small(this.t('请求重建索引','Request rebuild'), () => { const c = host.core; if (c) this.run(() => c.rebuild(this.serverId)); })
-            this.small(this.t('重置本服覆盖','Reset overrides'), () => { this.confirm = 'reset'; })
-          }
-        } else {
-          Text(this.t('系统通知','System notifications')).fontSize(19).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-          Text(this.permission === 'enabled' ? this.t('已允许','Allowed') : (this.permission === 'disabled' ? this.t('未允许','Not allowed') : this.t('权限状态未知','Permission unknown'))).fontColor($r('app.color.muted'))
-          this.small(this.t('请求系统许可','Request permission'), () => { this.run(async () => { await requestNotificationPermission(this.ctx()); await host.recheck(); }); })
-          this.small(this.t('第三方许可','Third-party notices'), () => this.licenseText())
-          if (this.license) { Text(this.license).fontSize(13).fontColor($r('app.color.ink')).copyOption(CopyOptions.InApp) }
+        },(opt: Option):string => opt.key)
+      } else if (!this.message && group.id !== 'about') {
+        Text(this.t('正在读取设置…','Loading settings…')).fontSize(13).fontColor($r('app.color.muted'))
+      }
+      if (group.id === 'storage' && this.serverId && this.values) {
+        Text(this.t('公共资源仓','Public resources')).fontSize(19).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        Text(this.assets ? `${this.assets.items} / ${this.assets.bytes} B` : this.t('用量未知','Usage unknown')).fontColor($r('app.color.muted'))
+        Text(this.t('未验证资源加速能力；网络响应仍由原站提供。','Resource acceleration is not verified. Responses still come from the original site.')).fontSize(14).fontColor($r('app.color.muted'))
+        Flex({wrap:FlexWrap.Wrap}) {
+          this.small(this.t('清公共资源','Clear public assets'),() => { this.confirm='assets'; })
+          this.small(this.t('清私有消息','Clear private messages'),() => { this.confirm='reader'; })
+          this.small(this.t('请求重建索引','Request rebuild'),() => { const c=host.core; if(c) this.run(() => c.rebuild(this.serverId)); })
         }
       }
-      if (this.confirm) {
-        Text(this.confirm === 'assets' ? this.t('只清本服公共资源；不动登录、凭据和网站数据。','Clear this server’s public resources only. Site data and sign-in stay intact.') : (this.confirm === 'reader' ? this.t('只清本服私有阅读数据，不清登录或网站存储。','Clear this server’s private reader data only. Sign-in and site storage stay intact.') : this.t('移除本服所有策略覆盖；不影响账号与缓存。','Remove this server’s policy overrides; account and cache are kept.'))).fontColor($r('app.color.caution'))
-        Row({ space: 8 }) {
-          this.small(this.t('确认','Confirm'), () => { const core = host.core, p = this.values, id = this.serverId; if (core && p) this.run(() => this.confirm === 'assets' ? core.clearPublic(id) : (this.confirm === 'reader' ? core.clearReader(id) : core.reset(id,p.revision))); })
-          this.small(this.t('取消','Cancel'), () => { this.confirm = ''; })
-        }
+      if (group.id === 'notifications' && !this.serverId) {
+        Text(this.t('系统通知','System notifications')).fontSize(19).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        Text(this.permission === 'enabled' ? this.t('已允许','Allowed') : (this.permission === 'disabled' ? this.t('未允许','Not allowed') : this.t('权限状态未知','Permission unknown'))).fontColor($r('app.color.muted'))
+        this.small(this.t('请求系统许可','Request permission'),() => { this.run(async () => { await requestNotificationPermission(this.ctx()); await host.recheck(); }); })
       }
+      if (group.id === 'about' && !this.serverId) {
+        Text('NarraFork Connector').fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        this.small(this.t('第三方许可','Third-party notices'),() => this.licenseText())
+        if (this.license) { Text(this.license).fontSize(13).fontColor($r('app.color.ink')).copyOption(CopyOptions.InApp) }
+      }
+      if (this.serverId && this.values) {
+        this.small(this.t('重置本服覆盖','Reset overrides'),() => { this.confirm='reset'; })
+        this.clearControls()
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+  build() {
+    Column({space:12}) {
+      Text(this.t('设置','Settings')).fontSize(23).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+      Text(this.serverId ? this.t(`仅此服务器：${this.serverName}`,`This server only: ${this.serverName}`) : this.t('本机默认值 · 不修改原站设置','Device defaults · Does not change original site settings'))
+        .fontSize(14).padding(10).borderRadius(8).width('100%').backgroundColor($r('app.color.tint')).fontColor($r('app.color.ink'))
+      if (this.message) { Text(this.message).fontColor($r('app.color.caution')) }
+      if (this.wide) {
+        Row({space:18}) {
+          Column() { this.directory(true) }.width(214)
+          Column() {
+            if (this.activeGroup()) { this.categoryDetail(this.activeGroup()!) }
+          }.layoutWeight(1)
+        }.alignItems(VerticalAlign.Top).width('100%')
+      } else if (this.activeGroup()) {
+        this.small(this.t('返回分类','Back to categories'),() => { this.category=''; })
+        this.categoryDetail(this.activeGroup()!)
+      } else { this.directory(false) }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 }

@@ -6,7 +6,7 @@
   const previewKey='nf.connector.preview.appearance.v1';
   let prefs=M.appearance({}), language='en';
   if (!native) { try { prefs=M.appearance(JSON.parse(localStorage.getItem(previewKey) || '{}')); } catch { /* File previews may reject storage. */ } }
-  const state={screen:'servers', tab:'details', selected:null, servers:[], panes:[], query:'', masked:false, known:false, panesKnown:false, loadError:null, paneError:null, ratio:50, focus:null, view:0, load:0, disposers:[]};
+  const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], query:'', masked:false, known:false, panesKnown:false, loadError:null, paneError:null, ratio:50, focus:null, view:0, load:0, disposers:[], settingsView:{}};
   let announcement, redrawQueued=false, actionBusy=false, dialogResolve=null, dialogOrigin=null, modalEpoch=0;
   const t=(zh,en)=>language === 'zh-CN' ? zh : en;
   function applyPrefs(v) {
@@ -16,7 +16,8 @@
   applyPrefs(prefs);
   const selected=()=>state.servers.find(s=>s.id===state.selected) || null;
   const tabs={details:['概览','Overview'],reader:['只读记录','Reader'],inbox:['收件箱','Inbox'],assets:['公共资源','Assets'],settings:['此 NF 的设置','NF settings']};
-  const pages={servers:['连接管理','Connection manager'],layout:['窗口布局','Window layout'],downloads:['下载中心','Download center'],settings:['全局设置','Device settings'],appearance:['外观与键盘','Appearance and keyboard']};
+  const pages={home:['工作台','Workbench'],servers:['服务器','Servers'],layout:['窗口布局','Window layout'],inbox:['收件箱','Inbox'],downloads:['下载中心','Download center'],settings:['设置','Settings']};
+  const navigation=[['home','layout-dashboard'],['servers','server'],['layout','columns-2',['工作区','Workspace']],['inbox','inbox'],['downloads','archive-restore'],['settings','settings-2']];
   let keyBindings = {...globalThis.NFShortcuts?.defaults};
   const nameOf=x=>t(...x), preview=()=>t('浏览器预览','Browser preview');
   const messages={
@@ -61,11 +62,14 @@
   function dispose() {for (const f of state.disposers.splice(0)) { try { f(); } catch { /* disposed */ } } ++state.view;}
   function context(root, server) {
     const ticket=state.view, side=server?.id, epoch=server?.authEpoch;
+    const current=()=>ticket===state.view && !state.masked && (!side || state.servers.some(s=>s.id===side && s.authEpoch===epoch && !s.cleanup));
     return {root,server,native, registryKnown:state.known,servers:state.servers,panes:state.panes,ratio:state.ratio,maxPanes:prefs.maxPanes,restoreEnabled:prefs.restoreLayout,
       focusedPane:state.focus,focusPaneId:id=>{state.focus=id;},setRatio:r=>{state.ratio=r;},goLayout:()=>navigate('layout'),
       t,notify,error,confirm:ask,model:M,refresh:()=>refresh(),openOriginal:()=>openOriginal(server),
-      call:(op,args)=>call(op,args),onDispose:f=>{if(typeof f==='function' && state.view===ticket)state.disposers.push(f);},
-      current:()=>ticket===state.view && !state.masked && (!side || state.servers.some(s=>s.id===side && s.authEpoch===epoch && !s.cleanup)),
+      call:(op,args)=>call(op,args),onDispose:f=>{if(typeof f==='function' && state.view===ticket)state.disposers.push(f);},current,
+      settingsView:state.settingsView,openSettingsScope:id=>{if(current() && state.screen==='settings')navigate('settings',id);},
+      openDiagnostics:()=>{if(current())return diagnosticsDialog();},
+      renderPreviewAppearance:container=>{if(!native && current())drawAppearance(container);},
       onAppearance:v=>{applyPrefs(v);queueDraw();}, onSettings:s=>{if(!server)applyBindings(s);}
     };
   }
@@ -75,12 +79,15 @@
   function offlineStrip() {const strip=el('div','preview-strip');strip.append(icon('info'),el('p',null,t('浏览器预览：未连接本机宿主，无法读取服务器或打开原页。','Browser preview: no native host is attached. Server records and original pages are unavailable.')));return strip;}
   function navigate(screen, id=null, tab='details') {
     if (!Object.hasOwn(pages,screen) && screen!=='server') return;
-    if (screen==='server' && !state.servers.some(s=>s.id===id)) return;
+    if (screen==='server' && tab==='settings') {screen='settings';tab='details';}
+    if ((screen==='server' || screen==='settings' && id!==null) && !state.servers.some(s=>s.id===id)) return;
     if ($('dialog').open) closeDialog(false);
-    const from=state.screen; state.screen=screen;state.tab=Object.hasOwn(tabs,tab)?tab:'details';state.selected=screen==='server'?id:null;
-    draw(); const main=$('workspace'); main.scrollTop=0;
-    if (from==='server' || screen==='server') {main.classList.remove('changing');void main.offsetWidth;main.classList.add('changing');}
-    if (screen==='servers' && matchMedia('(max-width:47rem)').matches) $('add-server').focus(); else $('page-title').focus({preventScroll:true});
+    const from=state.screen;
+    if(screen==='settings' && from!=='settings') state.settingsView={};
+    state.screen=screen;state.tab=Object.hasOwn(tabs,tab)?tab:'details';state.selected=screen==='server'||screen==='settings'?id:null;
+    draw();const main=$('workspace');main.scrollTop=0;
+    if(from==='server'||screen==='server'){main.classList.remove('changing');void main.offsetWidth;main.classList.add('changing');}
+    $('page-title').focus({preventScroll:true});
   }
   async function refresh({appearance=false}={}) {
     if (!native || document.hidden) { if(!native)draw(); return; }
@@ -96,7 +103,13 @@
     state.panes=state.panesKnown?pp.value:[];
     state.ratio=geometry.status==='fulfilled' && Number.isInteger(geometry.value?.ratio) && geometry.value.ratio>=20 && geometry.value.ratio<=80 ? geometry.value.ratio : null;
     state.focus=geometry.status==='fulfilled' && state.panes.some(p=>p.paneId===geometry.value?.focusedPane) ? geometry.value.focusedPane : null;
-    if(state.selected && !selected()){state.selected=null; state.screen='servers'; state.tab='details';}
+    if(state.selected && !selected()){
+      state.selected=null;state.tab='details';
+      if(state.screen==='settings'){
+        state.settingsView={};
+        notify('已无法读取所选服务器，已返回本机设置。','The selected server is unavailable. Returned to device settings.');
+      }else state.screen='servers';
+    }
     draw();
     if(appearance)consumeNotice();
   }
@@ -112,62 +125,97 @@
     }catch{ /* Older hosts have no notification activation queue. */ }
     finally{takingNotice=false;if(rerunNotice){rerunNotice=false;queueMicrotask(consumeNotice);}}
   }
-  function maskPrivate(){if(!native || state.masked)return;dispose();state.masked=true;++state.load;state.servers=[];state.panes=[];state.known=false;state.panesKnown=false;state.loadError=null;state.paneError=null;state.query='';$('filter').value='';$('announcer').replaceChildren();if($('dialog').open)closeDialog(false);draw();}
+  function maskPrivate(){
+    if(!native || state.masked)return;
+    dispose();state.masked=true;++state.load;state.servers=[];state.panes=[];state.known=false;state.panesKnown=false;
+    state.loadError=null;state.paneError=null;state.query='';state.settingsView={};$('announcer').replaceChildren();
+    if($('dialog').open)closeDialog(false);draw();
+  }
   function regain(){if(!native || document.hidden || !document.hasFocus())return;state.masked=false;refresh({appearance:true});}
-  function railList() {
-    const list=$('server-list');list.replaceChildren(); const all=M.filterServers(state.servers,state.query);
-    if (!all.length) {const e=el('div','rail-empty');e.append(el('span',null,state.masked?t('内容已隐藏','Content hidden'):!native?t('预览不读取本机清单。','Local records are unavailable in preview.'):state.loadError?error(state.loadError):!state.known?t('读取中…','Reading…'):state.query?t('没有匹配的服务器','No matching servers'):t('还没有保存的服务器。','No servers have been saved.')));list.append(e);return;}
-    for (const s of all) {
-      const b=el('button','rail-server');b.type='button';b.title=`${s.name}\n${s.url}\n${account(s)} · ${status(s)}`;b.setAttribute('aria-label',`${s.name}, ${s.url}, ${account(s)}, ${status(s)}`);if(state.screen==='server' && s.id===state.selected)b.setAttribute('aria-current','true');
-      const words=el('span','identity');words.append(el('strong',null,s.name),el('small',null,s.url),el('small',null,`${account(s)} · ${status(s)}`)); b.append(icon('server'),words);b.onclick=()=>navigate('server',s.id);list.append(b);
+  function stateTag(s){return tag(status(s),s.cleanup?'pending':s.selected?'selected':'');}
+  function railList(){
+    const list=$('server-list');list.replaceChildren();
+    if(!state.servers.length){
+      list.append(el('p','rail-empty',state.masked?t('内容已隐藏','Content hidden'):!native?t('预览不读取本机清单。','Local records are unavailable in preview.'):state.loadError?t('无法读取服务器清单。','Server directory unavailable.'):!state.known?t('读取中…','Reading…'):t('添加服务器后会显示在这里。','Saved servers appear here.')));
+      return;
+    }
+    const visible=state.servers.slice(0,6), active=selected();
+    if(active && !visible.includes(active))visible[visible.length-1]=active;
+    for(const s of visible){
+      const b=el('button','rail-server');b.type='button';b.title=`${s.name} · ${status(s)}`;
+      b.setAttribute('aria-label',b.title);if(s.id===state.selected)b.setAttribute('aria-current','true');
+      const words=el('span','identity');words.append(el('strong',null,s.name));
+      const dot=el('span',`connection-dot${s.cleanup?' pending':s.selected?' selected':''}`);dot.setAttribute('aria-hidden','true');
+      b.append(dot,words);b.onclick=()=>navigate('server',s.id);list.append(b);
+    }
+    if(state.servers.length>visible.length)list.append(button(t('查看所有服务器','View all servers'),'chevron-right',()=>navigate('servers'),'rail-link'));
+  }
+  function drawNavigation(nav, compact){
+    nav.replaceChildren();nav.setAttribute('aria-label',t('本机工作台','Local workspace'));
+    const active=state.screen==='server'?(state.tab==='inbox'?'inbox':'servers'):state.screen;
+    for(const [key,image,label] of navigation){
+      if(compact && (key==='layout'||key==='downloads'))continue;
+      const b=button(nameOf(label||pages[key]),image,()=>navigate(key),'rail-link');b.id=`${compact?'mobile':'nav'}-${key}`;
+      if(active===key)b.setAttribute('aria-current','page');nav.append(b);
     }
   }
   function chrome(){
-    globalThis.NFDesktopTabs?.render({root:$('desktop-tabs'),t,panes:state.panes,servers:state.servers,masked:state.masked,call,refresh,onError:warn});
+    globalThis.NFDesktopTabs?.render({root:$('desktop-tabs'),t,native,panes:state.panes,servers:state.servers,masked:state.masked,call,refresh,onError:warn});
     document.documentElement.dataset.screen=state.screen;
-    $('skip').textContent=t('跳至工作区','Skip to workspace');$('skip').onclick=()=>{if(state.screen==='servers' && matchMedia('(max-width:47rem)').matches)navigate('layout');else $('workspace').focus();};
+    $('skip').textContent=t('跳至工作区','Skip to workspace');$('skip').onclick=()=>$('workspace').focus();
+    $('brand-home').onclick=()=>navigate('home');
+    $('brand-home').setAttribute('aria-label',t('NarraFork Connector 工作台','NarraFork Connector workbench'));
     $('host-label').replaceChildren(icon(native?'monitor':'globe'),document.createTextNode(native?t('本机管理','Local manager'):preview()));
-    fillButton($('appearance-top'),t('外观与键盘','Appearance and keyboard'),'contrast',()=>navigate('appearance'),true);
     fillButton($('downloads-top'),nameOf(pages.downloads),'archive-restore',openDownloads,true);
-    $('rail-title').textContent=t('服务器','Servers');$('rail').setAttribute('aria-label',t('服务器','Servers'));$('server-list').setAttribute('aria-label',t('已保存的服务器','Saved servers'));
-    $('rail-nav').setAttribute('aria-label',t('本机工作台','Local workspace'));$('crumbs').setAttribute('aria-label',t('位置','Location'));
-    fillButton($('add-server'),t('添加服务器','Add server'),'plus',()=>serverDialog(null));
-    fillButton($('rail-search'),t('筛选服务器','Filter servers'),'search',()=>{const box=$('filter-box');box.hidden=!box.hidden;$('rail-search').setAttribute('aria-expanded',String(!box.hidden));if(!box.hidden)$('filter').focus();else{state.query='';$('filter').value='';railList();}},true);
-    $('rail-search').setAttribute('aria-controls','filter-box');$('rail-search').setAttribute('aria-expanded',String(!$('filter-box').hidden));$('filter').placeholder=t('名称或挂载地址','Name or mount address');$('filter').setAttribute('aria-label',t('筛选服务器','Filter servers'));
-    railList(); const nav=$('rail-nav');nav.replaceChildren();
-    for(const [key,image] of [['servers','server'],['layout','columns-2'],['downloads','archive-restore'],['settings','settings-2'],['appearance','palette']]) {
-      const label=key==='servers'?t('服务器列表','Server list'):nameOf(pages[key]);const b=button(label,image,()=>navigate(key),'rail-link'); b.id='nav-'+key;if(state.screen===key)b.setAttribute('aria-current','page');nav.append(b);
-    }
+    $('rail-heading').textContent=t('本机工作台','Local workspace');
+    $('rail-title').textContent=t('已保存的服务器','Saved servers');$('rail').setAttribute('aria-label',t('本机工作台','Local workspace'));
+    $('server-list').setAttribute('aria-label',t('已保存的服务器','Saved servers'));$('crumbs').setAttribute('aria-label',t('位置','Location'));
+    $('rail-footer').replaceChildren(icon('shield-check'),el('span',null,t('网站账号按服务器隔离','Site accounts are isolated per server')));
+    railList();drawNavigation($('rail-nav'),false);drawNavigation($('mobile-nav'),true);
     $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!native?preview():state.masked?t('私有内容已隐藏','Private content hidden'):t('本机工作台','Local workspace')));
     $('status-count').textContent=!native?t('未接入宿主','No native host'):!state.panesKnown?t('状态未读取','Status unavailable'):state.known?t(`${state.servers.length} 台服务器 · ${state.panes.length} 个活窗格`,`${state.servers.length} servers · ${state.panes.length} live panes`):t(`清单不可用 · ${state.panes.length} 个活窗格`,`Directory unavailable · ${state.panes.length} live panes`);
   }
+  function setPageNote(text){const subtitle=$('page-note');subtitle.textContent=text;subtitle.hidden=!text;}
   function draw(){
     dispose();chrome();const root=$('page-body'),s=selected(),screen=state.screen;
-    root.replaceChildren();$('page-tools').replaceChildren();$('head-actions').replaceChildren();$('tabs').replaceChildren();$('tabs').hidden=true;
-    const crumbs=$('crumbs');crumbs.replaceChildren();const home=button(t('服务器','Servers'),'panel-left',()=>navigate('servers'),'crumb-link');crumbs.append(home,icon('chevron-right'),el('span',null,screen==='server'?nameOf(tabs[state.tab]):nameOf(pages[screen])));
-    if(native) $('page-tools').append(button(t('刷新状态','Refresh status'),'refresh-cw',()=>refresh({appearance:true}),'icon-btn',true));
-    $('page-title').textContent=screen==='server'?(s?.name || t('服务器','Server')):nameOf(pages[screen]);const subtitle=$('page-note');subtitle.hidden=true;subtitle.replaceChildren();
-    if(state.masked){root.append(note(t('私有内容已隐藏。返回后重新读取宿主状态。','Private content is hidden. Returning will reload the host state.')));return;}
-    if(screen==='servers') drawDirectory(root);
-    else if(screen==='layout'){
-      if(!native)root.append(offlineStrip());
-      const region=el('div','section');root.append(region); if(native&&!state.panesKnown){region.append(note(state.paneError?error(state.paneError):t('正在读取原生窗格。','Reading native panes.')));return;}
-      delegate(globalThis.NFPanes?.renderLayout,region,null);
-    }else if(screen==='downloads') delegate(globalThis.NFDownloads?.mount,root,null);
-    else if(screen==='appearance') drawAppearance(root);
-    else if(screen==='settings') {
-      subtitle.textContent=t('作用范围：本机默认值','Scope: defaults for this device');subtitle.hidden=false;
-      const exportButton=button(t('导出诊断摘要','Export diagnostic summary'),'hard-drive',diagnosticsDialog);exportButton.id='diagnostics-export';$('head-actions').append(exportButton);
-      const network=el('div'),policy=el('div','section');root.append(network,policy);
-      delegate(globalThis.NFNetwork?.renderNetwork,network,null);
-      delegate(globalThis.NFPolicy?.renderPolicy,policy,null);
+    for(const id of ['page-body','page-tools','head-actions','tabs'])$(id).replaceChildren();
+    $('tabs').hidden=true;setPageNote('');
+    const crumbs=$('crumbs');crumbs.replaceChildren();
+    const label=screen==='server'?s?.name||nameOf(pages.servers):nameOf(pages[screen]);
+    if(screen!=='home'){
+      const parent=screen==='server'?'servers':'home';
+      crumbs.append(button(nameOf(pages[parent]),null,()=>navigate(parent),'crumb-link'),icon('chevron-right'));
     }
-    else if(screen==='server' && s){
-      subtitle.textContent=`${s.url}  ·  ${account(s)}`;subtitle.hidden=false;const controls=$('tabs');controls.hidden=false;controls.setAttribute('aria-label',t('服务器工作区','Server workspace'));
-      for(const [k,pair] of Object.entries(tabs)){const b=button(nameOf(pair),null,()=>navigate('server',s.id,k),'tab');if(k===state.tab)b.setAttribute('aria-current','page');controls.append(b);}
+    const here=el('span','crumb-current',label);here.setAttribute('aria-current','page');crumbs.append(here);
+    if(native && !state.masked)$('page-tools').append(button(t('刷新状态','Refresh status'),'refresh-cw',()=>refresh({appearance:true}),'icon-btn',true));
+    $('page-title').textContent=label;
+    if(state.masked){root.append(note(t('私有内容已隐藏。返回后重新读取宿主状态。','Private content is hidden. Returning will reload the host state.')));return;}
+    if(screen==='home'||screen==='servers'){
+      drawDirectory(root,screen==='home');
+    }else if(screen==='layout'){
+      setPageNote(t('管理标签、分栏与独立窗口。','Manage tabs, split panes and separate windows.'));
+      if(!native)root.append(offlineStrip());
+      const region=el('div','section');root.append(region);
+      if(native&&!state.panesKnown){region.append(note(state.paneError?error(state.paneError):t('正在读取原生窗格。','Reading native panes.')));return;}
+      delegate(globalThis.NFPanes?.renderLayout,region,null);
+    }else if(screen==='downloads')delegate(globalThis.NFDownloads?.mount,root,null);
+    else if(screen==='inbox')drawInboxDirectory(root);
+    else if(screen==='settings'){
+      setPageNote(t('先确认作用范围，再调整具体项目。','Choose what the changes apply to, then adjust settings.'));
+      if(s?.cleanup){
+        root.append(note(t(`${s.name} 的旧分区待清理，当前无法修改该实例的设置。`,`${s.name} is pending cleanup. Its settings are unavailable.`),'warning'),
+          button(t('返回本机设置','Back to device settings'),'arrow-left',()=>navigate('settings')));
+        return;
+      }
+      if(s)$('head-actions').append(button(t('返回服务器','Back to server'),'arrow-left',()=>navigate('server',s.id)));
+      delegate(globalThis.NFPolicy?.renderSettings,root,s);
+    }else if(screen==='server' && s){
+      setPageNote(`${s.url} · ${account(s)}`);const controls=$('tabs');controls.hidden=false;controls.setAttribute('aria-label',t('服务器工作区','Server workspace'));
+      for(const [k,pair] of Object.entries(tabs)){
+        const b=button(nameOf(pair),null,()=>navigate('server',s.id,k),'tab');if(k===state.tab)b.setAttribute('aria-current','page');controls.append(b);
+      }
       if(s.cleanup){root.append(note(t('本站分区待清理。完成前不会挂载旧页面或显示私有数据。','This site is pending cleanup. Its old partition and private data are unavailable.'),'warning'));return;}
       if(state.tab==='details')drawServer(root,s);
-      if(state.tab==='settings')delegate(globalThis.NFPolicy?.renderPolicy,root,s);
       if(state.tab==='inbox')delegate(globalThis.NFPolicy?.renderInbox,root,s);
       if(state.tab==='reader')delegate(globalThis.NFReader?.renderReader,root,s);
       if(state.tab==='assets')delegate(globalThis.NFReader?.renderAssets,root,s);
@@ -175,34 +223,127 @@
   }
   function delegate(fn,root,s) {
     const ctx=context(root,s);const failed=e=>{if(ctx.current())root.replaceChildren(note(error(e),'error'));};
-    if(!fn){failed(M.fail('operationNotAllowed'));return;}try{Promise.resolve(fn(ctx)).catch(failed);}catch(e){failed(e);}
+    if(!fn){failed(M.fail('operationNotAllowed'));return;}
+    try{Promise.resolve(fn(ctx)).catch(failed);}catch(e){failed(e);}
   }
-  function drawDirectory(root){
-    if(!native)root.append(offlineStrip());else if(state.loadError)root.append(note(error(state.loadError),'error'));
-    const dir=section(t('已保存的服务器','Saved servers'));const wrap=el('div','table-wrap'),table=el('table','server-table');
-    table.setAttribute('aria-label',t('服务器清单','Server directory'));const row=table.createTHead().insertRow();
-    for(const l of [t('实例','Instance'),t('挂载地址','Mount address'),t('绑定身份','Bound account'),t('连接选择','Selection')]){const th=el('th',null,l);th.scope='col';row.append(th);}
-    const body=table.createTBody();for(const s of state.servers){const r=body.insertRow(),name=button(s.name,null,()=>navigate('server',s.id),'table-name');r.insertCell().append(name);r.insertCell().textContent=s.url;r.insertCell().textContent=account(s);r.insertCell().append(tag(status(s),s.cleanup?'pending':s.selected?'selected':''));}
-    if(!state.servers.length){const td=body.insertRow().insertCell();td.colSpan=4;td.className='table-empty-cell';const empty=el('div','empty-directory'),mark=el('span','empty-symbol');mark.append(icon(native?'server':'hard-drive'));
-      empty.append(mark,el('strong',null,!native?t('本机清单不可用','Local directory unavailable'):state.loadError?t('未能读取清单','Directory unavailable'):!state.known?t('正在读取服务器','Reading servers'):t('暂无已保存的服务器','No saved servers')));
-      if(native && state.known)empty.append(el('p',null,t('添加服务器以保存其挂载地址。','Add a server to save its mount address.')));if(!native)empty.append(el('p',null,t('此预览不包含示例实例或身份。','This preview contains no sample servers or accounts.')));td.append(empty);}
-    wrap.append(table);dir.append(wrap);root.append(dir);
-    const region=el('div','section');root.append(region);if(native&&!state.panesKnown)region.append(note(state.paneError?error(state.paneError):t('正在读取窗格。','Reading panes.')));else delegate(globalThis.NFPanes?.renderMap,region,null);
+  function emptyDirectory({title,hint,image='server',action}){
+    const empty=el('div','empty-directory'),mark=el('span','empty-symbol');mark.append(icon(image));
+    empty.append(mark,el('strong',null,title));if(hint)empty.append(el('p',null,hint));if(action)empty.append(action);
+    return empty;
+  }
+  function directoryStatus(){
+    if(!native)return emptyDirectory({title:t('本机清单不可用','Local directory unavailable'),hint:t('预览不读取服务器或账号。','This preview does not read server or account records.'),image:'hard-drive'});
+    if(state.loadError)return emptyDirectory({title:t('未能读取清单','Directory unavailable'),hint:error(state.loadError),image:'circle-alert',action:button(t('重新读取','Retry'),'refresh-cw',()=>refresh())});
+    if(!state.known){
+      const empty=emptyDirectory({title:t('正在读取服务器','Reading servers')});empty.setAttribute('role','status');return empty;
+    }
+    return emptyDirectory({title:t('暂无已保存的服务器','No saved servers'),hint:t('先添加一个挂载地址，再选择连接。在原站完成登录。','Add a mount address, select it for connection, then sign in on the original site.')});
+  }
+  function directoryTable(){
+    const dir=section(t('已保存的服务器','Saved servers'));dir.classList.add('surface-card');
+    const wrap=el('div','table-wrap'),table=el('table','server-table'),thead=table.createTHead().insertRow(),body=table.createTBody();
+    table.setAttribute('aria-label',t('服务器清单','Server directory'));
+    for(const [label,cls] of [[t('实例','Instance'),''],[t('挂载地址','Mount address'),'mount-col'],[t('连接选择','Connection selection'),''],[t('绑定身份','Bound account'),'account-col'],[t('操作','Actions'),'']]){
+      const th=el('th',cls,label);th.scope='col';thead.append(th);
+    }
+    function rows(){
+      body.replaceChildren();const all=M.filterServers(state.servers,state.query);
+      for(const s of all){
+        const r=body.insertRow(),ref=el('div','server-reference'),mark=el('span','server-symbol');mark.append(icon('server'));
+        const words=el('div','server-reference-text'),name=button(s.name,null,()=>navigate('server',s.id),'table-name');
+        name.setAttribute('aria-label',t(`查看服务器：${s.name}`,`View server: ${s.name}`));
+        words.append(name,el('span','compact-mount',s.url));ref.append(mark,words);r.insertCell().append(ref);
+        const mount=r.insertCell();mount.className='mount-col';mount.textContent=s.url;
+        r.insertCell().append(stateTag(s));const identity=r.insertCell();identity.className='account-col';identity.textContent=account(s);
+        const action=r.insertCell();
+        if(!s.cleanup){
+          const settings=button(t('实例设置','Instance settings'),'chevron-right',()=>navigate('settings',s.id),'table-action');
+          settings.setAttribute('aria-label',t(`${s.name} 的设置`, `Settings for ${s.name}`));action.append(settings);
+        }
+      }
+      if(all.length)return;
+      const td=body.insertRow().insertCell();td.colSpan=5;td.className='table-empty-cell';
+      td.append(state.servers.length?emptyDirectory({title:t('没有匹配的服务器','No matching servers'),hint:t('试试服务器名称或挂载地址。','Try a server name or mount address.'),image:'search'}):directoryStatus());
+    }
+    if(state.servers.length){
+      const controls=el('label','search-box directory-search'),field=el('input');field.id='filter';field.type='search';field.maxLength=128;field.autocomplete='off';field.spellcheck=false;field.value=state.query;
+      field.placeholder=t('搜索名称或挂载地址','Search name or mount address');field.setAttribute('aria-label',t('筛选服务器','Filter servers'));
+      field.addEventListener('input',()=>{state.query=field.value;rows();});
+      field.addEventListener('keydown',e=>{if(e.key==='Escape'&&field.value){e.preventDefault();e.stopPropagation();state.query=field.value='';rows();}});
+      controls.append(icon('search'),field);dir.firstChild.append(controls);
+    }
+    rows();wrap.append(table);dir.append(wrap);return dir;
+  }
+  function drawDirectory(root, home){
+    setPageNote(home?t('管理本机连接，继续原站工作。','Manage local connections and continue on the original site.'):t('每台服务器拥有独立的账号和网站数据。','Each server has its own account and site data.'));
+    const add=button(t('添加服务器','Add server'),'plus',()=>serverDialog(null),'btn primary');add.id='add-server';$('head-actions').append(add);
+    if(!native)root.append(offlineStrip());
+    if(home){
+      const stats=el('dl','overview-stats');stats.setAttribute('aria-label',t('本机工作台概况','Local workspace overview'));
+      for(const [label,value] of [[t('已保存服务器','Saved servers'),state.known?state.servers.length:null],[t('已选连接','Selected for connection'),state.known?state.servers.filter(s=>s.selected&&!s.cleanup).length:null],[t('打开的窗格','Open panes'),state.panesKnown?state.panes.length:null]]){
+        const item=el('div','overview-stat');item.append(el('dt',null,label),el('dd',null,value===null?'—':String(value)));stats.append(item);
+      }
+      root.append(stats);
+    }
+    root.append(directoryTable());if(!home)return;
+    const grid=el('div','workbench-grid'),region=el('div','pane-overview surface-card');grid.append(region);root.append(grid);
+    if(native&&!state.panesKnown){const heading=el('div','section-head');heading.append(el('h2','section-title',nameOf(pages.layout)),button(t('管理布局','Manage layout'),'columns-2',()=>navigate('layout')));
+      region.append(heading,note(state.paneError?error(state.paneError):t('正在读取窗格。','Reading panes.')));
+    }else delegate(globalThis.NFPanes?.renderMap,region,null);
+    const defaults=section(t('本机设置','Device settings'));defaults.classList.add('surface-card','shortcut-card');
+    defaults.append(el('p','subtle',t('管理连接方式、外观、通知和默认策略。只想改变一台服务器时，可切换到该实例。','Manage appearance, connections, notifications and defaults. Select an instance to change just that server.')),
+      button(t('打开设置','Open settings'),'settings-2',()=>navigate('settings')));
+    grid.append(defaults);
+  }
+  function drawInboxDirectory(root){
+    setPageNote(t('请选择服务器。每台服务器的提醒分别读取。','Choose a server. Notifications are loaded separately for each server.'));
+    const dir=section(t('选择服务器','Choose a server'));dir.classList.add('surface-card');root.append(dir);
+    if(!state.servers.length){dir.append(directoryStatus());return;}
+    const group=el('div','inbox-targets');dir.append(group);
+    for(const s of state.servers){
+      const row=el('div','inbox-target'),text=el('div','identity');text.append(el('strong',null,s.name),el('small',null,s.url));
+      const open=button(t('打开收件箱','Open inbox'),'inbox',()=>navigate('server',s.id,'inbox'));
+      open.setAttribute('aria-label',t(`打开 ${s.name} 的收件箱`,`Open inbox for ${s.name}`));open.disabled=Boolean(s.cleanup);
+      row.append(text,stateTag(s),open);group.append(row);
+    }
   }
   function facts(pairs){const f=el('dl','facts');for(const [k,v] of pairs)f.append(el('dt',null,k),el('dd',null,v));return f;}
   function drawServer(root,s){
-    const head=$('head-actions');head.append(button(s.selected?t('断开连接','Disconnect'):t('选择连接','Select for connection'),s.selected?'unplug':'plug',()=>serverAction(s.selected?'disconnect':'connect',s),s.selected?'btn':'btn primary'));
-    const details=section(t('连接信息','Connection details'));details.firstChild.append(button(t('重命名','Rename'),'pencil',()=>serverDialog(s),'icon-btn',true));details.append(facts([[t('挂载地址','Mount address'),s.url],[t('绑定身份','Bound account'),account(s)],[t('当前选择','Selection'),status(s)]]));root.append(details);
+    const head=$('head-actions');
+    head.append(s.selected?button(t('打开原页','Open site'),'globe',()=>openOriginal(s),'btn primary'):
+      button(t('选择连接','Select for connection'),'plug',()=>serverAction('connect',s),'btn primary'));
+    const grid=el('div','server-overview-grid');root.append(grid);
+    const details=section(t('连接信息','Connection details'));details.classList.add('surface-card');
+    details.firstChild.append(button(t('重命名','Rename'),'pencil',()=>serverDialog(s),'icon-btn',true));
+    details.append(facts([[t('挂载地址','Mount address'),s.url],[t('绑定身份','Bound account'),account(s)],[t('连接选择','Connection selection'),status(s)]]),
+      el('p','subtle',t('已选连接不代表服务器在线或账号已验证。','Selected for connection does not mean online or verified.')));
     if(s.url.startsWith('http://'))details.append(note(t('HTTP 服务：未加密，仅用于可信网络。','HTTP service: unencrypted; use only on trusted networks.'),'warning'));
-    const web=section(t('原站工作区','Original site'));web.append(el('p','subtle',t('关闭原页不会退出账号或清除网站数据。','Closing the original page keeps its account and site data.')));const actions=el('div','actions');
-    const openBtn=button(t('打开原页','Open site'),'globe',()=>openOriginal(s),'btn primary');openBtn.disabled=!s.selected;actions.append(openBtn);
-    for(const [mode,label] of [['tab',t('直接打开（主窗口）','Open in main window')],['window',t('在独立窗口打开','Open in separate window')]]){const b=button(label,mode==='tab'?'panels-top-left':'external-link',()=>openOriginal(s,mode));b.disabled=!s.selected;actions.append(b);}web.append(actions);
-    const split=el('details','split-options');split.append(el('summary',null,t('分栏打开','Split workspace')));const choices=el('div','actions');
-    for(const [slot,label] of [['left',t('在左窗格打开','Open in left pane')],['right',t('在右窗格打开','Open in right pane')]]){const b=button(label,'columns-2',()=>openOriginal(s,slot));b.disabled=!s.selected;choices.append(b);}split.append(choices);web.append(split);root.append(web);
-    const auth=section(t('账号','Account'));auth.append(el('p','subtle',t('密码和验证码仅在原生窗口或原站输入。','Enter passwords and verification codes only in the native dialog or on the original site.')));const a=el('div','actions');
-    for(const [op,img,label] of [['nativeLogin','key-round',t('登录','Sign in')],['nativeRestore','shield-check',t('验证已存会话','Verify saved session')]]){const b=button(label,img,()=>authAction(op,s));b.disabled=!s.selected;a.append(b);}
-    a.append(button(t('退出此账号','Sign out of this account'),'log-out',()=>serverAction('logout',s),'btn danger'));auth.append(a);root.append(auth);
-    const manage=section(t('服务器记录','Server record'));manage.append(button(t('移除服务器','Remove server'),'trash-2',()=>serverAction('remove',s),'btn danger'));root.append(manage);
+    grid.append(details);
+    const web=section(t('原站工作区','Original site'));web.classList.add('surface-card');
+    web.append(el('p','subtle',t('关闭原页不会退出账号或清除网站数据。','Closing the original page keeps its account and site data.')));
+    const modes=el('details','open-modes');
+    modes.append(el('summary',null,t('选择其他打开方式','Other ways to open')));
+    const actions=el('div','actions');
+    for(const [mode,label,image] of [['tab',t('直接打开（主窗口）','Open in main window'),'panels-top-left'],['window',t('在独立窗口打开','Open in separate window'),'external-link'],['left',t('在左窗格打开','Open in left pane'),'columns-2'],['right',t('在右窗格打开','Open in right pane'),'columns-2']]){
+      const b=button(label,image,()=>openOriginal(s,mode));b.disabled=!s.selected;actions.append(b);
+    }
+    modes.append(actions);web.append(modes);
+    if(!s.selected)web.append(note(t('先选择连接，才可以打开原页。','Select this server for connection before opening its site.')));
+    grid.append(web);
+    const auth=section(t('账号与验证','Account and verification'));auth.classList.add('surface-card');
+    auth.append(el('p','subtle',t('密码和验证码仅在原生窗口或原站输入。','Enter passwords and verification codes only in the native dialog or on the original site.')));
+    const accountActions=el('div','actions');
+    for(const [op,img,label] of [['nativeLogin','key-round',t('登录','Sign in')],['nativeRestore','shield-check',t('验证已存会话','Verify saved session')]]){
+      const b=button(label,img,()=>authAction(op,s));b.disabled=!s.selected;accountActions.append(b);
+    }
+    auth.append(accountActions);grid.append(auth);
+    const manage=section(t('管理此服务器','Manage this server'));manage.classList.add('surface-card');
+    manage.append(el('p','subtle',t('断开只结束本次连接，不退出账号。退出账号或移除前，请核对受影响的服务器。','Disconnecting does not sign you out. Check which server is affected before signing out or removing it.')));
+    const managementActions=el('div','actions');
+    if(s.selected)managementActions.append(button(t('断开连接','Disconnect'),'unplug',()=>serverAction('disconnect',s)));
+    managementActions.append(button(t('退出此账号','Sign out of this account'),'log-out',()=>serverAction('logout',s),'btn danger'),
+      button(t('移除服务器','Remove server'),'trash-2',()=>serverAction('remove',s),'btn danger'));
+    manage.append(managementActions);grid.append(manage);
   }
   async function serverAction(op,s,extra={}) {
     const now=selected();if(!native || !s || !now || now.id!==s.id || now.authEpoch!==s.authEpoch || now.cleanup)return;
@@ -225,7 +366,7 @@
     if(outcome==='mfa')mfaDialog(s);else if(outcome==='originalSite')notify('请在原页完成登录。','Complete sign-in on the original site.');else if(outcome==='verified')notify('宿主已验证身份。','The native host verified the identity.');else if(outcome==='cancelled')notify('登录已取消。','Sign-in cancelled.');
   }
   async function diagnosticsDialog(){
-    if(state.screen!=='settings' || state.masked)return;
+    if(state.screen!=='settings' || state.selected!==null || state.masked)return;
     const inner=modal(t('诊断摘要','Diagnostic summary')),instance=modalEpoch;
     const live=()=>instance===modalEpoch && $('dialog').open && !document.hidden && !state.masked;
     const panel=el('div','diagnostic-summary'),message=el('p','diagnostic-message');message.setAttribute('role','status');
@@ -291,17 +432,19 @@
     const row=el('div','field-row switch-row'),lab=el('label'),check=el('input');check.id='pref-reduceMotion';check.type='checkbox';check.checked=prefs.reduceMotion;check.onchange=()=>saveAppearance('reduceMotion',check.checked,check);lab.append(check,document.createTextNode(t('总是减弱动效','Always reduce motion')));row.append(lab);group.append(row);
     addChoice(t('壳快捷键','Shell shortcuts'),'shortcutMode',[['standard',t('启用','Enabled')],['disabled',t('关闭','Disabled')]]);
   }
-  async function saveAppearance(key,v,control){
-    if(!native){applyPrefs({...prefs,[key]:v});try{localStorage.setItem(previewKey,JSON.stringify({language:prefs.language,theme:prefs.theme,reduceMotion:prefs.reduceMotion,shortcutMode:prefs.shortcutMode}));}catch{}draw();$('pref-'+key)?.focus();return;}
-    const token=state.view;control.disabled=true;try{const data=await call('policy.get',{scope:'global'});if(state.view!==token)return;
-      if(!M.number(data?.revision))throw M.fail('invalidCoreReply');const changed=await call('policy.set',{scope:'global',expectedRevision:data.revision,patch:{[key]:v}});if(state.view!==token)return;
-      applyPrefs(M.policyAppearance(changed));draw();$('pref-'+key)?.focus();}catch(e){if(state.view===token){warn(e);await refresh({appearance:true});}}finally{control.disabled=false;}
+  function saveAppearance(key,value){
+    if(native)return;
+    applyPrefs({...prefs,[key]:value});
+    try{localStorage.setItem(previewKey,JSON.stringify({language:prefs.language,theme:prefs.theme,reduceMotion:prefs.reduceMotion,shortcutMode:prefs.shortcutMode}));}catch{/* Storage may be disabled in file previews. */}
+    draw();$('pref-'+key)?.focus();
   }
   $('dialog').addEventListener('cancel',e=>{e.preventDefault();closeDialog(false);});
-  $('filter').addEventListener('input',e=>{state.query=e.target.value;railList();});
-  $('filter').addEventListener('keydown',e=>{if(e.key==='Escape')$('rail-search').click();});
   document.addEventListener('keydown',e=>{
     if($('dialog').open || state.masked)return;
+    if(prefs.shortcutMode!=='disabled' && e.isTrusted && !e.isComposing && e.keyCode!==229 && !e.defaultPrevented && !e.getModifierState?.('AltGraph') && !e.target?.closest?.('textarea,[contenteditable],select,[data-shortcut-editor]') && (e.ctrlKey||e.metaKey) && !e.altKey && !e.shiftKey && e.code==='KeyK'){
+      const search=$(state.screen==='settings'?'settings-search':'filter');
+      if(search){e.preventDefault();search.focus();return;}
+    }
     const cmd=globalThis.NFShortcuts?.match(e,keyBindings,prefs.shortcutMode);
     if(cmd==='keyDownloads'){e.preventDefault();openDownloads();return;}
     if(native && (cmd==='keyNextTab'||cmd==='keyPrevTab') && state.panes.some(p=>p.mainTab)){

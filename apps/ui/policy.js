@@ -50,14 +50,11 @@
     return { ctx, node, body, current, button, message, t: ctx.t };
   }
 
-  function problem(p, e, retry, caption) {
-    const { body, t, message, button } = p;
-    const reason = e && e.code === 'revisionConflict'
-      ? t('设置已在别处更改。重新读取后核对，再决定是否保存。', 'Settings changed elsewhere. Reload and review them before saving again.')
-      : p.ctx.error(e);
-    body.replaceChildren(message(reason, true), button(caption, retry, 'refresh-cw'));
-  }
 
+  function problem(p, e, retry, caption) {
+    const { body, button, message } = p;
+    body.replaceChildren(message(p.ctx.error(e), true), button(caption, retry, 'refresh-cw'));
+  }
   const groups = [
     ['desktop', '窗口与托盘', 'Windows and tray', [
       ['keepRunningOnClose', '关闭窗口后仍在后台运行', 'Keep running after closing the last window'],
@@ -264,6 +261,21 @@
     return { box, mode };
   }
 
+  const keysFor = group => groups.find(row => row[0] === group)[3].map(row => row[0]);
+  // Policy keys stay on the native wire. This catalog controls presentation only.
+  const categories = [
+    {id:'appearance', icon:'palette', name:['通用与外观','General and appearance'], hint:['主题、语言、减少动效','Theme, language and reduced motion'], terms:'theme language dark light 深色 浅色', keys:['theme','language','reduceMotion'], device:true},
+    {id:'network', icon:'network', name:['连接与代理','Connections and proxy'], hint:['直连、代理与启动时恢复','Direct connection, proxy and startup'], terms:'http socks5 proxy 全局 端口 直连 网络 重启', keys:['restoreSelected'], device:true},
+    {id:'workspace', icon:'keyboard', name:['工作区与快捷键','Workspace and shortcuts'], hint:['窗口、托盘、布局与按键','Windows, tray, layouts and keys'], terms:'layout windows keyboard shortcuts 窗口 快捷键 托盘', keys:[...keysFor('desktop'),'restoreLayout','maxPanes','shortcutMode',...keysFor('keys')]},
+    {id:'sync', icon:'refresh-cw', name:['后台同步','Background sync'], hint:['同步内容、设备限制和频率','Content, device conditions and frequency'], terms:'sync background 后台 暂停 间隔', keys:[...keysFor('sync'),...keysFor('device'),...keysFor('limits')]},
+    {id:'notifications', icon:'radio-tower', name:['通知与声音','Notifications and sound'], hint:['事件提醒、勿扰、音量与音色','Alerts, quiet hours, volume and tones'], terms:'notification sound quiet hours 通知 勿扰 提醒 静音 音效', keys:[...keysFor('notifications').filter(key => key!=='allowApprove'),...keysFor('sounds')]},
+    {id:'storage', icon:'hard-drive', name:['存储与缓存','Storage and cache'], hint:['公共资源、消息缓存、保留时间','Public assets, message cache and retention'], terms:'cache storage privacy retention 数据 隐私 用量 离线', keys:keysFor('cache')},
+    {id:'account', icon:'shield-check', name:['账号与权限','Account and permissions'], hint:['在本机确认审批的权限边界','Boundaries for on-device approval'], terms:'account approval permissions 账号 授权；权限', keys:['allowApprove']},
+    {id:'about', icon:'info', name:['诊断与关于','Diagnostics and about'], hint:['本机诊断摘要与数据说明','Local summary and data handling'], terms:'diagnostics about export 诊断 导出 版本', keys:[], device:true}
+  ];
+  const advanced = new Set([...keysFor('device'), ...keysFor('limits'), ...keysFor('sounds').filter(key => !key.startsWith('soundMaster'))]);
+  const categoryOf = key => categories.find(category => category.keys.includes(key));
+  const matches = (value, query) => value.toLocaleLowerCase().includes(query);
   function scopeInfo(p, server) {
     const { t, node } = p;
     const info = node('div', 'setting-info');
@@ -280,161 +292,273 @@
     return info;
   }
 
-  async function renderPolicy(ctx) {
+  async function renderSettings(ctx) {
     const p = mount(ctx);
     if (!p) return;
-    const { t, body, node, button, message, current } = p;
-    const server = ctx.server;
-    const scope = server ? { scope: 'server', serverId: server.id } : { scope: 'global' };
-    if (!ctx.native) {
-      body.append(scopeInfo(p, server), message(t('未连接原生宿主，无法读取或保存本机策略。', 'Native host unavailable. Device policies cannot be read or saved.')));
-      return;
+    const { t, body, node, button, message, current } = p, server = ctx.server;
+    const scope = server ? { scope:'server', serverId:server.id } : { scope:'global' };
+    const view = ctx.settingsView ?? {};
+    let model = null, editing = null, draft = null, busy = false, failure = null;
+    let network = null, advancedOpen = false;
+    const toolbar = node('div','settings-toolbar'), range = node('div','settings-range'), layout = node('div','settings-layout');
+    const directory = node('nav','settings-directory'), detail = node('section','settings-detail');
+    layout.setAttribute('data-mobile-detail',String(Boolean(view.mobileDetail)));
+    directory.setAttribute('aria-label',t('设置分类','Settings categories'));
+    detail.setAttribute('aria-label',t('设置详情','Setting details'));
+    const device = button(t('本机默认值','Device defaults'), () => { if (server) ctx.openSettingsScope?.(null); }, 'monitor');
+    device.id='settings-device-scope';device.setAttribute('aria-pressed',String(!server));
+    const select = node('select','settings-scope-select');select.id='settings-instance-scope';select.setAttribute('aria-label',t('选择设置服务器','Server settings scope'));
+    const placeholder = node('option','',t('选择服务器…','Choose a server…'));placeholder.value='';select.append(placeholder);
+    const servers = (ctx.registryKnown === false ? [] : (ctx.servers ?? (server ? [server] : []))).filter(s => !s.cleanup);
+    for (const s of servers) { const option=node('option','',t(`仅：${s.name}`,`Only: ${s.name}`));option.value=s.id;select.append(option); }
+    select.value=server?.id ?? '';select.disabled=!ctx.native||!servers.length;
+    select.addEventListener('change', () => {
+      if (current() && select.value !== (server?.id ?? '') && (!select.value || servers.some(s => s.id === select.value))) ctx.openSettingsScope?.(select.value || null);
+    });
+    range.append(device,select);
+    const search = node('input','settings-search');search.id='settings-search';search.type='search';search.value=view.query ?? '';
+    search.maxLength=128;search.autocomplete='off';search.spellcheck=false;
+    search.placeholder=t('搜索设置，例如：同步、代理','Search settings, e.g. sync or proxy');search.setAttribute('aria-label',t('搜索设置','Search settings'));
+    const onlyOverrides = button(t('只看已自定义','Modified only'), () => { if (!busy) { view.onlyOverrides=!view.onlyOverrides; editing=null; draw(); } }, 'sliders-horizontal');
+    onlyOverrides.id='settings-overrides';toolbar.append(range,search,onlyOverrides);
+    body.setAttribute('class','settings-page');layout.append(directory,detail);body.append(toolbar,layout);
+
+    function stopNetwork() {
+      if (!network) return;
+      const {dispose} = network;network=null;
+      for (const f of dispose) f();
     }
-    let model, editing = null, draft = null, busy = false;
-    const sections = new Map();
-    const opened = new Map([['desktop', !server], ['sync', Boolean(server)]]);
-    const reloadLabel = t('重新读取设置', 'Reload settings');
-    async function load() {
-      if (!current() || busy) return;
-      busy = true;
-      body.replaceChildren(message(t('正在读取本机设置…', 'Reading device settings…')));
-      try {
-        const data = await ctx.call('policy.get', scope);
-        if (!current()) return;
-        model = snapshot(data, scope);
-        if (draft) {
-          const row = model.rows.get(draft.key);
-          if (row && (draft.value === null || validValue(row.rule, draft.value))) editing = draft.key;
-          else draft = null;
-        }
-        draw();
-      } catch (e) {
-        if (current()) problem(p, e, load, reloadLabel);
-      } finally { busy = false; }
+    ctx.onDispose?.(stopNetwork);
+    function showNetwork(parent) {
+      if (!network) {
+        const panel=node('div','settings-network'), active={panel,dispose:[]};network=active;
+        const live=()=>current() && network===active;
+        const sub={...ctx,root:panel,current:live,onDispose:f=>active.dispose.push(f)};
+        const render=globalThis.NFNetwork?.renderNetwork;
+        if (render) Promise.resolve(render(sub)).catch(e => { if (live()) panel.replaceChildren(message(ctx.error(e),true)); });
+        else panel.append(message(t('当前宿主没有网络设置入口。','Network settings are unavailable.'),true));
+      }
+      parent.push(network.panel);
     }
-    async function change(patch, confirmText) {
+    function selectCategory(category, focus=true) {
       if (!current() || busy) return;
-      busy = true;
-      try {
-        if (confirmText) {
-          const confirmed = await ctx.confirm(...confirmText);
-          if (!current() || !confirmed) return;
+      view.group=category.id;view.mobileDetail=true;advancedOpen=false;editing=null;
+      draw();
+      if (focus) detail.querySelector?.('h2')?.focus({preventScroll:true});
+      if (detail.ownerDocument.defaultView?.matchMedia('(max-width:47rem)').matches) detail.closest?.('main')?.scrollTo({top:0});
+    }
+    function available(category) {
+      if (server && category.device) return false;
+      if (!model || !ctx.native || category.id==='network'||category.id==='about') return true;
+      return category.keys.some(key => model.rows.has(key));
+    }
+    const categoryText = category => [...category.name,...category.hint,category.terms].join(' ');
+    const queryText = () => String(view.query ?? '').trim().toLocaleLowerCase();
+    function visibleKeys(category, query) {
+      const whole = !query || matches(categoryText(category),query);
+      return category.keys.filter(key => {
+        if (model && !model.rows.has(key)) return false;
+        if (view.onlyOverrides && model?.rows.get(key)?.override === null) return false;
+        return whole || matches([key,...labels.get(key)].join(' '),query);
+      });
+    }
+    function navigation(availableCategories, selected, query) {
+      const entries=[];
+      for (const category of availableCategories) {
+        const count=visibleKeys(category,query).length;
+        if (query && !count && !matches(categoryText(category),query)) continue;
+        const choose=button(t(...category.name),()=>selectCategory(category),category.icon);
+        choose.setAttribute('class','settings-category');choose.setAttribute('data-setting-category',category.id);
+        if (selected?.id===category.id) choose.setAttribute('aria-current','page');
+        choose.append(node('small','settings-category-chevron','›'));
+        entries.push(choose);
+      }
+      directory.replaceChildren(node('h2','settings-directory-title',t('设置分类','Settings categories')),...entries);
+      if (!entries.length) directory.append(message(t('没有匹配的设置分类。','No settings categories match.')));
+    }
+    function resetControl() {
+      const overrides=[...model.rows].filter(([,r])=>r.override!==null).map(([key])=>labels.get(key));
+      const reset=button(server?t('重置此 NF 的覆盖','Reset server overrides'):t('重置全局覆盖','Reset device overrides'), () => {
+        const zh=overrides.map(x=>x[0]).join('、'), en=overrides.map(x=>x[1]).join(', ');
+        return change(null,[
+          (server ? `清除“${server.name}”的以下覆盖，恢复继承全局值？` : '清除以下全局覆盖，恢复内置默认值？继承这些值的 NF 也将随之更改。')+`\n\n${zh}\n\n保留凭证、网站数据、缓存以及会话固定和静音设置。`,
+          (server ? `Remove these overrides for ${server.name} and inherit device values?` : 'Restore these device defaults to built-in values? Servers inheriting them will also change.')+`\n\n${en}\n\nCredentials, site data, caches, pins and muted sessions are kept.`]);
+      },'rotate-ccw');
+      reset.disabled=!overrides.length || model.unknown || editing!==null || busy;
+      const footer=node('div','settings-footer');
+      if (model.unknown) footer.append(message(t('存在此版本无法识别的设置。为保留这些值，不能重置整个范围。','Some settings are not recognized. Reset is unavailable to preserve them.')));
+      footer.append(reset);return footer;
+    }
+    function rowControl(key, focusKey) {
+      const r=model.rows.get(key), [zhLabel,enLabel]=labels.get(key), value=display(t,key,r.value);
+      const wrap=node('div','settings-entry');wrap.setAttribute('data-setting-key',key);
+      const item=node('div','setting-row'), info=node('div','setting-info'), values=node('div','settings-values');
+      const source=server&&r.override===null?t('继承本机','Device default (inherited)'):t(...sources[r.source]);
+      values.append(node('span','',t(`当前值：${value}`,`Effective value: ${value}`)),node('span',server&&r.override!==null?'tag selected':'tag',source));
+      if (!server && r.scope==='globalOnly') values.append(node('small','subtle',t('仅本机','Device only')));
+      info.append(node('strong','',t(zhLabel,enLabel)),values);
+      if (server) info.append(node('p','subtle',t(`本机默认值：${display(t,key,r.parentValue)}`,`Device default: ${display(t,key,r.parentValue)}`)));
+      if (r.override!==null && r.value!==r.override) info.append(node('p','subtle',t(`已保存的覆盖：${display(t,key,r.override)}`,`Saved override: ${display(t,key,r.override)}`)));
+      if (sync.has(key)) {
+        const state=r.active?t('策略允许','Allowed by policy'):r.value===true?t('策略暂停','Paused by policy'):t('策略关闭','Off by policy');
+        info.append(node('p','subtle',r.blockedReasons.length?`${state}: ${reasonText(t,r.blockedReasons)}`:state));
+      } else if (r.blockedReasons.length || (!r.active && r.value!==false)) {
+        info.append(node('p','subtle',t('当前受限','Restricted')+(r.blockedReasons.length?': '+reasonText(t,r.blockedReasons):'')));
+      }
+      if (key==='background') info.append(node('p','subtle',t('允许不表示已经在同步；还需要连接、有效授权和本机运行条件。','Permission does not mean syncing has started. A connection, valid access and device conditions are still required.')));
+      if (key==='allowApprove') info.append(node('p','subtle',t('不授予审批权限。批准仍须在线核权和原生确认。','Does not grant approval rights. Approval still requires online authorization and native confirmation.')));
+      const actions=node('div','actions');item.append(info,actions);wrap.append(item);
+      if (key.startsWith('soundTone')) {
+        const kind=key.slice('soundTone'.length).toLowerCase();
+        const preview=button(t('试听'+zhLabel,'Preview '+enLabel),async()=>{
+          if (busy || preview.disabled) return;
+          preview.disabled=true;
+          try {
+            const response=await ctx.call('sound.preview',server?{serverId:server.id,kind}:{kind});
+            if (!current() || !body.contains(preview)) return;
+            const results={played:['已播放试听音。','Preview played.'],muted:['提醒已静音。','Alerts are muted.'],busy:['另一个提醒正在播放。','Another sound is playing.'],unavailable:['当前无法播放提醒。','Alert playback is unavailable.']};
+            if (!own(results,response?.status)) throw invalidReply();
+            ctx.notify(...results[response.status]);
+          } catch(e) { if(current()&&body.contains(preview)){const text=ctx.error(e);ctx.notify(text,text);} }
+          finally { if(current())preview.disabled=false; }
+        },'radio-tower',false,true);
+        actions.append(preview);
+      }
+      let focus=null;
+      if (editing===key && !busy) {
+        const editField=r.rule.type==='shortcut'?globalThis.NFShortcuts.editor:editor;
+        const ed=editField(p,key,r,server,v=>change({[key]:v}),()=>{editing=null;draft=null;draw(key);},model.rows);
+        wrap.append(ed.box);focus=ed.mode;
+        if (draft?.key===key) {
+          const attempted=draft.value, pending=node('div','actions settings-draft');
+          pending.append(node('span','subtle',t('未保存：','Unsaved: ')+(attempted===null?t('恢复继承','Inherit'):display(t,key,attempted))),
+            button(t('应用此草稿','Apply this draft'),()=>change({[key]:attempted}),'save'));
+          wrap.append(pending);
         }
-        const expectedRevision = model.revision;
-        const args = { ...scope, expectedRevision };
-        if (patch) args.patch = patch;
-        body.replaceChildren(message(t('正在保存本机设置…', 'Saving device settings…')));
-        const reply = await ctx.call(patch ? 'policy.set' : 'policy.reset', args);
-        if (!current()) return;
-        const saved = snapshot(reply, scope);
-        if (saved.revision <= expectedRevision) throw invalidReply();
-        model = saved;
-        draft = null;
-        ctx.onSettings?.(reply.settings);
-        const focusKey = editing;
-        editing = null;
-        draw(focusKey);
-        if (!server && (!patch || Object.keys(patch).some(k => appearance.includes(k))) && appearance.every(k => saved.rows.has(k))) {
-          ctx.onAppearance(Object.fromEntries(appearance.map(k => [k, saved.rows.get(k).value])));
+      } else {
+        const edit=button(t(`编辑${zhLabel}`,`Edit ${enLabel}`),()=>{if(!busy){editing=key;draw();}},'pencil',false,true);
+        edit.disabled=busy||editing!==null;actions.append(edit);
+        if (server&&r.override!==null) {
+          const inherit=button(t('恢复继承：'+zhLabel,'Restore inheritance: '+enLabel),()=>change({[key]:null}),'rotate-ccw',false,true);
+          inherit.disabled=edit.disabled;actions.append(inherit);
         }
-        if (current()) ctx.notify('本机设置已保存。', 'Device settings saved.');
-      } catch (e) {
-        if (e?.code === 'revisionConflict' && editing && patch && own(patch,editing)) draft={key:editing,value:patch[editing]};
-        editing = null;
-        if (current()) problem(p, e, load, reloadLabel);
-      } finally { busy = false; }
+        if (focusKey===key) focus=edit;
+      }
+      return {wrap,focus};
     }
     function draw(focusKey) {
-      for (const [id, section] of sections) opened.set(id, section.open);
-      sections.clear();
-      const nodes = [scopeInfo(p, server)];
-      if (model.blockedReasons.length) nodes.push(message(t('当前后台限制：', 'Current background restrictions: ') + reasonText(t, model.blockedReasons)));
-      let focus;
-      for (const [id, zh, en, fields] of groups) {
-        if (!fields.some(([key]) => model.rows.has(key))) continue;
-        const section = node('details', 'setting-group');
-        section.open = opened.get(id) === true;
-        sections.set(id, section);
-        section.append(node('summary', '', t(zh, en)));
-        for (const [key, zhLabel, enLabel] of fields) {
-          const r = model.rows.get(key);
-          if (!r) continue;
-          const label = t(zhLabel, enLabel), value = display(t, key, r.value);
-          const item = node('div', 'setting-row'), info = node('div', 'setting-info');
-          const valueLine = node('div', 'actions');
-          const source = server && r.override === null ? t('继承全局', 'Device default (inherited)') : t(...sources[r.source]);
-          valueLine.append(node('span', '', t(`当前值：${value}`, `Effective value: ${value}`)), node('span', server && r.override !== null ? 'tag selected' : 'tag', source));
-          if (!server && r.scope === 'globalOnly') valueLine.append(node('small', 'subtle', t('仅本机全局', 'Device only')));
-          info.append(node('strong', '', label), valueLine);
-          if (r.override !== null && r.override !== r.value) info.append(node('p', 'subtle', t(`已保存的覆盖：${display(t, key, r.override)}`, `Saved override: ${display(t, key, r.override)}`)));
-          if (sync.has(key)) {
-            const state = r.active ? t('策略允许', 'Allowed by policy') : r.value === true ? t('策略暂停', 'Paused by policy') : t('策略关闭', 'Off by policy');
-            const why = r.blockedReasons.length ? reasonText(t, r.blockedReasons) : '';
-            info.append(node('p', 'subtle', why ? `${state}: ${why}` : state));
-          } else if (r.blockedReasons.length || (!r.active && r.value !== false)) {
-            info.append(node('p', 'subtle', t('当前受限', 'Restricted') + (r.blockedReasons.length ? ': ' + reasonText(t, r.blockedReasons) : '')));
+      if (!current()) return;
+      const query=queryText(), options=categories.filter(available);
+      let selected=options.find(c=>c.id===view.group);
+      if (!selected) selected=options.find(c=>c.id===(server?'sync':'appearance')) || options.find(c=>c.keys.some(k=>model?.rows.has(k))) || options[0];
+      view.group=selected?.id;
+      const found = query && selected && !visibleKeys(selected,query).length && !matches(categoryText(selected),query);
+      layout.setAttribute('data-mobile-detail',String(Boolean(view.mobileDetail)));
+      onlyOverrides.hidden=!model;onlyOverrides.disabled=busy;onlyOverrides.setAttribute('aria-pressed',String(Boolean(view.onlyOverrides)));
+      navigation(options,found?null:selected,query);
+      if (selected?.id!=='network' || found) stopNetwork();
+      const back=button(t('返回分类','Back to categories'),()=>{
+        view.mobileDetail=false;draw();directory.querySelector?.('[aria-current=page]')?.focus({preventScroll:true});
+      },'arrow-left');back.id='settings-back';back.setAttribute('class','btn settings-back');
+      const heading=node('h2','settings-detail-title',selected&&!found?t(...selected.name):t('搜索设置','Search settings'));
+      heading.tabIndex=-1;
+      const info=scopeInfo(p,server);info.setAttribute('class','settings-scope-card');
+      const content=[back,heading,info];
+      if (found || !selected) {
+        content.push(message(t('从分类中选择匹配项。搜索只在当前作用范围内查找。','Choose a matching category. Search stays within the current scope.')));
+      } else if (selected.id==='about') {
+        const exportButton=button(t('导出诊断摘要','Export diagnostic summary'),()=>ctx.openDiagnostics?.(),'hard-drive');
+        exportButton.id='diagnostics-export';
+        content.push(node('p','subtle',t('摘要仅在主动导出时读取，不含服务器地址、账号或消息，也不会自动上传。','The summary is read only on request. It has no server addresses, accounts or messages, and is not uploaded.')),exportButton);
+      } else {
+        if (selected.id==='network'&&!server) showNetwork(content);
+        if (!ctx.native) {
+          if (selected.id==='appearance') {
+            const preview=node('div','settings-preview');ctx.renderPreviewAppearance?.(preview);content.push(preview);
           }
-          if (key === 'allowApprove') info.append(node('p', 'subtle', t('不授予审批权限。批准仍须在线核权和原生确认。', 'Does not grant approval rights. Approval still requires online authorization and native confirmation.')));
-          item.append(info);
-          if (key.startsWith('soundTone')) {
-            const kind=key.slice('soundTone'.length).toLowerCase();
-            const preview=button(t('试听'+zhLabel,'Preview '+enLabel),async()=>{
-              if (busy || preview.disabled || !current()) return;
-              preview.disabled=true;
-              try {
-                const result=await ctx.call('sound.preview',server?{serverId:server.id,kind}:{kind});
-                if(!current())return;
-                const states={played:['已播放试听音。','Preview played.'],muted:['提醒已静音。','Alerts are muted.'],busy:['另一个提醒正在播放。','Another sound is playing.'],unavailable:['当前无法播放提醒。','Alert playback is unavailable.']};
-                if(!own(states,result?.status))throw invalidReply();
-                ctx.notify(...states[result.status]);
-              }catch(e){if(current()){const text=ctx.error(e);ctx.notify(text,text);}}
-              finally{if(current())preview.disabled=false;}
-            },'radio-tower',false,true);
-            item.append(preview);
+          content.push(message(t('未连接原生宿主，无法读取或保存本机策略。','Native host unavailable. Device policies cannot be read or saved.')));
+        } else if (failure) {
+          const reason=failure.code==='revisionConflict'?t('设置已在别处更改。重新读取后核对，再决定是否保存。','Settings changed elsewhere. Reload and review them before saving again.'):ctx.error(failure);
+          content.push(message(reason,true),button(t('重新读取设置','Reload settings'),load,'refresh-cw'));
+        } else if (!model || busy) {
+          content.push(message(model?t('正在保存本机设置…','Saving device settings…'):t('正在读取本机设置…','Reading device settings…')));
+        } else {
+          if (selected.id==='sync' && model.blockedReasons.length) content.push(message(t('当前后台限制：','Current background restrictions: ')+reasonText(t,model.blockedReasons)));
+          const fields=visibleKeys(selected,query), primary=node('div','settings-section'), more=node('details','settings-advanced');
+          more.append(node('summary','',t('更多设置','More settings')));
+          if (advanced.has(editing)||advanced.has(focusKey)||query) advancedOpen=true;
+          more.open=advancedOpen;more.addEventListener('toggle',()=>{if(current()&&body.contains(more))advancedOpen=more.open;});
+          let focus=null, primaryCount=0, advancedCount=0;
+          for (const key of fields) {
+            const row=rowControl(key,focusKey);
+            if (advanced.has(key)) {more.append(row.wrap);advancedCount++;}
+            else {primary.append(row.wrap);primaryCount++;}
+            focus=row.focus||focus;
           }
-          section.append(item);
-          if (editing === key) {
-            const editField = r.rule.type === 'shortcut' ? globalThis.NFShortcuts.editor : editor;
-            const ed = editField(p, key, r, server, v => change({ [key]: v }), () => { if (!busy) { editing = null; draft=null; draw(key); } }, model.rows);
-            section.append(ed.box);
-            focus = ed.mode;
-            if (draft?.key === key) {
-              const attempted=draft.value;
-              const pending=node('div','actions');
-              pending.append(node('span','subtle',t('未保存：','Unsaved: ')+(attempted===null?t('恢复继承','Inherit'):display(t,key,attempted))));
-              pending.append(button(t('应用此草稿','Apply this draft'),()=>change({[key]:attempted}),'save'));
-              section.append(pending);
-            }
-          } else {
-            const edit = button(t(`编辑${zhLabel}`, `Edit ${enLabel}`), () => { if (!busy) { editing = key; draw(); } }, 'pencil', false, true);
-            edit.disabled = editing !== null;
-            item.append(edit);
-            if (server && r.override !== null) {
-              const inherit=button(t('恢复继承：'+zhLabel,'Restore inheritance: '+enLabel),()=>change({[key]:null}),'rotate-ccw',false,true);
-              inherit.disabled=editing!==null;item.append(inherit);
-            }
-            if (focusKey === key) focus = edit;
-          }
+          if (primaryCount) content.push(primary);
+          if (advancedCount) content.push(more);
+          if (!fields.length && selected.id!=='network') content.push(message(view.onlyOverrides?t('这里没有已自定义的设置。','No modified settings here.'):t('本类没有匹配的项目。','No settings in this category match.')));
+          content.push(resetControl());
+          detail.replaceChildren(...content);focus?.focus({preventScroll:true});return;
         }
-        nodes.push(section);
       }
-      if (model.unknown) nodes.push(message(t('包含此版本不认识的设置。为保留这些设置，不能重置整个范围。', 'Some settings are not recognized by this version. Reset is unavailable to preserve them.')));
-      const overrides = [...model.rows].filter(([, r]) => r.override !== null).map(([key]) => labels.get(key));
-      const reset = button(server ? t('重置此 NF 的覆盖', 'Reset server overrides') : t('重置全局覆盖', 'Reset device overrides'), () => {
-        const zh = overrides.map(x => x[0]).join('、'), en = overrides.map(x => x[1]).join(', ');
-        return change(null, [
-          (server ? `清除“${server.name}”的以下覆盖，恢复继承全局值？` : '清除以下全局覆盖，恢复内置默认值？继承这些值的 NF 也将随之更改。') + `\n\n${zh}\n\n保留凭证、网站数据、缓存以及会话固定和静音设置。`,
-          (server ? `Remove these overrides for ${server.name} and inherit device values?` : 'Restore these device defaults to built-in values? Servers inheriting them will also change.') + `\n\n${en}\n\nCredentials, site data, caches, pins and muted sessions are kept.`
-        ]);
-      }, 'rotate-ccw');
-      reset.disabled = !overrides.length || model.unknown || editing !== null;
-      const actions = node('div', 'actions');
-      actions.append(reset);
-      nodes.push(actions);
-      body.replaceChildren(...nodes);
-      if (focus) focus.focus();
+      detail.replaceChildren(...content);
     }
-    await load();
+    async function load() {
+      if (!current()||busy) return;
+      busy=true;model=null;failure=null;draw();
+      try {
+        const data=await ctx.call('policy.get',scope);
+        if (!current()) return;
+        model=snapshot(data,scope);
+        if (draft) {
+          const row=model.rows.get(draft.key), value=draft.value;
+          const inRange=row?.rule.type!=='integer'||(value>=row.rule.min&&value<=row.rule.max);
+          if (row && (value===null || validValue(row.rule,value)&&inRange)) {
+            editing=draft.key;view.group=categoryOf(editing).id;view.onlyOverrides=false;view.query='';search.value='';
+          } else draft=null;
+        }
+      } catch(e) { if(current())failure=e; }
+      finally {
+        busy=false;
+        if (current()) {const focus=view.focusKey;delete view.focusKey;draw(focus);}
+      }
+    }
+    async function change(patch, confirmText) {
+      if (!current()||busy||!model||failure) return;
+      if (!patch&&model.unknown) return;
+      const expectedRevision=model.revision, changedKey=patch&&Object.keys(patch)[0];
+      if (patch && !model.rows.has(changedKey)) return;
+      busy=true;
+      try {
+        if (confirmText && (!await ctx.confirm(...confirmText)||!current())) return;
+        draw();
+        const args={...scope,expectedRevision};if(patch)args.patch=patch;
+        const reply=await ctx.call(patch?'policy.set':'policy.reset',args);
+        if (!current()) return;
+        const saved=snapshot(reply,scope);
+        if (saved.revision<=expectedRevision) throw invalidReply();
+        model=saved;draft=null;editing=null;
+        ctx.onSettings?.(reply.settings);
+        if (!server && (!patch||appearance.includes(changedKey)) && appearance.every(key=>saved.rows.has(key))) {
+          view.focusKey=changedKey;ctx.onAppearance?.(Object.fromEntries(appearance.map(key=>[key,saved.rows.get(key).value])));
+        }
+        if (current()) ctx.notify('本机设置已保存。','Device settings saved.');
+      } catch(e) {
+        if (current()) {
+          if (e?.code==='revisionConflict'&&changedKey) draft={key:changedKey,value:patch[changedKey]};
+          editing=null;failure=e;
+        }
+      } finally {busy=false;if(current()) draw(changedKey);}
+    }
+    search.addEventListener('input',()=>{
+      if(!current()||busy)return;
+      view.query=search.value;view.mobileDetail=false;editing=null;draw();
+    });
+    search.addEventListener('keydown',e=>{
+      if(e.key==='Escape'&&search.value&&!busy){e.preventDefault();view.query=search.value='';draw();}
+    });
+    if (ctx.native) await load();else draw();
   }
 
   const kinds = { done: ['完成提醒', 'Completion alert'], waiting: ['等待提醒', 'Waiting alert'], chat: ['聊天提醒', 'Chat alert'], review: ['审核提醒', 'Review alert'] };
@@ -530,5 +654,5 @@
     await load();
   }
 
-  globalThis.NFPolicy = Object.freeze({ renderPolicy, renderInbox });
+  globalThis.NFPolicy = Object.freeze({ renderSettings, renderInbox });
 })();

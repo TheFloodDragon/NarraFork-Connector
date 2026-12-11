@@ -1,7 +1,7 @@
 { "color": [
-  { "name": "startup", "value": "#172326" }, { "name": "surface", "value": "#202E31" },
-  { "name": "ink", "value": "#F0F5F3" }, { "name": "muted", "value": "#B8C8C7" },
-  { "name": "signal", "value": "#A1D7C6" }, { "name": "on_signal", "value": "#173D34" },
-  { "name": "tint", "value": "#2C4540" }, { "name": "rule", "value": "#425555" },
+  { "name": "startup", "value": "#171D29" }, { "name": "surface", "value": "#202838" },
+  { "name": "ink", "value": "#EFF3FA" }, { "name": "muted", "value": "#BFCAE0" },
+  { "name": "signal", "value": "#ADC2FF" }, { "name": "on_signal", "value": "#17274C" },
+  { "name": "tint", "value": "#243A68" }, { "name": "rule", "value": "#3B485D" },
   { "name": "caution", "value": "#F3B78F" }
 ] }

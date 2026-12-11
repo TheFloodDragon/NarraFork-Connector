@@ -9,8 +9,11 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
 import android.text.InputType
+import android.text.Editable
+import android.text.TextWatcher
 import android.text.format.Formatter
 import android.view.WindowManager
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import org.json.JSONArray
@@ -30,7 +33,7 @@ internal class NativeSettings(
     private val scope = if (server == null) "global" else "server"
     private val chinese = ui.t("zh", "en") == "zh"
     private val target get() = server?.let { t("仅此服务器：${it.name}", "This server only: ${it.name}") }
-        ?: t("本机全局设置", "Device defaults")
+        ?: t("本机默认值", "Device defaults")
     private var dialog: AlertDialog? = null
     private var snapshot: Snapshot? = null
     private var saving = false
@@ -87,7 +90,7 @@ internal class NativeSettings(
             box.addView(ui.note(t("此分类不可用，请返回设置目录。", "This category is unavailable. Return to settings."), true))
             return
         }
-        box.addView(ui.heading(group?.let { t(it.zh, it.en) } ?: server?.name ?: t("全局设置", "Device defaults")))
+        box.addView(ui.heading(group?.let { t(it.zh, it.en) } ?: server?.name ?: t("设置", "Device defaults")))
         box.addView(ui.text(when {
             server != null -> (if (group == null) t("仅此服务器", "This server only") else target) + "\n" +
                 server.url + "\n" + (server.user ?: t("身份未验证", "Unverified identity"))
@@ -301,6 +304,19 @@ internal class NativeSettings(
     private fun categoryActions(p: LinearLayout, category: SettingsGroup): Boolean {
         val s = server
         when {
+            s == null && category == SettingsGroup.CONNECTION -> p.addView(ui.entry(t("配置代理", "Configure proxy"),
+                t("查看当前生效与已保存的方式；代理仅作用于本机，重启后生效。", "See the active and saved routes. Proxy settings are device-wide and take effect after restart.")) {
+                if (current()) a.navigate("network")
+            })
+            s == null && category == SettingsGroup.ABOUT -> {
+                val version = runCatching { a.packageManager.getPackageInfo(a.packageName, 0).versionName }.getOrNull()
+                p.addView(ui.note(if (version == null) t("NarraFork Connector", "NarraFork Connector") else
+                    t("NarraFork Connector · 版本 $version", "NarraFork Connector · version $version")))
+                if (BrowserEdition.bundled) p.addView(ui.entry(t("内置引擎与许可", "Bundled engine and licenses"),
+                    t("引擎来源、更新说明与开源许可", "Engine source, updates and open-source licenses")) {
+                    if (current()) BrowserEdition.showInfo(a)
+                })
+            }
             s == null && category == SettingsGroup.NOTIFICATIONS -> {
                 val manager = a.getSystemService(android.app.NotificationManager::class.java)
                 val allowed = manager.areNotificationsEnabled()
@@ -310,8 +326,8 @@ internal class NativeSettings(
                     if (current()) notificationPermission()
                 })
             }
-            s != null && category == SettingsGroup.STORAGE -> p.addView(ui.entry(t("网站与缓存用量", "Storage and cache"),
-                t("查看此服务器的用量、重建公共索引或清除缓存", "View usage, rebuild the public index or clear cached data for this server")) {
+            s != null && category == SettingsGroup.STORAGE -> p.addView(ui.entry(t("查看缓存与清理", "Inspect and clear cache"),
+                t("查看公共资源用量、重建索引或清除本服缓存", "View public asset usage, rebuild the index or clear this server’s cache")) {
                 if (current()) storage(s)
             })
             s != null && category == SettingsGroup.ACCOUNT -> p.addView(ui.entry(t("忘记此账号的密码", "Forget saved password"),
@@ -397,22 +413,38 @@ internal class NativeSettings(
     }
 
     private fun directory(p: LinearLayout, model: Snapshot?) {
+        if (server != null) p.addView(ui.entry(t("本机默认值", "Device defaults"),
+            t("切换到本机范围；不会修改此服务器的自定义设置。", "Switch to the device scope without changing this server’s overrides.")) {
+            if (current()) a.navigate("settings")
+        })
+        val searchLabel = t("搜索设置分类", "Search settings categories")
+        val search = EditText(ui.controlContext).apply {
+            hint = searchLabel
+            contentDescription = searchLabel
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+            minHeight = ui.dp(48)
+        }
+        p.addView(search)
         p.addView(ui.section(t("设置分类", "Categories")))
-        SettingsCatalog.groups(server != null, model?.rows ?: JSONObject()).forEach { category ->
-            p.addView(ui.entry(t(category.zh, category.en), t(category.hintZh, category.hintEn)) {
+        val list = ui.column().also(p::addView)
+        val rows = model?.rows ?: JSONObject()
+        val groups = SettingsCatalog.groups(server != null, rows)
+        fun filter(value: String) {
+            if (!current()) return
+            list.removeAllViews()
+            val visible = groups.filter { SettingsCatalog.matches(it, value, server != null, rows) }
+            for (category in visible) list.addView(ui.entry(t(category.zh, category.en), t(category.hintZh, category.hintEn)) {
                 if (current()) a.openSettingsCategory(category.key)
             })
+            if (visible.isEmpty()) list.addView(ui.note(t("当前范围没有匹配的设置分类。", "No settings categories match in this scope.")))
         }
-        if (server == null) {
-            p.addView(ui.section(t("应用", "Application")))
-            p.addView(ui.entry(t("网络与代理", "Network and proxy"), t("连接方式、当前代理与重启生效的配置", "Connection mode, active proxy and settings for the next start")) {
-                if (current()) a.navigate("network")
-            })
-            if (BrowserEdition.bundled) p.addView(ui.entry(t("内置引擎与许可", "Bundled engine and licenses"),
-                t("引擎来源、更新说明与开源许可", "Engine source, updates and open-source licenses")) {
-                if (current()) BrowserEdition.showInfo(a)
-            })
-        }
+        filter("")
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { filter(s?.toString().orEmpty()) }
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
         if (model != null) resetControl(p, model)
     }
 

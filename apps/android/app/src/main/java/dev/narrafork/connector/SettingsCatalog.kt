@@ -10,11 +10,14 @@ internal enum class SettingsGroup(
     val hintZh: String,
     val hintEn: String,
 ) {
-    APPEARANCE("appearance", "外观与布局", "Appearance and layout", "主题、语言与启动布局", "Theme, language and startup layout"),
-    SYNC("sync", "连接与同步", "Connection and sync", "同步内容、数量与更新间隔", "Sync content, limits and update intervals"),
-    NOTIFICATIONS("notifications", "通知与勿扰", "Notifications and quiet hours", "任务提醒、聊天通知与声音", "Task alerts, chat notifications and sounds"),
+    APPEARANCE("appearance", "通用与外观", "General and appearance", "主题、语言、减少动效", "Theme, language and reduced motion"),
+    CONNECTION("connection", "连接与代理", "Connections and proxy", "直连、代理与启动时恢复", "Direct connection, proxy and startup"),
+    WORKSPACE("workspace", "工作区与快捷键", "Workspace and shortcuts", "窗口布局与操作偏好", "Window layout and interaction preferences"),
+    SYNC("sync", "后台同步", "Background sync", "同步内容、设备限制和频率", "Content, device conditions and frequency"),
+    NOTIFICATIONS("notifications", "通知与声音", "Notifications and sound", "任务提醒、声音与勿扰", "Task alerts, sound and quiet hours"),
     STORAGE("storage", "存储与缓存", "Storage and cache", "公共资源、消息缓存与保留时间", "Public assets, cached messages and retention"),
     ACCOUNT("account", "账号与权限", "Account and permissions", "账号访问与审批确认", "Account access and approval confirmations"),
+    ABOUT("about", "诊断与关于", "Diagnostics and about", "应用版本与引擎许可", "App version and engine licenses"),
 }
 
 /** Presentation only: values, inheritance, numeric limits and editing permissions come from policy.get. */
@@ -31,8 +34,12 @@ internal object SettingsCatalog {
             device("theme", "界面主题", "Theme", Display.THEME),
             device("language", "界面语言", "Interface language", Display.LANGUAGE),
             device("reduceMotion", "减少动画", "Reduce motion"),
-            device("restoreLayout", "启动时恢复窗口布局", "Restore window layout on startup"),
+        ),
+        SettingsGroup.CONNECTION to listOf(
             device("restoreSelected", "启动时恢复已选服务器", "Restore selected servers on startup"),
+        ),
+        SettingsGroup.WORKSPACE to listOf(
+            device("restoreLayout", "启动时恢复窗口布局", "Restore window layout on startup"),
             device("maxPanes", "同时打开的窗口上限", "Maximum live panes", Display.PANES),
             device("shortcutMode", "键盘快捷键", "Keyboard shortcuts", Display.SHORTCUT),
         ),
@@ -77,6 +84,7 @@ internal object SettingsCatalog {
         SettingsGroup.ACCOUNT to listOf(
             shared("allowApprove", "允许在本机确认审批", "Allow on-device approval confirmation"),
         ),
+        SettingsGroup.ABOUT to emptyList(),
     )
     private val byKey = sections.values.flatten().associateBy { it.key }
 
@@ -89,9 +97,19 @@ internal object SettingsCatalog {
         }
 
     fun groups(server: Boolean, rows: JSONObject): List<SettingsGroup> = SettingsGroup.values().filter { group ->
-        // These categories own host actions independently of whether the core returned any rows.
-        (server && (group == SettingsGroup.STORAGE || group == SettingsGroup.ACCOUNT)) ||
-            (!server && group == SettingsGroup.NOTIFICATIONS) || keys(group, server, rows).isNotEmpty()
+        // Host actions stay reachable even if the policy read fails.
+        (server && group in setOf(SettingsGroup.STORAGE, SettingsGroup.ACCOUNT)) ||
+            (!server && group in setOf(SettingsGroup.CONNECTION, SettingsGroup.NOTIFICATIONS, SettingsGroup.ABOUT)) ||
+            keys(group, server, rows).isNotEmpty()
+    }
+
+    fun matches(group: SettingsGroup, query: String, server: Boolean, rows: JSONObject): Boolean {
+        val term = query.trim().lowercase(Locale.ROOT)
+        if (term.isEmpty()) return true
+        if (!server && group == SettingsGroup.CONNECTION && term in setOf("http", "socks5", "端口", "ip")) return true
+        val searchable = listOf(group.zh, group.en, group.hintZh, group.hintEn) +
+            keys(group, server, rows).flatMap { key -> listOf(key, label(key, true), label(key, false)) }
+        return searchable.any { term in it.lowercase(Locale.ROOT) }
     }
 
     fun label(key: String, chinese: Boolean): String =

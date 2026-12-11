@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="system" data-screen="servers">
+<html lang="zh-CN" data-theme="system" data-screen="home">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -10,6 +10,7 @@
   <link rel="icon" href="icons/layers.svg" type="image/svg+xml">
   <link rel="stylesheet" href="workbench.css">
   <link rel="stylesheet" href="desktop-tabs.css">
+  <link rel="stylesheet" href="settings.css">
   <link rel="stylesheet" href="shortcuts.css">
   <link rel="stylesheet" href="downloads.css">
   <script defer src="model.js"></script>
@@ -26,25 +27,26 @@
   <nav id="desktop-tabs" hidden></nav>
   <button id="skip" class="skip" type="button">跳至工作区</button>
   <header class="appbar">
-    <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i></span><span>NarraFork<span class="brand-product">Connector</span></span></div>
-    <div class="app-actions"><span class="host-label" id="host-label"></span><button type="button" class="icon-btn" id="downloads-top"></button><button type="button" class="icon-btn" id="appearance-top"></button></div>
+    <button class="brand" id="brand-home" type="button"><span class="brand-mark" aria-hidden="true"><i></i><i></i></span><span>NarraFork<span class="brand-product">Connector</span></span></button>
+    <nav id="crumbs" aria-label="位置"></nav>
+    <div class="app-actions"><span class="host-label" id="host-label"></span><button type="button" class="icon-btn" id="downloads-top"></button></div>
   </header>
   <div class="shell">
-    <aside class="rail" id="rail" aria-label="服务器">
-      <div class="rail-top"><h2 id="rail-title">服务器</h2><button type="button" class="icon-btn" id="rail-search"></button></div>
-      <div class="search-box" id="filter-box" hidden><img src="icons/search.svg" alt=""><input id="filter" type="search" autocomplete="off" maxlength="128"></div>
-      <button type="button" class="btn add-server" id="add-server"></button>
-      <nav id="server-list" class="server-list" aria-label="服务器实例"></nav>
+    <aside class="rail" id="rail" aria-label="本机工作台">
+      <div class="rail-heading" id="rail-heading">本机工作台</div>
       <nav id="rail-nav" class="rail-nav" aria-label="本机"></nav>
+      <div class="rail-top"><h2 id="rail-title">服务器</h2></div>
+      <nav id="server-list" class="server-list" aria-label="已保存的服务器"></nav>
+      <div class="rail-footer" id="rail-footer"></div>
     </aside>
     <main id="workspace" tabindex="-1">
       <div class="content-wrap">
-        <div class="utility"><nav id="crumbs" aria-label="位置"></nav><div id="page-tools" class="actions"></div></div>
-        <div class="page-head"><div class="title-wrap"><h1 id="page-title" tabindex="-1">连接管理</h1><p id="page-note" class="page-note" hidden></p></div><div id="head-actions" class="actions"></div></div>
+        <div class="page-head"><div class="title-wrap"><h1 id="page-title" tabindex="-1">工作台</h1><p id="page-note" class="page-note" hidden></p></div><div class="heading-actions"><div id="head-actions" class="actions"></div><div id="page-tools" class="actions"></div></div></div>
         <nav id="tabs" class="view-tabs" hidden></nav>
         <div id="page-body"></div>
       </div>
     </main>
+    <nav class="mobile-nav" id="mobile-nav" aria-label="本机工作台"></nav>
   </div>
   <footer class="statusbar"><div id="status-local"></div><div id="status-count"></div></footer>
   <div id="announcer" class="announcement" role="status" aria-live="polite" aria-atomic="true"></div>
