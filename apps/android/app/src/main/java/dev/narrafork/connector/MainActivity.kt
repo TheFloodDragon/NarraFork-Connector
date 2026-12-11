@@ -1684,6 +1684,16 @@ internal class MainActivity : Activity(), SitePane.Events {
         }
     }
 
+    override fun downloadPublicMarkdown(parent: SitePane, url: String) {
+        if (!interactive(parent)) return
+        val scope = parent.fileScope
+        if (scope == null || !parent.ownsPublicMarkdown(url)) {
+            notice("无法验证此 Markdown 分享链接。文件未请求。")
+            return
+        }
+        files.saveGet(parent.web, scope, url, ownerProven = true, repeatable = true)
+    }
+
     override fun external(parent: SitePane, url: String) {
         if (!interactive(parent)) return
         val uri = MountPolicy.secureUri(url) ?: return

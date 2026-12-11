@@ -53,7 +53,7 @@ internal object FileRules {
     fun permitsSystemDownload(mode: String?, systemProxy: Boolean) = mode == "direct" && !systemProxy
     private val path = Regex("/[A-Za-z0-9._~/-]*")
     private val leaf = Regex("[A-Za-z0-9][A-Za-z0-9._~-]{0,95}")
-    val formats = mapOf("txt" to "text/plain", "pdf" to "application/pdf", "png" to "image/png",
+    val formats = mapOf("txt" to "text/plain", "md" to "text/markdown", "pdf" to "application/pdf", "png" to "image/png",
         "jpg" to "image/jpeg", "jpeg" to "image/jpeg", "webp" to "image/webp", "zip" to "application/zip",
         "json" to "application/json", "csv" to "text/csv", "bin" to "application/octet-stream")
 
@@ -71,7 +71,9 @@ internal object FileRules {
     fun mime(name: String) = formats.getValue(name.substringAfterLast('.').lowercase(Locale.ROOT))
 
     fun verifyHeaders(status: Int, type: String?, encoding: String?, length: String?, mime: String): Long? {
-        require(status == 200 && type?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT) == mime)
+        val responseType = type?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+        val markdownType = mime == "text/markdown" && responseType in setOf("text/plain", "application/octet-stream")
+        require(status == 200 && (responseType == mime || markdownType))
         require(encoding == null || encoding.equals("identity", true))
         return length?.let { require(it.isNotEmpty() && it.all { c -> c in '0'..'9' }); it.toLong().also { n -> require(n in 0..MAX_DOWNLOAD) } }
     }
@@ -229,7 +231,7 @@ class HostFiles(private val activity: Activity, private val isCurrent: (FileScop
         else "网页下载未提供请求方法、所属文档和响应流；不会重放 POST 或再次消费下载票据。")
     }
 
-    /** Only explicit native input known to be a standalone, public, repeatable GET. Never a
+    /** Only a native-approved standalone public GET from an owned user action. Never a
      * DownloadListener, page message, ticket, or URL requiring credentials. */
     fun saveGet(view: WebView, scope: FileScope, target: String, ownerProven: Boolean, repeatable: Boolean): Boolean {
         val uri = FileRules.target(scope.mountUrl, target)

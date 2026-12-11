@@ -82,6 +82,8 @@ private constructor(
 
         fun share(parent: SitePane, url: String)
 
+        fun downloadPublicMarkdown(parent: SitePane, url: String)
+
         fun external(parent: SitePane, url: String)
 
         fun close(pane: SitePane)
@@ -188,6 +190,15 @@ private constructor(
             canShowUi() &&
             mount.classify(url, neighbours) == LinkKind.OWN
 
+    fun ownsPublicMarkdown(url: String) =
+        !publicPage &&
+            !atIdentityProvider &&
+            committed &&
+            !closed &&
+            canShowUi() &&
+            mount.classify(url, neighbours) == LinkKind.PUBLIC &&
+            url.substringBefore('?').substringBefore('#').substringAfterLast('/').endsWith(".md", ignoreCase = true)
+
     fun verifiedBack(): Boolean {
         if (!canShowUi()) return false
         val h = web.copyBackForwardList()
@@ -250,6 +261,15 @@ private constructor(
                     request: WebResourceRequest,
                 ): Boolean {
                     val url = request.url.toString()
+                    val name = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
+                    if (
+                        !publicPage && canShowUi() && request.isForMainFrame && request.hasGesture() &&
+                            !request.isRedirect && request.method == "GET" &&
+                            mount.classify(url, neighbours) == LinkKind.PUBLIC && name.endsWith(".md", ignoreCase = true)
+                    ) {
+                        host.downloadPublicMarkdown(this@SitePane, url)
+                        return true
+                    }
                     if (allowed(url, request.isForMainFrame)) return false
                     if (
                         canShowUi() &&
