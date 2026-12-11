@@ -177,9 +177,9 @@ def check_policy(page):
           scope:['keySave','keySearch'].includes(k)?'both':'globalOnly',value:current[k]??parentValue,parentValue,
           override:current[k]??null,source:Object.hasOwn(current,k)?'server':'builtin',active:true,blockedReasons:[]}]));
         return {scope:'server',serverId:server.id,revision,settings,blockedReasons:[]};}};
-      await NFPolicy.renderPolicy(ctx);
+      await NFPolicy.renderSettings({...ctx,settingsView:{group:'workspace'}});
     }''')
-    page.locator('summary').filter(has_text='Shortcuts').click()
+    page.locator('[data-setting-category="workspace"]').click()
     edit = page.get_by_role('button',name='Edit Save settings',exact=True)
     assert page.get_by_role('button',name='Edit Next tab').count() == 0
     edit.click(); page.get_by_title('Record shortcut').click(); page.keyboard.press('Control+Shift+q')

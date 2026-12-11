@@ -15,6 +15,7 @@ struct Index {
   @State private serverId: string = '';
   @State private screen: string = 'home';
   @State private widthVp: number = 0;
+  @State private settingsCategory: string = '';
   @State private phase: string = 'loading';
   @State private busy: boolean = false;
   @State private message: string = '';
@@ -34,7 +35,12 @@ struct Index {
   private ctx(): common.UIAbilityContext { return this.getUIContext().getHostContext() as common.UIAbilityContext; }
   aboutToAppear(): void { this.initialize(); }
   aboutToDisappear(): void { this.gen++; this.hideWeb(); this.setPresented(''); }
-  onBackPress(): boolean { if (this.screen === 'home') return false; this.go('home'); return true; }
+  onBackPress(): boolean { if (this.screen === 'home') return false; this.back(); return true; }
+  private back(): void {
+    if (this.widthVp < 720 && ['global','policy'].includes(this.screen) && this.settingsCategory) { this.settingsCategory=''; return; }
+    if (['auth','read','policy','inbox','web'].includes(this.screen) && this.current()) this.go('details',this.serverId);
+    else this.go('home');
+  }
   private async initialize(): Promise<void> {
     this.phase = 'loading'; const gen = ++this.gen;
     try {
@@ -79,7 +85,7 @@ struct Index {
     if (this.screen === 'web') this.screen = 'details';
   }
   private go(screen: string,id: string = ''): void {
-    this.hideWeb(); this.confirmation = ''; this.narrator = ''; this.message = ''; this.screen = screen;
+    this.hideWeb(); this.confirmation = ''; this.narrator = ''; this.message = ''; this.settingsCategory = ''; this.screen = screen;
     if (id) this.serverId = id;
     if (screen === 'add') { this.url = ''; this.name = ''; }
     if (screen === 'details' && this.current()) this.name = this.current()!.name;
@@ -216,8 +222,10 @@ struct Index {
         if (!this.servers.some((s:Server) => s.selected && !s.cleanup)) { Text(this.t('没有已选择的服务器。','No selected servers.')).fontColor($r('app.color.muted')) }
       }.alignItems(HorizontalAlign.Start).width('100%')
     } else if (this.screen === 'auth' && this.current()) { AuthPanel({serverId:this.serverId,serverName:this.current()!.name,mount:this.current()!.url,profile:this.current()!.profile,authEpoch:this.current()!.authEpoch,changed:()=>this.refreshBinding(),reader:()=>this.go('read',this.serverId)}) }
-    else if (this.screen === 'global') { PreferencePanel({ serverId:'' }) }
-    else if (this.screen === 'policy' && this.current()) { PreferencePanel({ serverId:this.serverId }) }
+    else if (this.screen === 'global') { PreferencePanel({ serverId:'', wide:this.widthVp >= 720, category:this.$settingsCategory }) }
+    else if (this.screen === 'policy' && this.current()) {
+      PreferencePanel({ serverId:this.serverId, serverName:this.current()!.name, wide:this.widthVp >= 720, category:this.$settingsCategory })
+    }
     else if ((this.screen === 'inbox' || this.screen === 'read') && this.current()) { ReadPanel({ serverId:this.serverId,mode:this.screen,selected:this.current()?.selected === true,initialNarrator:this.narrator,openChecked:(r:NoticeRoute)=>this.openChecked(r),openSite: () => this.openSite() }) }
     else if (this.current() && this.screen === 'details') { this.details(this.current()!) }
     else if (this.widthVp < 720) { this.serverList() }
@@ -228,11 +236,9 @@ struct Index {
       Row({ space: 12 }) {
         Text('NarraFork').fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)
         if (this.screen !== 'home') {
-          this.action(this.screen === 'web' ? this.t('关闭原页','Close site') : this.t('返回','Back'),() => {
-            if (['auth','read','policy','inbox','web'].includes(this.screen)) this.go('details',this.serverId); else this.go('home');
-          })
+          this.action(this.screen === 'web' ? this.t('关闭原页','Close site') : this.t('返回','Back'),() => this.back())
         }
-        this.action(this.t('全局设置','Settings'), () => this.go('global'),false,this.phase === 'ready')
+        if (this.screen !== 'global') this.action(this.t('设置','Settings'), () => this.go('global'),false,this.phase === 'ready')
       }.backgroundColor($r('app.color.surface')).width('100%').padding(14)
       Divider().color($r('app.color.rule'))
       if (this.message) { Text(this.message).fontSize(14).fontColor($r('app.color.caution')).padding(10) }
@@ -245,7 +251,7 @@ struct Index {
         ServerWebPane({ serverId:this.online.id,profile:this.online.profile,mountUrl:this.online.url,connected:this.online.selected })
       } else {
         Row() {
-          if (this.widthVp >= 720) {
+          if (this.widthVp >= 720 && this.screen !== 'global' && this.screen !== 'policy') {
             Scroll() { Column() { this.serverList() }.padding(18).width('100%') }.width('36%').height('100%').align(Alignment.Top)
             Divider().vertical(true).color($r('app.color.rule')).height('100%')
           }

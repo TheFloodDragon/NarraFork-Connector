@@ -553,7 +553,7 @@ internal class MainActivity : Activity(), SitePane.Events {
         if (screen == "web" && pane != null) {
             if (!pane.verifiedBack()) confirmClose(pane)
         } else if (screen == "settingsCategory") navigate("settings", current)
-        else if (screen == "network") navigate("settings")
+        else if (screen == "network") navigate("settingsCategory", null, SettingsGroup.CONNECTION.key)
         else if (screen != "home") navigate("home") else finish()
     }
 
@@ -818,8 +818,7 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     internal fun openSettingsCategory(key: String) {
         if (screen != "settings" && screen != "settingsCategory") return
-        if (key == "network" && current == null) navigate("network")
-        else navigate("settingsCategory", current, key)
+        navigate("settingsCategory", current, key)
     }
 
     private fun releaseReader() {
@@ -1068,33 +1067,25 @@ internal class MainActivity : Activity(), SitePane.Events {
         ui.gap(b, 8)
         b.addView(ui.text(t("名称（可选）", "Name (optional)"), 14, true).apply { labelFor = name.id })
         b.addView(name)
-        ui.dialog(
-            ui.dialogBuilder()
-                .setTitle(t("添加服务器", "Add server"))
+        val addDialog = ui.dialog(
+            ui.dialogBuilder().setTitle(t("添加服务器", "Add server"))
                 .setView(ScrollView(ui.controlContext).apply { addView(b) })
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(t("添加", "Add")) { _, _ ->
-                    val u = url.text.toString().trim()
-                    if (MountPolicy.parse(u) == null)
-                        notice(
-                            "请输入无账号、查询串或片段的 HTTP 或 HTTPS 挂载地址。",
-                            "Enter an HTTP or HTTPS mount without credentials, query or fragment.",
-                        )
-                    else
-                        request(
-                            cmd(
-                                "add",
-                                "url" to u,
-                                "name" to
-                                    name.text.toString().trim().ifEmpty {
-                                        MountPolicy.networkUri(u)?.host ?: "NF"
-                                    },
-                            )
-                        ) {
-                            reload()
-                        }
-                }
+                .setPositiveButton(t("添加", "Add"), null)
         )
+        addDialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            val u = url.text.toString().trim()
+            if (MountPolicy.parse(u) == null) {
+                url.error = t("请输入无账号、查询串或片段的 HTTP 或 HTTPS 挂载地址。",
+                    "Enter an HTTP or HTTPS mount without credentials, query or fragment.")
+                url.requestFocus()
+            } else {
+                addDialog.dismiss()
+                request(cmd("add", "url" to u, "name" to name.text.toString().trim().ifEmpty {
+                    MountPolicy.networkUri(u)?.host ?: "NF"
+                })) { reload() }
+            }
+        }
     }
 
     private fun actions(s: Server) {

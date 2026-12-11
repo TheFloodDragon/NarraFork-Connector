@@ -18,6 +18,7 @@ fn release_origin_contains_only_known_manager_assets() {
         "network.js",
         "panes.js",
         "policy.js",
+        "settings.css",
         "reader.js",
         "workbench.js",
         "workbench.css",

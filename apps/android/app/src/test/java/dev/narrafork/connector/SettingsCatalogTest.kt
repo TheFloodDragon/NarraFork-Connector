@@ -8,7 +8,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SettingsCatalogTest {
-    private val groups = listOf(SettingsGroup.APPEARANCE, SettingsGroup.SYNC, SettingsGroup.NOTIFICATIONS, SettingsGroup.STORAGE, SettingsGroup.ACCOUNT)
+    private val groups = listOf(SettingsGroup.APPEARANCE, SettingsGroup.CONNECTION, SettingsGroup.WORKSPACE, SettingsGroup.SYNC,
+        SettingsGroup.NOTIFICATIONS, SettingsGroup.STORAGE, SettingsGroup.ACCOUNT, SettingsGroup.ABOUT)
+    private val serverGroups = listOf(SettingsGroup.SYNC, SettingsGroup.NOTIFICATIONS, SettingsGroup.STORAGE, SettingsGroup.ACCOUNT)
     private val device = listOf(
         "restoreSelected", "pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving", "quietEnabled", "quietStart", "quietEnd",
         "theme", "language", "reduceMotion", "restoreLayout", "maxPanes", "shortcutMode", "publicBudgetMiB", "privateBudgetMiB",
@@ -31,7 +33,13 @@ class SettingsCatalogTest {
         val reverse = rows(all.reversed())
         val visible = visible(false, forward)
         assertEquals(groups, SettingsCatalog.groups(false, forward))
-        assertEquals(listOf("appearance", "sync", "notifications", "storage", "account"), groups.map { it.key })
+        assertEquals(listOf("appearance", "connection", "workspace", "sync", "notifications", "storage", "account", "about"), groups.map { it.key })
+        assertEquals(listOf("restoreSelected"), SettingsCatalog.keys(SettingsGroup.CONNECTION, false, forward))
+        assertEquals(listOf("theme", "language", "reduceMotion"), SettingsCatalog.keys(SettingsGroup.APPEARANCE, false, forward))
+        assertEquals(listOf("restoreLayout", "maxPanes", "shortcutMode"), SettingsCatalog.keys(SettingsGroup.WORKSPACE, false, forward))
+        assertTrue(SettingsCatalog.matches(SettingsGroup.CONNECTION, "SOCKS5", false, forward))
+        assertTrue(SettingsCatalog.matches(SettingsGroup.SYNC, "同步叙述者消息正文", true, forward))
+        assertFalse(SettingsCatalog.matches(SettingsGroup.SYNC, "暂停所有服务器的后台同步", true, forward))
         assertEquals(40, visible.size)
         assertEquals(40, visible.distinct().size)
         assertEquals(all.sorted(), visible.sorted())
@@ -45,7 +53,7 @@ class SettingsCatalogTest {
     @Test fun deviceOnlyPoliciesNeverReachTheServerEvenWhenMarkedEditable() {
         val rows = rows(device + shared)
         assertEquals(shared.sorted(), visible(true, rows).sorted())
-        assertEquals(groups.drop(1), SettingsCatalog.groups(true, rows))
+        assertEquals(serverGroups, SettingsCatalog.groups(true, rows))
         assertEquals(emptyList<String>(), SettingsCatalog.keys(SettingsGroup.APPEARANCE, true, rows))
     }
 
@@ -66,12 +74,12 @@ class SettingsCatalogTest {
 
     @Test fun emptyCategoriesAreHiddenButIndependentHostActionsRemainReachable() {
         val empty = JSONObject()
-        assertEquals(listOf(SettingsGroup.NOTIFICATIONS), SettingsCatalog.groups(false, empty))
+        assertEquals(listOf(SettingsGroup.CONNECTION, SettingsGroup.NOTIFICATIONS, SettingsGroup.ABOUT), SettingsCatalog.groups(false, empty))
         assertEquals(listOf(SettingsGroup.STORAGE, SettingsGroup.ACCOUNT), SettingsCatalog.groups(true, empty))
         val readOnly = JSONObject().put("notifyDone", JSONObject().put("editable", false))
         assertEquals(listOf(SettingsGroup.STORAGE, SettingsGroup.ACCOUNT), SettingsCatalog.groups(true, readOnly))
         assertEquals(listOf("notifyDone"), SettingsCatalog.keys(SettingsGroup.NOTIFICATIONS, false, readOnly))
-        assertEquals(listOf(SettingsGroup.SYNC, SettingsGroup.NOTIFICATIONS), SettingsCatalog.groups(false, rows(listOf("background"))))
+        assertEquals(listOf(SettingsGroup.CONNECTION, SettingsGroup.SYNC, SettingsGroup.NOTIFICATIONS, SettingsGroup.ABOUT), SettingsCatalog.groups(false, rows(listOf("background"))))
     }
 
     @Test fun inheritedOrInactiveValuesAreNotMistakenForMissingPermissionOrOverrides() {

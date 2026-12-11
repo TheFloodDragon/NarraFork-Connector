@@ -3,7 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 require("../policy.js");
-const { renderPolicy, renderInbox } = globalThis.NFPolicy;
+const { renderSettings, renderInbox } = globalThis.NFPolicy;
 
 // Text-only DOM with parentage, focus and async event dispatch; no renderer package or native host.
 class Element {
@@ -51,12 +51,20 @@ function element(root, tag, label) {
   return result;
 }
 async function edit(h, label) {
-  const b = element(h.root, "BUTTON", `Edit ${label}`);
-  let parent = b.parentNode;
-  while (parent && parent.tagName !== "DETAILS") parent = parent.parentNode;
-  if (parent) parent.open = true;
+  let b=btns(h.root).find(node=>node.getAttribute('aria-label')===`Edit ${label}`);
+  if (!b) {
+    for (const category of btns(h.root).filter(node=>node.getAttribute('data-setting-category'))) {
+      await btns(h.root).find(node=>node.getAttribute('data-setting-category')===category.getAttribute('data-setting-category')).fire('click');
+      b=btns(h.root).find(node=>node.getAttribute('aria-label')===`Edit ${label}`);
+      if (b) break;
+    }
+  }
+  assert.ok(b,`missing setting ${label}`);
+  let parent=b.parentNode;
+  while (parent&&parent.tagName!=="DETAILS") parent=parent.parentNode;
+  if (parent) parent.open=true;
   await b.fire("click");
-  return element(h.root, "SELECT", label);
+  return element(h.root,"SELECT",label);
 }
 async function option(h, label, value) {
   const select = await edit(h, label);
@@ -100,9 +108,9 @@ function fixture(responses = [], props = {}) {
 }
 
 test("classic script exports only the views; no native host means no IPC or invented state", async () => {
-  assert.deepEqual(Object.keys(globalThis.NFPolicy).sort(), ["renderInbox", "renderPolicy"]);
+  assert.deepEqual(Object.keys(globalThis.NFPolicy).sort(), ["renderInbox", "renderSettings"]);
   const h = fixture([], { native: false, server: null, t: zh => zh });
-  await renderPolicy(h.ctx);
+  await renderSettings(h.ctx);
   assert.match(h.root.textContent, /未连接原生宿主/);
   await renderInbox(h.ctx);
   assert.equal(h.root.children.length, 2);
@@ -112,11 +120,53 @@ test("classic script exports only the views; no native host means no IPC or inve
   assert.deepEqual(h.calls, []);
 });
 
+test('the desktop catalogue places every current native policy key in exactly one category', async () => {
+  const {readFileSync}=require('node:fs'), path=require('node:path');
+  const rust=readFileSync(path.resolve(__dirname,'../../../crates/policy/src/settings.rs'),'utf8');
+  const defs=rust.match(/const DEFS: &\[Def\] = &\[([\s\S]+?)\];/)[1];
+  const keys=[...defs.matchAll(/\b(global|both|cap)\(\s*"([A-Za-z]+)"/g)];
+  const rows=Object.fromEntries(keys.map(([,scope,key])=>[key,row(false,{scope:scope==='global'?'globalOnly':'both'})]));
+  const h=fixture([model(null,1,rows)],{server:null});
+  await renderSettings(h.ctx);
+  const categories=btns(h.root).map(n=>n.getAttribute('data-setting-category')).filter(Boolean);
+  assert.deepEqual(categories,['appearance','network','workspace','sync','notifications','storage','account','about']);
+  const placed=[];
+  for(const category of categories) {
+    await btns(h.root).find(n=>n.getAttribute('data-setting-category')===category).fire('click');
+    placed.push(...all(h.root).map(n=>n.getAttribute('data-setting-key')).filter(Boolean));
+  }
+  assert.deepEqual(placed.sort(),Object.keys(rows).sort());
+});
+
+test('search stays in the selected scope and proxy is read only on entering its category', async () => {
+  const previous=globalThis.NFNetwork, reads=[];
+  globalThis.NFNetwork={renderNetwork:async ctx=>{ reads.push(ctx); }};
+  try {
+    const h=fixture([model(null,1,{theme:choice('system',themes),background:row(false)})],{server:null});
+    await renderSettings(h.ctx);
+    const search=all(h.root).find(n=>n.type==='search');
+    search.value='SOCKS5';await search.fire('input');
+    assert.equal(reads.length,0);
+    const matches=btns(h.root).filter(n=>n.getAttribute('data-setting-category'));
+    assert.deepEqual(matches.map(n=>n.getAttribute('data-setting-category')),['network']);
+    await matches[0].fire('click');
+    assert.equal(reads.length,1);
+    search.value='background';await search.fire('input');
+    assert.equal(reads[0].current(),false);
+    const single=fixture([model(a,1,{theme:choice('system',themes),background:row(false),restoreSelected:deviceRow(false)})]);
+    await renderSettings(single.ctx);
+    const searchOne=all(single.root).find(n=>n.type==='search');
+    searchOne.value='SOCKS5';await searchOne.fire('input');
+    assert.ok(!btns(single.root).some(n=>n.getAttribute('data-setting-category')));
+    assert.equal(reads.length,1);
+  } finally { globalThis.NFNetwork=previous; }
+});
+
 test("an explicit false differs from inheritance even when the effective value is already false", async () => {
   const initial = row(false, { source: "global", active: false, blockedReasons: ["backgroundOff"] });
   const rows = { messages: initial, theme: deviceRow("dark"), allowApprove: row(false) };
   const h = fixture([model(a, 6, rows, ["backgroundOff"]), model(a, 7, { ...rows, messages: { ...initial, override: false, source: "server" } }), model(a, 8, rows)]);
-  await renderPolicy(h.ctx);
+  await renderSettings(h.ctx);
   assert.match(h.root.textContent, /Device default/);
   assert.match(h.root.textContent, /Background sync is off/);
   assert.doesNotMatch(h.root.textContent, /Theme/);
@@ -137,11 +187,11 @@ test("an explicit false differs from inheritance even when the effective value i
 test("scope quotas distinguish the saved and effective limits and send zero as an integer", async () => {
   const q = row(8, { parentValue: 8, override: 16, source: "server", blockedReasons: ["globalCeiling"], type: "integer", min: 0, max: 8 });
   const h = fixture([model(a, 0, { messageBudgetMiB: q }), model(a, 1, { messageBudgetMiB: { ...q, value: 0, override: 0, blockedReasons: [] } })]);
-  await renderPolicy(h.ctx);
+  await renderSettings(h.ctx);
   assert.match(h.root.textContent, /Saved override: 16/);
   assert.match(h.root.textContent, /Limited by the device ceiling/);
   await edit(h, "Message limit per server (MiB)");
-  const input = element(h.root, "INPUT");
+  const input = all(h.root).find(n=>n.tagName==="INPUT"&&n.type!=="search");
   assert.equal(input.max, "8");
   for (const bad of ["", "-1", "7.5", "1e0", "9", "Infinity"]) {
     input.value = bad;
@@ -157,7 +207,7 @@ test("scope quotas distinguish the saved and effective limits and send zero as a
 test("global success delivers the actual six appearance values, omitting serverId and defaults on write", async () => {
   const next = { ...deviceRows(), theme: choice("dark", themes, { override: "dark", source: "global", parentValue: "system" }) };
   const h = fixture([model(null, 0, deviceRows()), model(null, 1, next)], { server: null });
-  await renderPolicy(h.ctx);
+  await renderSettings(h.ctx);
   assert.deepEqual(h.appearance, []);
   await option(h, "Theme", "dark");
   assert.deepEqual(h.appearance, []);
@@ -170,12 +220,12 @@ test("global success delivers the actual six appearance values, omitting serverI
 test("platform pane cap and quiet-hours minute conversion follow the native values", async () => {
   const rows = { maxPanes: integer(2, 1, 2), quietStart: integer(1320, 0, 1439) };
   const h = fixture([model(null, 0, rows), model(null, 1, { ...rows, quietStart: integer(10, 0, 1439, { parentValue: 1320, override: 10, source: "global" }) })], { server: null });
-  await renderPolicy(h.ctx);
+  await renderSettings(h.ctx);
   await edit(h, "Live pane limit");
-  assert.equal(element(h.root, "INPUT").max, "2");
+  assert.equal(all(h.root).find(n=>n.tagName==="INPUT"&&n.type!=="search").max, "2");
   await element(h.root, "BUTTON", "Cancel").fire("click");
   await option(h, "Quiet hours start", "custom");
-  const input = element(h.root, "INPUT");
+  const input = all(h.root).find(n=>n.tagName==="INPUT"&&n.type!=="search");
   assert.equal(input.type, "time");
   assert.equal(input.value, "22:00");
   input.value = "00:10";
@@ -187,7 +237,7 @@ test("platform pane cap and quiet-hours minute conversion follow the native valu
 test("stale revision blocks all further writes; reload is an explicit read only", async () => {
   const conflict = Object.assign(new Error("untrusted wording"), { code: "revisionConflict" });
   const h = fixture([model(a, 3, { background: row(false) }), conflict, model(a, 12, { background: row(true, { source: "global" }) })]);
-  await renderPolicy(h.ctx);
+  await renderSettings(h.ctx);
   await option(h, "Allow background sync", "true");
   const oldSave = element(h.root, "BUTTON", "Save");
   await oldSave.fire("click");
@@ -206,7 +256,7 @@ test("stale revision blocks all further writes; reload is an explicit read only"
 test("reset names just this scope and its affected overrides; cancel never writes", async () => {
   const rows = { messages: row(false, { override: false, source: "server" }), git: row(false) };
   const h = fixture([model(a, 9, rows), model(a, 10, { ...rows, messages: row(false) })]);
-  await renderPolicy(h.ctx);
+  await renderSettings(h.ctx);
   const reset = element(h.root, "BUTTON", "Reset server overrides");
   h.ctx.confirm = async (...args) => { h.confirmations.push(args); return false; };
   await reset.fire("click");
@@ -216,7 +266,9 @@ test("reset names just this scope and its affected overrides; cancel never write
   assert.match(h.confirmations[0][1], /Credentials, site data, caches/);
   assert.doesNotMatch(h.confirmations[0][1], /Git summaries|Home NF/);
   h.ctx.confirm = async () => true;
-  await reset.fire("click");
+  await reset.fire("click"); // A replaced control cannot dispatch a settings write.
+  assert.equal(h.calls.length, 1);
+  await element(h.root, "BUTTON", "Reset server overrides").fire("click");
   assert.deepEqual(h.calls[1], ["policy.reset", { ...sid(a), expectedRevision: 9 }]);
   assert.equal(element(h.root, "BUTTON", "Reset server overrides").disabled, true);
 });
@@ -224,10 +276,10 @@ test("reset names just this scope and its affected overrides; cancel never write
 test("a late read from A cannot replace B; a stale reset dialog cannot write", async () => {
   const late = pending();
   const h = fixture([late.promise, model(b, 2, { messages: row(false, { source: "server", override: false }) })]);
-  const first = renderPolicy(h.ctx);
+  const first = renderSettings(h.ctx);
   const dialog = pending();
   const cb = { ...h.ctx, server: b, confirm: () => dialog.promise };
-  await renderPolicy(cb);
+  await renderSettings(cb);
   late.resolve(model(a, 1, { messages: row(true) }));
   await first;
   assert.match(h.root.textContent, /Home NF/);
@@ -243,7 +295,7 @@ test("a global write that completes after navigation cannot announce or change a
   const late = pending();
   let current = true;
   const h = fixture([model(null, 5, deviceRows()), late.promise], { server: null, current: () => current });
-  await renderPolicy(h.ctx);
+  await renderSettings(h.ctx);
   await option(h, "Theme", "dark");
   const write = save(h);
   current = false;
@@ -256,13 +308,13 @@ test("a global write that completes after navigation cannot announce or change a
 test("mismatched and malformed snapshots cannot be edited; unrecognized fields cannot be reset", async () => {
   for (const invalid of [model(b, 2, { messages: row(true) }), model(a, 1.5, { messages: row(true) }), model(a, 2, { messages: row("secret-marker") })]) {
     const h = fixture([invalid]);
-    await renderPolicy(h.ctx);
+    await renderSettings(h.ctx);
     assert.match(h.root.textContent, /Invalid native response/);
     assert.doesNotMatch(h.root.textContent, /secret-marker/);
     assert.equal(btns(h.root).some(n => n.textContent === "Edit"), false);
   }
   const h = fixture([model(a, 2, { mystery: "sensitive-ignored", messages: row(false, { override: false, source: "server" }) })]);
-  await renderPolicy(h.ctx);
+  await renderSettings(h.ctx);
   assert.doesNotMatch(h.root.textContent, /sensitive-ignored/);
   assert.equal(element(h.root, "BUTTON", "Reset server overrides").disabled, true);
 });
@@ -274,15 +326,16 @@ const verified = { actionId: aid, serverId: a.id, authEpoch: a.authEpoch, kind: 
 
 test("preference off is not a hardware restriction; no native type or range means no editing", async () => {
   const ok = fixture([model(null, 3, { reduceMotion: deviceRow(false, { active: false }), theme: choice("system", ["system", "light"]) })], { server: null });
-  await renderPolicy(ok.ctx);
+  await renderSettings(ok.ctx);
   assert.doesNotMatch(ok.root.textContent, /Restricted/);
   const select = await edit(ok, "Theme");
   assert.deepEqual(select.children.map(o => o.value), ["", "system", "light"]);
   for (const invalid of [row(true, { type: undefined }), integer(1, 0, undefined), integer(2, 4, 1)]) {
     const h = fixture([model(null, 9, { maxPanes: invalid })], { server: null });
-    await renderPolicy(h.ctx);
+    await renderSettings(h.ctx);
     assert.match(h.root.textContent, /Invalid native response/);
-    assert.deepEqual(btns(h.root).map(n => n.textContent), ["Reload settings"]);
+    assert.ok(element(h.root,"BUTTON","Reload settings"));
+    assert.ok(btns(h.root).every(n=>!n.getAttribute('aria-label')?.startsWith('Edit ')));
   }
 });
 

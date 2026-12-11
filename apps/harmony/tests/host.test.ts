@@ -176,3 +176,15 @@ describe('native-only text projection',()=>{
     await c.releaseRead(A,'n');expect(e.requests).toContainEqual({op:'reader.page',serverId:A,narratorId:'n',beforeSeq:4});expect(e.requests).toContainEqual({op:'reader.release',serverId:A,narratorId:'n'});});
   test('locked inbox ignores stray rows; action lookup is not a command/URL',async()=>{const {c,e}=await create();e.replies.set('inbox.list',{locked:true,items:[{actionId:A}]});expect(await c.inbox(A)).toEqual({locked:true,items:[]});expect(validId('A'.repeat(32))).toBe(false);});
 });
+
+test('Huawei settings catalogue assigns every existing option exactly once and hides device-only categories for an instance', async () => {
+  const ui=await Bun.file(new URL('../entry/src/main/ets/pages/PreferencePanel.ets',import.meta.url)).text();
+  const keys=[...ui.matchAll(/new Option\('([^']+)'/g)].map(row=>row[1]);
+  const categories=[...ui.matchAll(/new PreferenceCategory\('([^']+)'.*?\[(.*?)\](,true)?\)/g)];
+  expect(categories.map(row=>row[1])).toEqual(['appearance','connection','sync','notifications','storage','about']);
+  expect(categories.filter(row=>!row[3]).map(row=>row[1])).toEqual(['sync','notifications','storage']);
+  const placed=categories.flatMap(row=>[...row[2].matchAll(/'([^']+)'/g)].map(key=>key[1]));
+  expect(placed.sort()).toEqual(keys.sort());
+  expect(new Set(placed).size).toBe(keys.length);
+  expect(ui).toContain("if (group.id === 'connection' && !this.serverId)");
+});

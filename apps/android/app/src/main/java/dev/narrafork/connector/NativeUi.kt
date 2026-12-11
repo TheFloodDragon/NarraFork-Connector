@@ -44,12 +44,12 @@ internal class NativeUi(val a: Activity) {
 
     private companion object {
         val day = Palette(
-            0xfff3f6f6.toInt(), Color.WHITE, 0xff182c32.toInt(), 0xff465c64.toInt(), 0xff176966.toInt(),
-            Color.WHITE, 0xffdcefeb.toInt(), 0xffc8d4d4.toInt(), 0xff913d28.toInt(), 0xfff9e9e2.toInt(),
+            0xfff5f7fb.toInt(), Color.WHITE, 0xff202c42.toInt(), 0xff56647d.toInt(), 0xff315ac3.toInt(),
+            Color.WHITE, 0xffe8efff.toInt(), 0xffdbe1ec.toInt(), 0xff913d28.toInt(), 0xfff9e9e2.toInt(),
         )
         val night = Palette(
-            0xff171c1d.toInt(), 0xff202729.toInt(), 0xffecf3f2.toInt(), 0xffb6c6c8.toInt(), 0xff91dacf.toInt(),
-            0xff102c29.toInt(), 0xff27413c.toInt(), 0xff405054.toInt(), 0xffffb59e.toInt(), 0xff452d27.toInt(),
+            0xff171d29.toInt(), 0xff202838.toInt(), 0xffeff3fa.toInt(), 0xffbfcae0.toInt(), 0xffadc2ff.toInt(),
+            0xff17274c.toInt(), 0xff243a68.toInt(), 0xff3b485d.toInt(), 0xffffb59e.toInt(), 0xff452d27.toInt(),
         )
         val medium: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }

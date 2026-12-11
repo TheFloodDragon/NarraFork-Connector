@@ -22,13 +22,23 @@ FIXTURE = """(() => {
   let revision=0, saved={version:1,windows:[],focusedPane:null}, ratio=50, proxy={mode:'direct'};
   const activeProxy={mode:'direct'};
   const prefs={language:'en',theme:'light',reduceMotion:false,shortcutMode:'standard',maxPanes:6,restoreLayout:true};
+  let policyRevision=1;
+  const overrides={[A]:{},[B]:{}}, defaults={...prefs,restoreSelected:false,background:false,status:true,messages:false,notifyDone:true,cacheMessages:true,allowApprove:false};
+  const inherited=new Set(['background','status','messages','notifyDone','cacheMessages','allowApprove']);
+  const choices={theme:['system','light','dark'],language:['system','zh-CN','en'],shortcutMode:['standard','disabled']};
+  function policySnapshot(q){
+    if(q.scope!=='global'&&(q.scope!=='server'||!Object.hasOwn(overrides,q.serverId)))throw Error('unexpected policy scope');
+    const local=q.scope==='server';
+    return {revision:policyRevision,scope:q.scope,serverId:q.serverId??null,blockedReasons:[],settings:Object.fromEntries(
+      Object.entries(defaults).filter(([k])=>!local||inherited.has(k)).map(([k,parentValue])=>{
+        const override=local?overrides[q.serverId][k]??null:null;
+        return [k,{type:choices[k]?'choice':k==='maxPanes'?'integer':'boolean',...(choices[k]?{choices:choices[k]}:k==='maxPanes'?{min:1,max:6}:{}),
+          scope:inherited.has(k)?'both':'globalOnly',value:override??parentValue,parentValue,override,source:override===null?'builtin':'server',active:override??(parentValue!==false),blockedReasons:[]}];
+      }))};
+  }
   let tabs=null;
   const changedTabs=()=>window.dispatchEvent(new Event('connector:tabs-changed'));
-  window.showMainTabs=longName=>{
-    records[1].name=longName;
-    tabs=Array.from({length:6},(_,i)=>({...panes[i===5?1:0],paneId:String(i+1).repeat(32),mainTab:true,active:false}));
-    changedTabs();
-  };
+  window.showMainTabs=longName=>{records[1].name=longName;tabs=Array.from({length:6},(_,i)=>({...panes[i===5?1:0],paneId:String(i+1).repeat(32),mainTab:true,active:false}));changedTabs();};
   window.fixtureCalls=[];
   window.__TAURI__={core:{invoke:async(command,{request:q})=>{
     if(command!=='connector') throw Error('unexpected command');
@@ -38,17 +48,9 @@ FIXTURE = """(() => {
       case 'list':return window.directoryUnavailable ? {ok:false,error:'registryUnavailable'} : ok(window.fixtureMismatch ? records.map(s=>s.id===B ? {...s,authEpoch:8} : s) : records);
       case 'panes':return ok(tabs??panes);
       case 'focusManager':if(tabs){tabs.forEach(p=>p.active=false);changedTabs();}return ok(null);
-      case 'focusPane':
-        if(!tabs?.some(p=>p.paneId===q.paneId))return {ok:false,error:'paneClosed'};
-        window.dispatchEvent(new Event('blur')); // The native pane can take focus before the manager refreshes.
-        tabs.forEach(p=>p.active=p.paneId===q.paneId);changedTabs();return ok(null);
-      case 'closePane':{
-        const i=tabs?.findIndex(p=>p.paneId===q.paneId)??-1;
-        if(i<0)return {ok:false,error:'paneClosed'};
-        const [removed]=tabs.splice(i,1);
-        if(removed.active && tabs.length)tabs[Math.min(i,tabs.length-1)].active=true;
-        changedTabs();return ok(null);
-      }
+      case 'focusPane':if(!tabs?.some(p=>p.paneId===q.paneId))return {ok:false,error:'paneClosed'};window.dispatchEvent(new Event('blur'));tabs.forEach(p=>p.active=p.paneId===q.paneId);changedTabs();return ok(null);
+      case 'closePane':{const i=tabs?.findIndex(p=>p.paneId===q.paneId)??-1;if(i<0)return {ok:false,error:'paneClosed'};const [removed]=tabs.splice(i,1);if(removed.active&&tabs.length)tabs[Math.min(i,tabs.length-1)].active=true;changedTabs();return ok(null);}
+      case 'managerForeground':return ok(true);
       case 'downloads.list':return ok({items:window.fakeDownload?[window.fakeDownload]:[]});
       case 'downloads.cancel':if(q.id!==window.fakeDownload?.id)throw Error('wrong task');window.fakeDownload.status='canceled';return ok(null);
       case 'downloads.clear':if(window.fakeDownload?.status==='canceled')window.fakeDownload=null;return ok(null);
@@ -60,7 +62,13 @@ FIXTURE = """(() => {
       }
       case 'network.get':return ok({proxy,activeProxy,restartRequired:JSON.stringify(proxy)!==JSON.stringify(activeProxy)});
       case 'network.set':proxy=q.proxy;window.lastProxyRequest=q;return ok({proxy,activeProxy,restartRequired:JSON.stringify(proxy)!==JSON.stringify(activeProxy)});
-      case 'policy.get':return ok({revision:1,scope:'global',settings:Object.fromEntries(Object.entries(prefs).map(([k,value])=>[k,{value}]))});
+      case 'policy.get':return ok(policySnapshot(q));
+      case 'policy.set':{
+        if(q.scope!=='server'||q.serverId!==A||q.expectedRevision!==policyRevision||Object.keys(q.patch).length!==1||![null,true].includes(q.patch.background)) throw Error('unexpected policy write');
+        window.lastPolicyRequest=q;
+        if(q.patch.background===null)delete overrides[A].background;else overrides[A].background=true;
+        ++policyRevision;return ok(policySnapshot(q));
+      }
       case 'tile':ratio=q.ratio;return ok(null);
       case 'layout.get':return ok({revision,layout:saved,withheld:false});
       case 'layout.save':if(q.revision!==revision)return {ok:false,error:'layout_revision_conflict'}; saved=q.layout;return ok({revision:++revision,layout:saved,withheld:false});
@@ -80,6 +88,11 @@ def check_width(page):
         assert box is None or box['x'] + box['width'] <= page.viewport_size['width'] + 1
 
 
+def open_settings(page, category):
+    page.locator('#mobile-settings' if page.viewport_size['width'] <= 752 else '#nav-settings').click()
+    page.locator(f'[data-setting-category="{category}"]').click()
+
+
 def capture(page, output, name):
     if output is not None:
         page.screenshot(path=output / (name + '.png'), animations='disabled')
@@ -97,7 +110,7 @@ def preview(browser, output):
     expect(page.locator('.rail-server')).to_have_count(0)
     check_width(page)
     capture(page, output, 'preview-desktop')
-    page.locator('#nav-settings').click()
+    open_settings(page, 'about')
     page.locator('#diagnostics-export').click()
     expect(page.locator('dialog')).to_contain_text('浏览器预览无法读取本机诊断摘要')
     expect(page.locator('#diagnostics-json')).to_have_count(0)
@@ -119,11 +132,12 @@ def preview(browser, output):
     page.keyboard.press('Escape')
     expect(page.locator('#add-server')).to_be_focused()
     page.set_viewport_size({'width': 390, 'height': 844})
-    expect(page.locator('#rail')).to_be_visible()
-    expect(page.locator('main')).not_to_be_visible()
+    expect(page.locator('#rail')).not_to_be_visible()
+    expect(page.locator('#mobile-nav')).to_be_visible()
+    expect(page.locator('main')).to_be_visible()
     check_width(page)
     capture(page, output, 'preview-phone')
-    page.locator('#appearance-top').click()
+    open_settings(page, 'appearance')
     page.select_option('#pref-language', 'en')
     page.get_by_label('Dark', exact=True).check()
     page.locator('#pref-reduceMotion').check()
@@ -139,7 +153,7 @@ def preview(browser, output):
 
 
 def diagnostics_fixture(page, output):
-    page.locator('#nav-settings').click()
+    open_settings(page, 'about')
     assert not page.evaluate("fixtureCalls.includes('diagnostics.export')")
     # The clipboard double records only to this isolated test document; never touch the OS clipboard.
     page.evaluate("Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async value=>{if(window.denyCopy)throw Error();window.copied=value;}}})")
@@ -168,6 +182,7 @@ def diagnostics_fixture(page, output):
     page.locator('#diagnostics-export').click()
     page.wait_for_function("typeof window.finishDiagnostics==='function'")
     page.locator('#diagnostics-close').click()
+    page.locator('#nav-home').click()
     page.locator('#add-server').click()
     page.evaluate('window.finishDiagnostics();window.holdDiagnostics=false')
     expect(page.locator('#dialog-title')).to_have_text('Add server')
@@ -176,7 +191,7 @@ def diagnostics_fixture(page, output):
 
 
 def network_fixture(page, output):
-    page.locator('#nav-settings').click()
+    open_settings(page, 'network')
     expect(page.locator('#network-mode')).to_have_value('direct')
     expect(page.locator('#network-host')).to_be_disabled()
     page.get_by_label('Connection mode', exact=True).select_option('http')
@@ -197,6 +212,38 @@ def network_fixture(page, output):
     page.locator('#network-save').click()
     expect(page.locator('#network-status')).to_contain_text('saved configuration is active')
     assert page.evaluate('window.lastProxyRequest') == {'op': 'network.set', 'proxy': {'mode': 'direct'}}
+
+
+def settings_fixture(page, output):
+    page.locator('#nav-home').click()
+    expect(page.locator('#page-title')).to_have_text('Workbench')
+    page.locator('#filter').fill('fixture.invalid/b/')
+    expect(page.locator('.server-table tbody tr')).to_have_count(1)
+    expect(page.locator('.server-table tbody tr')).to_contain_text('Studio B')
+    page.locator('#filter').press('Escape')
+    expect(page.locator('.server-table tbody tr')).to_have_count(2)
+    page.get_by_role('button', name='Settings for Studio A').click()
+    page.locator('[data-setting-category="sync"]').click()
+    expect(page.get_by_role('button', name='Edit Allow background sync')).to_be_visible()
+    expect(page.locator('#network-mode')).to_have_count(0)
+    capture(page, output, 'synthetic-instance-settings')
+    page.get_by_role('button', name='Edit Allow background sync').click()
+    page.get_by_role('combobox', name='Allow background sync', exact=True).select_option('true')
+    page.get_by_role('button', name='Save', exact=True).click()
+    page.wait_for_function("window.lastPolicyRequest?.patch?.background === true")
+    assert page.evaluate('lastPolicyRequest') == {'op': 'policy.set', 'scope': 'server', 'serverId': 'a'*32, 'expectedRevision': 1, 'patch': {'background': True}}
+    expect(page.get_by_text('Effective value: On', exact=True).first).to_be_visible()
+    page.locator('#nav-servers').click()
+    page.get_by_role('button', name='Settings for Studio B').click()
+    page.locator('[data-setting-category="sync"]').click()
+    expect(page.get_by_text('Effective value: Off', exact=True).first).to_be_visible()
+    page.locator('#nav-servers').click()
+    page.get_by_role('button', name='Settings for Studio A').click()
+    page.locator('[data-setting-category="sync"]').click()
+    page.get_by_role('button', name='Restore inheritance: Allow background sync').click()
+    page.wait_for_function("window.lastPolicyRequest?.patch?.background === null")
+    assert page.evaluate('lastPolicyRequest.expectedRevision') == 2
+    check_width(page)
 
 
 def desktop_tabs_fixture(page, output):
@@ -280,6 +327,7 @@ def management_fixture(browser, output):
     expect(page.locator('.download-ledger')).to_contain_text('No downloads yet.')
     assert page.evaluate("fixtureCalls.filter(x=>x==='downloads.cancel').length") == 1
     diagnostics_fixture(page, output)
+    settings_fixture(page, output)
     network_fixture(page, output)
     page.locator('#nav-layout').click()
     page.get_by_role('button', name='Apply split ratio 2:1').click()
@@ -304,7 +352,7 @@ def management_fixture(browser, output):
     page.get_by_label('Narrator ID').fill('demo')
     page.get_by_role('button',name='Read latest page').click()
     expect(page.locator('.reader-list')).to_contain_text('Fixture note for Studio A')
-    # Ordinary focus changes neither clear the directory nor drop a valid reader view.
+    # Focus can move into a native child without concealing or rebuilding the manager.
     page.evaluate("window.dispatchEvent(new Event('blur'))")
     expect(page.locator('.rail-server')).to_have_count(2)
     expect(page.locator('.reader-list')).to_contain_text('Fixture note for Studio A')

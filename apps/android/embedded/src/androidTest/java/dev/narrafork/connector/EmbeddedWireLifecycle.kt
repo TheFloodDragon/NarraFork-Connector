@@ -112,7 +112,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         val hiddenPid = livePid(active)
         val hiddenWindowCount = browserWindows.get() - windowsBefore
         check(atHome() && stage.count("document") == 1 && (!preload || (hiddenWindowCount == 0 && am.appTasks.none {
-            it.taskInfo.topActivity?.className == EmbeddedBrowserActivity::class.java.name }))) { "preload_presented_or_reloaded" }
+            it.taskInfo?.topActivity?.className == EmbeddedBrowserActivity::class.java.name }))) { "preload_presented_or_reloaded" }
         val returnAt = System.nanoTime()
         if (preload) {
             bringManager(); main { manager.open(site) }
@@ -658,7 +658,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         return System.nanoTime()
     }
     private fun browserVisible() = automation.rootInActiveWindow?.packageName?.toString() == ctx.packageName &&
-        am.appTasks.any { it.taskInfo.topActivity?.className == EmbeddedBrowserActivity::class.java.name } && main { !manager.hasWindowFocus() }
+        am.appTasks.any { it.taskInfo?.topActivity?.className == EmbeddedBrowserActivity::class.java.name } && main { !manager.hasWindowFocus() }
     private fun tapDocument() {
         val root = requireNotNull(automation.rootInActiveWindow); check(root.packageName == ctx.packageName)
         val area = Rect().also(root::getBoundsInScreen); check(!area.isEmpty)

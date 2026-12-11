@@ -301,8 +301,8 @@ class Api28SmokeInstrumentation : Instrumentation() {
                 view.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null)
             }
         }
-        fun directory() = control("外观与布局", "Appearance and layout") &&
-            control("通知与勿扰", "Notifications and quiet hours") && control("网络与代理", "Network and proxy")
+        fun directory() = control("通用与外观", "General and appearance") &&
+            control("通知与声音", "Notifications and sound") && control("连接与代理", "Connections and proxy")
         fun back() = sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
         step("settings.open_index") {
             requireSmoke(control("全局设置", "Global settings", click = true), "settings_button_missing")
@@ -310,7 +310,7 @@ class Api28SmokeInstrumentation : Instrumentation() {
             requireSmoke(!control("界面主题", "Theme"), "index_shows_unfiltered_fields")
         }
         step("settings.open_appearance") {
-            requireSmoke(control("外观与布局", "Appearance and layout", click = true), "appearance_missing")
+            requireSmoke(control("通用与外观", "General and appearance", click = true), "appearance_missing")
             await(10_000, "appearance_not_rendered") { control("界面主题", "Theme") && control("界面语言", "Interface language") }
             requireSmoke(!control("勿扰开始时间", "Quiet hours start"), "wrong_category_fields")
         }
@@ -319,15 +319,19 @@ class Api28SmokeInstrumentation : Instrumentation() {
             await(10_000, "category_back_lost_index", ::directory)
         }
         step("settings.open_quiet_hours") {
-            requireSmoke(control("通知与勿扰", "Notifications and quiet hours", click = true), "quiet_category_missing")
+            requireSmoke(control("通知与声音", "Notifications and sound", click = true), "quiet_category_missing")
             await(10_000, "quiet_fields_missing") { control("勿扰开始时间", "Quiet hours start") && control("勿扰结束时间", "Quiet hours end") }
             requireSmoke(!control("界面主题", "Theme"), "quiet_category_shows_appearance")
             back()
             await(10_000, "quiet_back_lost_index", ::directory)
         }
         step("settings.open_network") {
-            requireSmoke(control("网络与代理", "Network and proxy", click = true), "network_entry_missing")
+            requireSmoke(control("连接与代理", "Connections and proxy", click = true), "network_category_missing")
+            await(10_000, "network_category_not_rendered") { control("配置代理", "Configure proxy") }
+            requireSmoke(control("配置代理", "Configure proxy", click = true), "network_entry_missing")
             await(10_000, "network_form_missing") { control("保存，重启应用生效", "Save for next app start") }
+            back()
+            await(10_000, "network_back_lost_category") { control("配置代理", "Configure proxy") }
             back()
             await(10_000, "network_back_lost_index", ::directory)
         }
