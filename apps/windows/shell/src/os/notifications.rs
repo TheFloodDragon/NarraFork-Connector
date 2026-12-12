@@ -30,9 +30,23 @@ mod audio_permission;
 #[path = "notifications/identity.rs"]
 mod identity;
 pub use activation::NotificationRuntime;
+// Must match the Tauri overlays and installer/notification.nsh for each product.
+#[cfg(not(feature = "standalone"))]
 const AUMID: &str = "app.narrafork.connector";
+#[cfg(feature = "standalone")]
+const AUMID: &str = "app.narrafork.connector.standalone";
+#[cfg(not(feature = "standalone"))]
 const CLASS_TEXT: &str = "{6DAFD726-F00D-4025-8A44-C4D8C5FD7449}";
+#[cfg(feature = "standalone")]
+const CLASS_TEXT: &str = "{F8026E70-84F0-48C7-B5B8-01AE5E6F0C05}";
+#[cfg(not(feature = "standalone"))]
 const CLSID: GUID = GUID::from_u128(0x6dafd726_f00d_4025_8a44_c4d8c5fd7449);
+#[cfg(feature = "standalone")]
+const CLSID: GUID = GUID::from_u128(0xf8026e70_84f0_48c7_b5b8_01ae5e6f0c05);
+#[cfg(not(feature = "standalone"))]
+const PRODUCT_NAME: &str = "NarraFork Connector";
+#[cfg(feature = "standalone")]
+const PRODUCT_NAME: &str = "NarraFork Connector Standalone";
 static READY: AtomicU8 = AtomicU8::new(0); // absent -> registering -> class registered
 
 fn denied() -> io::Error {
@@ -191,7 +205,7 @@ pub enum ToastSubmission {
 fn content(id: &str) -> io::Result<String> {
     tags(id)?;
     Ok(format!(
-        r#"<toast activationType="foreground" launch="{id}"><visual><binding template="ToastGeneric"><text>NarraFork Connector</text><text>Open your inbox.</text></binding></visual><audio silent="true"/></toast>"#
+        r#"<toast activationType="foreground" launch="{id}"><visual><binding template="ToastGeneric"><text>{PRODUCT_NAME}</text><text>Open your inbox.</text></binding></visual><audio silent="true"/></toast>"#
     ))
 }
 
@@ -333,7 +347,7 @@ mod tests {
     #[test]
     fn real_winrt_toast_has_fixed_text_and_only_an_opaque_identifier() {
         let _rt = RtApartment::enter().unwrap();
-        let id = "0123456789abcdefedcba98765432100";
+        let id = "0123456789abcdefedcba987654321000";
         let (tag, group) = tags(id).unwrap();
         assert_eq!((tag.len(), group.len()), (16, 16));
         assert_eq!(format!("{tag}{group}"), id);
@@ -350,7 +364,7 @@ mod tests {
         assert_eq!(xml.matches("<audio").count(), 1);
         for bad in [
             "a",
-            "0123456789ABCDEFedcba98765432100",
+            "0123456789ABCDEFedcba987654321000",
             "https://example.org/x",
             "<action/>",
             "0123456789abcdefedcba98765432100 extra",

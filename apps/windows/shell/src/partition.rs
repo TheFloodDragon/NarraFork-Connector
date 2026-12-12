@@ -55,6 +55,10 @@ fn real_dir(path: &Path, create: bool) -> R<bool> {
     }
 }
 
+pub(crate) fn ensure_private_directory(path: &Path) -> R<()> {
+    directory_chain(path, true)
+}
+
 fn directory_chain(path: &Path, create: bool) -> R<()> {
     if !path.is_absolute() {
         return Err(BLOCKED);
@@ -142,6 +146,7 @@ fn process_stamp(pid: u32) -> R<Option<i64>> {
 
 pub struct Partitions {
     root: PathBuf,
+    manager_dir: &'static str,
     db: Mutex<Connection>,
     _exclusive: File,
 }
@@ -161,6 +166,16 @@ fn host_lock_failure(error: io::Error) -> StartupFailure {
 
 impl Partitions {
     pub fn open(root: &Path) -> std::result::Result<Self, StartupFailure> {
+        Self::open_with_manager_dir(root, "manager")
+    }
+
+    pub fn open_with_manager_dir(
+        root: &Path,
+        manager_dir: &'static str,
+    ) -> std::result::Result<Self, StartupFailure> {
+        if !matches!(manager_dir, "manager" | "webview") {
+            return Err(StartupFailure::local(StartupStage::Profiles, BLOCKED));
+        }
         directory_chain(root, true)?;
         let lock = root.join("host.lock");
         plain_file_or_absent(&lock)?;
@@ -172,7 +187,7 @@ impl Partitions {
             .share_mode(0)
             .open(lock)
             .map_err(host_lock_failure)?;
-        for name in ["profiles", "retired", "manager", "core"] {
+        for name in ["profiles", "retired", manager_dir, "core"] {
             real_dir(&root.join(name), true)?;
         }
         let journal = root.join("partition-journal.sqlite3");
@@ -188,12 +203,13 @@ impl Partitions {
         db.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS claims(profile TEXT PRIMARY KEY, server TEXT NOT NULL) STRICT; CREATE TABLE IF NOT EXISTS leases(ticket TEXT PRIMARY KEY, profile TEXT NOT NULL REFERENCES claims(profile), boot BLOB, pid INTEGER, stamp INTEGER) STRICT;").map_err(|_|BLOCKED)?;
         Ok(Self {
             root: root.into(),
+            manager_dir,
             db: Mutex::new(db),
             _exclusive: exclusive,
         })
     }
     pub fn manager(&self) -> PathBuf {
-        self.root.join("manager")
+        self.root.join(self.manager_dir)
     }
 
     /// Durable opening marker BEFORE any asynchronous COM creation can run.
@@ -378,7 +394,9 @@ mod tests {
         let p = dir();
         {
             let store = Partitions::open(&p).unwrap();
-            let duplicate = Partitions::open(&p).err().expect("second host must be blocked");
+            let duplicate = Partitions::open(&p)
+                .err()
+                .expect("second host must be blocked");
             assert!(duplicate.is_already_running());
             let a = store.prepare(&id('a'), &id('b'), &id('c')).unwrap();
             let b = store.prepare(&id('d'), &id('e'), &id('f')).unwrap();

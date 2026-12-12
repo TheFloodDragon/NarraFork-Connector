@@ -51,6 +51,25 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
+  ; Tauri defines these after including hooks, so verify them at macro expansion.
+  !if "${BUNDLEID}" != "${NF_TOAST_AUMID}"
+    !error "Installer and notification application identities must match"
+  !endif
+  !ifdef NF_CONNECTOR_STANDALONE
+    !if "${PRODUCTNAME}" != "NarraFork Connector Standalone"
+      !error "Standalone must use an independent product/install directory"
+    !endif
+    !if "${MAINBINARYNAME}" != "connector-windows-standalone"
+      !error "Standalone must not stop or overwrite a hosted Connector process"
+    !endif
+  !else
+    !if "${PRODUCTNAME}" != "NarraFork Connector"
+      !error "Hosted engine tiers must share the existing product identity"
+    !endif
+    !if "${MAINBINARYNAME}" != "connector-windows"
+      !error "Unexpected hosted Connector executable"
+    !endif
+  !endif
   Push $R0
   Push $R1
   Push $R2
@@ -65,12 +84,12 @@ FunctionEnd
     !endif
     ; Check the native OS, not the architecture of the NSIS stub/emulation layer.
     !if "${ARCH}" == "x64"
-      !define NF_STANDALONE "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+      !define NF_WEBVIEW2_OFFLINE_INSTALLER "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
       ${IfNot} ${IsNativeAMD64}
         Goto nf_wrong_arch
       ${EndIf}
     !else if "${ARCH}" == "arm64"
-      !define NF_STANDALONE "MicrosoftEdgeWebView2RuntimeInstallerARM64.exe"
+      !define NF_WEBVIEW2_OFFLINE_INSTALLER "MicrosoftEdgeWebView2RuntimeInstallerARM64.exe"
       ${IfNot} ${IsNativeARM64}
         Goto nf_wrong_arch
       ${EndIf}
@@ -85,12 +104,12 @@ FunctionEnd
     InitPluginsDir
     SetOutPath "$PLUGINSDIR"
     ClearErrors
-    File "/oname=${NF_STANDALONE}" "${NF_RELEASE_INPUTS}\${NF_STANDALONE}"
+    File "/oname=${NF_WEBVIEW2_OFFLINE_INSTALLER}" "${NF_RELEASE_INPUTS}\${NF_WEBVIEW2_OFFLINE_INSTALLER}"
     IfErrors nf_engine_unavailable
-    ExecWait '"$PLUGINSDIR\${NF_STANDALONE}" /silent /install' $R1
+    ExecWait '"$PLUGINSDIR\${NF_WEBVIEW2_OFFLINE_INSTALLER}" /silent /install' $R1
     IfErrors nf_engine_unavailable
     DetailPrint "Microsoft WebView2 installer exit code: $R1"
-    Delete "$PLUGINSDIR\${NF_STANDALONE}"
+    Delete "$PLUGINSDIR\${NF_WEBVIEW2_OFFLINE_INSTALLER}"
     StrCmp $R1 3010 nf_engine_reboot
     StrCmp $R1 1641 nf_engine_reboot
     StrCmp $R1 0 0 nf_engine_unavailable

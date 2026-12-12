@@ -479,12 +479,15 @@ class AuditTests(unittest.TestCase):
             for tier, hook, payload, absent in [('baseline', 'baseline.nsh', rt, a.BOOT), ('standard', 'hooks.nsh', a.BOOT, rt)]:
                 with self.subTest(arch=arch, tier=tier):
                     (inputs/absent).unlink(missing_ok=True)
-                    (inputs/payload).write_bytes(pe('x86', 3 if tier == 'standard' else 4))
+                    (inputs/payload).write_bytes(pe('x86', 4 if tier in ('baseline', 'standalone-baseline') else 3))
                     exe = tier+'-'+arch+'.exe'
                     body = '\n'.join(['Unicode true', 'Name "Hook fixture"', f'OutFile "{exe}"', 'RequestExecutionLevel user',
                         '!include LogicLib.nsh', '!include x64.nsh', '!include WordFunc.nsh',
-                        f'!include "installer/{hook}"', f'!define ARCH "{arch}"', '!define PRODUCTNAME "Fixture"',
-                        '!define MAINBINARYNAME "connector-windows"', '!define INSTALLWEBVIEW2MODE ""',
+                        f'!include "installer/{hook}"', f'!define ARCH "{arch}"',
+                        '!define PRODUCTNAME "NarraFork Connector Standalone"' if tier.startswith('standalone') else '!define PRODUCTNAME "NarraFork Connector"',
+                        '!define BUNDLEID "app.narrafork.connector.standalone"' if tier.startswith('standalone') else '!define BUNDLEID "app.narrafork.connector"',
+                        '!define MAINBINARYNAME "connector-windows-standalone"' if tier.startswith('standalone') else '!define MAINBINARYNAME "connector-windows"',
+                        '!define INSTALLWEBVIEW2MODE ""',
                         '!define MINIMUMWEBVIEW2VERSION ""', 'Var AppStartMenuFolder', 'Section',
                         '!insertmacro NSIS_HOOK_PREINSTALL', '!insertmacro NSIS_HOOK_POSTINSTALL', 'SectionEnd', ''])
                     script.write_text(body, encoding='utf-8')

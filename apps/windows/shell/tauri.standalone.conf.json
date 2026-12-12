@@ -1,0 +1,11 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NarraFork Connector Standalone",
+  "mainBinaryName": "connector-windows-standalone",
+  "identifier": "app.narrafork.connector.standalone",
+  "bundle": {
+    "windows": {
+      "nsis": { "installerHooks": "installer/standalone.nsh" }
+    }
+  }
+}

@@ -162,3 +162,21 @@ button[data-moving=true] {opacity:.6}.changing #page-body {animation:swap var(--
 }
 @media(max-width:24rem){.appbar .host-label{display:none}.statusbar #status-count{display:none}.content-wrap{padding-inline:.7rem}.mobile-nav .rail-link{padding-inline:.24rem}}
 @media(forced-colors:active){.brand-mark,.connection-dot,.slot-key{forced-color-adjust:none}.rail-link[aria-current=page],.rail-server[aria-current=true],.tab[aria-current=page]{outline:2px solid Highlight;outline-offset:-2px}.btn,.icon-btn{border:1px solid ButtonText}.skip:focus,.btn:focus-visible,.icon-btn:focus-visible{outline:2px solid Highlight}}
+/* Standalone reuses the Manager tracks, including the native 44px tab inset. */
+.hosted-service {min-width:0;padding:1rem;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface)}
+.hosted-service .section-head {justify-content:flex-start}.hosted-service .section-head>.icon-btn {margin-inline-start:auto}
+.hosted-service .facts {font-size:.87rem}.hosted-service form {margin-top:1.05rem;padding-top:.8rem;border-top:1px solid var(--line)}
+.hosted-service .hosted-install {max-width:45rem}.hosted-service .hosted-install .field {max-width:22rem}
+.hosted-bindings {display:grid;grid-template-columns:minmax(0,2fr) minmax(6rem,1fr);gap:.9rem;max-width:38rem}
+.hosted-progress {display:flex;align-items:center;flex-wrap:wrap;gap:.7rem;margin:.5rem 0 1rem}.hosted-progress progress {width:min(100%,26rem);accent-color:var(--teal)}
+.hosted-actions {margin-top:1rem}.hosted-addresses {margin-top:1rem}.hosted-addresses h3 {font-size:.93rem}
+.hosted-url-list {display:grid;gap:.45rem;margin:.5rem 0;padding:0;list-style:none}.hosted-url-row {display:flex;align-items:center;gap:.55rem;min-width:0}
+.hosted-url-row>.subtle {min-width:3.7rem}.hosted-url-row input {flex:1;min-width:0;font:inherit;font-size:.84rem;user-select:text}
+.hosted-log-details {margin-top:.9rem}.hosted-log-details summary {cursor:pointer;font-size:.88rem;font-weight:600;color:var(--muted)}
+.hosted-logs {max-height:19rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:.6rem 0 0;padding:.7rem;border:1px solid var(--line);border-radius:4px;background:var(--paper);font:12px/1.55 Consolas,'Cascadia Mono',monospace;user-select:text;overflow-anchor:none}
+.hosted-record {margin-top:1.5rem}
+@media (max-width:47rem) {
+  :root[data-edition=standalone] .mobile-nav {grid-template-columns:repeat(3,minmax(0,1fr))}
+  .hosted-service {padding:.75rem}.hosted-bindings {grid-template-columns:minmax(0,1fr)}
+  .hosted-url-row {flex-wrap:wrap}.hosted-url-row>.subtle {flex-basis:100%}.hosted-url-row input {font-size:.78rem}
+}

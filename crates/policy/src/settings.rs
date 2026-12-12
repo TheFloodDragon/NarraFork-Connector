@@ -413,3 +413,54 @@ impl Config {
         Ok((scope, updated))
     }
 }
+
+impl Config {
+    /// Single-service hosts reuse the normal resolver, then collapse its one exception scope.
+    pub(crate) fn collapse_single(db: &mut Connection, server: Option<&str>) -> PResult<Self> {
+        if let Some(server) = server {
+            id(server)?;
+        }
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let current = Self::from_conn(&tx)?;
+        if current
+            .rows
+            .keys()
+            .any(|scope| !scope.is_empty() && Some(scope.as_str()) != server)
+        {
+            return Err(bad("managedPolicyConflict"));
+        }
+        if let Some(local) = server.and_then(|s| current.rows.get(s)) {
+            for key in local.keys() {
+                let value = current.val(server.unwrap_or_default(), key);
+                tx.execute("INSERT INTO settings(scope,key,value) VALUES('',?1,?2) ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value",params![key,value.to_string()]).map_err(db_err)?;
+            }
+            tx.execute(
+                "DELETE FROM settings WHERE scope=?",
+                [server.unwrap_or_default()],
+            )
+            .map_err(db_err)?;
+            if current.revision >= 9_007_199_254_740_991 {
+                return Err(bad("revisionExhausted"));
+            }
+            tx.execute(
+                "UPDATE config_meta SET revision=revision+1 WHERE singleton=1",
+                [],
+            )
+            .map_err(db_err)?;
+        }
+        let updated = Self::from_conn(&tx)?;
+        let mut bindings = std::collections::BTreeSet::new();
+        if !KEY_BINDINGS.iter().all(|key| {
+            updated
+                .val("", key)
+                .as_str()
+                .is_some_and(|s| s.is_empty() || bindings.insert(s.to_owned()))
+        }) {
+            return Err(bad("shortcutConflict"));
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(updated)
+    }
+}

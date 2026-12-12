@@ -27,6 +27,7 @@ fn stage_ui() -> Result<(), Box<dyn std::error::Error>> {
         "policy.js",
         "settings.css",
         "reader.js",
+        "hosted.js",
         "workbench.js",
         "workbench.css",
         "desktop-tabs.js",

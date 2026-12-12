@@ -2,7 +2,13 @@
 
 mod app;
 mod auth;
+#[cfg(feature = "standalone")]
+mod bootstrap;
+#[cfg(feature = "standalone")]
+mod hosted;
 mod lifecycle;
+#[cfg(feature = "standalone")]
+mod managed_process;
 mod native;
 mod network;
 mod notices;
@@ -11,6 +17,7 @@ mod os;
 mod packaging_tests;
 mod partition;
 mod preload;
+mod profile;
 mod workspace;
 mod workspace_actions;
 
@@ -309,8 +316,9 @@ mod startup_tests {
 
     #[test]
     fn hresult_is_displayed_as_a_fixed_width_hex_code() {
-        let failure = StartupFailure::new(StartupStage::ManagerSettings, StartupReason::Unsupported)
-            .with_code(StartupCode::HResult(0x8007_0005u32 as i32));
+        let failure =
+            StartupFailure::new(StartupStage::ManagerSettings, StartupReason::Unsupported)
+                .with_code(StartupCode::HResult(0x8007_0005u32 as i32));
         assert!(failure.message().contains("MANAGER_SETTINGS"));
         assert!(failure.message().contains("HRESULT: 0x80070005"));
     }
@@ -329,23 +337,29 @@ mod startup_tests {
                 Some(self)
             }
         }
-        let failure = StartupFailure::capture(
-            StartupStage::Host,
-            StartupReason::Unavailable,
-            &Cycle,
+        let failure =
+            StartupFailure::capture(StartupStage::Host, StartupReason::Unavailable, &Cycle);
+        assert_eq!(
+            failure,
+            StartupFailure::new(StartupStage::Host, StartupReason::Unavailable)
         );
-        assert_eq!(failure, StartupFailure::new(StartupStage::Host, StartupReason::Unavailable));
         assert!(!failure.message().contains("private"));
     }
 
     #[test]
     fn only_a_profile_lock_failure_can_reopen_an_instance() {
-        assert!(StartupFailure::new(StartupStage::Profiles, StartupReason::AlreadyRunning)
-            .is_already_running());
-        assert!(!StartupFailure::new(StartupStage::Profiles, StartupReason::PermissionDenied)
-            .is_already_running());
-        assert!(!StartupFailure::new(StartupStage::Host, StartupReason::AlreadyRunning)
-            .is_already_running());
+        assert!(
+            StartupFailure::new(StartupStage::Profiles, StartupReason::AlreadyRunning)
+                .is_already_running()
+        );
+        assert!(
+            !StartupFailure::new(StartupStage::Profiles, StartupReason::PermissionDenied)
+                .is_already_running()
+        );
+        assert!(
+            !StartupFailure::new(StartupStage::Host, StartupReason::AlreadyRunning)
+                .is_already_running()
+        );
     }
 
     #[test]

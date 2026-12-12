@@ -38,6 +38,8 @@ MAX_METADATA = 4 * MIB
 MAX_RATIO = 1000
 NOTICE = 'THIRD-PARTY-NOTICES.txt'
 APP = 'connector-windows.exe'
+STANDALONE_APP = 'connector-windows-standalone.exe'
+WINDOWS_VARIANTS = ('standard', 'baseline', 'standalone', 'standalone-baseline')
 BOOT = 'MicrosoftEdgeWebview2Setup.exe'
 LOADER = 'WebView2Loader.dll'
 SUMS = 'SHA256SUMS'
@@ -722,8 +724,8 @@ def auxiliary_refs(path, arch, tier):
     return policy['members']
 
 
-def nsis_role(name, refs, runtime_name):
-    if name in (APP, '$INSTDIR/'+APP):
+def nsis_role(name, refs, runtime_name, app_name=APP):
+    if name in (app_name, '$INSTDIR/'+app_name):
         return 'app'
     if name in (LOADER, '$INSTDIR/'+LOADER):
         return 'loader'
@@ -776,9 +778,12 @@ def assert_reference(data, path, name):
         require(not src.read(1), f'{name} reference changed during comparison')
 
 
-def windows_installer(path, arch, args, work, components, inventory, baseline=False):
+def windows_installer(path, arch, args, work, components, inventory, baseline=False, variant=None):
+    tier = variant or ('baseline' if baseline else 'standard')
+    require(tier in WINDOWS_VARIANTS and baseline == (tier in ('baseline', 'standalone-baseline')),
+            'inconsistent Windows application variant or WebView2 tier')
+    app_name = STANDALONE_APP if tier in ('standalone', 'standalone-baseline') else APP
     tool = tool_path(args.seven_zip)
-    tier = 'baseline' if baseline else 'standard'
     app = regular(args.baseline_app if baseline else args.verified_app, MAX_MEMBER)
     loader = regular(args.loader, MAX_MEMBER)
     payload = regular(args.runtime, MAX_RUNTIME) if baseline else regular(args.bootstrapper, MAX_MEMBER)
@@ -810,7 +815,7 @@ def windows_installer(path, arch, args, work, components, inventory, baseline=Fa
             require(row.get('Size') in (None, '', '0'), 'nonempty NSIS directory')
             dirs.append(name)
             continue
-        role = nsis_role(name, refs, runtime_name)
+        role = nsis_role(name, refs, runtime_name, app_name)
         size = row.get('Size', '')
         require(size == '' or re.fullmatch('[0-9]{1,10}', size), 'invalid 7z member size')
         files.append((name, raw, role, int(size) if size else None))

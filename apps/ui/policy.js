@@ -121,6 +121,8 @@
   const webLoadingKeys = new Set(groups.find(group => group[0] === 'webLoading')[3].map(row => row[0]));
   const appearance = ['language', 'theme', 'reduceMotion', 'shortcutMode', 'maxPanes'];
   const closeKeys = ['askOnClose', 'keepRunningOnClose'];
+  const singleLabels = {pauseAll:['暂停后台同步','Pause background sync'],restoreSelected:['启动时恢复已保存的连接','Restore saved connection on startup'],messageBudgetMiB:['消息上限（MiB）','Message limit (MiB)']};
+  const settingLabels = (standalone,key) => standalone && own(singleLabels,key) ? singleLabels[key] : labels.get(key);
   const sync = new Set(groups.find(group => group[0] === 'sync')[3].map(row => row[0]));
   const volumeKey = key => key === 'soundMasterVolume' || key.startsWith('soundVolume');
   const timeKey = key => key === 'quietStart' || key === 'quietEnd';
@@ -206,7 +208,7 @@
 
   function editor(p, key, row, server, save, cancel, _rows, initial=undefined) {
     const { node, t, button } = p;
-    const label = t(...labels.get(key));
+    const label = t(...settingLabels(p.ctx.standalone,key));
     const box = node('div', 'field-row');
     const mode = node('select', 'select');
     mode.setAttribute('aria-label', label);
@@ -279,7 +281,7 @@
 
   // Common controls commit only their own explicit override; inherit is a null patch.
   function instantControl(p,key,row,server,save,blocked) {
-    const {node,t,button,current,body}=p, label=t(...labels.get(key));
+    const {node,t,button,current,body}=p, captions=settingLabels(p.ctx.standalone,key), label=t(...captions);
     const box=node('div','settings-instant'), disabled=blocked||!row.editable;
     const live=control=>!control.disabled&&current()&&body.contains(control);
     let control;
@@ -289,7 +291,7 @@
       toggle.append(control,node('span','subtle',display(t,key,row.value)));box.append(toggle);
       control.addEventListener('change',()=>{if(live(control)&&control.checked!==row.value)return save(control.checked);});
       if(row.override!==null) {
-        const reset=button(t('恢复内置默认：'+labels.get(key)[0],'Restore built-in default: '+labels.get(key)[1]),()=>save(null),'rotate-ccw',false,true);
+        const reset=button(t('恢复内置默认：'+captions[0],'Restore built-in default: '+captions[1]),()=>save(null),'rotate-ccw',false,true);
         reset.disabled=disabled;box.append(reset);
       }
     } else {
@@ -337,7 +339,9 @@
   function scopeInfo(p, server) {
     const { t, node } = p;
     const info = node('div', 'setting-info');
-    if (!server) {
+    if (p.ctx.standalone) {
+      info.append(node('p', 'subtle', t('唯一受管服务与本机工作台使用同一份设置。不会更改原工作页的业务设置。', 'One settings profile serves the managed service and local workspace. Original work page settings stay unchanged.')));
+    } else if (!server) {
       info.append(node('p', 'subtle', t('本机默认值适用于未单独覆盖的 NF。不会更改原站设置。', 'Device defaults apply to servers without an override. Original site settings stay unchanged.')));
     } else {
       info.append(node('strong', '', t(`仅此 NF：${server.name}`, `This server only: ${server.name}`)));
@@ -353,7 +357,7 @@
   async function renderSettings(ctx) {
     const p = mount(ctx);
     if (!p) return;
-    const { t, body, node, button, message, current } = p, server = ctx.server;
+    const { t, body, node, button, message, current } = p, server = ctx.standalone ? null : ctx.server;
     const scope = server ? { scope:'server', serverId:server.id } : { scope:'global' };
     // Presentation-only route aliases keep existing settings links useful.
     const view = ctx.settingsView ?? {};
@@ -383,7 +387,8 @@
     select.addEventListener('change', () => {
       if (current() && select.value !== (server?.id ?? '') && (!select.value || servers.some(s => s.id === select.value))) ctx.openSettingsScope?.(select.value || null);
     });
-    range.append(device,select);
+    if (ctx.standalone) range.append(node('span','subtle',t('本机与受管服务','Device and managed service')));
+    else range.append(device,select);
     const search = node('input','settings-search');search.id='settings-search';search.type='search';search.value=view.query ?? '';
     search.maxLength=128;search.autocomplete='off';search.spellcheck=false;
     search.placeholder=t('搜索设置，例如：同步、代理','Search settings, e.g. sync or proxy');search.setAttribute('aria-label',t('搜索设置','Search settings'));
@@ -398,6 +403,10 @@
     }
     ctx.onDispose?.(stopNetwork);
     function showNetwork(parent) {
+      if (ctx.standalone) {
+        parent.push(message(t('受管服务始终本机直连。模型和外部网络代理请在 NarraFork 原工作页中设置。','The managed service always uses a direct local connection. Configure model and outbound proxies in the original NarraFork work page.')));
+        return;
+      }
       if (!network) {
         const panel=node('div','settings-network'), active={panel,dispose:[]};network=active;
         const live=()=>current() && network===active;
@@ -482,7 +491,7 @@
         if (model && !row) return false;
         if (view.onlyOverrides && row?.override === null) return false;
         const aliases=key==='askOnClose'?closeKeys.join(' '):'';
-        return whole || matches([key,...labels.get(key),aliases].join(' '),query);
+        return whole || matches([key,...settingLabels(ctx.standalone,key),aliases].join(' '),query);
       });
     }
     function navigation(availableCategories, selected, query) {
@@ -503,7 +512,7 @@
           t('当前范围没有匹配的可用设置。','No available settings match in this scope.');
         entries.push(message(summary+(view.onlyOverrides?t(' 当前仅显示已自定义项。',' Only modified settings are shown.') : '')));
         for(const {category,key}of hits) {
-          const caption=t(...labels.get(key)), hint=t(...category.name)+(advanced.has(key)?t(' · 高级',' · Advanced'):'');
+          const caption=t(...settingLabels(ctx.standalone,key)), hint=t(...category.name)+(advanced.has(key)?t(' · 高级',' · Advanced'):'');
           const result=button(`${caption} · ${hint}`,()=>focusResult(category,key),'search');
           result.setAttribute('class','settings-result');result.setAttribute('data-setting-result',key);
           result.setAttribute('data-setting-result-category',category.id);
@@ -517,12 +526,12 @@
     function resetControl() {
       const overrides=[...model.rows].filter(([key,r])=>r.override!==null && r.editable && (!closeKeys.includes(key)||closeRow()?.editable));
       const affected=[...new Set(overrides.map(([key])=>closeKeys.includes(key)?'askOnClose':key))];
-      const reset=button(server?t('重置此 NF 的可用覆盖','Reset available server overrides'):t('重置本机可用覆盖','Reset available device overrides'), () => {
-        const zh=affected.map(key=>labels.get(key)[0]).join('、'), en=affected.map(key=>labels.get(key)[1]).join(', ');
+      const reset=button(ctx.standalone?t('恢复可用设置的默认值','Restore available settings to defaults'):server?t('重置此 NF 的可用覆盖','Reset available server overrides'):t('重置本机可用覆盖','Reset available device overrides'), () => {
+        const zh=affected.map(key=>settingLabels(ctx.standalone,key)[0]).join('、'), en=affected.map(key=>settingLabels(ctx.standalone,key)[1]).join(', ');
         const patch=Object.fromEntries(overrides.map(([key])=>[key,null]));
         return change(patch,[
-          (server ? `清除“${server.name}”的以下可用覆盖，恢复继承全局值？` : '清除以下本机可用覆盖，恢复内置默认值？继承这些值的 NF 也将随之更改。')+`\n\n${zh}\n\n未列出的、已停用和只读设置保持不变。不会清理凭证、网站数据、缓存、会话固定或静音设置；新缓存配额和期限仍正常生效。`,
-          (server ? `Remove these available overrides for ${server.name} and inherit device values?` : 'Restore these available device settings to built-in values? Servers inheriting them will also change.')+`\n\n${en}\n\nUnlisted, retired and read-only settings are unchanged. Credentials, site data, caches, pins and muted sessions are not cleared. Updated cache quotas and expiry rules still apply.`]);
+          (ctx.standalone ? '将以下可用设置恢复为内置默认值？这会同时影响唯一受管服务与本机工作台。' : server ? `清除“${server.name}”的以下可用覆盖，恢复继承全局值？` : '清除以下本机可用覆盖，恢复内置默认值？继承这些值的 NF 也将随之更改。')+`\n\n${zh}\n\n未列出的、已停用和只读设置保持不变。不会清理凭证、网站数据、缓存、会话固定或静音设置；新缓存配额和期限仍正常生效。`,
+          (ctx.standalone ? 'Restore these available settings to built-in defaults for the managed service and local workspace?' : server ? `Remove these available overrides for ${server.name} and inherit device values?` : 'Restore these available device settings to built-in values? Servers inheriting them will also change.')+`\n\n${en}\n\nUnlisted, retired and read-only settings are unchanged. Credentials, site data, caches, pins and muted sessions are not cleared. Updated cache quotas and expiry rules still apply.`]);
       },'rotate-ccw');
       reset.disabled=!overrides.length || editing!==null || busy;
       const footer=node('div','settings-footer');
@@ -618,12 +627,12 @@
       refreshManagedControls();showFeedback();focus?.focus({preventScroll:true});
     }
     function rowControl(key, focusKey) {
-      const r=rowFor(key), [zhLabel,enLabel]=labels.get(key), value=display(t,key,r.value);
+      const r=rowFor(key), [zhLabel,enLabel]=settingLabels(ctx.standalone,key), value=display(t,key,r.value);
       const wrap=node('div','settings-entry');wrap.setAttribute('data-setting-key',key);wrap.tabIndex=-1;
       const item=node('div','setting-row'), info=node('div','setting-info'), values=node('div','settings-values');
-      const source=server&&r.override===null?t('继承本机','Device default (inherited)'):t(...sources[r.source]);
+      const source=ctx.standalone?r.source==='builtin'?t('内置默认','Built-in default'):t('已保存','Saved'):server&&r.override===null?t('继承本机','Device default (inherited)'):t(...sources[r.source]);
       values.append(node('span','',t(`当前值：${value}`,`Effective value: ${value}`)),node('span',server&&r.override!==null?'tag selected':'tag',source));
-      if (!server && r.scope==='globalOnly') values.append(node('small','subtle',t('仅本机','Device only')));
+      if (!ctx.standalone && !server && r.scope==='globalOnly') values.append(node('small','subtle',t('仅本机','Device only')));
       info.append(node('strong','',t(zhLabel,enLabel)),values);
       if (server) info.append(node('p','subtle',t(`本机默认值：${display(t,key,r.parentValue)}`,`Device default: ${display(t,key,r.parentValue)}`)));
       if (r.override!==null && r.value!==r.override) info.append(node('p','subtle',t(`已保存的覆盖：${display(t,key,r.override)}`,`Saved override: ${display(t,key,r.override)}`)));
