@@ -220,23 +220,38 @@ impl Surface {
             if hwnd.is_null() {
                 return Err(ERR);
             }
-            let badge = CreateWindowExW(
-                0,
-                w!("STATIC").as_ptr(),
-                text.as_ptr(),
-                WS_CHILD | WS_VISIBLE | 0x80 | 0x200 | 0x4000,
-                0,
-                0,
-                0,
-                0,
-                hwnd,
-                null_mut(),
-                null_mut(),
-                std::ptr::null(),
-            );
+            // Compose the readout independently of the GPU-backed WebView2 content.
+            // It remains a child of this clip, without activation and with mouse input
+            // passing through, rather than a new top-level or privileged web overlay.
+            let create_badge = |style| {
+                CreateWindowExW(
+                    style,
+                    w!("STATIC").as_ptr(),
+                    text.as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | 0x80 | 0x200 | 0x4000,
+                    0,
+                    0,
+                    0,
+                    0,
+                    hwnd,
+                    null_mut(),
+                    null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            let mut badge = create_badge(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+            if badge.is_null() {
+                badge = create_badge(WS_EX_NOACTIVATE);
+            }
             if badge.is_null() {
                 DestroyWindow(hwnd);
                 return Err(ERR);
+            }
+            // A layered HWND is invisible until its alpha/color-key attributes are set.
+            // Keep the ordinary control as a fallback; optional compositing must never
+            // prevent an otherwise usable remote page from opening.
+            if SetLayeredWindowAttributes(badge, 0, 255, LWA_ALPHA) == 0 {
+                SetWindowLongPtrW(badge, GWL_EXSTYLE, WS_EX_NOACTIVATE as isize);
             }
             SendMessageW(
                 badge,
@@ -316,8 +331,6 @@ impl Surface {
             return Err(ERR);
         };
         self.badge.area.set((w, status_height));
-        // Reposition an already-visible overlay on resize without revealing a hidden one.
-        self.badge.position(false)?;
         if unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -332,7 +345,9 @@ impl Surface {
         {
             return Err(ERR);
         }
-        Ok(())
+        // Moving/showing the clip can reposition WebView2's child windows. Raise the
+        // readout afterwards, without revealing one that has already expired.
+        self.badge.position(false)
     }
     pub(crate) fn reparent(&self, target: &Window, title: &str) -> platform::Result<()> {
         self.reparent_to(parent(target)?, title)
@@ -570,6 +585,76 @@ mod notice_tests {
         }
         let rect = status_rect(640, 31, true);
         assert_eq!((rect.left, rect.right, rect.bottom), (547, 640, 31));
+    }
+
+    #[test]
+    fn zoom_readout_composes_above_overlapping_native_children_without_activation() {
+        let parent = super::super::tests::test_window();
+        let focus = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        let surface = Surface::in_parent(parent.0, "Fixture").unwrap();
+        surface.set_ready(true);
+        surface.place(0, 0, 640, 360, 31).unwrap();
+        // A later-created, full-size native child reproduces the browser's overlap.
+        // This is a Win32 z-order fixture, not a claim of WebView2 GPU pixel coverage.
+        let content = unsafe {
+            CreateWindowExW(
+                0,
+                w!("STATIC").as_ptr(),
+                w!("Overlapping content").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                0,
+                0,
+                640,
+                360,
+                surface.hwnd,
+                null_mut(),
+                null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!content.is_null());
+        assert_eq!(unsafe { GetTopWindow(surface.hwnd) }, content);
+        surface.zoom_changed(1.25).unwrap();
+        assert_eq!(unsafe { GetTopWindow(surface.hwnd) }, surface.badge.hwnd);
+        let style = unsafe { GetWindowLongPtrW(surface.badge.hwnd, GWL_EXSTYLE) } as u32;
+        assert_ne!(style & WS_EX_NOACTIVATE, 0);
+        if style & WS_EX_LAYERED != 0 {
+            assert_ne!(style & WS_EX_TRANSPARENT, 0);
+            let (mut color, mut alpha, mut flags) = (0, 0, 0);
+            assert_ne!(
+                unsafe {
+                    GetLayeredWindowAttributes(
+                        surface.badge.hwnd,
+                        &mut color,
+                        &mut alpha,
+                        &mut flags,
+                    )
+                },
+                0
+            );
+            assert_eq!(alpha, 255, "the readout must not be fully transparent");
+            assert_ne!(flags & LWA_ALPHA, 0);
+        }
+        unsafe {
+            SetWindowPos(content, HWND_TOP, 0, 0, 640, 360, SWP_NOACTIVATE);
+        }
+        surface.place(0, 0, 480, 240, 31).unwrap();
+        assert_eq!(unsafe { GetTopWindow(surface.hwnd) }, surface.badge.hwnd);
+        assert!(visible(&surface));
+        surface.hide();
+        surface.place(0, 0, 480, 240, 31).unwrap();
+        assert!(
+            !visible(&surface),
+            "layout must not resurrect an expired notice"
+        );
+        assert_eq!(
+            unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() },
+            focus,
+        );
+        drop(surface);
+        unsafe {
+            DestroyWindow(parent.0);
+        }
     }
 
     // Hidden Win32 controls only; no WebView2, physical input or foreground activation.
