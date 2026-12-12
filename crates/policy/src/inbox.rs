@@ -105,7 +105,6 @@ impl PolicyStore {
         };
         self.device.notification_permission
             && !self.device.locked
-            && !self.cfg.quiet(self.device.minute)
             && detail != "reflection"
             && self.cfg.b(s, key)
             && !self.has_interest(s, u, "mute", target)

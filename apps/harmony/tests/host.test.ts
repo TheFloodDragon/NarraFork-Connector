@@ -925,3 +925,11 @@ describe('Huawei available override resets cover both scopes with a frozen core-
     expect(e.requests).toEqual([{op:'policy.set',scope:'global',expectedRevision:21,patch:{cacheMessages:null,retentionDays:null}},{op:'policy.get',scope:'global'}]);expect(panel.policyStatus).toBe('conflict');expect(panel.policyDrafts).toEqual({cacheMessages:null,retentionDays:null});expect(s.log).toEqual([]);expect(panel.confirm).toBe('');
   });
 });
+
+test('retired quiet settings stay absent from Harmony entries, search and selective resets without erasing stored overrides',async()=>{
+  const {c,e,s}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c,true);panel.serverId='';
+  const quiet={quietEnabled:policySetting(true),quietStart:policySetting(1320),quietEnd:policySetting(420)},before=globalPolicy({...quiet,theme:policySetting('dark','dark',{type:'choice',scope:'globalOnly',parentValue:'system'})});panel.values=before;
+  for(const query of ['quietEnabled','quietStart','quietEnd','quiet hours','免打扰','勿扰']){panel.search(query);expect(panel.visibleGroups()).toEqual([]);expect(panel.groups().flatMap((group:any)=>panel.searchTargets(group))).toEqual([]);}
+  panel.search('');panel.prepareReset();expect(panel.resetKeys).toEqual(['theme']);expect(panel.resetNames).toEqual(['界面主题']);const after=globalPolicy({...quiet,theme:policySetting('system',null,{type:'choice',scope:'globalOnly',parentValue:'system'})},22);e.replies.set('policy.set',after);panel.resetVisible();await Promise.all(pending);
+  expect(e.requests).toEqual([{op:'policy.set',scope:'global',expectedRevision:21,patch:{theme:null}}]);for(const key of Object.keys(quiet))expect(panel.values.settings[key].override).toEqual(before.settings[key].override);expect(s.log).toEqual([]);
+});

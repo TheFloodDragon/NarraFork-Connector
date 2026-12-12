@@ -239,22 +239,6 @@ impl Config {
     pub fn n(&self, s: &str, k: &str) -> u64 {
         self.val(s, k).as_u64().unwrap_or(0)
     }
-    pub fn quiet(&self, minute: Option<u16>) -> bool {
-        if !self.b("", "quietEnabled") {
-            return false;
-        }
-        let Some(n) = minute.map(u64::from) else {
-            return true;
-        };
-        let (a, b) = (self.n("", "quietStart"), self.n("", "quietEnd"));
-        if a == b {
-            true
-        } else if a < b {
-            a <= n && n < b
-        } else {
-            n >= a || n < b
-        }
-    }
     pub fn view(&self, s: &str, blocked: &[String]) -> Value {
         let mut entries = Map::new();
         for d in DEFS {

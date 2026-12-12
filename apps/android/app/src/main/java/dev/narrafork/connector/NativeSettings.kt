@@ -1,7 +1,6 @@
 package dev.narrafork.connector
 
 import android.app.AlertDialog
-import android.app.TimePickerDialog
 import android.content.ActivityNotFoundException
 import android.content.DialogInterface
 import android.content.Intent
@@ -377,28 +376,6 @@ internal class NativeSettings(
         val range = bounds(row) ?: return
         val initial = integer(local) ?: integer(row.opt("value")) ?: return
         val restore = if (server == null) t("恢复默认", "Use default") else t("恢复继承", "Inherit")
-        if (key == "quietStart" || key == "quietEnd") {
-            if (initial !in 0L..1439L || range.last > 1439L) return
-            // The default API 28 clock dialog suppresses custom titles, including the scope.
-            val clockTheme = android.util.TypedValue().apply {
-                ui.controlContext.theme.resolveAttribute(android.R.attr.alertDialogTheme, this, true)
-            }
-            val clock = TimePickerDialog(ui.controlContext, clockTheme.resourceId, { _, hour, minute ->
-                val v = SettingsCatalog.clockMinutes(hour, minute).toLong()
-                if (v in range) change(model, key, v) else a.notice("时刻超出允许范围。", "Time is outside the allowed range.")
-            }, (initial / 60).toInt(), (initial % 60).toInt(), true)
-            title.addView(ui.text(inherit, 14, false, true))
-            clock.setCustomTitle(title)
-            // Use the platform dialog listener for typed time validation, not a hidden TimePicker API.
-            clock.setButton(AlertDialog.BUTTON_POSITIVE, save, clock as DialogInterface.OnClickListener)
-            clock.setButton(AlertDialog.BUTTON_NEGATIVE, cancel, null as DialogInterface.OnClickListener?)
-            clock.setButton(AlertDialog.BUTTON_NEUTRAL, restore) { _, _ -> change(model, key, null) }
-            dialog?.dismiss()
-            clock.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            clock.show()
-            track(clock)
-            return
-        }
         val limits = format(key, range.first) + " – " + format(key, range.last)
         val field = ui.field(label(key), initial.toString(), InputType.TYPE_CLASS_NUMBER, 19)
         field.selectAll()

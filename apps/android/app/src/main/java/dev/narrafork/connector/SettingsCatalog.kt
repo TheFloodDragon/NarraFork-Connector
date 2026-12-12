@@ -50,7 +50,7 @@ internal enum class SettingsGroup(
 
 /** Presentation only: values, inheritance, numeric limits and editing permissions come from policy.get. */
 internal object SettingsCatalog {
-    private enum class Display { PLAIN, THEME, LANGUAGE, SHORTCUT, WEB_RENDERING, CLOCK, MIB, DAYS, MINUTES, PANES, SESSIONS }
+    private enum class Display { PLAIN, THEME, LANGUAGE, SHORTCUT, WEB_RENDERING, MIB, DAYS, MINUTES, PANES, SESSIONS }
 
     private data class Item(val key: String, val zh: String, val en: String, val deviceOnly: Boolean, val display: Display)
 
@@ -91,9 +91,6 @@ internal object SettingsCatalog {
             shared("notifyWaiting", "等待处理提醒", "Waiting for input alerts"),
             shared("notifyChat", "聊天提醒", "Chat alerts"),
             shared("sound", "通知声音", "Notification sounds"),
-            device("quietEnabled", "启用勿扰时段", "Enable quiet hours"),
-            device("quietStart", "勿扰开始时间", "Quiet hours start", Display.CLOCK),
-            device("quietEnd", "勿扰结束时间", "Quiet hours end", Display.CLOCK),
         ),
         SettingsGroup.STORAGE to listOf(
             shared("cacheMessages", "缓存消息正文", "Cache message bodies"),
@@ -110,7 +107,7 @@ internal object SettingsCatalog {
         if (server && item.deviceOnly) return false
         return when (item.key) {
             "background", "status", "messages", "chat", "review" -> capabilities.nativeMessageBackground
-            "notifyWaiting", "notifyChat", "sound", "quietEnabled", "quietStart", "quietEnd" -> capabilities.nativeMessageNotifications
+            "notifyWaiting", "notifyChat", "sound" -> capabilities.nativeMessageNotifications
             "shortcutMode" -> capabilities.keyboardShortcuts
             "restoreLayout" -> capabilities.restoreLayout
             "maxPanes" -> capabilities.parallelPanes
@@ -292,7 +289,6 @@ internal object SettingsCatalog {
         val n = value.toString().toLongOrNull() ?: return unavailable
         fun count(zh: String, en: String) = if (chinese) "$n $zh" else "$n $en${if (n == 1L) "" else "s"}"
         return when (display) {
-            Display.CLOCK -> if (n in 0L..1439L) String.format(Locale.ROOT, "%02d:%02d", n / 60, n % 60) else unavailable
             Display.MIB -> "$n MiB"
             Display.DAYS -> count("天", "day")
             Display.MINUTES -> count("分钟", "minute")
@@ -302,8 +298,4 @@ internal object SettingsCatalog {
         }
     }
 
-    fun clockMinutes(hour: Int, minute: Int): Int {
-        require(hour in 0..23 && minute in 0..59) { "Invalid time of day" }
-        return hour * 60 + minute
-    }
 }
