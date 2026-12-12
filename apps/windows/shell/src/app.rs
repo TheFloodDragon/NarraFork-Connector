@@ -2262,21 +2262,13 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
     if mode.is_standalone() && app.config().identifier != "app.narrafork.connector.standalone" {
         return Err("productProfileMismatch".into());
     }
-    let standard_root = app.path().app_local_data_dir().map_err(|error| {
-        StartupFailure::capture(
-            StartupStage::ProfileRoot,
-            StartupReason::Unavailable,
-            &error,
-        )
-    })?;
-    let product_root = mode
-        .data_root(&standard_root)
-        .map_err(|code| StartupFailure::local(StartupStage::ProfileRoot, code))?;
+    // Shell known-folder lookup belongs on the initialized UI apartment, not this worker.
+    // Resolve only this product's root; Standalone must not depend on LocalAppData first.
+    let path_app = app.clone();
+    let raw_product_root = ui(&app, move || mode.data_root(&path_app))??;
+    let product_root = crate::profile::resolve_product_root(&raw_product_root)?;
     let standalone_paths = if mode.is_standalone() {
-        Some(
-            crate::profile::ensure_layout(&product_root)
-                .map_err(|code| StartupFailure::local(StartupStage::ProfileRoot, code))?,
-        )
+        Some(crate::profile::ensure_layout(&product_root)?)
     } else {
         None
     };

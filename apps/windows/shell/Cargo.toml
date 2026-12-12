@@ -12,6 +12,7 @@ resolver = "3"
 [dependencies]
 base64 = "0.22.1"
 connector-app = { path = "../../../crates/connector-app" }
+dunce = "=1.0.5"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

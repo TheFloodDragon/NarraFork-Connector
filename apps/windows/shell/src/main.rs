@@ -118,6 +118,35 @@ impl std::fmt::Display for StartupCode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StartupCheck {
+    RelativePath,
+    ReparsePoint,
+    NotDirectory,
+    ParentTraversal,
+    InvalidComponent,
+}
+
+impl StartupCheck {
+    fn id(self) -> &'static str {
+        match self {
+            Self::RelativePath => "NON_ABSOLUTE_PATH",
+            Self::ReparsePoint => "REPARSE_POINT",
+            Self::NotDirectory => "NOT_A_DIRECTORY",
+            Self::ParentTraversal => "PARENT_TRAVERSAL",
+            Self::InvalidComponent => "INVALID_PATH_COMPONENT",
+        }
+    }
+}
+
+impl std::fmt::Display for StartupCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+impl std::error::Error for StartupCheck {}
+
 /// Only fixed categories and numeric codes can cross the startup error boundary.
 /// Never retain an exception's Display/Debug text, path, URL or credential.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,6 +154,7 @@ pub(crate) struct StartupFailure {
     stage: StartupStage,
     reason: StartupReason,
     code: Option<StartupCode>,
+    check: Option<StartupCheck>,
 }
 
 impl StartupFailure {
@@ -133,11 +163,17 @@ impl StartupFailure {
             stage,
             reason,
             code: None,
+            check: None,
         }
     }
 
     pub(crate) fn with_code(mut self, code: StartupCode) -> Self {
         self.code = Some(code);
+        self
+    }
+
+    pub(crate) fn with_check(mut self, check: StartupCheck) -> Self {
+        self.check = Some(check);
         self
     }
 
@@ -206,6 +242,22 @@ impl StartupFailure {
                 "Another instance holds the local profile. Open it from the tray, or fully exit it before retrying.",
             );
         }
+        if let Some(check) = self.check {
+            return match check {
+                StartupCheck::ReparsePoint => (
+                    "应用数据目录含链接或挂载点，已停止写入以保护数据。请核对目录设置，保留已有文件和数据库。",
+                    "An application data directory is a link or mount point. Writes were blocked to protect data; check the directory configuration and keep existing files.",
+                ),
+                StartupCheck::NotDirectory => (
+                    "应用数据路径中有一项不是目录。请核对目录设置，保留已有文件和数据库，不要删除或覆盖它们。",
+                    "An item in the application data path is not a directory. Check the directory configuration; do not delete or overwrite existing files.",
+                ),
+                _ => (
+                    "应用数据路径不是受支持的绝对路径，或含未解析的目录分量。请核对目录设置，不要清除已有数据。",
+                    "The application data path is not a supported absolute path or contains unresolved components. Check the directory configuration; do not clear existing data.",
+                ),
+            };
+        }
         match self.stage {
             Stage::RuntimeConfiguration => (
                 "WebView2 配置被环境或系统策略覆盖。请核对相关配置；不要删除本机数据。",
@@ -254,8 +306,12 @@ impl StartupFailure {
             .code
             .map(|code| code.to_string())
             .unwrap_or_else(|| "未取得数值错误码 / No numeric code available".into());
+        let check = self
+            .check
+            .map(|check| format!("\n目录校验 / Directory check: {check}"))
+            .unwrap_or_default();
         format!(
-            "NarraFork Connector 无法启动。\n{zh}\n\n启动阶段 / Stage: {}\n错误类别 / Category: {}\n{code}\n\nConnector could not start.\n{en}",
+            "NarraFork Connector 无法启动。\n{zh}\n\n启动阶段 / Stage: {}\n错误类别 / Category: {}\n{code}{check}\n\nConnector could not start.\n{en}",
             self.stage.id(),
             self.reason.id(),
         )
@@ -280,6 +336,9 @@ impl std::fmt::Display for StartupFailure {
         if let Some(code) = self.code {
             write!(f, " ({code})")?;
         }
+        if let Some(check) = self.check {
+            write!(f, " [{check}]")?;
+        }
         Ok(())
     }
 }
@@ -287,6 +346,11 @@ impl std::fmt::Display for StartupFailure {
 impl std::error::Error for StartupFailure {}
 
 fn startup_error(failure: &StartupFailure) {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "NarraFork Connector startup failure: {failure}"
+    );
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
         let text: Vec<u16> = failure.message().encode_utf16().chain(Some(0)).collect();

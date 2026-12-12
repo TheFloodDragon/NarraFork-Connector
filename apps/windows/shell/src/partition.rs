@@ -1,5 +1,5 @@
 //! The UDF and its crash journal are owned by this host, never by the renderer.
-use crate::{StartupFailure, StartupReason, StartupStage};
+use crate::{StartupCheck, StartupFailure, StartupReason, StartupStage};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     fs::{self, File, OpenOptions},
@@ -29,39 +29,83 @@ pub fn valid_id(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn real_dir(path: &Path, create: bool) -> R<bool> {
+fn invalid_directory(check: StartupCheck) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, check)
+}
+
+fn real_dir_io(path: &Path, create: bool) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() && m.file_attributes() & REPARSE == 0 => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+        Ok(m) if m.file_attributes() & REPARSE != 0 => {
+            Err(invalid_directory(StartupCheck::ReparsePoint))
+        }
+        Ok(m) if m.is_dir() => Ok(true),
+        Ok(_) => Err(invalid_directory(StartupCheck::NotDirectory)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if !create {
                 return Ok(false);
             }
-            fs::create_dir(path)
-                .or_else(|e| {
-                    if e.kind() == io::ErrorKind::AlreadyExists {
-                        Ok(())
-                    } else {
-                        Err(e)
-                    }
-                })
-                .map_err(|_| BLOCKED)?;
-            if real_dir(path, false)? {
+            match fs::create_dir(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            if real_dir_io(path, false)? {
                 Ok(true)
             } else {
-                Err(BLOCKED)
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "profile directory disappeared",
+                ))
             }
         }
-        _ => Err(BLOCKED),
+        Err(error) => Err(error),
     }
+}
+
+fn real_dir(path: &Path, create: bool) -> R<bool> {
+    real_dir_io(path, create).map_err(|_| BLOCKED)
 }
 
 pub(crate) fn ensure_private_directory(path: &Path) -> R<()> {
     directory_chain(path, true)
 }
 
+fn directory_failure(stage: StartupStage, error: io::Error) -> StartupFailure {
+    let reason = match error.kind() {
+        io::ErrorKind::PermissionDenied => StartupReason::PermissionDenied,
+        io::ErrorKind::InvalidInput | io::ErrorKind::NotADirectory => {
+            StartupReason::UnsafeConfiguration
+        }
+        _ => StartupReason::Unavailable,
+    };
+    let failure = StartupFailure::capture(stage, reason, &error);
+    if let Some(check) = error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<StartupCheck>())
+    {
+        failure.with_check(*check)
+    } else {
+        match error.kind() {
+            io::ErrorKind::NotADirectory => failure.with_check(StartupCheck::NotDirectory),
+            io::ErrorKind::InvalidInput => failure.with_check(StartupCheck::InvalidComponent),
+            _ => failure,
+        }
+    }
+}
+
+/// Startup preserves the actual Win32 error; runtime callers retain their stable protocol code.
+pub(crate) fn prepare_private_directory(path: &Path) -> Result<(), StartupFailure> {
+    directory_chain_io(path, true)
+        .map_err(|error| directory_failure(StartupStage::ProfileRoot, error))
+}
+
 fn directory_chain(path: &Path, create: bool) -> R<()> {
+    directory_chain_io(path, create).map_err(|_| BLOCKED)
+}
+
+fn directory_chain_io(path: &Path, create: bool) -> io::Result<()> {
     if !path.is_absolute() {
-        return Err(BLOCKED);
+        return Err(invalid_directory(StartupCheck::RelativePath));
     }
     let mut at = PathBuf::new();
     for c in path.components() {
@@ -69,12 +113,16 @@ fn directory_chain(path: &Path, create: bool) -> R<()> {
         match c {
             Normal(x) => {
                 at.push(x);
-                if !real_dir(&at, create)? {
-                    return Err(BLOCKED);
+                if !real_dir_io(&at, create)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "profile directory is absent",
+                    ));
                 }
             }
             Prefix(_) | RootDir => at.push(c),
-            _ => return Err(BLOCKED),
+            ParentDir => return Err(invalid_directory(StartupCheck::ParentTraversal)),
+            _ => return Err(invalid_directory(StartupCheck::InvalidComponent)),
         }
     }
     Ok(())
@@ -176,7 +224,8 @@ impl Partitions {
         if !matches!(manager_dir, "manager" | "webview") {
             return Err(StartupFailure::local(StartupStage::Profiles, BLOCKED));
         }
-        directory_chain(root, true)?;
+        directory_chain_io(root, true)
+            .map_err(|error| directory_failure(StartupStage::Profiles, error))?;
         let lock = root.join("host.lock");
         plain_file_or_absent(&lock)?;
         let exclusive = OpenOptions::new()
@@ -188,7 +237,8 @@ impl Partitions {
             .open(lock)
             .map_err(host_lock_failure)?;
         for name in ["profiles", "retired", manager_dir, "core"] {
-            real_dir(&root.join(name), true)?;
+            real_dir_io(&root.join(name), true)
+                .map_err(|error| directory_failure(StartupStage::Profiles, error))?;
         }
         let journal = root.join("partition-journal.sqlite3");
         for s in [

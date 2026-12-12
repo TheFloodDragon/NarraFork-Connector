@@ -528,6 +528,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "connector-app",
+ "dunce",
  "rusqlite",
  "serde",
  "serde_json",
