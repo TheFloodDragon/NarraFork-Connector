@@ -281,6 +281,34 @@ class RawWorkflowTests(unittest.TestCase):
         self.assertIn("if: steps.artifacts.outputs.companion_path != ''", workflow)
 
 
+class WindowsCiFixtureTests(unittest.TestCase):
+    def test_notification_fixture_uses_an_exactly_32_byte_identifier(self):
+        source = (matrix.ROOT / "apps/windows/shell/src/os/notifications.rs").read_text(encoding="utf-8")
+        fixture = source.split("fn real_winrt_toast_has_fixed_text_and_only_an_opaque_identifier()", 1)[1]
+        identifier = re.search(r'let id = "([^"]+)";', fixture).group(1)
+        self.assertRegex(identifier, r"^[0-9a-f]{32}$")
+
+    def test_activation_fixtures_exercise_case_not_an_invalid_length(self):
+        source = (matrix.ROOT / "apps/windows/shell/src/os/notifications/activation.rs").read_text(encoding="utf-8")
+        pair = re.search(r'let \(t1, t2\) = \(\s*"([^"]+)",\s*"([^"]+)",\s*\);', source)
+        self.assertIsNotNone(pair)
+        valid, uppercase = pair.groups()
+        self.assertRegex(valid, r"^[0-9a-f]{32}$")
+        self.assertEqual(len(uppercase), 32)
+        self.assertEqual(uppercase.lower(), valid)
+        self.assertNotRegex(uppercase, r"^[0-9a-f]{32}$")
+
+    def test_zoom_fixture_establishes_overlap_without_activating_a_window(self):
+        source = (matrix.ROOT / "apps/windows/shell/src/native/desktop.rs").read_text(encoding="utf-8")
+        fixture = source.split("fn zoom_readout_composes_above_overlapping_native_children_without_activation()", 1)[1]
+        before_zoom = fixture.split("surface.zoom_changed(1.25).unwrap();", 1)[0]
+        self.assertIn("assert_ne!(", before_zoom)
+        self.assertIn("SetWindowPos(content, HWND_TOP, 0, 0, 640, 360, SWP_NOACTIVATE)", before_zoom)
+        self.assertIn("GetTopWindow(surface.hwnd) }, content", before_zoom)
+        self.assertIn("GetTopWindow(surface.hwnd) }, surface.badge.hwnd", fixture)
+        self.assertIn("GetFocus()", fixture)
+
+
 class AndroidBuildTests(unittest.TestCase):
     @staticmethod
     def summary(code=429, url="https://repo.maven.apache.org/maven2/example/dependency.pom", method="GET"):
@@ -387,16 +415,36 @@ class AndroidBuildTests(unittest.TestCase):
             self.assertEqual(ci_android_build.build("android-armv7", "baseline"), 0)
             command = ci_android_build.gradle_command("android-armv7", "baseline")
             self.assertEqual(run.call_args_list, [call(command), call(command)])
-            sleep.assert_called_once_with(2)
-            self.assertIn("attempt 2/3", shown.getvalue())
+            sleep.assert_called_once_with(20)
+            self.assertIn("attempt 2/4", shown.getvalue())
+
+    def test_rate_limit_can_recover_after_the_original_short_retry_window(self):
+        failures = [(1, [self.summary()])] * 3 + [(0, [])]
+        with patch.object(ci_android_build, "run_gradle", side_effect=failures) as run, \
+                patch.object(ci_android_build.time, "sleep") as sleep, redirect_stderr(io.StringIO()) as shown:
+            self.assertEqual(ci_android_build.build("android-armv7", "standard"), 0)
+            command = ci_android_build.gradle_command("android-armv7", "standard")
+            self.assertEqual(run.call_args_list, [call(command)] * 4)
+            self.assertEqual(sleep.call_args_list, [call(20), call(60), call(120)])
+            self.assertIn("attempt 4/4", shown.getvalue())
 
     def test_persistent_transient_failure_is_bounded_and_keeps_the_final_exit_code(self):
-        failures = [(7, [self.summary()]), (23, [self.summary(503)]), (37, [self.summary(504)])]
+        self.assertEqual(ci_android_build.BUILD_RETRY_DELAYS, (20, 60, 120))
+        failures = [(7, [self.summary()]), (23, [self.summary(503)]),
+                    (37, [self.summary(504)]), (49, [self.summary()])]
         with patch.object(ci_android_build, "run_gradle", side_effect=failures) as run, \
                 patch.object(ci_android_build.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
-            self.assertEqual(ci_android_build.build("android-arm64", "standard"), 37)
-            self.assertEqual(run.call_count, 3)
-            self.assertEqual(sleep.call_args_list, [call(2), call(5)])
+            self.assertEqual(ci_android_build.build("android-arm64", "standard"), 49)
+            self.assertEqual(run.call_count, 4)
+            self.assertEqual(sleep.call_args_list, [call(20), call(60), call(120)])
+
+    def test_permanent_failure_after_a_transient_download_stops_immediately(self):
+        failures = [(1, [self.summary()]), (23, ["There were failing tests."])]
+        with patch.object(ci_android_build, "run_gradle", side_effect=failures) as run, \
+                patch.object(ci_android_build.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
+            self.assertEqual(ci_android_build.build("android-arm64", "baseline"), 23)
+            self.assertEqual(run.call_count, 2)
+            sleep.assert_called_once_with(20)
 
     def test_compilation_test_and_missing_summary_failures_never_retry(self):
         for summaries in ([], ["Compilation error; Received status code 429 from server"],
@@ -481,6 +529,17 @@ class AndroidBuildTests(unittest.TestCase):
             with patch.object(sys, "argv", args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit:
                 ci_android_build.main()
             self.assertEqual(exit.exception.code, 2)
+
+    def test_workflow_bounds_download_fan_out_without_dropping_build_rows(self):
+        workflow = (matrix.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        checks, builds = workflow.split("\n  build:\n", 1)
+        strategy = builds.split("\n    runs-on:", 1)[0]
+        self.assertIn("max-parallel: 3", strategy)
+        self.assertIn("fail-fast: false", strategy)
+        self.assertIn("variant: [standard, baseline, standalone, standalone-baseline]", strategy)
+        for target in ("android-armv7", "android-arm64", "android-x86_64"):
+            self.assertIn(target, strategy)
+        self.assertNotIn("max-parallel:", checks)
 
     def test_workflow_cache_is_scoped_and_all_build_gates_remain(self):
         workflow = (matrix.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")

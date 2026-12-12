@@ -119,6 +119,8 @@ jobs:
     name: Build ${{ matrix.target }} (${{ matrix.variant }})
     strategy:
       fail-fast: false
+      # Bound Maven download fan-out without dropping architecture or variant coverage.
+      max-parallel: 3
       matrix:
         # Decide runner eligibility before allocation. The runner group must ALSO
         # restrict access to this workflow on the protected default branch.

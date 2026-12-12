@@ -345,9 +345,27 @@ mod tests {
     }
 
     #[test]
+    fn local_actions_require_exactly_32_lowercase_hex_bytes() {
+        let id = "0123456789abcdefedcba98765432100";
+        assert!(valid_action(id));
+        let (tag, group) = tags(id).unwrap();
+        assert_eq!((tag.len(), group.len()), (16, 16));
+        for bad in [
+            id[..31].to_owned(),
+            format!("{id}0"),
+            id.to_ascii_uppercase(),
+            "g".repeat(32),
+            "é".repeat(16),
+        ] {
+            assert!(!valid_action(&bad));
+            assert!(tags(&bad).is_err());
+        }
+    }
+
+    #[test]
     fn real_winrt_toast_has_fixed_text_and_only_an_opaque_identifier() {
         let _rt = RtApartment::enter().unwrap();
-        let id = "0123456789abcdefedcba987654321000";
+        let id = "0123456789abcdefedcba98765432100";
         let (tag, group) = tags(id).unwrap();
         assert_eq!((tag.len(), group.len()), (16, 16));
         assert_eq!(format!("{tag}{group}"), id);
@@ -364,7 +382,7 @@ mod tests {
         assert_eq!(xml.matches("<audio").count(), 1);
         for bad in [
             "a",
-            "0123456789ABCDEFedcba987654321000",
+            "0123456789ABCDEFedcba98765432100",
             "https://example.org/x",
             "<action/>",
             "0123456789abcdefedcba98765432100 extra",

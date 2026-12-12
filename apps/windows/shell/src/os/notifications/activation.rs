@@ -222,9 +222,12 @@ mod tests {
         }
         let _cookie = Cookie(cookie); // transient fixture only; no product class/registry entry.
         let (t1, t2) = (
-            "0123456789abcdefedcba987654321000",
-            "0123456789ABCDEFedcba987654321000",
+            "0123456789abcdefedcba98765432100",
+            "0123456789ABCDEFedcba98765432100",
         );
+        assert!(valid_action(t1));
+        assert_eq!(t2.len(), t1.len());
+        assert!(!valid_action(t2));
         std::thread::scope(|s| {
             s.spawn(|| {
                 let _mta = RtApartment::enter().unwrap();
