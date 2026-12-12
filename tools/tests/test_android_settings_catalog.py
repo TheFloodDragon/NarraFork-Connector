@@ -17,11 +17,11 @@ STANDARD_EDITION = ROOT / "apps/android/app/src/main/java/dev/narrafork/connecto
 BUNDLED_EDITION = ROOT / "apps/android/embedded/src/main/java/dev/narrafork/connector/BundledBrowserEdition.kt"
 CORE = ROOT / "crates/policy/src/lib.rs"
 BACKGROUND_ONLY = {"background", "status", "messages", "chat", "review"}
-ALERTS_ONLY = {"notifyWaiting", "notifyChat", "sound", "quietEnabled", "quietStart", "quietEnd"}
+ALERTS_ONLY = {"notifyWaiting", "notifyChat", "sound"}
 FOREGROUND_CONDITIONS = {"pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving"}
 AUTOMATIC_TRACKING = {"autoFollowActive", "hotLimit", "activityLimit"}
 AVAILABLE_DEVICE = {
-    "restoreSelected", "pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving", "quietEnabled", "quietStart", "quietEnd",
+    "restoreSelected", "pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving",
     "theme", "language", "reduceMotion", "restoreLayout", "maxPanes", "shortcutMode", "privateBudgetMiB",
     "preloadWebPage", "backgroundWebRendering",
 }
@@ -32,7 +32,7 @@ AVAILABLE_SHARED = {
 # Shared across platforms, but retired from presentation only; Rust still reads historical overrides.
 RETIRED = {
     "git", "tasks", "prefetch", "gitLimit", "gitIntervalSeconds", "taskIntervalSeconds", "publicBudgetMiB", "accelerate",
-    "notifyDone", "notifyReview", "allowApprove",
+    "notifyDone", "notifyReview", "allowApprove", "quietEnabled", "quietStart", "quietEnd",
 }
 # These Rust policies describe desktop windows, hotkeys, and shell audio controls.
 WINDOWS_ONLY = {
@@ -69,7 +69,7 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         rows = re.findall(r'^\s*(device|shared)\s*\(\s*"(\w+)"', android, re.MULTILINE)
         scoped = {key: ("device" if kind == "global" else "shared") for kind, key in entries}
         android_keys = {key for _, key in rows}
-        self.assertEqual(len(android_keys), 32, "Preserve the compatible inventory; host capabilities filter presentation")
+        self.assertEqual(len(android_keys), 29, "Retired quiet policies stay readable but have no presentation entry")
         rust_keys = set(scoped)
         self.assertEqual(rust_keys - android_keys, WINDOWS_ONLY | RETIRED, "Classify every hidden or retired policy explicitly")
         self.assertEqual(android_keys - rust_keys, set(), "Android references an undefined Rust policy")
@@ -79,7 +79,7 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         classifications = (AVAILABLE_DEVICE, AVAILABLE_SHARED, WINDOWS_ONLY, RETIRED)
         self.assertEqual(rust_keys, set().union(*classifications), "Every Rust key must be classified")
         self.assertEqual(sum(map(len, classifications)), len(rust_keys), "A key has more than one classification")
-        self.assertEqual(len(RETIRED), 11)
+        self.assertEqual(len(RETIRED), 14)
 
     def test_every_shared_policy_has_an_explicit_harmony_presentation_or_compatibility_class(self):
         rust = RUST.read_text(encoding="utf-8")

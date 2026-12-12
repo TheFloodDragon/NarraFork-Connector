@@ -133,7 +133,7 @@ test('the desktop catalogue explicitly separates available and retired native po
   assert.equal(keys.length,66,'Every shared policy stays classified when the catalogue changes');
   const retired=new Set(['git','tasks','prefetch','gitLimit','gitIntervalSeconds','taskIntervalSeconds',
     'accelerate','publicBudgetMiB','notifyDone','notifyReview','allowApprove',
-    'soundVolumeDone','soundToneDone','soundVolumeReview','soundToneReview','restoreLayout']);
+    'soundVolumeDone','soundToneDone','soundVolumeReview','soundToneReview','restoreLayout','quietEnabled','quietStart','quietEnd']);
   const rows=Object.fromEntries(keys.map(([,scope,key])=>[key,row(false,{scope:scope==='global'?'globalOnly':'both'})]));
   assert.ok([...retired].every(key=>Object.hasOwn(rows,key)), 'Retired keys stay readable on the native wire');
   const h=fixture([model(null,1,rows)],{server:null});
@@ -184,7 +184,7 @@ test('frequent controls stay primary while technical preferences are in their ca
   const h=fixture([model(null,1,rows)],{server:null});await renderSettings(h.ctx);
   const checks=[['workspace',['askOnClose','openMode','preloadWebPage','backgroundWebRendering','shortcutMode'],['maxPanes','keySave']],
     ['sync',['background','autoFollowActive'],['pauseAll','hotLimit','activityLimit']],
-    ['notifications',['notifyWaiting','sound','soundMasterMuted','soundMasterVolume'],['quietStart','soundToneWaiting']],
+    ['notifications',['notifyWaiting','sound','soundMasterMuted','soundMasterVolume'],['soundToneWaiting']],
     ['storage',['cacheMessages','offlineLeaseMinutes'],['privateBudgetMiB','messageBudgetMiB','retentionDays']]];
   for(const [group,primary,advancedKeys] of checks) {
     await categoryButton(h,group).fire('click');
@@ -572,21 +572,11 @@ test("web page loading edits and defaults are device-only and independent of ale
   assert.doesNotMatch(server.root.textContent, /Web page loading|Preload web pages|Background rendering/);
   assert.match(server.root.textContent, /Notification sound/);
 });
-test("platform pane cap and quiet-hours minute conversion follow the native values", async () => {
-  const rows = { maxPanes: integer(2, 1, 2), quietStart: integer(1320, 0, 1439) };
-  const h = fixture([model(null, 0, rows), model(null, 1, { ...rows, quietStart: integer(10, 0, 1439, { parentValue: 1320, override: 10, source: "global" }) })], { server: null });
-  await renderSettings(h.ctx);
-  await edit(h, "Live pane limit");
-  assert.equal(all(h.root).find(n=>n.tagName==="INPUT"&&n.type!=="search").max, "2");
-  await element(h.root, "BUTTON", "Cancel").fire("click");
-  await option(h, "Quiet hours start", "custom");
-  const input = all(h.root).find(n=>n.tagName==="INPUT"&&n.type!=="search");
-  assert.equal(input.type, "time");
-  assert.equal(input.value, "22:00");
-  input.value = "00:10";
-  await input.fire("input");
-  await save(h);
-  assert.deepEqual(h.calls[1], ["policy.set", { scope: "global", expectedRevision: 0, patch: { quietStart: 10 } }]);
+test('platform pane cap follows native bounds while retired quiet-hours rows have no editor',async()=>{
+  const rows={maxPanes:integer(2,1,2),quietEnabled:deviceRow(true,{override:true,source:'global'}),quietStart:integer(1320,0,1439,{override:1320,source:'global'}),quietEnd:integer(420,0,1439,{override:420,source:'global'})};
+  const h=fixture([model(null,0,rows)],{server:null});await renderSettings(h.ctx);await edit(h,'Live pane limit');assert.equal(all(h.root).find(n=>n.tagName==='INPUT'&&n.type!=='search').max,'2');
+  await element(h.root,'BUTTON','Cancel').fire('click');assert.ok(!all(h.root).some(n=>n.type==='time'));assert.ok(!btns(h.root).some(n=>/Quiet hours/.test(n.getAttribute('aria-label')??'')));
+  assert.deepEqual(h.calls,[['policy.get',globalScope]]);
 });
 
 test("stale revision blocks all further writes; reload is an explicit read only", async () => {
@@ -1007,4 +997,118 @@ test('instant preferences never register keyboard save before or after their imm
   const h=currentSaveFixture([model(a,1,{background:row(false)}),model(a,2,{background:row(true,{override:true,source:'server'})})]);
   await renderSettings(h.ctx);assert.equal(h.saveCommand(),null);await option(h,'Allow background sync','true');assert.equal(h.saveCommand(),null);
   assert.deepEqual(h.calls,[['policy.get',sid(a)],['policy.set',{...sid(a),expectedRevision:1,patch:{background:true}}]]);
+});
+
+test('master and supported event volumes are always inline sliders with native bounds and visible percentages',async()=>{
+  const rows={soundMasterVolume:integer(80,0,100),soundMasterMuted:deviceRow(false),soundVolumeWaiting:integer(100,0,100,{scope:'both'}),sound:row(true)};
+  const h=fixture([model(null,1,rows)],{server:null,settingsView:{group:'notifications'}});await renderSettings(h.ctx);
+  const master=instant(h,'Master volume'),waiting=instant(h,'Waiting volume');assert.ok(master&&waiting);assert.equal(master.type,'range');assert.equal(waiting.type,'range');
+  assert.equal(master.min,'0');assert.equal(master.max,'100');assert.equal(master.step,'1');assert.equal(master.value,'80');assert.equal(master.getAttribute('aria-valuetext'),'80%');
+  assert.equal(isAdvanced(settingNode(h,'soundMasterVolume')),false);assert.equal(isAdvanced(settingNode(h,'soundVolumeWaiting')),true);
+  assert.match(settingNode(h,'soundMasterVolume').textContent,/Effective value: 80%/);assert.match(settingNode(h,'soundVolumeWaiting').textContent,/100%/);
+  assert.ok(!btns(h.root).some(n=>['Edit Master volume','Edit Waiting volume','Save'].includes(n.getAttribute('aria-label'))));
+  master.value='65';await master.fire('input');assert.equal(master.getAttribute('aria-valuetext'),'65%');assert.match(settingNode(h,'soundMasterVolume').textContent,/Effective value: 80%/);assert.equal(all(settingNode(h,'soundMasterVolume')).find(n=>n.tagName==='OUTPUT').textContent,'65%');
+  assert.deepEqual(h.calls,[['policy.get',globalScope]]);
+});
+test('inline volume keeps explicit zero, inherited source and readonly controls distinct',async()=>{
+  const local=integer(0,0,100,{scope:'both',parentValue:70,override:0,source:'server'}),readonly=integer(20,0,100,{scope:'both',parentValue:70,override:20,source:'server',readOnly:true});
+  const h=fixture([model(a,1,{soundVolumeWaiting:local,soundVolumeChat:readonly})],{settingsView:{group:'notifications'}});await renderSettings(h.ctx);
+  const zero=instant(h,'Waiting volume'),locked=instant(h,'Chat volume');assert.equal(zero.value,'0');assert.equal(zero.disabled,false);assert.match(settingNode(h,'soundVolumeWaiting').textContent,/Effective value: 0%/);assert.match(settingNode(h,'soundVolumeWaiting').textContent,/Device default: 70%/);
+  assert.ok(btns(settingNode(h,'soundVolumeWaiting')).some(n=>n.getAttribute('aria-label')==='Restore inheritance: Waiting volume'));
+  assert.equal(locked.disabled,true);locked.value='50';await locked.fire('input');await locked.fire('change');assert.deepEqual(h.calls,[['policy.get',sid(a)]]);
+});
+test('inline master volume restores only its default through the existing scoped null confirmation path',async()=>{
+  const before={soundMasterVolume:integer(30,0,100,{parentValue:80,override:30,source:'global'}),soundMasterMuted:deviceRow(true)},after={...before,soundMasterVolume:integer(80,0,100,{parentValue:80})};
+  const h=fixture([model(null,4,before),model(null,5,after)],{server:null,settingsView:{group:'notifications'}});await renderSettings(h.ctx);
+  await element(h.root,'BUTTON','Restore built-in default: Master volume').fire('click');assert.deepEqual(h.calls[1],['policy.set',{scope:'global',expectedRevision:4,patch:{soundMasterVolume:null}}]);
+  assert.equal(instant(h,'Master volume').value,'80');assert.match(settingNode(h,'soundMasterVolume').textContent,/Effective value: 80%/);assert.deepEqual(h.calls.map(([op])=>op),['policy.get','policy.set']);
+  assert.equal(instant(h,'Mute all alerts').checked,true);
+});
+
+test('volume pointer input is preview only and pointer release submits one scoped patch, preserving mute',async()=>{
+  const before={soundMasterVolume:integer(80,0,100),soundMasterMuted:deviceRow(true),sound:row(false)},after={...before,soundMasterVolume:integer(55,0,100,{override:55,source:'global'})};
+  const h=fixture([model(null,1,before),model(null,2,after)],{server:null,settingsView:{group:'notifications'}});await renderSettings(h.ctx);const slider=instant(h,'Master volume');await slider.fire('pointerdown');
+  for(const value of ['70','60','55']){slider.value=value;await slider.fire('input');}assert.deepEqual(h.calls,[['policy.get',globalScope]]);assert.match(settingNode(h,'soundMasterVolume').textContent,/Effective value: 80%/);
+  await slider.fire('pointerup');await slider.fire('change');await slider.fire('pointerup');assert.deepEqual(h.calls,[['policy.get',globalScope],['policy.set',{scope:'global',expectedRevision:1,patch:{soundMasterVolume:55}}]]);
+  assert.equal(instant(h,'Master volume').value,'55');assert.equal(instant(h,'Mute all alerts').checked,true);assert.equal(instant(h,'Notification sound').checked,false);
+});
+test('continuous keyboard volume changes wait for adjustment key release and do not save on unrelated keyup',async()=>{
+  const before={soundVolumeWaiting:integer(50,0,100,{scope:'both',override:50,source:'server',parentValue:70})},after={soundVolumeWaiting:integer(53,0,100,{scope:'both',override:53,source:'server',parentValue:70})};
+  const h=fixture([model(a,4,before),model(a,5,after)],{settingsView:{group:'notifications'}});await renderSettings(h.ctx);const slider=instant(h,'Waiting volume');await slider.fire('keydown',{key:'ArrowRight'});
+  for(const value of ['51','52','53']){slider.value=value;await slider.fire('input');await slider.fire('change');await slider.fire('keydown',{key:'ArrowRight',repeat:true});}
+  await slider.fire('keyup',{key:'Shift'});assert.deepEqual(h.calls,[['policy.get',sid(a)]]);await slider.fire('keyup',{key:'ArrowRight'});await slider.fire('keyup',{key:'ArrowRight'});await slider.fire('change');
+  assert.deepEqual(h.calls[1],['policy.set',{...sid(a),expectedRevision:4,patch:{soundVolumeWaiting:53}}]);assert.equal(h.calls.length,2);
+});
+test('native volume change is a release fallback when pointerup is outside the slider',async()=>{
+  const before={soundMasterVolume:integer(80,0,100)},after={soundMasterVolume:integer(40,0,100,{override:40,source:'global'})};
+  const h=fixture([model(null,1,before),model(null,2,after)],{server:null,settingsView:{group:'notifications'}});await renderSettings(h.ctx);const slider=instant(h,'Master volume');await slider.fire('pointerdown');slider.value='40';await slider.fire('input');await slider.fire('change');await slider.fire('pointerup');
+  assert.deepEqual(h.calls,[['policy.get',globalScope],['policy.set',{scope:'global',expectedRevision:1,patch:{soundMasterVolume:40}}]]);
+});
+test('canceling a volume pointer gesture restores its original preview without writing',async()=>{
+  const h=fixture([model(null,1,{soundMasterVolume:integer(80,0,100)})],{server:null,settingsView:{group:'notifications'}});await renderSettings(h.ctx);const slider=instant(h,'Master volume');await slider.fire('pointerdown');slider.value='30';await slider.fire('input');await slider.fire('pointercancel');await slider.fire('pointerup');
+  assert.equal(slider.value,'80');assert.equal(slider.getAttribute('aria-valuetext'),'80%');assert.deepEqual(h.calls,[['policy.get',globalScope]]);
+});
+test('keyboard volume adjustment can finish on blur, while unchanged and invalid values do not write',async()=>{
+  const h=fixture([model(null,1,{soundMasterVolume:integer(80,0,100)}),model(null,2,{soundMasterVolume:integer(0,0,100,{override:0,source:'global'})})],{server:null,settingsView:{group:'notifications'}});await renderSettings(h.ctx);const slider=instant(h,'Master volume');
+  await slider.fire('change');for(const value of ['','-1','1000','50.5','1e2']){slider.value=value;await slider.fire('input');await slider.fire('change');}assert.equal(h.calls.length,1);
+  slider.value='80';await slider.fire('keydown',{key:'Home'});slider.value='0';await slider.fire('input');await slider.fire('change');assert.equal(h.calls.length,1);await slider.fire('blur');
+  assert.deepEqual(h.calls[1],['policy.set',{scope:'global',expectedRevision:1,patch:{soundMasterVolume:0}}]);assert.equal(instant(h,'Master volume').value,'0');
+});
+test('volume revision conflicts read back once and keep an editable draft for a deliberate corrected change',async()=>{
+  const initial={soundMasterVolume:integer(80,0,100)},peer={soundMasterVolume:integer(60,0,100,{override:60,source:'global',parentValue:80})},saved={soundMasterVolume:integer(40,0,100,{override:40,source:'global',parentValue:80})},error=Object.assign(new Error(),{code:'revisionConflict'});
+  const h=fixture([model(null,4,initial),error,model(null,5,peer),model(null,6,saved)],{server:null,settingsView:{group:'notifications'}});await renderSettings(h.ctx);let slider=instant(h,'Master volume');slider.value='50';await slider.fire('input');await slider.fire('change');
+  assert.deepEqual(h.calls.map(([op])=>op),['policy.get','policy.set','policy.get']);assert.match(settingNode(h,'soundMasterVolume').textContent,/Effective value: 60%/);assert.match(settingNode(h,'soundMasterVolume').textContent,/Unsaved: 50%/);assert.equal(h.ctx.settingsView.drafts.soundMasterVolume.value,50);
+  slider=instant(h,'Master volume');assert.equal(slider.value,'50');assert.equal(slider.disabled,false);slider.value='40';await slider.fire('input');await slider.fire('change');assert.deepEqual(h.calls.at(-1),['policy.set',{scope:'global',expectedRevision:5,patch:{soundMasterVolume:40}}]);assert.equal(h.calls.length,4);assert.deepEqual(h.ctx.settingsView.drafts,{});
+});
+test('single-server inline volume inheritance restores null without changing another event',async()=>{
+  const before={soundVolumeWaiting:integer(25,0,100,{scope:'both',override:25,source:'server',parentValue:70}),soundVolumeChat:integer(40,0,100,{scope:'both',override:40,source:'server'})},after={...before,soundVolumeWaiting:integer(70,0,100,{scope:'both',source:'global',parentValue:70})};
+  const h=fixture([model(a,3,before),model(a,4,after)],{settingsView:{group:'notifications'}});await renderSettings(h.ctx);await element(h.root,'BUTTON','Restore inheritance: Waiting volume').fire('click');assert.deepEqual(h.calls[1],['policy.set',{...sid(a),expectedRevision:3,patch:{soundVolumeWaiting:null}}]);assert.equal(instant(h,'Waiting volume').value,'70');assert.equal(instant(h,'Chat volume').value,'40');
+});
+test('readonly or replaced-scope volume gestures cannot write or reapply stale input',async()=>{
+  const before={soundVolumeWaiting:integer(50,0,100,{scope:'both',readOnly:true})},h=fixture([model(a,1,before),model(b,1,{soundVolumeWaiting:integer(50,0,100,{scope:'both'})})],{settingsView:{group:'notifications'}});await renderSettings(h.ctx);const old=instant(h,'Waiting volume');
+  await old.fire('keydown',{key:'ArrowRight'});old.value='60';await old.fire('input');await old.fire('change');await old.fire('keyup',{key:'ArrowRight'});assert.equal(h.calls.length,1);
+  await renderSettings({...h.ctx,server:b});await old.fire('pointerup');await old.fire('change');assert.deepEqual(h.calls.map(([op])=>op),['policy.get','policy.get']);assert.equal(instant(h,'Waiting volume').value,'50');
+});
+
+test('a volume failure draft is not replayed by no-op pointer or keyboard gestures, cancellation or fallback change',async()=>{
+  const initial={soundMasterVolume:integer(80,0,100)},peer={soundMasterVolume:integer(60,0,100,{parentValue:80,override:60,source:'global'})},error=Object.assign(new Error(),{code:'revisionConflict'});
+  const h=fixture([model(null,4,initial),error,model(null,5,peer)],{server:null,settingsView:{group:'notifications'}});await renderSettings(h.ctx);let slider=instant(h,'Master volume');slider.value='50';await slider.fire('input');await slider.fire('change');
+  slider=instant(h,'Master volume');assert.equal(slider.value,'50');const operations=h.calls.length;
+  await slider.fire('pointerdown');await slider.fire('pointerup');await slider.fire('change');
+  await slider.fire('keydown',{key:'ArrowRight'});await slider.fire('keyup',{key:'ArrowRight'});
+  await slider.fire('pointerdown');slider.value='30';await slider.fire('input');await slider.fire('pointercancel');await slider.fire('change');await slider.fire('blur');await slider.fire('pointerup');
+  await slider.fire('pointerdown');slider.value='45';await slider.fire('input');slider.value='50';await slider.fire('input');await slider.fire('pointerup');await slider.fire('change');
+  assert.equal(h.calls.length,operations);assert.equal(slider.value,'50');assert.equal(h.ctx.settingsView.drafts.soundMasterVolume.value,50);assert.match(settingNode(h,'soundMasterVolume').textContent,/Effective value: 60%/);
+});
+
+test('retired quiet settings have no row, editor, search result or reset entry while old overrides remain intact',async()=>{
+  const quiet={quietEnabled:deviceRow(true,{override:true,source:'global'}),quietStart:integer(1320,0,1439,{override:1320,source:'global'}),quietEnd:integer(420,0,1439,{override:420,source:'global'})},before={...quiet,cacheMessages:row(false,{override:false,source:'global'})},after={...quiet,cacheMessages:row(true)};
+  const h=fixture([model(null,1,before),model(null,2,after)],{server:null,settingsView:{group:'notifications'}});await renderSettings(h.ctx);
+  for(const key of Object.keys(quiet))assert.equal(settingNode(h,key),undefined);assert.ok(!all(h.root).some(n=>n.type==='time'));
+  const search=all(h.root).find(n=>n.type==='search');for(const query of ['quietEnabled','quietStart','quietEnd','quiet hours','免打扰','勿扰']){search.value=query;await search.fire('input');assert.ok(!btns(h.root).some(n=>n.getAttribute('data-setting-result')));assert.ok(!btns(h.root).some(n=>n.getAttribute('data-setting-category')==='notifications'));}
+  search.value='';await search.fire('input');await categoryButton(h,'storage').fire('click');await element(h.root,'BUTTON','Reset available device overrides').fire('click');
+  assert.deepEqual(h.calls[1],['policy.set',{scope:'global',expectedRevision:1,patch:{cacheMessages:null}}]);assert.doesNotMatch(h.confirmations[0][1],/Quiet|quiet/);for(const [key,value]of Object.entries(quiet))assert.deepEqual(after[key],value);
+});
+test('malformed retired quiet rows cannot prevent reading or resetting other available settings',async()=>{
+  const rows={quietEnabled:{legacy:'keep'},quietStart:'legacy',quietEnd:42,cacheMessages:row(false,{override:false,source:'global'})},h=fixture([model(null,1,rows),model(null,2,{...rows,cacheMessages:row(true)})],{server:null,settingsView:{group:'storage'}});await renderSettings(h.ctx);
+  assert.equal(element(h.root,'BUTTON','Reset available device overrides').disabled,false);await element(h.root,'BUTTON','Reset available device overrides').fire('click');assert.deepEqual(h.calls[1],['policy.set',{scope:'global',expectedRevision:1,patch:{cacheMessages:null}}]);
+});
+
+test('volume respects a narrower native integer range rather than inventing its own bounds',async()=>{
+  const before={soundMasterVolume:integer(40,10,50)},after={soundMasterVolume:integer(45,10,50,{parentValue:40,override:45,source:'global'})};
+  const h=fixture([model(null,1,before),model(null,2,after)],{server:null,settingsView:{group:'notifications'}});await renderSettings(h.ctx);const slider=instant(h,'Master volume');assert.equal(slider.min,'10');assert.equal(slider.max,'50');
+  for(const value of ['0','9','51','50.5','NaN']){slider.value=value;await slider.fire('input');await slider.fire('change');assert.equal(slider.getAttribute('aria-invalid'),'true');}assert.equal(h.calls.length,1);
+  slider.value='45';await slider.fire('input');await slider.fire('change');assert.deepEqual(h.calls[1],['policy.set',{scope:'global',expectedRevision:1,patch:{soundMasterVolume:45}}]);
+});
+test('a writable volume acknowledgement after changing server scope cannot replace the new value, draft or focus',async()=>{
+  const wait=pending(),initial={soundVolumeWaiting:integer(50,0,100,{scope:'both',source:'global'})},saved={soundVolumeWaiting:integer(60,0,100,{scope:'both',override:60,source:'server',parentValue:50})},other={soundVolumeWaiting:integer(70,0,100,{scope:'both',source:'global'})},view={group:'notifications'};
+  const h=fixture([model(a,4,initial),wait.promise,model(b,6,other)],{settingsView:view});await renderSettings(h.ctx);const old=instant(h,'Waiting volume');await old.fire('pointerdown');old.value='60';await old.fire('input');const saving=old.fire('pointerup');await Promise.resolve();
+  await renderSettings({...h.ctx,server:b});view.returnKey='waiting-other';const text=h.root.textContent,focus=h.root.ownerDocument.activeElement;wait.resolve(model(a,5,saved));await saving;await old.fire('change');
+  assert.equal(h.root.textContent,text);assert.equal(instant(h,'Waiting volume').value,'70');assert.equal(view.returnKey,'waiting-other');assert.equal(h.root.ownerDocument.activeElement,focus);assert.equal(h.notifications.length,0);assert.deepEqual(view.drafts??{},{});
+  assert.deepEqual(h.calls,[['policy.get',sid(a)],['policy.set',{...sid(a),expectedRevision:4,patch:{soundVolumeWaiting:60}}],['policy.get',sid(b)]]);
+});
+test('pending volume confirmation keeps the previous effective value and cannot duplicate an IPC write',async()=>{
+  const wait=pending(),before={soundMasterVolume:integer(80,0,100)},after={soundMasterVolume:integer(40,0,100,{override:40,source:'global'})},h=fixture([model(null,1,before),wait.promise],{server:null,settingsView:{group:'notifications'}});await renderSettings(h.ctx);const slider=instant(h,'Master volume');slider.value='40';await slider.fire('input');const saving=slider.fire('change');await Promise.resolve();
+  assert.equal(slider.disabled,true);assert.match(settingNode(h,'soundMasterVolume').textContent,/Effective value: 80%/);await slider.fire('change');await slider.fire('pointerup');await slider.fire('keydown',{key:'ArrowRight'});await slider.fire('keyup',{key:'ArrowRight'});assert.equal(h.calls.length,2);
+  wait.resolve(model(null,2,after));await saving;assert.equal(instant(h,'Master volume').value,'40');assert.equal(h.calls.length,2);
 });

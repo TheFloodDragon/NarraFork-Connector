@@ -88,10 +88,9 @@
       ['chargingOnly', '仅在充电时同步', 'Sync only while charging'],
       ['respectPowerSaving', '省电时暂停同步', 'Pause sync in power saving mode']
     ]],
-    ['notifications', '通知与勿扰', 'Notifications and quiet hours', [
+    ['notifications', '通知与声音', 'Notifications and sound', [
       ['notifyWaiting', '等待提醒', 'Waiting alerts'], ['notifyChat', '聊天提醒', 'Chat alerts'],
-      ['sound', '通知声音', 'Notification sound'], ['quietEnabled', '启用勿扰时段', 'Enable quiet hours'],
-      ['quietStart', '勿扰开始时间', 'Quiet hours start'], ['quietEnd', '勿扰结束时间', 'Quiet hours end']
+      ['sound', '通知声音', 'Notification sound']
     ]],
     ['cache', '缓存与隐私', 'Cache and privacy', [
       ['cacheMessages', '缓存消息正文', 'Cache message bodies'],
@@ -115,7 +114,8 @@
   const retiredKeys = new Set([
     'git', 'tasks', 'prefetch', 'gitLimit', 'gitIntervalSeconds', 'taskIntervalSeconds',
     'accelerate', 'publicBudgetMiB', 'notifyDone', 'notifyReview', 'allowApprove',
-    'soundVolumeDone', 'soundToneDone', 'soundVolumeReview', 'soundToneReview', 'restoreLayout'
+    'soundVolumeDone', 'soundToneDone', 'soundVolumeReview', 'soundToneReview', 'restoreLayout',
+    'quietEnabled', 'quietStart', 'quietEnd'
   ]);
   const labels = new Map(groups.flatMap(group => group[3].map(([key, zh, en]) => [key, [zh, en]])));
   const webLoadingKeys = new Set(groups.find(group => group[0] === 'webLoading')[3].map(row => row[0]));
@@ -123,7 +123,6 @@
   const closeKeys = ['askOnClose', 'keepRunningOnClose'];
   const sync = new Set(groups.find(group => group[0] === 'sync')[3].map(row => row[0]));
   const volumeKey = key => key === 'soundMasterVolume' || key.startsWith('soundVolume');
-  const timeKey = key => key === 'quietStart' || key === 'quietEnd';
   const enumLabels = {
     system: ['跟随系统', 'System'], light: ['浅色', 'Light'], dark: ['深色', 'Dark'],
     'zh-CN': ['简体中文', 'Simplified Chinese'], en: ['英语', 'English'],
@@ -141,8 +140,7 @@
     powerSaving: ['正在省电', 'Power saving mode'], identityUnverified: ['当前身份未验证', 'Identity not verified'],
     globalCeiling: ['受本机全局上限约束', 'Limited by the device ceiling'],
     gitLimitZero: ['Git 工作区上限为零', 'Git workspace limit is zero'], accelerationOff: ['公共资源加速已关闭', 'Public asset acceleration is off'],
-    publicBudgetZero: ['公共资源预算为零', 'Public asset budget is zero'], notificationPermissionDenied: ['系统未授权通知', 'Notification permission denied'],
-    quietHours: ['当前处于勿扰时段', 'Quiet hours are active']
+    publicBudgetZero: ['公共资源预算为零', 'Public asset budget is zero'], notificationPermissionDenied: ['系统未授权通知', 'Notification permission denied']
   };
   function reasonText(t, codes) {
     return [...new Set(codes.map(code => own(reasons, code) ? t(...reasons[code]) : t('其他原生限制', 'Other native restriction')))].join(t('；', '; '));
@@ -195,13 +193,12 @@
     if (!rows.size) throw invalidReply();
     return { revision: data.revision, blockedReasons: data.blockedReasons, rows, unknown };
   }
-  function clock(n) { return `${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`; }
   function display(t, key, v) {
     if (key.startsWith('key')) return v || t('未绑定', 'Unassigned');
     if (volumeKey(key)) return `${v}%`;
     if (typeof v === 'boolean') return v ? t('开启', 'On') : t('关闭', 'Off');
     if (typeof v === 'string') return t(...enumLabels[v]);
-    return timeKey(key) ? clock(v) : String(v);
+    return String(v);
   }
 
   function editor(p, key, row, server, save, cancel, _rows, initial=undefined) {
@@ -218,13 +215,12 @@
     if (rule.type === 'integer') {
       option('custom', t('自定义', 'Custom'));
       number = node('input', 'field');
-      const isTime = timeKey(key);
-      number.type = isTime ? 'time' : volumeKey(key) ? 'range' : 'number';
-      number.min = isTime ? clock(rule.min) : String(rule.min);
-      number.max = isTime ? clock(rule.max) : String(rule.max);
-      number.step = isTime ? '60' : '1';
+      number.type = 'number';
+      number.min = String(rule.min);
+      number.max = String(rule.max);
+      number.step = '1';
       const value = initial??row.override??row.value;
-      number.value = isTime ? clock(value) : String(value);
+      number.value = String(value);
       number.setAttribute('aria-label', t(`${label}：自定义值`, `${label}: custom value`));
     } else {
       for (const v of (rule.type === 'boolean' ? [true, false] : rule.opts)) option(String(v), display(t, key, v));
@@ -240,14 +236,8 @@
       }
       if (mode.value !== 'custom') return undefined;
       const raw = number.value;
-      let v;
-      if (timeKey(key)) {
-        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(raw)) return undefined;
-        v = Number(raw.slice(0, 2)) * 60 + Number(raw.slice(3));
-      } else {
-        if (!/^\d+$/.test(raw)) return undefined;
-        v = Number(raw);
-      }
+      if (!/^\d+$/.test(raw)) return undefined;
+      const v = Number(raw);
       return uint(v) && v >= rule.min && v <= rule.max ? v : undefined;
     }
     const requestSave = () => {
@@ -275,6 +265,54 @@
     box.append(submit, button(t('取消', 'Cancel'), cancel, 'x'));
     syncInput();
     return { box, mode, save:requestSave };
+  }
+
+  function volumeControl(p,key,row,server,save,blocked,initial=undefined) {
+    const {node,t,button,current,body}=p, box=node('div','settings-volume'), control=node('input','settings-volume-slider');
+    const {min,max}=row.rule, valid=value=>uint(value)&&value>=min&&value<=max;
+    control.type='range';control.min=String(min);control.max=String(max);control.step='1';
+    const proposed=initial===null?row.parentValue:initial??row.override??row.value;
+    control.value=String(valid(proposed)?proposed:row.value);control.disabled=blocked||!row.editable;
+    control.setAttribute('aria-label',t(...labels.get(key)));control.setAttribute('data-setting-instant','true');control.setAttribute('data-setting-volume','true');
+    const amount=node('output','settings-volume-value');amount.setAttribute('aria-hidden','true');
+    const read=()=>/^\d+$/.test(control.value)&&valid(Number(control.value))?Number(control.value):undefined;
+    const live=()=>!control.disabled&&current()&&body.contains(control);
+    function displayAmount() {
+      const value=read();amount.textContent=value===undefined?'—':`${value}%`;
+      control.setAttribute('aria-invalid',String(value===undefined));
+      if(value!==undefined)control.setAttribute('aria-valuetext',`${value}%`);
+    }
+    let gesture='',original=control.value,displayed=control.value,canceled=false;
+    const adjustingKeys=new Set(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown']);
+    const commit=baseline=>{
+      if(!live())return;const value=read();
+      if(value===undefined||value===Number(baseline))return;
+      displayed=control.value;
+      if(value!==row.override&&!(row.override===null&&value===row.value))return save(value);
+    };
+    const begin=kind=>{if(live()&&!gesture){original=control.value;gesture=kind;canceled=false;}};
+    const finish=()=>{const baseline=original;gesture='';return commit(baseline);};
+    const cancel=()=>{if(!gesture)return;gesture='';canceled=true;if(live()){control.value=original;displayed=original;displayAmount();}};
+    control.addEventListener('input',()=>{if(live()){canceled=false;displayAmount();}});
+    control.addEventListener('pointerdown',()=>begin('pointer'));
+    control.addEventListener('pointerup',()=>{if(gesture==='pointer')return finish();});
+    control.addEventListener('pointercancel',cancel);
+    control.addEventListener('keydown',event=>{if(adjustingKeys.has(event.key)&&!event.isComposing)begin('keyboard');});
+    control.addEventListener('keyup',event=>{if(gesture==='keyboard'&&adjustingKeys.has(event.key))return finish();});
+    control.addEventListener('blur',()=>{if(gesture==='keyboard')return finish();if(gesture==='pointer')cancel();});
+    control.addEventListener('change',()=>{
+      if(gesture==='keyboard')return;
+      const baseline=gesture==='pointer'?original:displayed;gesture='';
+      if(canceled){canceled=false;return;}
+      return commit(baseline);
+    });
+    box.append(control,amount);
+    if(row.override!==null) {
+      const restore=button(server?t('恢复继承：'+labels.get(key)[0],'Restore inheritance: '+labels.get(key)[1]):
+        t('恢复内置默认：'+labels.get(key)[0],'Restore built-in default: '+labels.get(key)[1]),()=>save(null),'rotate-ccw',false,true);
+      restore.disabled=control.disabled;box.append(restore);
+    }
+    displayAmount();return {box,control};
   }
 
   // Common controls commit only their own explicit override; inherit is a null patch.
@@ -323,14 +361,14 @@
     {id:'network', icon:'network', name:['连接与代理','Connections and proxy'], hint:['直连、代理与启动时恢复','Direct connection, proxy and startup'], terms:'http socks5 proxy 全局 端口 直连 网络 重启', keys:['restoreSelected'], device:true},
     {id:'workspace', icon:'monitor', name:['窗口与网页','Windows and web pages'], hint:['窗口、网页加载与快捷键','Windows, web page loading and shortcuts'], terms:'layout windows keyboard shortcuts preload webview rendering 窗口 快捷键 托盘 询问 退出 页面 预加载 后台渲染 tray exit', keys:[...keysFor('desktop'),'maxPanes','shortcutMode',...keysFor('keys'),...keysFor('webLoading')]},
     {id:'sync', icon:'refresh-cw', name:['同步与跟踪','Sync and tracking'], hint:['自动发现、同步内容与运行条件','Automatic discovery, synced content and run conditions'], terms:'sync background tracking capacity limit 后台 跟踪 暂停 数量 上限', keys:[...keysFor('sync'),...keysFor('device'),...keysFor('limits')]},
-    {id:'notifications', icon:'radio-tower', name:['通知与声音','Notifications and sound'], hint:['事件提醒、勿扰、音量与音色','Alerts, quiet hours, volume and tones'], terms:'notification sound quiet hours 通知 勿扰 提醒 静音 音效', keys:[...keysFor('notifications'),...keysFor('sounds')]},
+    {id:'notifications', icon:'radio-tower', name:['通知与声音','Notifications and sound'], hint:['事件提醒、音量与音色','Alerts, volume and tones'], terms:'notification sound volume tones 通知 提醒 静音 音效 音量', keys:[...keysFor('notifications'),...keysFor('sounds')]},
     {id:'storage', icon:'hard-drive', name:['隐私与存储','Privacy and storage'], hint:['缓存正文、离线时限与数据配额','Cached messages, offline time limits and data quotas'], terms:'cache storage privacy retention quota budget 数据 隐私 用量 离线 缓存 配额 清理', keys:keysFor('cache')},
     {id:'about', icon:'info', name:['关于与维护','About and maintenance'], hint:['本机诊断摘要与数据说明','Local diagnostic summary and data handling'], terms:'diagnostics about export 诊断 导出 版本', keys:[], device:true}
   ];
   const advanced = new Set([
     ...keysFor('device'), ...keysFor('limits'), ...keysFor('keys'),
     ...keysFor('sounds').filter(key => !key.startsWith('soundMaster')),
-    'maxPanes','privateBudgetMiB','messageBudgetMiB','retentionDays','quietStart','quietEnd'
+    'maxPanes','privateBudgetMiB','messageBudgetMiB','retentionDays'
   ]);
   const categoryOf = key => categories.find(category => category.keys.includes(key));
   const matches = (value, query) => value.toLocaleLowerCase().includes(query);
@@ -605,7 +643,7 @@
     const rowSignature=row=>JSON.stringify(row);
     function refreshRows(previous, changed, focusKey, force=false) {
       if(!current())return;
-      const dependencies=changed.some(key=>['background','sound','soundMasterMuted','soundMasterVolume','cacheMessages','privateBudgetMiB','quietEnabled','quietStart','quietEnd'].includes(key));
+      const dependencies=changed.some(key=>['background','sound','soundMasterMuted','soundMasterVolume','cacheMessages','privateBudgetMiB'].includes(key));
       const targets=new Set(changed.map(key=>closeKeys.includes(key)?'askOnClose':key));if(feedback?.key)targets.add(feedback.key);
       const category=categories.find(c=>c.id===view.group), visible=new Set(category?visibleKeys(category,queryText()):[]);let focus=null;
       for(const [key,old]of rendered){const row=rowFor(key);if(!row||!visible.has(key)){old.remove();rendered.delete(key);continue;}
@@ -660,6 +698,12 @@
         actions.append(preview);
       }
       let focus=null;
+      if(volumeKey(key)&&r.rule.type==='integer') {
+        const volume=volumeControl(p,key,r,server,v=>saveRow(key,v),busy||editing!==null||Boolean(failure),drafts.get(key)?.value);
+        managedControls(volume.box,control=>control.setAttribute('data-setting-managed','true'));actions.append(volume.box);
+        if(focusKey===key)focus=volume.control.disabled?wrap:volume.control;
+        draftControl(key,wrap);return {wrap,focus};
+      }
       if(r.rule.type==='boolean'||r.rule.type==='choice') {
         const instant=instantControl(p,key,r,server,v=>saveRow(key,v),busy||editing!==null||Boolean(failure));
         managedControls(instant.box,control=>control.setAttribute('data-setting-managed','true'));actions.append(instant.box);

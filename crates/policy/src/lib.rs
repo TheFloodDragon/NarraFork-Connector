@@ -340,9 +340,6 @@ impl PolicyStore {
                 if self.device.locked {
                     limits.push("locked");
                 }
-                if self.cfg.quiet(self.device.minute) {
-                    limits.push("quietHours");
-                }
             }
             if !limits.is_empty() {
                 row["active"] = json!(false);

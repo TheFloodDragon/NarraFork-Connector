@@ -16,7 +16,7 @@ class SettingsCatalogTest {
         SettingsGroup.NOTIFICATIONS, SettingsGroup.STORAGE, SettingsGroup.ABOUT)
     private val serverGroups = listOf(SettingsGroup.SYNC, SettingsGroup.NOTIFICATIONS, SettingsGroup.STORAGE)
     private val device = listOf(
-        "restoreSelected", "pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving", "quietEnabled", "quietStart", "quietEnd",
+        "restoreSelected", "pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving",
         "theme", "language", "reduceMotion", "restoreLayout", "maxPanes", "shortcutMode", "privateBudgetMiB",
         "preloadWebPage", "backgroundWebRendering",
     )
@@ -26,7 +26,7 @@ class SettingsCatalogTest {
     )
     private val retired = listOf(
         "git", "tasks", "prefetch", "gitLimit", "gitIntervalSeconds", "taskIntervalSeconds", "publicBudgetMiB", "accelerate",
-        "notifyDone", "notifyReview", "allowApprove",
+        "notifyDone", "notifyReview", "allowApprove", "quietEnabled", "quietStart", "quietEnd",
     )
 
     private fun rows(keys: List<String>) = JSONObject().apply {
@@ -37,7 +37,7 @@ class SettingsCatalogTest {
     // Real Android editions are always tested with the explicit android factory below.
     private val complete = SettingsCapabilities(true, true, true, true, true)
     private val backgroundOnly = listOf("background", "status", "messages", "chat", "review")
-    private val alertsOnly = listOf("notifyWaiting", "notifyChat", "sound", "quietEnabled", "quietStart", "quietEnd")
+    private val alertsOnly = listOf("notifyWaiting", "notifyChat", "sound")
     private val foregroundConditions = listOf("pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving")
     private val automaticTracking = listOf("autoFollowActive", "hotLimit", "activityLimit")
 
@@ -65,7 +65,7 @@ class SettingsCatalogTest {
 
     @Test fun allCatalogPoliciesHaveOneHomeInStableDisplayOrder() {
         val all = device + shared
-        assertEquals(32, all.size)
+        assertEquals(29, all.size)
         val forward = rows(all)
         val reverse = rows(all.reversed())
         val visible = visible(false, forward)
@@ -83,7 +83,7 @@ class SettingsCatalogTest {
         for (group in groups) assertEquals(catalogKeys(group, false, forward), catalogKeys(group, false, reverse))
 
         assertEquals(listOf("preloadWebPage", "backgroundWebRendering"), catalogKeys(SettingsGroup.WORKSPACE, false, forward).takeLast(2))
-        assertEquals(listOf("quietEnabled", "quietStart", "quietEnd"), catalogKeys(SettingsGroup.NOTIFICATIONS, false, forward).takeLast(3))
+        assertEquals(listOf("notifyWaiting", "notifyChat", "sound"), catalogKeys(SettingsGroup.NOTIFICATIONS, false, forward))
         assertTrue("offlineLeaseMinutes" in catalogKeys(SettingsGroup.STORAGE, false, forward))
     }
 
@@ -137,7 +137,7 @@ class SettingsCatalogTest {
         val all = device + shared
         val hidden = retired + "unrecognisedFutureKey"
         val rows = rows(all + hidden)
-        assertEquals(11, retired.size)
+        assertEquals(14, retired.size)
         assertEquals((all + retired).size, (all + retired).distinct().size)
         assertEquals(all.sorted(), visible(false, rows).sorted())
         assertEquals(shared.sorted(), visible(true, rows).sorted())
@@ -645,21 +645,18 @@ class SettingsCatalogTest {
         for (key in listOf("activityLimit", "hotLimit")) assertEquals("6 sessions", SettingsCatalog.format(key, 6, false))
     }
 
-    @Test fun quietHoursRoundTripEveryMinuteWithoutLosingMidnightOrSwappingOvernightBounds() {
-        for (value in 0..1439) {
-            val text = SettingsCatalog.format("quietStart", value, true)
-            assertEquals(5, text.length)
-            assertEquals(':', text[2])
-            assertEquals(value, SettingsCatalog.clockMinutes(text.substring(0, 2).toInt(), text.substring(3, 5).toInt()))
+    @Test fun retiredQuietHoursHaveNoEntrySearchOrResetAndTheirOverridesArePreserved() {
+        val quiet = listOf("quietEnabled", "quietStart", "quietEnd")
+        val rows = JSONObject().put("cacheMessages", overrideRow(false, false))
+        for (key in quiet) rows.put(key, overrideRow(true, false).put("scope", "globalOnly"))
+        val before = rows.toString()
+        for (server in listOf(false, true)) {
+            assertEquals(listOf("cacheMessages"), visible(server, rows))
+            for (key in quiet) assertFalse(catalogMatches(SettingsGroup.NOTIFICATIONS, key, server, rows))
+            assertEquals(listOf("cacheMessages"), reset(server, rows, JSONArray(listOf("cacheMessages") + quiet)))
         }
-        assertEquals("00:00", SettingsCatalog.format("quietEnd", 0, false))
-        assertEquals("23:59", SettingsCatalog.format("quietStart", SettingsCatalog.clockMinutes(23, 59), false))
-        assertEquals("22:00", SettingsCatalog.format("quietStart", 1320L, false))
-        assertEquals("07:00", SettingsCatalog.format("quietEnd", 420L, true))
-        assertEquals("Unavailable", SettingsCatalog.format("quietEnd", 1440, false))
-        assertEquals("不可用", SettingsCatalog.format("quietStart", -1, true))
-        assertThrows(IllegalArgumentException::class.java) { SettingsCatalog.clockMinutes(24, 0) }
-        assertThrows(IllegalArgumentException::class.java) { SettingsCatalog.clockMinutes(0, 60) }
+        assertEquals(before, rows.toString())
+        for (key in quiet) assertEquals(true, rows.getJSONObject(key).opt("override"))
     }
     @Test fun persistedPatchConfirmationUsesOverridesRatherThanCappedEffectiveValues() {
         val rows = JSONObject().put("messageBudgetMiB", JSONObject().put("value", 32).put("override", 128))

@@ -824,7 +824,7 @@ fn three_delivery_sources_claim_once_scope_and_epoch_do_not_leak() {
     assert_eq!(view(&mut p, &a)["status"], "disabled");
 }
 #[test]
-fn no_os_permission_quiet_hours_muted_visible_and_nonhuman_work() {
+fn no_os_permission_muted_visible_and_nonhuman_work_still_block_with_legacy_quiet() {
     let (_d, mut p) = rig();
     start(&mut p, true);
     n(
@@ -841,8 +841,12 @@ fn no_os_permission_quiet_hours_muted_visible_and_nonhuman_work() {
     );
     set(&mut p, "", json!({"quietEnabled":true}));
     assert_eq!(
-        native(&mut p, "inbox.ingest", wait_event("quiet"))["notify"],
-        false
+        native(
+            &mut p,
+            "inbox.ingest",
+            wait_event("legacy-quiet-no-longer-blocks")
+        )["notify"],
+        true
     );
     n(&mut p, json!({"op":"device.update","minuteOfDay":8*60}));
     for (k, v) in [
@@ -1116,4 +1120,74 @@ fn desktop_close_pair_is_atomic_device_only_and_revision_guarded() {
             "patch":{"askOnClose":!ask,"keepRunningOnClose":!keep}})).is_err());
         assert_eq!(get(&mut p, ""), committed);
     }
+}
+
+#[test]
+fn legacy_quiet_values_survive_reopen_without_suppressing_alerts_or_sound() {
+    let (dir, mut p) = rig();
+    let legacy = json!({"quietEnabled":true,"quietStart":1320,"quietEnd":420});
+    set(&mut p, "", legacy.clone());
+    let revision = get(&mut p, "")["revision"].clone();
+    drop(p);
+    let mut p = PolicyStore::open(dir.path()).unwrap();
+    let restored = get(&mut p, "");
+    assert_eq!(
+        restored["revision"], revision,
+        "retirement must not migrate or erase values"
+    );
+    for (key, value) in legacy.as_object().unwrap() {
+        assert_eq!(&restored["settings"][key]["override"], value);
+    }
+    n(
+        &mut p,
+        json!({"op":"device.update","foreground":true,"locked":false,"online":true,
+        "eligible":true,"notificationPermission":true}),
+    );
+    scope(&mut p, A, U, 7, 1);
+    for (index, minute) in [None, Some(0), Some(420), Some(600), Some(1320), Some(1439)]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(minute) = minute {
+            n(&mut p, json!({"op":"device.update","minuteOfDay":minute}));
+        }
+        let policy = get(&mut p, A);
+        for key in ["sound", "notifyWaiting"] {
+            assert_eq!(policy["settings"][key]["active"], true);
+            assert!(!policy["settings"][key]["blockedReasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "quietHours"));
+        }
+        let event = native(
+            &mut p,
+            "inbox.ingest",
+            wait_event(&format!("legacy-quiet-{index}")),
+        );
+        assert_eq!(
+            event["notify"], true,
+            "legacy clock values must not suppress a verified event"
+        );
+        let presented = native(&mut p, "inbox.presentable", json!({"actionId":aid(&event)}));
+        assert_eq!(presented["presentable"], true);
+        assert_eq!(presented["sound"], true);
+    }
+    let preserved = get(&mut p, "");
+    for (key, value) in legacy.as_object().unwrap() {
+        assert_eq!(&preserved["settings"][key]["override"], value);
+    }
+    n(
+        &mut p,
+        json!({"op":"device.update","notificationPermission":false}),
+    );
+    assert_eq!(
+        native(
+            &mut p,
+            "inbox.ingest",
+            wait_event("legacy-quiet-permission-denied")
+        )["notify"],
+        false
+    );
+    assert_eq!(get(&mut p, A)["settings"]["sound"]["active"], false);
 }
