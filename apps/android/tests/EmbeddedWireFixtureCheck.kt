@@ -7,6 +7,20 @@ import org.json.JSONObject
 
 /** Tests the actual origin worker and socket gates on the JVM, never certifies a browser or Android. */
 fun main() {
+    val pkg = "dev.narrafork.connector.debug"
+    val component = "$pkg/dev.narrafork.connector."
+    val service = "W ActivityManager: Permission Denial: Accessing service ComponentInfo{${component}WebTaskService} " +
+        "from pid=100, uid=2000 that is not exported from uid 10086"
+    val receiver = "W BroadcastQueue: Permission Denial: broadcasting Intent { act=$pkg.embedded.CLOSE " +
+        "flg=0x400010 cmp=${component}EmbeddedBrowserControlReceiver (has extras) } from null (pid=101, uid=2000) " +
+        "is not exported from uid 10086 due to receiver ${component}EmbeddedBrowserControlReceiver"
+    val both = listOf(service, receiver)
+    check(newComponentDenials(emptySet(), both.asSequence(), pkg, 10086))
+    check(!newComponentDenials(setOf(service), both.asSequence(), pkg, 10086))
+    check(!newComponentDenials(emptySet(), sequenceOf(service), pkg, 10086))
+    check(!newComponentDenials(emptySet(), sequenceOf(receiver), pkg, 10086))
+    check(!newComponentDenials(emptySet(), both.asSequence(), pkg, 10087))
+    check(!newComponentDenials(emptySet(), both.asSequence(), "$pkg.other", 10086))
     EmbeddedFixture("/* fixture */").use { origin ->
         val wire = EmbeddedFixture.Wire(holdDocument = true)
         val stage = origin.begin("/nf-a/", wire = wire)

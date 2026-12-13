@@ -27,6 +27,23 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONObject
 
+/** API 28 reports the two non-exported component denials in the system log, not am's stdout. */
+internal fun newComponentDenials(before: Set<String>, after: Sequence<String>, app: String, uid: Int): Boolean {
+    val service = "$app/dev.narrafork.connector.WebTaskService"
+    val receiver = "$app/dev.narrafork.connector.EmbeddedBrowserControlReceiver"
+    var serviceDenied = false
+    var receiverDenied = false
+    for (line in after) {
+        if (line in before) continue
+        if ("ActivityManager: Permission Denial: Accessing service ComponentInfo{$service}" in line &&
+            line.endsWith("uid=2000 that is not exported from uid $uid")) serviceDenied = true
+        if ("BroadcastQueue: Permission Denial: broadcasting Intent" in line &&
+            "act=$app.embedded.CLOSE " in line && "cmp=$receiver " in line &&
+            "uid=2000) is not exported from uid $uid due to receiver $receiver" in line) receiverDenied = true
+    }
+    return serviceDenied && receiverDenied
+}
+
 /** Test-APK-only HTTP server; lives in the instrumentation/manager process across browser exits. */
 internal class EmbeddedFixture(private val script: String) : Closeable {
     data class IndexLink(val label: String, val path: String, val stage: Int, val bindingId: String)

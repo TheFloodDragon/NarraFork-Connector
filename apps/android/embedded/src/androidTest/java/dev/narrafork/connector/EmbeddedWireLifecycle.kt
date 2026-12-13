@@ -353,14 +353,17 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             !bindingInfo.exported && bindingInfo.processName == serviceInfo.processName && bindingInfo.permission == permission) {
             "service_export_boundary_missing"
         }
-        val serviceDenial = shellOutput("am start-foreground-service -n ${ctx.packageName}/dev.narrafork.connector.WebTaskService")
-        val controlDenial = shellOutput("am broadcast -a ${ctx.packageName}.embedded.CLOSE -n " +
+        // UiAutomation.executeShellCommand on API 28 returns stdout only. Match the two
+        // new system_server records rather than accepting a generic error from either command.
+        fun denials() = shellOutput("logcat -b system -b main -d -v threadtime -s ActivityManager:W BroadcastQueue:W")
+            .lineSequence().filter { "Permission Denial:" in it && ctx.packageName in it }
+        val before = denials().toSet()
+        shell("am start-foreground-service -n ${ctx.packageName}/dev.narrafork.connector.WebTaskService")
+        shell("am broadcast -a ${ctx.packageName}.embedded.CLOSE -n " +
             "${ctx.packageName}/dev.narrafork.connector.EmbeddedBrowserControlReceiver --es profile ${pair.active.profile} " +
             "--es nonce ${pair.active.token}")
-        val denialText = (serviceDenial + " " + controlDenial).lowercase()
-        val denied = listOf("permission denial", "permission denied", "not exported", "securityexception")
-            .any(denialText::contains) || (!serviceInfo.exported && serviceDenial.lowercase().contains("error:"))
-        check(denied) { "external_service_start_was_not_denied" }
+        val denied = newComponentDenials(before, denials(), ctx.packageName, Process.myUid())
+        check(denied) { "missing_component_denials" }
         waitFor("service_permission_denial_disrupted_tabs", 10_000) {
             atHome() && ownerLive(pair.active) && renderingNotification() != null &&
                 pair.first.requests.get() > beforeDeniedA && pair.second.requests.get() > beforeDeniedB
