@@ -275,3 +275,8 @@ jobs:
           overwrite: true
           if-no-files-found: error
           retention-days: 14
+
+  android9:
+    needs: build
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/nf/test-android-all-aspects-a93337357c' }}
+    uses: ./.github/workflows/android-api28.yml
