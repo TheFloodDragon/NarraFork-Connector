@@ -22,6 +22,18 @@ class HostPlatformPolicyTest {
         assertTrue(FileRules.hasPublicTransport(36, 16))
     }
 
+    @Test fun markdownLinksAcceptCommonServerMimeTypesButDoNotEnableOldSystemDownloads() {
+        val link = "${mount}files/notes.MD"
+        assertEquals(link, FileRules.target(mount, link)?.toString())
+        val mime = FileRules.mime("notes.MD")
+        assertEquals("text/markdown", mime)
+        for (response in listOf("text/markdown", "text/plain; charset=UTF-8", "application/octet-stream")) {
+            assertEquals(12L, FileRules.verifyHeaders(200, response, null, "12", mime))
+        }
+        assertThrows(IllegalArgumentException::class.java) { FileRules.verifyHeaders(200, "text/html", null, null, mime) }
+        assertThrows(IllegalArgumentException::class.java) { FileRules.verifyHeaders(200, "text/plain", null, null, "application/pdf") }
+        assertFalse(FileRules.hasPublicTransport(28, 0))
+    }
     @Test fun onlyCanonicalPublicStaticTargetsInThatMountAreAccepted() {
         assertNotNull(FileRules.target(mount, "https://LOCAL.invalid:7443/nf-a/files/report.pdf"))
         listOf("http://local.invalid:7443/nf-a/file.pdf", "https://elsewhere.invalid:7443/nf-a/file.pdf",

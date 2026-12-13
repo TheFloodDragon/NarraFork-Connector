@@ -1,6 +1,7 @@
 package dev.narrafork.connector
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.ActivityManager
 import android.app.Instrumentation
 import android.app.KeyguardManager
@@ -159,16 +160,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             visibleAt = System.nanoTime()
         }
         val shownPid = livePid(active)
-        secondGate.release()
-        val firstTap = System.nanoTime()
-        var nextTap = 0L
-        waitFor("restored_document_did_not_accept_real_touch", 15_000) {
-            check(browserVisible() && noWebTask() && stage.count("document") == 1)
-            val now = SystemClock.uptimeMillis()
-            if (secondGate.reportedAt.get() == 0L && now >= nextTap) { tapDocument(); nextTap = now + 500 }
-            secondGate.reportedAt.get() > 0L
-        }
-        val second = readReport(stage, "shown") { browserVisible() && noWebTask() }
+        val (firstTap, second) = confirmShown(stage) { browserVisible() && noWebTask() }
         check(!first.getBoolean("trustedTap") && second.getBoolean("trustedTap") && second.getString("visibility") == "visible" &&
             first.getString("memory") == second.getString("memory") &&
             stage.count("document") == 1 && stage.count("challenge") == 2 && stage.count("report") == 2 &&
@@ -278,14 +270,27 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
 
     private fun multiTabClose(site: Server): JSONObject {
         val pair = openTabPair(site)
+        // Back on a newly opened root page closes that tab, not both live documents.
+        val rootsBefore = pair.root.count("document")
+        clickResource("embedded_new_tab")
+        waitFor("third_tab_root_missing") { pair.root.count("document") == rootsBefore + 1 && browserVisible() }
+        waitForTabProgress(3, loading = false)
+        selectOverviewTab(3)
+        check(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+        waitFor("back_closed_sibling_tabs") {
+            browserVisible() && ownerLive(pair.active) && visibleNodes("embedded_tab_select").none { isTab(it, 3) }
+        }
+        ensureOverviewOpen()
+        check(overviewRows().size == 2 && pair.first.count("document") == 1 && pair.second.count("document") == 1)
+        selectOverviewTab(1)
         val beforeCloseA = pair.first.requests.get()
         val beforeCloseB = pair.second.requests.get()
-        closeOverviewTab("Tab 2")
+        closeOverviewTab(2)
         ensureOverviewOpen()
         waitFor("close_b_left_wrong_tab_set") {
-            overviewRows().size == 1 && containsText(overviewRows().single(), "Tab 1")
+            overviewRows().size == 1 && isTab(overviewRows().single(), 1)
         }
-        selectOverviewTab("Tab 1")
+        selectOverviewTab(1)
         check(ownerLive(pair.active) && renderingNotification() != null && processes().count { it.pid == pair.active.pid } == 1) {
             "close_b_closed_shared_owner_or_rendering_service"
         }
@@ -302,7 +307,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             check(pair.second.requests.get() == bSettled && pair.first.requests.get() > aAfterClose &&
                 ownerLive(pair.active) && renderingNotification() != null) { "closing_b_stopped_a_or_left_b_traffic" }
         }
-        val finalClose = System.nanoTime().also { closeOverviewTab("Tab 1") }
+        val finalClose = System.nanoTime().also { closeOverviewTab(1) }
         stopped(pair.active)
         val gone = System.nanoTime()
         val finalRequestsA = awaitQuietRequests(pair.first, quietMs = 1200, timeoutMs = 8000)
@@ -425,8 +430,8 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         val firstWire = requireNotNull(first.wire)
         val firstGate = firstWire.gates.getValue("hidden")
         waitFor("first_gecko_tab_document_missing") { first.count("document") == 1 }
-        val firstLoadingProgress = waitForTabProgress("Tab 1", loading = true)
-        selectOverviewTab("Tab 1")
+        val firstLoadingProgress = waitForTabProgress(1, loading = true)
+        selectOverviewTab(1)
         val firstLoaded = first.firstDocumentAt.get()
         firstWire.document.countDown()
         waitFor("first_gecko_tab_challenge_missing") { firstGate.requestedAt.get() > 0 }
@@ -435,8 +440,8 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         val firstMemory = firstReport.getString("memory")
         val firstShownGate = firstWire.gates.getValue("shown")
         waitFor("first_tab_return_challenge_missing") { firstShownGate.requestedAt.get() > 0 }
-        val firstLoadedProgress = waitForTabProgress("Tab 1", loading = false)
-        selectOverviewTab("Tab 1")
+        val firstLoadedProgress = waitForTabProgress(1, loading = false)
+        selectOverviewTab(1)
 
         val rootDocumentsBeforeNewTab = root.count("document")
         clickResource("embedded_new_tab")
@@ -447,8 +452,8 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         val secondWire = requireNotNull(second.wire)
         val secondGate = secondWire.gates.getValue("hidden")
         waitFor("second_gecko_tab_document_missing") { second.count("document") == 1 }
-        val secondLoadingProgress = waitForTabProgress("Tab 2", loading = true)
-        selectOverviewTab("Tab 2")
+        val secondLoadingProgress = waitForTabProgress(2, loading = true)
+        selectOverviewTab(2)
         val secondLoaded = second.firstDocumentAt.get()
         secondWire.document.countDown()
         waitFor("second_gecko_tab_challenge_missing") { secondGate.requestedAt.get() > 0 }
@@ -457,18 +462,16 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         val secondMemory = secondReport.getString("memory")
         val secondShownGate = secondWire.gates.getValue("shown")
         waitFor("second_tab_return_challenge_missing") { secondShownGate.requestedAt.get() > 0 }
-        val secondLoadedProgress = waitForTabProgress("Tab 2", loading = false)
-        selectOverviewTab("Tab 2")
+        val secondLoadedProgress = waitForTabProgress(2, loading = false)
+        selectOverviewTab(2)
 
-        selectOverviewTab("Tab 1")
+        selectOverviewTab(1)
         val firstReturned = System.nanoTime()
-        tapDocument()
-        val firstReturnReport = readReport(first, "shown", ::browserVisible)
-        selectOverviewTab("Tab 2")
+        val firstReturnReport = confirmShown(first, ::browserVisible).second
+        selectOverviewTab(2)
         val secondReturned = System.nanoTime()
-        tapDocument()
-        val secondReturnReport = readReport(second, "shown", ::browserVisible)
-        selectOverviewTab("Tab 1")
+        val secondReturnReport = confirmShown(second, ::browserVisible).second
+        selectOverviewTab(1)
         val returnedAgain = System.nanoTime()
         waitFor("both_live_tabs_did_not_keep_requesting") { first.count("pulse") > 0 && second.count("pulse") > 0 }
 
@@ -505,7 +508,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
     }
 
     private fun resourceName(name: String): String {
-        val id = ctx.resources.getIdentifier(name, "id", "dev.narrafork.connector")
+        val id = ctx.resources.getIdentifier(name, "id", ctx.packageName)
         check(id != 0) { "missing_accessibility_resource_$name" }
         return ctx.resources.getResourceName(id)
     }
@@ -538,9 +541,9 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         check(target?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) { "accessibility_click_failed" }
     }
 
-    private fun containsText(node: AccessibilityNodeInfo, text: String): Boolean {
-        if (node.text?.toString()?.contains(text) == true || node.contentDescription?.toString()?.contains(text) == true) return true
-        return (0 until node.childCount).any { index -> node.getChild(index)?.let { containsText(it, text) } == true }
+    private fun isTab(node: AccessibilityNodeInfo, number: Int): Boolean {
+        val title = node.contentDescription?.toString()?.substringBefore(',')
+        return title == "Tab $number" || title == "标签 $number"
     }
 
     private fun overviewRows(): List<AccessibilityNodeInfo> = visibleNodes("embedded_overview_item")
@@ -551,13 +554,13 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         waitFor("tabs_overview_not_visible") { overviewOpen() && visibleNodes("embedded_overview_list").isNotEmpty() }
     }
 
-    private fun rowForTab(label: String): AccessibilityNodeInfo {
-        val matches = overviewRows().filter { containsText(it, label) }
+    private fun rowForTab(label: Int): AccessibilityNodeInfo {
+        val matches = overviewRows().filter { isTab(it, label) }
         check(matches.size == 1) { "overview_tab_row_not_unique_$label" }
         return matches.single()
     }
 
-    private fun waitForTabProgress(label: String, loading: Boolean): Boolean {
+    private fun waitForTabProgress(label: Int, loading: Boolean): Boolean {
         ensureOverviewOpen()
         waitFor("overview_progress_missing_$label") {
             val status = rowForTab(label).contentDescription?.toString().orEmpty()
@@ -567,13 +570,13 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         return true
     }
 
-    private fun selectOverviewTab(label: String) {
+    private fun selectOverviewTab(label: Int) {
         ensureOverviewOpen()
         clickNode(rowForTab(label))
         waitFor("overview_tab_not_selected") { !overviewOpen() && browserVisible() }
     }
 
-    private fun closeOverviewTab(label: String) {
+    private fun closeOverviewTab(label: Int) {
         ensureOverviewOpen()
         val closeId = resourceName("embedded_overview_close")
         val row = rowForTab(label)
@@ -810,6 +813,27 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         check(action.actionIntent.creatorPackage == ctx.packageName)
         action.actionIntent.send()
     }
+    // A real touch counts only after the selected document has received its own challenge.
+    private fun confirmShown(stage: EmbeddedFixture.Stage, expectedWindow: () -> Boolean): Pair<Long, JSONObject> {
+        val gate = requireNotNull(stage.wire).gates.getValue("shown")
+        check(expectedWindow() && stage.count("document") == 1)
+        gate.release()
+        var firstTap = 0L
+        var nextTap = 0L
+        waitFor("restored_document_did_not_accept_real_touch", 15_000) {
+            check(expectedWindow() && stage.count("document") == 1)
+            val now = SystemClock.uptimeMillis()
+            if (gate.reportedAt.get() == 0L && now >= nextTap) {
+                if (firstTap == 0L) firstTap = System.nanoTime()
+                tapDocument()
+                nextTap = now + 500
+            }
+            gate.reportedAt.get() > 0L
+        }
+        val report = readReport(stage, "shown", expectedWindow)
+        check(firstTap > 0L && gate.reportedAt.get() > firstTap && report.getBoolean("trustedTap"))
+        return firstTap to report
+    }
     private fun readReport(stage: EmbeddedFixture.Stage, phase: String, expectedWindow: () -> Boolean): JSONObject {
         var value: JSONObject? = null
         waitFor("wire_report_timeout_$phase", 45_000) {
@@ -860,6 +884,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         waitFor("manager_not_ready") { main { manager.canRequestWeb && manager.hasWindowFocus() && manager.webNetworkReady } }
     }
     private fun managerIntent() = Intent.makeMainActivity(ComponentName(ctx, MainActivity::class.java))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     private fun bringManager() {
         ctx.startActivity(managerIntent())
         waitFor("manager_not_foreground") { main { manager.canRequestWeb && manager.hasWindowFocus() } }
@@ -913,6 +938,9 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
     }
 
     fun run(execute: (String, () -> JSONObject) -> Unit) {
+        val originalFlags = automation.serviceInfo.flags
+        val viewFlags = originalFlags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+            AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
         ctx.registerReceiver(receiver, IntentFilter(ctx.packageName + ".embedded.STATE"), permission, Handler(Looper.getMainLooper()))
         automation.setOnAccessibilityEventListener { event ->
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && event.packageName == ctx.packageName &&
@@ -923,6 +951,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             run().put("lifecycleVersion", 2).put("backgroundMode", mode.name.lowercase())
         }
         try {
+            automation.serviceInfo = automation.serviceInfo.apply { flags = viewFlags }
             newManager()
             val defaults = globalPolicy().getJSONObject("settings")
             check(defaults.getJSONObject("backgroundWebRendering").getString("value") == "off" &&
@@ -963,6 +992,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             } finally {
                 automation.setOnAccessibilityEventListener(null)
                 ctx.unregisterReceiver(receiver)
+                automation.serviceInfo = automation.serviceInfo.apply { flags = originalFlags }
             }
         }
     }

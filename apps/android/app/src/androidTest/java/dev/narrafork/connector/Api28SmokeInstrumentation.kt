@@ -301,7 +301,7 @@ class Api28SmokeInstrumentation : Instrumentation() {
                 view.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null)
             }
         }
-        fun directory() = control("通用与外观", "General and appearance") &&
+        fun directory() = control("外观", "Appearance") &&
             control("通知与声音", "Notifications and sound") && control("连接与代理", "Connections and proxy")
         fun back() = sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
         step("settings.open_index") {
@@ -310,20 +310,24 @@ class Api28SmokeInstrumentation : Instrumentation() {
             requireSmoke(!control("界面主题", "Theme"), "index_shows_unfiltered_fields")
         }
         step("settings.open_appearance") {
-            requireSmoke(control("通用与外观", "General and appearance", click = true), "appearance_missing")
+            requireSmoke(control("外观", "Appearance", click = true), "appearance_missing")
             await(10_000, "appearance_not_rendered") { control("界面主题", "Theme") && control("界面语言", "Interface language") }
-            requireSmoke(!control("勿扰开始时间", "Quiet hours start"), "wrong_category_fields")
+            requireSmoke(!control("系统通知权限", "System notification permission"), "wrong_category_fields")
         }
         step("settings.back_to_index") {
             back()
             await(10_000, "category_back_lost_index", ::directory)
         }
-        step("settings.open_quiet_hours") {
-            requireSmoke(control("通知与声音", "Notifications and sound", click = true), "quiet_category_missing")
-            await(10_000, "quiet_fields_missing") { control("勿扰开始时间", "Quiet hours start") && control("勿扰结束时间", "Quiet hours end") }
-            requireSmoke(!control("界面主题", "Theme"), "quiet_category_shows_appearance")
+        step("settings.open_notifications") {
+            requireSmoke(control("通知与声音", "Notifications and sound", click = true), "notifications_category_missing")
+            await(10_000, "notification_permission_missing") { control("系统通知权限", "System notification permission") }
+            requireSmoke(!control("界面主题", "Theme"), "notifications_category_shows_appearance")
+            requireSmoke(
+                !control("勿扰开始时间", "Quiet hours start", "勿扰结束时间", "Quiet hours end"),
+                "retired_quiet_hours_visible",
+            )
             back()
-            await(10_000, "quiet_back_lost_index", ::directory)
+            await(10_000, "notifications_back_lost_index", ::directory)
         }
         step("settings.open_network") {
             requireSmoke(control("连接与代理", "Connections and proxy", click = true), "network_category_missing")
