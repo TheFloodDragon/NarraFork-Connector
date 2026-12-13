@@ -52,9 +52,12 @@ public final class ContinuityFakes {
     static final Map<WebView, Profile> profiles = new IdentityHashMap<>();
     static final Map<WebView, Boolean> audioMuted = new IdentityHashMap<>();
     static final Set<WebView> renderingPaused = Collections.newSetFromMap(new IdentityHashMap<>());
+    static boolean restoreLayout;
+    static int paneLimit;
     static final List<String> operations = new ArrayList<>();
 
     static void reset() {
+        restoreLayout = false; paneLimit = 2;
         multi = selected = true; deferList = deferNetwork = preloadEnabled = false; backgroundMode = null;
         pendingOpen = pendingList = pendingNetwork = null; pendingOpenRecord = null;
         ready = stopped = denied = userClose = null; begins = opens = disconnects = logouts = 0;
@@ -92,7 +95,15 @@ public final class ContinuityFakes {
         JSONObject settings = new JSONObject();
         if (backgroundMode != null) settings.put("backgroundWebRendering", new JSONObject().put("value", backgroundMode));
         if (preloadEnabled) settings.put("preloadWebPage", new JSONObject().put("value", true));
-        return ok(new JSONObject().put("settings", settings));
+        settings.put("restoreLayout", new JSONObject().put("value", restoreLayout));
+        settings.put("maxPanes", new JSONObject().put("value", paneLimit));
+        for (String key : List.of("theme", "language")) {
+            settings.put(key, new JSONObject().put("type", "choice").put("scope", "globalOnly")
+                    .put("override", JSONObject.NULL).put("parentValue", "system").put("source", "builtin")
+                    .put("value", "system").put("choices", new JSONArray().put("system").put(key.equals("theme") ? "dark" : "en")));
+        }
+        return ok(new JSONObject().put("scope", "global").put("serverId", JSONObject.NULL)
+                .put("revision", 1).put("settings", settings));
     }
     @Implements(value=CoreClient.class, isInAndroidSdk=false)
     public static class Core {

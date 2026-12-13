@@ -417,7 +417,11 @@ internal class WebPageTasks(private val a: MainActivity) {
         if (w.panes.isEmpty()) stop(w)
     }
     fun contains(p: SitePane) = work.values.any { p in it.panes }
-    fun failedHidden(p: SitePane) { work.values.firstOrNull { !it.presented && p in it.panes }?.let(::failLoad) }
+    fun failUnpresented(p: SitePane): Boolean {
+        val pending = work.values.firstOrNull { !it.presented && p in it.panes } ?: return false
+        failLoad(pending)
+        return true
+    }
     fun allPanes() = work.values.flatMap { it.panes }.distinct()
     fun reconcile() {
         work.values.filterNot { matches(it) && entitled(it) }.toList().forEach { stop(it) }

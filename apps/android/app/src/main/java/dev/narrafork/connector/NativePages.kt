@@ -537,22 +537,18 @@ internal class NativePages(private val a: MainActivity) {
 
     private fun readCurrent(route: ReadRoute): Boolean = readRoute === route && a.canRequestWeb &&
         route.generation == a.generation && a.screen == "reader" && a.current == route.server.id && a.narrator == route.topic &&
-        sameBinding(route.server, a.servers[route.server.id]) && route.server.user == a.servers[route.server.id]?.user
+        webBinding(route.server, a.servers[route.server.id])
 
     private fun openRead(route: ReadRoute, manual: Boolean) {
         if (!readCurrent(route) || route.busy) return
-        val ticket = readerPane.begin()
         route.before = null
         route.latestLocked = false
         route.busy = true
-        a.core.request(openReaderCommand(route.server.id, route.topic, manual)) { reply ->
-            val data = reply.optJSONObject("data").takeIf { reply.optBoolean("ok") }
-            val opened = wireInteger(data?.opt("paneHandle"))?.let { ReaderPane(route.server.id, route.topic, it) }
-            if (!readerPane.complete(ticket, opened, readCurrent(route))) return@request
-            route.busy = false
-            displayRead(route, if (opened == null) null else data?.optJSONObject("preview"))
-            if (manual && opened != null) readPage(route, null)
-        }
+        readerPane.open(route.server.id, route.topic, manual, { readCurrent(route) }, a::restoreCurrent,
+            a.core::request, display = { preview ->
+                route.busy = false
+                displayRead(route, preview)
+            }, readLatest = { readPage(route, null) })
     }
 
     // A shell redraw or timer observes the current projection, never implicitly fetches history.

@@ -15,11 +15,13 @@ internal class NativeAuth(private val a: MainActivity) {
         get() = a.ui
 
     private var ticket = 0L
+    private val session = NativeSessionCheck(a.verified, a.core::request, a::scopes) { a.render() }
     private var pendingPassword: ByteArray? = null
     private var challenge: AlertDialog? = null
 
     fun abort() {
         ticket++
+        session.cancel()
         pendingPassword?.fill(0)
         pendingPassword = null
         challenge?.dismiss()
@@ -132,26 +134,34 @@ internal class NativeAuth(private val a: MainActivity) {
         )
     }
 
-    fun restore(s: Server) {
-        val n = ticket
+    fun restore(s: Server, online: Boolean, readerReady: ((Boolean) -> Unit)?) {
+        val generation = a.generation
+        session.verify(s, generation, online, readerReady, {
+            a.servers[s.id]?.takeIf { a.canRequestWeb && a.current == s.id && a.generation == generation }
+        }) { active, done -> restoreSession(s, active, done) }
+    }
+
+    private fun restoreSession(s: Server, active: () -> Boolean, done: (Boolean) -> Unit) {
         a.storage.execute {
             val b = a.secrets.loadSession(s.id, s.epoch)
-            if (b != null)
-                a.runOnUiThread {
-                    if (!current(s, n)) {
-                        b.fill(0)
-                        return@runOnUiThread
-                    }
-                    a.core.restore(s.id, s.epoch, b, true) { rc ->
-                        if (rc == 0 && current(s, n)) authorized(s, n, false)
+            a.runOnUiThread {
+                if (!active()) { b?.fill(0); return@runOnUiThread }
+                if (b == null) { done(false); return@runOnUiThread }
+                a.core.restore(s.id, s.epoch, b, true) { rc ->
+                    if (!active()) return@restore
+                    if (rc != 0) { done(false); return@restore }
+                    a.reload(renderAfter = false, failed = { done(false) }) {
+                        // Installing the optional store invalidates in-flight reads. Open only afterwards.
+                        if (active()) mountCache(s, active) { done(true) }
                     }
                 }
+            }
         }
     }
 
     private fun result(s: Server, n: Long, rc: Int, canMfa: Boolean) {
         when {
-            rc == 0 -> authorized(s, n, true)
+            rc == 0 -> authorized(s, n)
             rc == 1 && canMfa -> {
                 val f =
                     ui.field(
@@ -222,15 +232,15 @@ internal class NativeAuth(private val a: MainActivity) {
         }
     }
 
-    private fun authorized(s: Server, n: Long, save: Boolean) {
+    private fun authorized(s: Server, n: Long) {
         a.reload(renderAfter = false) {
             val bound = a.servers[s.id]
             if (!current(s, n) || bound?.user == null) {
                 if (n == ticket) abort()
                 return@reload
             }
-            val password = if (save) pendingPassword else null
-            if (save) pendingPassword = null
+            val password = pendingPassword
+            pendingPassword = null
             a.verified.add(s.id to s.epoch)
             a.scopes()
             a.render()
@@ -242,26 +252,29 @@ internal class NativeAuth(private val a: MainActivity) {
                         password.fill(0)
                     }
                 }
-            if (save)
-                a.core.copySession(s.id, s.epoch, true) { ret ->
-                    if (current(s, n) && ret != null) {
-                        val copy = ret.copyOf()
-                        a.storage.execute {
-                            try {
-                                a.secrets.saveSession(s.id, s.epoch, copy)
-                            } finally {
-                                copy.fill(0)
-                            }
+            a.core.copySession(s.id, s.epoch, true) { ret ->
+                if (current(s, n) && ret != null) {
+                    val copy = ret.copyOf()
+                    a.storage.execute {
+                        try {
+                            a.secrets.saveSession(s.id, s.epoch, copy)
+                        } finally {
+                            copy.fill(0)
                         }
                     }
                 }
-            a.storage.execute {
-                val key = a.secrets.cacheKey(s.id, s.epoch)
-                if (key != null)
-                    a.runOnUiThread {
-                        if (current(s, n)) a.core.cacheKey(s.id, s.epoch, key, true) {}
-                        else key.fill(0)
-                    }
+            }
+            mountCache(s, { current(s, n) }) {}
+        }
+    }
+
+    private fun mountCache(s: Server, active: () -> Boolean, done: () -> Unit) {
+        a.storage.execute {
+            val key = a.secrets.cacheKey(s.id, s.epoch)
+            a.runOnUiThread {
+                if (!active()) { key?.fill(0); return@runOnUiThread }
+                // A disabled or unavailable disk cache still permits an authorized in-memory read.
+                if (key == null) done() else a.core.cacheKey(s.id, s.epoch, key, true) { done() }
             }
         }
     }

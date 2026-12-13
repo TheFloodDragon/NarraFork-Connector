@@ -773,7 +773,9 @@ internal class EmbeddedPageOwner private constructor(
 
     fun back(activity: EmbeddedBrowserActivity): Boolean {
         val current = currentTabId?.let { ownedTabs[it] } ?: return false
-        if (window !== activity || !current.canGoBack || !prefsReady || !guardReady || !enforceAdmission()) return false
+        if (window !== activity || !prefsReady || !guardReady || !enforceAdmission()) return false
+        // Back at a tab's root must not tear down the other tabs and their unsaved documents.
+        if (!current.canGoBack) return ownedTabs.size > 1 && removeTab(current.id)
         current.session.goBack()
         return true
     }
