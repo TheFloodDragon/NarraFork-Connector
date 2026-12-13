@@ -16,8 +16,8 @@ import java.nio.file.Files
 import org.json.JSONObject
 
 /**
- * Runs against the installed, complete application and its real shared libraries on API 28. Only
- * this class belongs in the test APK; never package a copy of CoreBindings or native fixtures.
+ * Runs against the installed application and its real shared libraries on API 28.
+ * Keep all checks in the test APK; never package a copy of CoreBindings or native fixtures.
  *
  * Use a dedicated, unlocked emulator with fresh target-app data. The runner refuses an existing
  * connection store so MainActivity cannot restore real accounts. Repeated runs require the harness
@@ -38,6 +38,7 @@ class Api28SmokeInstrumentation : Instrumentation() {
     private var temporaryDirectory: File? = null
     private var activity: Activity? = null
     private var profileCapability = "not_checked"
+    private var serviceChecked = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -47,6 +48,10 @@ class Api28SmokeInstrumentation : Instrumentation() {
 
     override fun onStart() {
         super.onStart()
+        if (arguments.getString("suite") == "webTaskService") {
+            WebTaskServiceCheck(this).runStandalone(arguments)
+            return
+        }
         try {
             exerciseApplication()
         } catch (error: Throwable) {
@@ -87,6 +92,7 @@ class Api28SmokeInstrumentation : Instrumentation() {
                 putString("nf_multi_profile", profileCapability)
                 putString("nf_original_page_isolation", "not_tested")
                 if (failed == null) {
+                    if (serviceChecked) putString("nf_web_task_service", "passed")
                     putString("stream", "\nNF_API28_SMOKE_OK steps=$passed\n")
                 } else {
                     putString("nf_failed_step", failed.step)
@@ -275,6 +281,8 @@ class Api28SmokeInstrumentation : Instrumentation() {
             waitForIdleSync()
             requireSmoke(homeState(launched).ready, "home_not_alive_after_idle")
         }
+        step("activity.web_task_service") { WebTaskServiceCheck(this).runOnFreshActivity(launched) }
+        serviceChecked = true
         checkSettingsNavigation(launched)
         step("activity.android9_back") {
             sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)

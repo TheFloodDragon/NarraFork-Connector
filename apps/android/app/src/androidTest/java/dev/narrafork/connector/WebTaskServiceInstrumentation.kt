@@ -18,49 +18,72 @@ import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
-/** On a fresh, unlocked debug emulator with POST_NOTIFICATIONS granted (API 33+):
- * adb shell am instrument -w -e expectedApi 36 dev.narrafork.connector.debug.test/dev.narrafork.connector.WebTaskServiceInstrumentation
- * Use expectedApi 28 or 34 on the matching AVD. This exercises the installed service/notification,
- * not the browser engine. Does not grant permissions, clear application data, or open any site. */
+/** Use the registered runner even if AGP omitted the secondary instrumentation declaration:
+ * adb shell am instrument -w -r -e suite webTaskService -e expectedApi 36 \
+ *   dev.narrafork.connector.debug.test/dev.narrafork.connector.Api28SmokeInstrumentation
+ * Use a fresh unlocked AVD, expectedApi 28, 34 or 36 and notification permission on API 33+.
+ */
 class WebTaskServiceInstrumentation : Instrumentation() {
-    private var expected = -1
-    private var activity: Activity? = null
-    private val tokens = mutableListOf<String>()
+    private var arguments = Bundle()
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
-        expected = arguments?.getString("expectedApi")?.toIntOrNull() ?: -1
+        this.arguments = arguments?.let(::Bundle) ?: Bundle()
         start()
     }
 
     override fun onStart() {
         super.onStart()
-        val result = runCatching { exercise() }
-        val cleanup = runCatching { onMain {
-            tokens.forEach { WebTaskService.end(targetContext, it) }
-            activity?.finish()
-        } }
-        val failure = result.exceptionOrNull() ?: cleanup.exceptionOrNull()
-        finish(if (failure == null) Activity.RESULT_OK else Activity.RESULT_CANCELED, Bundle().apply {
+        WebTaskServiceCheck(this).runStandalone(arguments)
+    }
+}
+
+internal class WebTaskServiceCheck(private val runner: Instrumentation) {
+    private val tokens = mutableListOf<String>()
+
+    fun runStandalone(arguments: Bundle) {
+        val expected = arguments.getString("expectedApi")?.toIntOrNull() ?: -1
+        val app = runner.targetContext
+        val result = runCatching {
+            val store = File(app.noBackupFilesDir, "connector")
+            check(!store.exists() || store.list()?.isEmpty() == true) { "fresh emulator app data required" }
+            verifyEnvironment(expected)
+            val a = runner.startActivitySync(requireNotNull(app.packageManager.getLaunchIntentForPackage(app.packageName)))
+            try { exercise(a) } finally { onMain { a.finish() } }
+        }
+        val failure = result.exceptionOrNull()
+        runner.finish(if (failure == null) Activity.RESULT_OK else Activity.RESULT_CANCELED, Bundle().apply {
             putString("stream", if (failure == null) "\nNF_WEB_TASK_SERVICE_OK api=$expected\n"
                 else "\nNF_WEB_TASK_SERVICE_FAILED ${failure.javaClass.simpleName}: ${failure.message}\n")
         })
     }
 
-    private fun exercise() {
-        val app = targetContext
+    private fun verifyEnvironment(expected: Int) {
+        val app = runner.targetContext
         check(expected in setOf(28, 34, 36) && Build.VERSION.SDK_INT == expected) { "unexpected runtime API" }
         check(app.packageName == "dev.narrafork.connector.debug") { "debug target required" }
-        val store = File(app.noBackupFilesDir, "connector")
-        check(!store.exists() || store.list()?.isEmpty() == true) { "fresh emulator app data required" }
         check(Build.VERSION.SDK_INT < 33 || app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED) { "grant the debug app's notification permission first" }
         val info = app.packageManager.getServiceInfo(ComponentName(app, WebTaskService::class.java), 0)
         check(!info.exported && info.processName == app.applicationInfo.processName) { "wrong service process/export" }
         if (Build.VERSION.SDK_INT >= 34) check(info.foregroundServiceType == ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        val a = startActivitySync(requireNotNull(app.packageManager.getLaunchIntentForPackage(app.packageName)))
-        activity = a
-        waitForIdleSync()
+    }
+
+    // The main smoke runner has already checked the fresh store before launching this Activity.
+    fun runOnFreshActivity(a: Activity) {
+        verifyEnvironment(28)
+        exercise(a)
+    }
+
+    private fun exercise(a: Activity) {
+        try { checkService(a) } finally {
+            onMain { tokens.forEach { WebTaskService.end(runner.targetContext, it) } }
+        }
+    }
+
+    private fun checkService(a: Activity) {
+        val app = runner.targetContext
+        runner.waitForIdleSync()
         await("visible activity") { onMain { a.hasWindowFocus() } }
         fun launch(): Pair<String, LinkedBlockingQueue<String>> {
             val token = UUID.randomUUID().toString().replace("-", "")
@@ -106,7 +129,7 @@ class WebTaskServiceInstrumentation : Instrumentation() {
 
     private fun <T> onMain(action: () -> T): T {
         var result: Result<T>? = null
-        runOnMainSync { result = runCatching(action) }
+        runner.runOnMainSync { result = runCatching(action) }
         return requireNotNull(result).getOrThrow()
     }
 }
