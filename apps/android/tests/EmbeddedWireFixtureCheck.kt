@@ -60,6 +60,21 @@ fun main() {
         }
         check(wire.gates.getValue("hidden").challenge != wire.gates.getValue("shown").challenge)
         check(origin.fault.get() == null && stage.count("document") == 1 && stage.count("challenge") == 2 && stage.count("report") == 2)
+
+        val (index, left, right) = origin.beginTabWorkspace("/nf-a/", "/nf-a/tab-a/", "/nf-a/tab-b/")
+        val html = send(index.documentPath).use(::body)
+        val links = Regex("href=\"([^\"]+)\"").findAll(html).map { it.groupValues[1].replace("&amp;", "&") }.toList()
+        check(links.size == 2 && html.contains("display:flex"))
+        for ((link, tab) in links.zip(listOf(left, right))) {
+            check(link == "${tab.documentPath}?stage=${tab.sequence}&binding=${tab.bindingId}")
+            send(link).use { sock ->
+                blocked(sock) { tab.firstDocumentAt.get() }
+                check(tab.count("document") == 1 && tab.boundRequests.get() == 1)
+                requireNotNull(tab.wire).document.countDown()
+                check(body(sock).contains(tab.bindingId))
+            }
+        }
+        check(index.count("document") == 1 && origin.fault.get() == null)
     }
     println("FIXTURE_PROTOCOL_OK held_document=1 held_http_challenges=2 accepted_reports=2 wrong_or_replayed_reports_rejected=true")
 }

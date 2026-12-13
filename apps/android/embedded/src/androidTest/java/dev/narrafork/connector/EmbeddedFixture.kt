@@ -220,11 +220,14 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
                 stage.hit("document")
                 stage.firstDocumentAt.compareAndSet(0, System.nanoTime())
                 if (stage.indexPage) {
-                    val links = stage.indexLinks.joinToString(" ") { link ->
-                        "<a href=\"${link.path}?stage=${link.stage}&binding=${link.bindingId}\">${link.label}</a>"
+                    val links = stage.indexLinks.joinToString("") { link ->
+                        "<a style=\"flex:1;display:grid;place-items:center\" " +
+                            "href=\"${link.path}?stage=${link.stage}&amp;binding=${link.bindingId}\">${link.label}</a>"
                     }
                     FixtureHttp.respond(socket, 200, "<!doctype html><meta charset=utf-8><title>Fixture tabs</title>" +
-                        "<body style=\"font:24px sans-serif\"><main>$links</main></body>", "text/html; charset=utf-8")
+                        "<meta name=viewport content=\"width=device-width,initial-scale=1\">" +
+                        "<body style=\"font:24px sans-serif;margin:0\"><main style=\"position:fixed;inset:0;display:flex\">" +
+                        "$links</main></body>", "text/html; charset=utf-8")
                     return
                 }
                 stage.wire?.let { check(it.document.await(90, TimeUnit.SECONDS)) }

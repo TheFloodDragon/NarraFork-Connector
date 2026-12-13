@@ -426,10 +426,9 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         waitFor("tab_workspace_root_missing") { browserVisible() }
         val visibleAt = System.nanoTime()
         val notificationAt = awaitRenderingNotification()
-        clickText("Tab A")
+        tapIndexLink(first, 0.25f)
         val firstWire = requireNotNull(first.wire)
         val firstGate = firstWire.gates.getValue("hidden")
-        waitFor("first_gecko_tab_document_missing") { first.count("document") == 1 }
         val firstLoadingProgress = waitForTabProgress(1, loading = true)
         selectOverviewTab(1)
         val firstLoaded = first.firstDocumentAt.get()
@@ -448,10 +447,9 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         waitFor("new_tab_did_not_open_same_server_root") {
             browserVisible() && root.count("document") == rootDocumentsBeforeNewTab + 1
         }
-        clickText("Tab B")
+        tapIndexLink(second, 0.75f)
         val secondWire = requireNotNull(second.wire)
         val secondGate = secondWire.gates.getValue("hidden")
-        waitFor("second_gecko_tab_document_missing") { second.count("document") == 1 }
         val secondLoadingProgress = waitForTabProgress(2, loading = true)
         selectOverviewTab(2)
         val secondLoaded = second.firstDocumentAt.get()
@@ -901,11 +899,28 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
     private fun browserInTasks() = am.appTasks.any { it.taskInfo?.topActivity?.className == EmbeddedBrowserActivity::class.java.name }
     private fun browserVisible() = automation.rootInActiveWindow?.packageName?.toString() == ctx.packageName &&
         browserInTasks() && main { !manager.hasWindowFocus() }
-    private fun tapDocument() {
+    // Gecko's virtual page contents need not be searchable through UiAutomation on API 28.
+    // Each link fills one half of the viewport. Require the matching origin request before advancing.
+    private fun tapIndexLink(stage: EmbeddedFixture.Stage, xFraction: Float) {
+        check(stage.count("document") == 0)
+        var nextTap = 0L
+        waitFor("tab_link_did_not_navigate", 15_000) {
+            check(browserVisible() && !overviewOpen())
+            val now = SystemClock.uptimeMillis()
+            if (stage.firstDocumentAt.get() == 0L && now >= nextTap) {
+                tapDocument(xFraction)
+                nextTap = now + 800
+            }
+            stage.firstDocumentAt.get() > 0L
+        }
+        check(stage.count("document") == 1 && stage.boundRequests.get() > 0)
+    }
+
+    private fun tapDocument(xFraction: Float = 0.5f) {
         val root = requireNotNull(automation.rootInActiveWindow); check(root.packageName == ctx.packageName)
         val area = Rect().also(root::getBoundsInScreen); check(!area.isEmpty)
-        // The fixture's own button fills its viewport. Tap below native chrome and above system navigation.
-        val x = area.exactCenterX(); val y = area.top + area.height() * 0.70f
+        // Both fixtures fill the viewport below the native chrome.
+        val x = area.left + area.width() * xFraction; val y = area.top + area.height() * 0.70f
         val down = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
             val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
