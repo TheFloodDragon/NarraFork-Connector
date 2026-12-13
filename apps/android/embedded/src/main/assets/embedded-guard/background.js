@@ -233,6 +233,17 @@ function connectNative() {
     port.onMessage.addListener((message) => {
       if (activePort !== port || stopped) return;
       try {
+        if (config !== null && message?.type === "stop") {
+          requireFields(message, ["type", "version", "nonce"]);
+          if (message.version !== 1 || message.nonce !== config.nonce) throw new Error("Invalid stop");
+          const nonce = config.nonce;
+          // Cancellation of an in-flight fetch may trigger a new fetch from the page's error handler.
+          // Block new requests before native code stops the sessions, including during shutdown.
+          config = null;
+          stopped = true;
+          port.postMessage({ type: "stopped", version: 1, nonce });
+          return;
+        }
         // A port gets one configuration; reconfiguration requires a new process.
         if (config !== null) throw new Error("Duplicate configuration");
         const next = parseConfiguration(message);

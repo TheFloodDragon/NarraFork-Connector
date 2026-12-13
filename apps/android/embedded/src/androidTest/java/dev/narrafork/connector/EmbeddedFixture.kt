@@ -65,6 +65,7 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
     ) {
         val bindingId: String = UUID.randomUUID().toString()
         val reports = ArrayBlockingQueue<JSONObject>(8)
+        val scriptErrors = AtomicInteger()
         val requests = AtomicInteger()
         val boundRequests = AtomicInteger()
         val pulseMemoryMatches = AtomicInteger()
@@ -138,6 +139,7 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
         val stage = active.get()
         val counts = listOf("document", "script", "subresource", "cache", "fetch", "socket", "challenge", "report", "blocked")
             .associateWith { stage?.count(it) ?: 0 }.toMutableMap()
+        counts["javascript_errors"] = stage?.scriptErrors?.get() ?: 0
         stage?.indexLinks?.forEachIndexed { i, link ->
             val tab = activeStages[link.stage] ?: return@forEachIndexed
             for (key in listOf("document", "script", "challenge", "report", "pulse")) {
@@ -322,6 +324,7 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
                     return
                 }
                 stage.hit("report")
+                if (value.optString("phase") == "javascript-error") stage.scriptErrors.incrementAndGet()
                 stage.wire?.gates?.get(value.optString("phase"))?.accept(value)
                 if (value.optString("phase") == "proxy-failure-armed") stage.armedAtNanos.set(System.nanoTime())
                 if (!stage.reports.offer(value)) fault.compareAndSet(null, "report_queue_full")
