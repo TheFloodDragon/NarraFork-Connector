@@ -121,6 +121,12 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
         val stage = active.get()
         val counts = listOf("document", "script", "subresource", "cache", "fetch", "socket", "challenge", "report", "blocked")
             .associateWith { stage?.count(it) ?: 0 }.toMutableMap()
+        stage?.indexLinks?.forEachIndexed { i, link ->
+            val tab = activeStages[link.stage] ?: return@forEachIndexed
+            for (key in listOf("document", "script", "challenge", "report", "pulse")) {
+                counts["tab${i + 1}_$key"] = tab.count(key)
+            }
+        }
         stage?.wire?.gates?.forEach { (name, gate) ->
             counts["${name}_requested"] = if (gate.requestedAt.get() > 0) 1 else 0
             counts["${name}_released"] = if (gate.releasedAt.get() > 0) 1 else 0
@@ -227,7 +233,9 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
                     FixtureHttp.respond(socket, 200, "<!doctype html><meta charset=utf-8><title>Fixture tabs</title>" +
                         "<meta name=viewport content=\"width=device-width,initial-scale=1\">" +
                         "<body style=\"font:24px sans-serif;margin:0\"><main style=\"position:fixed;inset:0;display:flex\">" +
-                        "$links</main></body>", "text/html; charset=utf-8")
+                        "$links</main><script>requestAnimationFrame(() => requestAnimationFrame(() => " +
+                        "fetch('${stage.mount}painted?stage=${stage.sequence}&binding=${stage.bindingId}'," +
+                        "{cache:'no-store'})));</script></body>", "text/html; charset=utf-8")
                     return
                 }
                 stage.wire?.let { check(it.document.await(90, TimeUnit.SECONDS)) }
@@ -243,6 +251,14 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
                     <script src="${stage.mount}step.js?stage=${stage.sequence}&binding=${stage.bindingId}"></script>
                     </body></html>
                 """.trimIndent(), "text/html; charset=utf-8")
+            }
+            "painted" -> {
+                if (!stage.indexPage || requestBinding != stage.bindingId) {
+                    FixtureHttp.respond(socket, 410, "inactive index")
+                    return
+                }
+                stage.hit("painted")
+                FixtureHttp.respond(socket, 200, "ready")
             }
             "step.js" -> { stage.hit("script"); FixtureHttp.respond(socket, 200, script, "application/javascript") }
             "resource.js" -> {

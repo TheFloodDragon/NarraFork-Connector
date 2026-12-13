@@ -426,7 +426,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         waitFor("tab_workspace_root_missing") { browserVisible() }
         val visibleAt = System.nanoTime()
         val notificationAt = awaitRenderingNotification()
-        tapIndexLink(first, 0.25f)
+        tapIndexLink(root, first, 1, 0.25f)
         val firstWire = requireNotNull(first.wire)
         val firstGate = firstWire.gates.getValue("hidden")
         val firstLoadingProgress = waitForTabProgress(1, loading = true)
@@ -447,7 +447,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         waitFor("new_tab_did_not_open_same_server_root") {
             browserVisible() && root.count("document") == rootDocumentsBeforeNewTab + 1
         }
-        tapIndexLink(second, 0.75f)
+        tapIndexLink(root, second, 2, 0.75f)
         val secondWire = requireNotNull(second.wire)
         val secondGate = secondWire.gates.getValue("hidden")
         val secondLoadingProgress = waitForTabProgress(2, loading = true)
@@ -814,12 +814,14 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
     // A real touch counts only after the selected document has received its own challenge.
     private fun confirmShown(stage: EmbeddedFixture.Stage, expectedWindow: () -> Boolean): Pair<Long, JSONObject> {
         val gate = requireNotNull(stage.wire).gates.getValue("shown")
-        check(expectedWindow() && stage.count("document") == 1)
+        check(expectedWindow())
+        check(stage.count("document") == 1)
         gate.release()
         var firstTap = 0L
         var nextTap = 0L
         waitFor("restored_document_did_not_accept_real_touch", 15_000) {
-            check(expectedWindow() && stage.count("document") == 1)
+            check(expectedWindow())
+            check(stage.count("document") == 1)
             val now = SystemClock.uptimeMillis()
             if (gate.reportedAt.get() == 0L && now >= nextTap) {
                 if (firstTap == 0L) firstTap = System.nanoTime()
@@ -901,16 +903,15 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         browserInTasks() && main { !manager.hasWindowFocus() }
     // Gecko's virtual page contents need not be searchable through UiAutomation on API 28.
     // Each link fills one half of the viewport. Require the matching origin request before advancing.
-    private fun tapIndexLink(stage: EmbeddedFixture.Stage, xFraction: Float) {
+    private fun tapIndexLink(index: EmbeddedFixture.Stage, stage: EmbeddedFixture.Stage, number: Int, xFraction: Float) {
+        // Wait for the foreground page to paint. A second tap can restart a deliberately held load.
+        waitFor("tab_index_not_painted", 15_000) {
+            browserVisible() && !overviewOpen() && index.count("painted") == number
+        }
         check(stage.count("document") == 0)
-        var nextTap = 0L
+        tapDocument(xFraction)
         waitFor("tab_link_did_not_navigate", 15_000) {
             check(browserVisible() && !overviewOpen())
-            val now = SystemClock.uptimeMillis()
-            if (stage.firstDocumentAt.get() == 0L && now >= nextTap) {
-                tapDocument(xFraction)
-                nextTap = now + 800
-            }
             stage.firstDocumentAt.get() > 0L
         }
         check(stage.count("document") == 1 && stage.boundRequests.get() > 0)

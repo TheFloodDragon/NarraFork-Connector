@@ -65,6 +65,10 @@ fun main() {
         val html = send(index.documentPath).use(::body)
         val links = Regex("href=\"([^\"]+)\"").findAll(html).map { it.groupValues[1].replace("&amp;", "&") }.toList()
         check(links.size == 2 && html.contains("display:flex"))
+        val painted = "${index.mount}painted?stage=${index.sequence}&binding=${index.bindingId}"
+        check(html.contains("fetch('$painted'") && index.count("painted") == 0)
+        send(painted).use { check(body(it) == "ready") }
+        check(index.count("painted") == 1 && left.count("document") == 0 && right.count("document") == 0)
         for ((link, tab) in links.zip(listOf(left, right))) {
             check(link == "${tab.documentPath}?stage=${tab.sequence}&binding=${tab.bindingId}")
             send(link).use { sock ->
