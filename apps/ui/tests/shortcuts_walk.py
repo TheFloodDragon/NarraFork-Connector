@@ -227,6 +227,7 @@ def check_policy(page):
       await NFPolicy.renderSettings({...ctx,settingsView:{group:'workspace'}});
     }''')
     page.locator('[data-setting-category="workspace"]').click()
+    page.locator('.settings-advanced > summary').click()
     edit = page.get_by_role('button',name='Edit Save settings',exact=True)
     assert page.get_by_role('button',name='Edit Next tab').count() == 0
     edit.click(); page.get_by_title('Record shortcut').click(); page.keyboard.press('Control+Shift+q')

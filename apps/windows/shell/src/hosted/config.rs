@@ -1,18 +1,10 @@
 //! Bounded native-owned settings. No service tokens, arbitrary launch command or renderer path.
 use super::runtime::Artifact;
 use crate::profile::StandalonePaths;
+pub(super) use crate::profile::storage::{read_file, write_file};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    fs::{self, OpenOptions},
-    io::{Read, Write},
-    net::IpAddr,
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
-    path::{Component, Path},
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-};
+use std::{net::IpAddr, path::Path};
 
 const MAX_CONFIG: u64 = 16 * 1024;
 const MAX_SETTINGS: u64 = 4 * 1024 * 1024;
@@ -48,29 +40,34 @@ impl Config {
             return Err("hostedSettingsInvalid".into());
         }
         config.host = listen_host(&config.host)?;
-        if config.port < 1024 {
-            return Err("invalidHostedConfiguration".into());
-        }
+        listen_port(config.port)?;
         if let Some(artifact) = &config.artifact {
             artifact.validate()?;
         }
         Ok(config)
     }
     pub fn save(&self, paths: &StandalonePaths) -> Result<(), String> {
+        // Enforce the same constraints for a live rebind as for a Manager edit and a cold load.
+        listen_port(self.port)?;
+        listen_host(&self.host)?;
         let bytes = serde_json::to_vec(self).map_err(|_| "hostedSettingsInvalid".to_owned())?;
         if bytes.len() as u64 > MAX_CONFIG {
             return Err("hostedSettingsInvalid".into());
         }
         write_file(&paths.root.join("hosted.json"), &bytes)
     }
-    pub fn url(&self, actual_port: u16) -> String {
-        let host = if self.host.contains(':') {
-            "[::1]"
-        } else {
-            "127.0.0.1"
-        };
-        format!("http://{host}:{actual_port}/")
+    pub fn set_listener(&mut self, bind: std::net::SocketAddr) -> Result<(), String> {
+        let port = listen_port(bind.port())?;
+        self.host = listen_host(&bind.ip().to_string())?;
+        self.port = port;
+        Ok(())
     }
+}
+
+pub(super) fn listen_port(port: u16) -> Result<u16, String> {
+    (port >= 1024)
+        .then_some(port)
+        .ok_or_else(|| "invalidHostedConfiguration".to_owned())
 }
 
 /// A wildcard is an explicit LAN opt-in. A specific remote/DNS host cannot be a managed server.
@@ -93,69 +90,6 @@ pub(crate) fn listen_host(raw: &str) -> Result<String, String> {
     })
 }
 
-pub(super) fn read_file(path: &Path, maximum: u64) -> Result<Option<Vec<u8>>, String> {
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("hostedStorageUnavailable".into()),
-    };
-    let metadata = file
-        .metadata()
-        .map_err(|_| "hostedStorageUnavailable".to_owned())?;
-    if !metadata.is_file()
-        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || metadata.len() > maximum
-    {
-        return Err("hostedSettingsInvalid".into());
-    }
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(maximum + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "hostedStorageUnavailable".to_owned())?;
-    if bytes.len() as u64 > maximum {
-        return Err("hostedSettingsInvalid".into());
-    }
-    Ok(Some(bytes))
-}
-
-pub(super) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err("hostedStorageUnavailable".into());
-    }
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err("hostedSettingsInvalid".into());
-        }
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| "hostedStorageUnavailable".to_owned())?;
-    crate::partition::ensure_private_directory(parent).map_err(str::to_owned)?;
-    let temporary = parent.join(format!(".nf-hosted-{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|_| "hostedStorageUnavailable".to_owned())?;
-        file.write_all(bytes)
-            .map_err(|_| "hostedStorageUnavailable".to_owned())?;
-        file.sync_all()
-            .map_err(|_| "hostedStorageUnavailable".to_owned())?;
-        drop(file);
-        fs::rename(&temporary, path).map_err(|_| "hostedStorageUnavailable".to_owned())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
-}
-
 /// Preserve NarraFork's schema and all user business settings; initialize only our own defaults.
 /// Browser auto-opening belongs to Connector. TLS is not silently downgraded if a user enables it.
 pub(super) fn prepare_server_settings(
@@ -165,9 +99,10 @@ pub(super) fn prepare_server_settings(
     check_foreign_instance(&paths.server_home)?;
     let path = paths.server_home.join("settings.json");
     let previous = read_file(&path, MAX_SETTINGS)?;
+    let first_run = previous.is_none();
     let mut settings = match previous {
-        Some(ref bytes) => serde_json::from_slice::<Value>(bytes)
-            .map_err(|_| "hostedServerSettingsInvalid".to_owned())?,
+        Some(bytes) => crate::profile::settings::parse_server(bytes)
+            .ok_or_else(|| "hostedServerSettingsInvalid".to_owned())?,
         None => json!({}),
     };
     let root = settings
@@ -201,7 +136,7 @@ pub(super) fn prepare_server_settings(
     {
         defaults.insert("defaultProjectDir".into(), json!(paths.workspaces));
     }
-    if previous.is_none() {
+    if first_run {
         root.insert("update".into(), json!({"source": if config.source == "official" { "update-server" } else { "github" },
             "githubRepository":"NarraFork/NarraFork", "serverUrl":"https://narrafork-update.b.domexie.cn", "product":"narrafork", "channel": if config.artifact.as_ref().is_some_and(|a| a.prerelease) { "beta" } else { "stable" }}));
     }

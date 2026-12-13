@@ -70,15 +70,15 @@ jobs:
           }
           rustup target add $env:RUST_TARGET
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # Keep the existing standard-mode tests; Standalone rows compile only.
+          # Shared crates are covered once. Each x64 shell runs its own offline tests.
           if ($env:BUILD_VARIANT -eq 'standard') {
             cargo test --locked --workspace --all-targets --target $env:RUST_TARGET
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           cargo build --manifest-path apps/windows/shell/Cargo.toml --locked --release --target $env:RUST_TARGET @features
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($env:BUILD_VARIANT -eq 'standard' -and $env:BUILD_PLATFORM -eq 'windows-x64') {
-            cargo test --manifest-path apps/windows/shell/Cargo.toml --locked --release --target $env:RUST_TARGET -- --test-threads=1
+          if ($env:BUILD_PLATFORM -eq 'windows-x64') {
+            cargo test --manifest-path apps/windows/shell/Cargo.toml --locked --release --target $env:RUST_TARGET @features -- --test-threads=1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Stage and verify the Windows test shell

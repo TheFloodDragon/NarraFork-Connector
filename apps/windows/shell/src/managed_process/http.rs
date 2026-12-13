@@ -38,6 +38,17 @@ fn check(cancel: &AtomicBool, deadline: Instant) -> Result<Duration, String> {
         .filter(|d| !d.is_zero())
         .ok_or_else(|| "managedRequestTimedOut".into())
 }
+pub(super) fn connection_owned(
+    rows: &[TcpRow],
+    pid: u32,
+    server: SocketAddr,
+    client: SocketAddr,
+) -> bool {
+    // A dual-stack connection may be reported in both TCP tables. Every matching row
+    // must agree on the same owner before a request, including the authenticated POST.
+    let mut owners = rows.iter().filter(|r| r.is_connection(server, client));
+    owners.next().is_some_and(|r| r.pid == pid) && owners.all(|r| r.pid == pid)
+}
 fn owns_connection(
     job: &Job,
     process: &Process,
@@ -48,11 +59,7 @@ fn owns_connection(
         return Err("managedRequestProcessNotOwned".into());
     }
     let rows = platform::tcp_rows()?;
-    let owners: Vec<_> = rows
-        .iter()
-        .filter(|r| r.is_connection(server, client))
-        .collect();
-    if owners.len() != 1 || owners[0].pid != process.pid {
+    if !connection_owned(&rows, process.pid, server, client) {
         return Err("managedRequestSocketNotOwned".into());
     }
     Ok(())
@@ -301,12 +308,10 @@ pub(super) fn activity(
     }) {
         let own = probes.iter().any(|p| {
             p.at.elapsed() < Duration::from_secs(30)
-                && p.server == row.local
-                && p.client == row.remote
-        }) && rows.iter().any(|client| {
-            client.pid == std::process::id()
-                && client.local == row.remote
-                && client.remote == row.local
+                && row.matches_pair(p.server, p.client)
+                && rows.iter().any(|client| {
+                    client.pid == std::process::id() && client.matches_pair(p.client, p.server)
+                })
         });
         if !own {
             active = active.saturating_add(1);

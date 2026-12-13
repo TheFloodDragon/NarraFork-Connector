@@ -17,8 +17,9 @@ use windows_sys::Win32::{
     Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6},
 };
 
-pub(super) fn lan_urls(host: &str, port: u16) -> Vec<String> {
-    if !matches!(host, "0.0.0.0" | "::") {
+pub(super) fn lan_urls(listener: crate::managed_process::Listener) -> Vec<String> {
+    let port = listener.bind.port();
+    if !listener.bind.ip().is_unspecified() {
         return Vec::new();
     }
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
@@ -59,7 +60,7 @@ pub(super) fn lan_urls(host: &str, port: u16) -> Vec<String> {
                     let socket = address.Address.lpSockaddr;
                     if !socket.is_null() {
                         let family = unsafe { (*socket).sa_family };
-                        if host == "0.0.0.0"
+                        if (listener.bind.is_ipv4() || listener.dual_stack)
                             && family == AF_INET
                             && address.Address.iSockaddrLength as usize >= size_of::<SOCKADDR_IN>()
                         {
@@ -74,7 +75,7 @@ pub(super) fn lan_urls(host: &str, port: u16) -> Vec<String> {
                             {
                                 urls.insert(format!("http://{ip}:{port}/"));
                             }
-                        } else if host == "::"
+                        } else if (listener.bind.is_ipv6() || listener.dual_stack)
                             && family == AF_INET6
                             && address.Address.iSockaddrLength as usize >= size_of::<SOCKADDR_IN6>()
                         {

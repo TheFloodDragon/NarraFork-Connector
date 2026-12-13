@@ -24,13 +24,17 @@ Android 两版共用[应用标识](apps/android/gradle.properties) `dev.narrafor
 
 Windows x64 / ARM64 另有 `standalone` 和 `standalone-baseline`：用于操控本机 NF；后者只增加同架构的离线 WebView2 安装材料。**两档均不内置 NF 服务端**，WebView2 的离线安装不等于已经准备好本机服务端。普通版的 `standard` / `baseline` 共用 `app.narrafork.connector`；Standalone 两档共用 `app.narrafork.connector.standalone`，与普通版可并装，安装目录、应用数据、通知和本机凭据互不串用；同一产品的两档会互相升级替换。
 
-Windows 的 `-shell-unsigned.exe` 是检查任务产出的裸 EXE，不是安装器，也不内置或安装引擎，需要已有的 WebView2 Evergreen（132 或更高版本）；工件名区分 `standard` / `standalone`，新增 Standalone 检查行只编译，不运行测试。`-installer-unsigned.exe` 才是安装器。Windows 四档安装器和鸿蒙 `-app-unsigned.hap` 仅在受保护的默认分支推送、且隔离构建机与对应审核材料就绪时构建；Windows 每档均需独立审核的 NSIS 组件策略。它们仍是未签名开发预览，不代表正式签名或真机验收通过；HAP 不能直接安装到设备。各组合见[分发矩阵](distribution-matrix.json)。
+Windows 的 `-shell-unsigned.exe` 是检查任务产出的裸 EXE，不是安装器，也不内置或安装引擎，需要已有的 WebView2 Evergreen（132 或更高版本）；工件名区分 `standard` / `standalone`，x64 两版均运行离线宿主测试。`-installer-unsigned.exe` 才是安装器。Windows 四档安装器和鸿蒙 `-app-unsigned.hap` 仅在受保护的默认分支推送、且隔离构建机与对应审核材料就绪时构建；Windows 每档均需独立审核的 NSIS 组件策略。它们仍是未签名开发预览，不代表正式签名或真机验收通过；HAP 不能直接安装到设备。各组合见[分发矩阵](distribution-matrix.json)。
 
 ### Windows Standalone（尝试版）
 
 Standalone 沿用同一个 Connector Manager、WebView2 标签、分栏、下载中心和设置界面，只管理一个本机 NarraFork 服务。首次打开可选择 GitHub 或官方更新源；宿主按 Windows 原生架构获取完整程序，校验发布元数据、SHA-256/SHA-512 和 PE 架构后启动。兼容初装版本可能是 Beta，界面会明确标注。下载取消或校验失败不会执行不完整程序；目前尚未实现断点续传，重试会重新获取完整包。官方源缺少完整包时须由用户主动改选源，不会自动跨源回退。摘要依赖 HTTPS 发行源，不是独立发布者签名。
 
-服务程序、配置和本地工作数据放在 `%USERPROFILE%\\.narrafork\\.connector`：`runtime/versions` 保存服务程序，`server-data` 是服务的 `NARRAFORK_HOME`，`client` 保存 Connector 数据及 WebView 分区，`workspaces` 是默认项目和终端工作目录。服务子进程使用这个工作目录作为工作 home；这不是 Windows 账号或文件系统沙箱，用户明确选择的外部项目以及系统运行时可能仍使用其它路径。
+首次启动先在 Windows 对话框选择数据目录。直接使用默认目录会沿用 `%USERPROFILE%\.narrafork\.connector`，也可以选择其他本机文件夹，例如选择 `D:\NF` 后数据保存在 `D:\NF\.connector`。选择自己的可写目录，其中的 `.connector` 须为空或尚未创建。取消初始化会退出，下次启动可重新选择。已有默认数据的安装会直接沿用原目录，不迁移数据。
+
+自定义位置记录在 `%USERPROFILE%\.narrafork\.connector-location.json`，下次启动会核对目标目录中的 `.profile-id`。如果磁盘离线或目录被替换，程序会停止启动，请恢复原盘符和对应的数据目录再重试。备份时保留位置记录和整个 `.connector` 目录。
+
+所选目录下的 `.connector` 包含服务程序 `runtime/versions`、服务的 `NARRAFORK_HOME` 目录 `server-data`、Connector 数据和 WebView 分区 `client`，以及默认项目和终端工作目录 `workspaces`。用户明确选择的外部项目以及系统运行时可能仍使用其它路径。
 
 默认 HTTP、`127.0.0.1:7778`，端口占用时显示并保存服务的实际端口。可停止服务后选择 `0.0.0.0` / `::` 监听内网，并复制宿主列出的本机和内网地址；不会自动开放防火墙。尝试版监督器暂只支持本机 HTTP，不跳过 TLS 证书验证或静默关闭原站已配置的 TLS。本机连接固定直连，模型和出站代理仍在 NarraFork Web 中配置；连接器设置只有一份，不提供全局与单服务覆盖切换。
 

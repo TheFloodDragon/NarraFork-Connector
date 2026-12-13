@@ -93,9 +93,16 @@ fn directory_failure(stage: StartupStage, error: io::Error) -> StartupFailure {
     }
 }
 
+#[cfg(feature = "standalone")]
 /// Startup preserves the actual Win32 error; runtime callers retain their stable protocol code.
 pub(crate) fn prepare_private_directory(path: &Path) -> Result<(), StartupFailure> {
     directory_chain_io(path, true)
+        .map_err(|error| directory_failure(StartupStage::ProfileRoot, error))
+}
+
+#[cfg(feature = "standalone")]
+pub(crate) fn check_private_directory(path: &Path) -> Result<(), StartupFailure> {
+    directory_chain_io(path, false)
         .map_err(|error| directory_failure(StartupStage::ProfileRoot, error))
 }
 

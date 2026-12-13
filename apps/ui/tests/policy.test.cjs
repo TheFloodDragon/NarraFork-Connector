@@ -336,6 +336,26 @@ test('search stays in the selected scope and proxy is read only on entering its 
   } finally { globalThis.NFNetwork=previous; }
 });
 
+test('standalone uses one global policy and skips the unused restore-selection preference even on reset', async () => {
+  const restoreSelected=deviceRow(true,{parentValue:false,override:true,source:'global'});
+  const saved=deviceRow(true,{parentValue:false,override:true,source:'global'});
+  const snapshot=(revision,reduceMotion)=>model(null,revision,{restoreSelected,reduceMotion});
+  const h=fixture([snapshot(1,deviceRow(false)),snapshot(2,saved),snapshot(3,deviceRow(false))],{standalone:true,servers:[a]});
+  await renderSettings(h.ctx);
+  assert.ok(!all(h.root).some(n=>['settings-device-scope','settings-instance-scope'].includes(n.id)));
+  await option(h,'Reduce motion','true');
+  await categoryButton(h,'network').fire('click');
+  assert.match(h.root.textContent,/direct local connection/);
+  assert.ok(!all(h.root).some(n=>n.getAttribute('data-setting-key')==='restoreSelected'));
+  await element(h.root,'BUTTON','Restore available settings to defaults').fire('click');
+  assert.deepEqual(h.calls,[['policy.get',globalScope],['policy.set',{...globalScope,expectedRevision:1,patch:{reduceMotion:true}}],
+    ['policy.set',{...globalScope,expectedRevision:2,patch:{reduceMotion:null}}]]);
+  assert.equal(element(h.root,'BUTTON','Restore available settings to defaults').disabled,true);
+  const regular=fixture([snapshot(1,deviceRow(false))],{server:null});
+  await renderSettings(regular.ctx);await categoryButton(regular,'network').fire('click');
+  assert.equal(instant(regular,'Restore selected servers on startup').checked,true);
+});
+
 test("an explicit false differs from inheritance even when the effective value is already false", async () => {
   const initial = row(false, { source: "global", active: false, blockedReasons: ["backgroundOff"] });
   const rows = { messages: initial, theme: deviceRow("dark"), allowApprove: row(false) };

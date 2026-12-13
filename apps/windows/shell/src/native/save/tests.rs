@@ -226,6 +226,7 @@ struct Fixture {
     events: Events,
     loaded: Rc<Cell<usize>>,
     starting: Rc<Cell<usize>>,
+    uncanceled_http: Rc<Cell<usize>>,
     requests: Rc<RefCell<Vec<String>>>,
     download_owner: Rc<Cell<bool>>,
     output: PathBuf,
@@ -300,6 +301,8 @@ impl Fixture {
         let log = requests.clone();
         let navs = loaded.clone();
         let downloads = starting.clone();
+        let uncanceled_http = Rc::new(Cell::new(0));
+        let escapes = uncanceled_http.clone();
         let page = entry.to_owned();
         unsafe {
             core.add_WebResourceRequested(&WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
@@ -355,8 +358,19 @@ impl Fixture {
                 .add_DownloadStarting(
                     &DownloadStartingEventHandler::create(Box::new(move |_, args| {
                         let args = args.ok_or(E_POINTER)?;
-                        let _ = args.DownloadOperation()?;
                         downloads.set(downloads.get() + 1);
+                        // A local 403 can still raise DownloadStarting for an <a download>. Observe
+                        // the actual decision made by the earlier native guard, including hidden panes.
+                        let canceled = (|| -> Result<bool> {
+                            let mut cancel = windows::core::BOOL::default();
+                            let mut handled = windows::core::BOOL::default();
+                            args.Cancel(&mut cancel)?;
+                            args.Handled(&mut handled)?;
+                            Ok(cancel.as_bool() && handled.as_bool())
+                        })();
+                        if !canceled.unwrap_or(false) {
+                            escapes.set(escapes.get() + 1);
+                        }
                         Ok(())
                     })),
                     &mut 0,
@@ -371,6 +385,7 @@ impl Fixture {
             events,
             loaded,
             starting,
+            uncanceled_http,
             requests,
             download_owner,
             output,
@@ -737,9 +752,10 @@ fn verify_ticket(mode: &str) {
                             break;
                         }
                         let header = line.to_ascii_lowercase();
-                        forwarded_credentials |= ["authorization:", "cookie:", "range:", "referer:"]
-                            .iter()
-                            .any(|name| header.starts_with(name));
+                        forwarded_credentials |=
+                            ["authorization:", "cookie:", "range:", "referer:"]
+                                .iter()
+                                .any(|name| header.starts_with(name));
                     }
                     drop(reader);
                     // Cancellation may close the peer before the fixture writes its response.
@@ -822,7 +838,9 @@ fn verify_ticket(mode: &str) {
     } else {
         let start = Instant::now();
         pump_until(|| {
-            f.completed() > 0 || !f.failures().is_empty() || start.elapsed() >= Duration::from_secs(12)
+            f.completed() > 0
+                || !f.failures().is_empty()
+                || start.elapsed() >= Duration::from_secs(12)
         });
         assert_eq!(f.completed(), 1, "mode={mode} queue={}", list());
         f.done();
@@ -834,7 +852,12 @@ fn verify_ticket(mode: &str) {
         assert_eq!(view["items"][0]["received"], 5);
         assert!(view["items"][0]["total"].is_null());
         assert_eq!(view["items"][0]["canReveal"], true);
-        for secret in ["synthetic_export", "synthetic_file", "http://", "downloads\\"] {
+        for secret in [
+            "synthetic_export",
+            "synthetic_file",
+            "http://",
+            "downloads\\",
+        ] {
             assert!(!view.to_string().contains(secret));
         }
         if mode == "ticket-duplicate" {
@@ -861,10 +884,27 @@ fn verify_ticket(mode: &str) {
     }
     assert!(!forwarded_credentials);
     assert_eq!(
-        f.starting.get(),
+        f.uncanceled_http.get(),
         0,
-        "ticket handoffs do not start a browser download"
+        "browser download escaped native cancellation: mode={mode}"
     );
+    if rejected {
+        assert_eq!(fs::read_dir(&f.output).unwrap().count(), 0, "mode={mode}");
+        assert_eq!(f.completed(), 0, "mode={mode}");
+        assert!(
+            !f.events
+                .borrow()
+                .iter()
+                .any(|e| matches!(e, NativeEvent::DownloadStarted)),
+            "mode={mode}"
+        );
+    } else {
+        assert_eq!(
+            f.starting.get(),
+            0,
+            "unexpected browser download event: mode={mode}"
+        );
+    }
     assert!(f.failures().is_empty(), "{:?}", f.failures());
     assert!(!f.pane.as_ref().unwrap().0.closed.get());
     assert!(

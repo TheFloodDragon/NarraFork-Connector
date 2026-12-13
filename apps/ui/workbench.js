@@ -10,7 +10,7 @@
     editionKnown:!native,standalone:false,editionError:null,hosted:null,hostedError:null,hostedActionError:null,hostedBusy:null};
   let announcement, redrawQueued=false, actionBusy=false, dialogResolve=null, dialogOrigin=null, modalEpoch=0;
   const hostedWatchers=new Set();
-  let editionRead=null,hostedTimer,hostedReading=false,hostedSerial=0,hostedSync=null,hostedSyncAgain=false,hostedSyncAt=0,hostedRegistryKey=null,hostedRail=null;
+  let editionRead=null,hostedTimer,hostedReading=null,hostedSerial=0,hostedSync=null,hostedSyncAgain=false,hostedSyncAt=0,hostedRegistryKey=null,hostedRail=null;
   const t=(zh,en)=>language === 'zh-CN' ? zh : en;
   function applyPrefs(v) {
     prefs=M.appearance(v); language=M.lang(prefs.language,navigator.language);
@@ -71,6 +71,9 @@
     managedProxyFixed:['受管服务始终本机直连。模型和外部网络代理请在 NarraFork 原工作页中设置。','The managed service always uses a direct local connection. Configure model and outbound proxies in the original NarraFork work page.'],
     hostedUpdateInterrupted:['检测到未完成的服务更新，不能自动退回旧程序。请继续已校验的目标版本，或检查更新文件后重新获取服务。','An interrupted service update was detected. Automatic rollback to the old program is refused. Continue with the verified target or check the update files and obtain the service again.'],
     hostedControllerUnavailable:['服务控制器暂不可用。请重启连接器；服务不会被当作已成功启动。','The service controller is unavailable. Restart Connector; the service is not assumed to have started.'],
+    hostedStorageUnavailable:['无法读写服务数据。请检查初始化时选定的目录是否可用，并确认当前账号有读写权限。','Cannot read or write service data. Check that the folder selected during setup is available and that your account can read and write it.'],
+    hostedSettingsInvalid:['本机服务配置无效。请检查数据目录中的配置文件，修复后重启连接器。','The local service configuration is invalid. Check the configuration files in the data folder and restart Connector after correcting them.'],
+    hostedServerSettingsInvalid:['无法读取 NarraFork 服务设置。请检查服务设置文件的格式，修复后重新启动服务。','Cannot read NarraFork service settings. Check the settings file format and start the service again after correcting it.'],
     hostedClosing:['连接器正在关闭服务，可从托盘选择继续等待或明确强制退出。','Connector is stopping the service. Use the tray to keep waiting or explicitly force exit.'],
     hostedStopWaiting:['服务尚未完成优雅关闭。仍有连接或状态不明；请继续等待，或从托盘明确选择强制退出。','The service has not stopped gracefully. Clients remain or activity is unknown; keep waiting or explicitly force exit from the tray.'],
     hostedNotInstalled:['尚未安装可校验的服务程序，请先下载。','No verified service is installed. Download it first.'],
@@ -148,7 +151,7 @@
     }
     return {root,server,native,standalone:state.standalone,registryKnown:state.known,servers:state.servers,panes:state.panes,ratio:state.ratio,maxPanes:prefs.maxPanes,restoreEnabled:prefs.restoreLayout,
       hostedState:()=>({status:state.hosted,error:state.hostedError,actionError:state.hostedActionError,busy:state.hostedBusy}),
-      watchHosted,localVisible,readHosted,hostedAction,managedReady,openManaged:()=>openOriginal(managedServer()),
+      watchHosted,localVisible,readHosted:()=>readHosted(true),hostedAction,managedReady,openManaged:()=>openOriginal(managedServer()),
       focusedPane:state.focus,focusPaneId:id=>{state.focus=id;},setRatio:r=>{state.ratio=r;},goLayout:()=>navigate('layout'),
       t,notify,error,confirm:ask,model:M,refresh:()=>refresh(),openOriginal:()=>openOriginal(server),
       call:(op,args)=>call(op,args),onDispose:f=>{if(typeof f==='function'&&state.view===ticket)state.disposers.push(f);},current,
@@ -210,9 +213,14 @@
     if(state.standalone && records.length>1)throw M.fail('invalidCoreReply');
     return records;
   }
+  async function refreshTabs(){
+    if(!state.standalone)return refresh({appearance:!state.editionKnown});
+    const wasRemote=!localVisible();
+    await syncHostedRegistry(true);
+    if(wasRemote&&localVisible())await readHosted();
+  }
   function renderDesktopTabs() {
-    globalThis.NFDesktopTabs?.render({root:$('desktop-tabs'),t,panes:state.panes,servers:state.servers,native,call,
-      refresh:state.standalone?()=>syncHostedRegistry(true):refresh,onError:warn});
+    globalThis.NFDesktopTabs?.render({root:$('desktop-tabs'),t,panes:state.panes,servers:state.servers,native,call,refresh:refreshTabs,onError:warn});
   }
   function updateHostedChrome() {
     if(!state.standalone)return;
@@ -235,19 +243,24 @@
     clearTimeout(hostedTimer);
     if(localVisible()&&!state.hostedBusy)hostedTimer=setTimeout(readHosted,['downloading','verifying','starting','reconnecting','stopping'].includes(state.hosted?.phase)?800:2400);
   }
-  async function readHosted() {
+  async function readHosted(force=false) {
     if(!localVisible()||state.hostedBusy)return;
-    clearTimeout(hostedTimer);if(hostedReading)return;
-    const ticket=++hostedSerial;hostedReading=true;
+    // An older read invalidated by an action must not block polling for the new task.
+    if(hostedReading===hostedSerial&&!force)return;
+    clearTimeout(hostedTimer);
+    const ticket=++hostedSerial;hostedReading=ticket;
     try {
       const data=await call('hosted.status');if(ticket!==hostedSerial||!localVisible())return;
-      state.hosted=data;state.hostedError=null;publishHosted();
-      if(hostedRegistryKey!==serviceKey() || data.phase==='running'&&!managedReady()&&Date.now()-hostedSyncAt>2400)await syncHostedRegistry();
+      state.hosted=data;state.hostedError=null;if(force)state.hostedActionError=null;publishHosted();
+      // Ready can precede registration of the new port. A manual refresh always checks both snapshots.
+      if(force||hostedRegistryKey!==serviceKey() || data.phase==='running'&&!managedReady()&&Date.now()-hostedSyncAt>=2400)await syncHostedRegistry(force);
     }catch(e){if(ticket===hostedSerial&&localVisible()){state.hostedError=e;publishHosted();}}
-    finally{hostedReading=false;scheduleHosted();}
+    finally{if(hostedReading===ticket)hostedReading=null;if(ticket===hostedSerial)scheduleHosted();}
   }
   async function syncHostedRegistry(force=false) {
     if(!native||!state.standalone||document.hidden||!force&&!localVisible())return;
+    // A tab event can supersede the very first refresh. A partial sync cannot mount the Manager.
+    if(!state.hosted&&!state.hostedError)return refresh({appearance:true});
     if(hostedSync){if(force)hostedSyncAgain=true;return hostedSync;}
     hostedSync=(async()=>{
       const ticket=++state.load,previous=selected();
@@ -286,6 +299,13 @@
   async function refresh({appearance=false}={}) {
     if (!native || document.hidden) { if(!native)draw(); return; }
     if(!await ensureEdition()){draw();return;}
+    // The page-level refresh must preserve the same drafts as the service-card refresh.
+    if(state.standalone&&$('hosted-phase')&&(state.hosted||state.hostedError)){
+      const [,pref]=await Promise.allSettled([readHosted(true),appearance?call('policy.get',{scope:'global'}):null]);
+      if(!document.hidden&&pref.status==='fulfilled'&&pref.value)acceptGlobalPolicy(pref.value);
+      if(appearance)consumeNotice();
+      return;
+    }
     const ticket=++state.load,hostedTicket=state.standalone?++hostedSerial:0;clearTimeout(hostedTimer);
     const [ss,pp,pref,geometry,hosted]=await Promise.allSettled([call('list').then(serverSnapshot),call('panes').then(M.panes),appearance?call('policy.get',{scope:'global'}):Promise.resolve(null),call('paneGeometry'),state.standalone?call('hosted.status'):Promise.resolve(null)]);
     if (ticket!==state.load || document.hidden) return;
@@ -393,9 +413,7 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     }else if(screen==='layout'){
       setPageNote(t('管理标签、分栏与独立窗口。','Manage tabs, split panes and separate windows.'));
       if(!native)root.append(offlineStrip());
-      const region=el('div','section');root.append(region);
-      if(native&&!state.panesKnown){region.append(note(state.paneError?error(state.paneError):t('正在读取原生窗格。','Reading native panes.')));return;}
-      delegate(globalThis.NFPanes?.renderLayout,region,null);
+      drawPanes(root,true);
     }else if(screen==='downloads')delegate(globalThis.NFDownloads?.mount,root,null);
     else if(screen==='inbox')drawInboxDirectory(root);
     else if(screen==='settings'){
@@ -474,11 +492,28 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     }
     rows();wrap.append(table);dir.append(wrap);return dir;
   }
+  function drawPanes(root,layout){
+    const region=el('div','section');root.append(region);
+    let key;
+    function update(){
+      if(document.hidden||region.parentNode!==root)return;
+      // Only replace the pane view when its native snapshot changes. Keep service drafts and layout controls intact on polls.
+      if(state.standalone){
+        const next=JSON.stringify([state.known,state.servers,state.panesKnown,state.paneError?.code,state.panes,state.focus,state.ratio,prefs.maxPanes]);
+        if(next===key)return;key=next;
+      }
+      region.replaceChildren();
+      if(native&&!state.panesKnown)region.append(note(state.paneError?error(state.paneError):t('正在读取原生窗格。','Reading native panes.')));
+      else if(layout)delegate(globalThis.NFPanes?.renderLayout,region,null);
+      else delegate(globalThis.NFPanes?.renderMap,region,null,{refresh:refreshTabs});
+    }
+    if(state.standalone)state.disposers.push(watchHosted(update));
+    update();
+  }
   function drawDirectory(root, home){
     if(state.standalone){
       setPageNote(t('管理唯一受管服务，继续原工作页工作。','Manage the single hosted service and continue on the original work page.'));
-      drawManaged(root);const region=el('div','section');root.append(region);
-      if(!state.panesKnown)region.append(note(state.paneError?error(state.paneError):t('正在读取窗格。','Reading panes.')));else delegate(globalThis.NFPanes?.renderMap,region,null);return;
+      drawManaged(root);drawPanes(root,false);return;
     }
     setPageNote(home?t('管理本机连接，继续原站工作。','Manage local connections and continue on the original site.'):t('每台服务器拥有独立的账号和网站数据。','Each server has its own account and site data.'));
     const add=button(t('添加服务器','Add server'),'plus',()=>serverDialog(null),'btn primary');add.id='add-server';$('head-actions').append(add);
@@ -696,9 +731,9 @@ if(prefs.shortcutMode!=='disabled'&&e.isTrusted&&!e.isComposing&&e.keyCode!==229
     if(native && (cmd==='keyNextTab'||cmd==='keyPrevTab') && state.panes.some(p=>p.mainTab)){
       e.preventDefault();const tabs=[null,...state.panes.filter(p=>p.mainTab)], index=Math.max(0,tabs.findIndex(p=>p?.active));
       const next=tabs[(index+(cmd==='keyNextTab'?1:tabs.length-1))%tabs.length];
-      (next?call('focusPane',{paneId:next.paneId}):call('focusManager')).then(()=>refresh()).catch(warn);return;
+      (next?call('focusPane',{paneId:next.paneId}):call('focusManager')).then(refreshTabs).catch(warn);return;
     }
-    if(native && cmd==='keyCloseTab'){const p=state.panes.find(p=>p.mainTab&&p.active);if(p){e.preventDefault();call('closePane',{paneId:p.paneId}).then(()=>refresh()).catch(warn);}return;}
+    if(native && cmd==='keyCloseTab'){const p=state.panes.find(p=>p.mainTab&&p.active);if(p){e.preventDefault();call('closePane',{paneId:p.paneId}).then(refreshTabs).catch(warn);}return;}
     const action=M.shellShortcut(e,prefs.shortcutMode);if(!action||action==='add'&&(state.standalone||native&&!state.editionKnown))return;e.preventDefault();if(action==='add')serverDialog(null);else navigate(action);
   });
   window.addEventListener('connector:open-downloads',openDownloads);

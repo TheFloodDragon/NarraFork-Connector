@@ -1,8 +1,13 @@
 //! Product profile selection and durable per-variant data roots.
 //!
-//! Standalone is intentionally stored beside the user's NarraFork home, while the standard
-//! Connector keeps using Tauri's app-local-data directory. Both paths are resolved by the host;
-//! no renderer input participates in path selection.
+//! Standalone defaults to the user's NarraFork home. The standard Connector keeps using Tauri's
+//! app-local-data directory. Only the native host selects and remembers paths, before WebView startup.
+#[cfg(feature = "standalone")]
+pub(crate) mod location;
+#[cfg(feature = "standalone")]
+pub(crate) mod settings;
+#[cfg(feature = "standalone")]
+pub(crate) mod storage;
 use crate::{StartupCheck, StartupCode, StartupFailure, StartupReason, StartupStage};
 use std::{
     ffi::OsString,
@@ -225,6 +230,7 @@ pub fn standalone_root() -> Result<PathBuf, StartupFailure> {
     Ok(home.join(".narrafork").join(".connector"))
 }
 
+#[cfg(feature = "standalone")]
 /// Prepare the fixed subdirectory layout and return absolute, normalized locations.
 pub fn ensure_layout(root: &Path) -> Result<StandalonePaths, StartupFailure> {
     if !root.is_absolute() {
@@ -263,6 +269,7 @@ pub fn ensure_layout(root: &Path) -> Result<StandalonePaths, StartupFailure> {
     })
 }
 
+#[cfg(feature = "standalone")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StandalonePaths {
     pub root: PathBuf,

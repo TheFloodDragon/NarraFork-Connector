@@ -17,9 +17,9 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA, GetLastError,
-        HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
-        WAIT_TIMEOUT,
+        CloseHandle, ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
+        ERROR_NO_DATA, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
@@ -167,7 +167,7 @@ impl LockedImage {
         &self.path
     }
     /// Read-only, deny-write/delete file handle. Clone this handle for digest calculation while
-    /// retaining the ready_image Arc lease, rather than reopening an unpinned pathname.
+    /// retaining the snapshot's Arc lease, rather than reopening an unpinned pathname.
     pub(crate) fn file(&self) -> &File {
         &self._file
     }
@@ -301,6 +301,17 @@ impl PidLease {
     }
 }
 
+/// A replacement can exit between the spawn log and the first job snapshot. An absent
+/// member alone does not prove exit. Access denied or a live outside process fails closed.
+pub(super) fn exited(pid: u32) -> bool {
+    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+    }
+    let handle = Handle(raw);
+    unsafe { WaitForSingleObject(handle.0, 0) == WAIT_OBJECT_0 }
+}
+
 /// The original process handle prevents PID reuse from changing which process we supervise.
 pub(super) struct Process {
     handle: Handle,
@@ -405,12 +416,7 @@ fn quote(value: &OsStr, output: &mut Vec<u16>) -> Result<(), String> {
     output.push(b'"' as u16);
     Ok(())
 }
-fn environment(
-    home: &Path,
-    host: &str,
-    port: u16,
-    token: &str,
-) -> Result<Zeroizing<Vec<u16>>, String> {
+fn environment(home: &Path, token: &str) -> Result<Zeroizing<Vec<u16>>, String> {
     // Only the service/tools' environment changes. This is a private work home, not an OS-account
     // change or a security sandbox; the parent Connector retains its real profile/credentials.
     let workspace_home = home
@@ -431,7 +437,13 @@ fn environment(
         // Never inherit a manager/restart takeover or an unsafe lock override from our launcher.
         if matches!(
             upper.as_str(),
-            "NARRAFORK_MANAGER_MANAGED"
+            // NF treats PORT or --port as a hard requirement. The preferred port is already
+            // in server settings, so a reserved or busy port can fall back at startup.
+            // A Windows update inherits argv and env. Forcing HOST would undo a live rebind
+            // on the next update, potentially reopening a previously disabled LAN listener.
+            "PORT"
+                | "HOST"
+                | "NARRAFORK_MANAGER_MANAGED"
                 | "NARRAFORK_MANAGER_TOKEN"
                 | "NARRAFORK_ALLOW_MULTIPLE"
                 | "NARRAFORK_FORCE_UNLOCK"
@@ -450,8 +462,6 @@ fn environment(
         ("USERPROFILE", workspace_home.as_os_str().to_owned()),
         ("TMP", temporary_home.as_os_str().to_owned()),
         ("TEMP", temporary_home.as_os_str().to_owned()),
-        ("HOST", host.into()),
-        ("PORT", port.to_string().into()),
     ] {
         variables.insert(key.into(), (key.into(), value));
     }
@@ -570,27 +580,21 @@ pub(super) fn spawn(
     job: &Job,
     image: Arc<LockedImage>,
     home: &Path,
-    host: &str,
-    port: u16,
     token: &str,
 ) -> Result<Spawned, String> {
-    let application = wide(image.path.as_os_str())?;
+    // Keep the original locked handle for identity checks across launch and self-update.
+    let executable = dunce::simplified(&image.path);
+    let application = wide(executable.as_os_str())?;
     let cwd = wide(home.as_os_str())?;
     let mut command = Vec::new();
-    quote(image.path.as_os_str(), &mut command)?;
-    for argument in [
-        "--serve".to_owned(),
-        format!("--host={host}"),
-        format!("--port={port}"),
-    ] {
-        command.push(b' ' as u16);
-        quote(OsStr::new(&argument), &mut command)?;
-    }
+    quote(executable.as_os_str(), &mut command)?;
+    command.push(b' ' as u16);
+    quote(OsStr::new("--serve"), &mut command)?;
     if command.len() >= 32767 {
         return Err("managedProcessCommandTooLong".into());
     }
     command.push(0);
-    let mut env = environment(home, host, port, token)?;
+    let mut env = environment(home, token)?;
     let (stdout, stdout_write) = pipe()?;
     let (stderr, stderr_write) = pipe()?;
     let stdin = OpenOptions::new()
@@ -713,7 +717,7 @@ impl TcpRow {
             return None;
         } // MIB_TCP_STATE_LISTEN
         let address = match self.local.ip() {
-            IpAddr::V4(ip) if ip.is_loopback() || ip.is_unspecified() => {
+            IpAddr::V4(ip) if ip == Ipv4Addr::LOCALHOST || ip.is_unspecified() => {
                 IpAddr::V4(Ipv4Addr::LOCALHOST)
             }
             IpAddr::V6(ip) if ip.is_loopback() || ip.is_unspecified() => {
@@ -723,8 +727,17 @@ impl TcpRow {
         };
         Some(SocketAddr::new(address, self.local.port()))
     }
+    pub(super) fn matches_pair(&self, local: SocketAddr, remote: SocketAddr) -> bool {
+        let matches = |observed: SocketAddr, target: SocketAddr| {
+            observed == target
+                || (target.is_ipv4()
+                    && observed.port() == target.port()
+                    && observed.ip().to_canonical() == target.ip())
+        };
+        matches(self.local, local) && matches(self.remote, remote)
+    }
     pub(super) fn is_connection(&self, server: SocketAddr, client: SocketAddr) -> bool {
-        self.local == server && self.remote == client && self.state == 5
+        self.state == 5 && self.matches_pair(server, client)
     }
 }
 fn table(family: u32) -> Result<Vec<usize>, String> {

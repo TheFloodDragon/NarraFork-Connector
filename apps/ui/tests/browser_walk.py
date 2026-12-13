@@ -98,6 +98,43 @@ FIXTURE = """(() => {
 })();"""
 
 
+# Reuse the regular policy and tab fixture. Only this variant exposes a native service controller.
+STANDALONE = FIXTURE + """(() => {
+  const invoke=window.__TAURI__.core.invoke;
+  const service=window.service={phase:'missing',host:'127.0.0.1',port:7778,source:'github',installed:false,
+    prerelease:false,pid:null,url:null,version:null,received:0,total:null,lanUrls:[],logs:[],error:null};
+  const server={id:'a'.repeat(32),name:'NarraFork',authEpoch:1,selected:true,userId:null,cleanup:null};
+  let pane=null;
+  window.serviceRequests=[];
+  Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copied=text;}}});
+  window.__TAURI__.core.invoke=async (cmd,body)=>{
+    const q=body.request;
+    if(cmd!=='connector')throw Error('unexpected command');
+    serviceRequests.push(q);
+    const ok=data=>({ok:true,data:structuredClone(data)});
+    const status=()=>ok({...service,root:'excluded-fixture-path'});
+    switch(q.op){
+      case 'edition':return ok({standalone:true});
+      case 'list':return ok(window.registered?[{...server,url:window.registered}]:[]);
+      case 'panes':return ok(pane?[pane]:[]);
+      case 'hosted.status':{
+        const result=window.statusFailed?{ok:false,error:'hostedControllerUnavailable'}:status();
+        if(window.holdStatus)await new Promise(resolve=>window.releaseStatus=resolve);
+        return result;
+      }
+      case 'hosted.install':Object.assign(service,{phase:'downloading',error:null,source:q.source,total:4096,received:1024});return status();
+      case 'hosted.cancel':service.phase='missing';return status();
+      case 'hosted.configure':Object.assign(service,{host:q.host,port:q.port,error:null});return status();
+      case 'hosted.stop':case 'hosted.restart':pane=null;service.phase='stopping';return status();
+      case 'hosted.start':service.phase='verifying';return status();
+      case 'open':pane={paneId:'c'.repeat(32),serverId:q.serverId,authEpoch:1,slot:'left',ready:true,mainTab:true,active:true};return ok(null);
+      case 'focusManager':if(pane)pane.active=false;return ok(null);
+      default:return invoke(cmd,body);
+    }
+  };
+})();"""
+
+
 def check_width(page):
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     for item in page.locator('button:visible, input:visible, select:visible').all():
@@ -107,6 +144,9 @@ def check_width(page):
 
 def open_settings(page, category):
     page.locator('#mobile-settings' if page.viewport_size['width'] <= 752 else '#nav-settings').click()
+    # Narrow screens may reopen the previously selected detail rather than the category list.
+    if page.locator('#settings-back').is_visible():
+        page.locator('#settings-back').click()
     page.locator(f'[data-setting-category="{category}"]').click()
 
 
@@ -347,9 +387,9 @@ def desktop_tabs_fixture(page, output):
     expect(strip.locator('[data-tab-key="' + '2' * 32 + '"]')).to_have_attribute('aria-selected', 'true')
 
 
-def management_fixture(browser, output):
+def fixture_page(browser, script):
     context = browser.new_context(locale='en-US', viewport={'width': 1180, 'height': 780})
-    context.add_init_script(FIXTURE)
+    context.add_init_script(script)
     bad = []
     def serve(route):
         url = urlsplit(route.request.url)
@@ -362,6 +402,13 @@ def management_fixture(browser, output):
     page = context.new_page()
     page.on('pageerror', lambda e: bad.append(str(e)))
     page.goto(FIXTURE_ORIGIN + 'index.html')
+    return context, page, bad
+
+
+def management_fixture(browser, output):
+    context, page, bad = fixture_page(browser, FIXTURE)
+    expect(page.locator('html')).to_have_attribute('data-edition', 'standard')
+    expect(page.locator('.hosted-service')).to_have_count(0)
     expect(page.locator('.rail-server')).to_have_count(2)
     expect(page.locator('.slot.left')).to_contain_text('fixture-a')
     expect(page.locator('.slot.right')).to_contain_text('https://fixture.invalid/b/')
@@ -449,6 +496,146 @@ def management_fixture(browser, output):
     check_width(page)
     assert not set(page.evaluate('fixtureCalls')).intersection({'open', 'logout', 'remove', 'cleaned', 'connect', 'nativeLogin'})
     desktop_tabs_fixture(page, output)
+    assert not page.evaluate("fixtureCalls.some(op=>op.startsWith('hosted.'))")
+    assert not bad, bad
+    context.close()
+
+
+def standalone_fixture(browser, output):
+    context, page, bad = fixture_page(browser, STANDALONE + 'window.holdStatus=true;')
+    # Native tabs can change before the first status reply. The first complete draw must still happen.
+    page.wait_for_function('!!window.releaseStatus')
+    page.evaluate("window.holdStatus=false;window.dispatchEvent(new Event('connector:tabs-changed'));releaseStatus();delete window.releaseStatus")
+    phase = page.locator('#hosted-phase')
+    reload = page.get_by_role('button', name='Refresh service status', exact=True)
+    host, port = page.locator('#hosted-host'), page.locator('#hosted-port')
+    save, launch = page.locator('#hosted-configure'), page.locator('#hosted-open')
+    source, install = page.locator('#hosted-source'), page.locator('#hosted-install')
+    expect(page.locator('html')).to_have_attribute('data-edition', 'standalone')
+    expect(phase).to_have_text('Not installed')
+    expect(page.locator('.hosted-install')).to_contain_text('folder selected during setup')
+    expect(host).to_have_value('127.0.0.1')
+    expect(port).to_have_value('7778')
+    expect(source).to_have_value('github')
+    expect(launch).to_be_disabled()
+    expect(page.locator('#add-server, #nav-home, .server-table')).to_have_count(0)
+    page.keyboard.press('Alt+Shift+n')
+    expect(page.locator('dialog')).not_to_be_visible()
+    capture(page, output, 'standalone-first-use')
+    port.fill('1023')
+    save.click()
+    expect(page.locator('.hosted-configure [role=alert]')).to_be_visible()
+    assert not page.evaluate("serviceRequests.some(q=>q.op==='hosted.configure')")
+    host.fill('0.0.0.0')
+    port.fill('7779')
+    source.select_option('official')
+    page.evaluate("Object.assign(service,{phase:'error',error:'hostedStorageUnavailable'})")
+    page.get_by_role('button', name='Refresh status', exact=True).click()
+    expect(page.locator('#hosted-error')).to_contain_text('Cannot read or write service data')
+    expect(source).to_have_value('official')
+    expect(host).to_have_value('0.0.0.0')
+    expect(port).to_have_value('7779')
+    page.evaluate('window.holdStatus=true')
+    reload.click()
+    page.wait_for_function('!!window.releaseStatus')
+    save.click()
+    page.evaluate('window.holdStatus=false')
+    expect(page.locator('.hosted-service .facts')).to_contain_text('0.0.0.0:7779')
+    expect(source).to_have_value('official')
+    install.click()
+    expect(phase).to_have_text('Downloading')
+    progress = page.locator('#hosted-progress')
+    expect(progress).to_have_attribute('value', '1024')
+    expect(install).to_be_disabled()
+    # The obsolete read must neither block new progress polls nor overwrite their result.
+    page.evaluate('service.received=2048')
+    expect(progress).to_have_attribute('value', '2048')
+    page.evaluate('releaseStatus()')
+    expect(phase).to_have_text('Downloading')
+    page.locator('#hosted-cancel').click()
+    expect(phase).to_have_text('Not installed')
+    install.click()
+    page.evaluate("Object.assign(service,{phase:'error',error:'bootstrapSourceUnavailable'})")
+    reload.click()
+    expect(page.locator('#hosted-error')).to_contain_text('Select another source explicitly')
+    expect(source).to_have_value('official')
+    source.select_option('github')
+    install.click()
+    page.evaluate("Object.assign(service,{phase:'verifying',received:4096})")
+    expect(phase).to_have_text('Verifying')  # automatic polling
+    page.evaluate("Object.assign(service,{phase:'starting',installed:true,version:'1.0.0-beta.1',prerelease:true,pid:50})")
+    reload.click()
+    expect(page.locator('.hosted-install')).not_to_be_visible()
+    expect(launch).to_be_disabled()
+    page.evaluate("""() => {
+      window.registered='http://127.0.0.1:7779/';
+      Object.assign(service,{phase:'running',port:7780,url:'http://127.0.0.1:7780/',lanUrls:['http://192.168.1.7:7780/']});
+    }""")
+    reload.click()
+    expect(port).to_have_value('7780')
+    expect(page.locator('.hosted-service .facts')).to_contain_text('beta/prerelease')
+    expect(launch).to_be_disabled()
+    # A manual refresh must reconcile the registry even if the process state hasn't changed.
+    page.evaluate('registered=service.url')
+    reads = page.evaluate("serviceRequests.filter(q=>q.op==='list').length")
+    reload.click()
+    assert page.evaluate("serviceRequests.filter(q=>q.op==='list').length") > reads
+    expect(launch).to_be_enabled()
+    page.get_by_role('button', name='Copy Local network URL').click()
+    assert page.evaluate('window.copied') == 'http://192.168.1.7:7780/'
+    expect(page.locator('body')).not_to_contain_text('excluded-fixture-path')
+    page.set_viewport_size({'width': 390, 'height': 800})
+    check_width(page)
+    page.set_viewport_size({'width': 1180, 'height': 780})
+    capture(page, output, 'standalone-running')
+    page.evaluate('window.statusFailed=true')
+    reload.click()
+    expect(phase).to_have_text('Status unavailable')
+    expect(launch).to_be_disabled()
+    page.evaluate('window.statusFailed=false')
+    reload.click()
+    expect(launch).to_be_enabled()
+    launch.click()
+    manager = page.get_by_role('tab', name='Manager', exact=True)
+    expect(manager).to_have_attribute('aria-selected', 'false')
+    page.evaluate("service.logs=['resumed service']")
+    manager.click()
+    expect(manager).to_have_attribute('aria-selected', 'true')
+    expect(page.locator('#hosted-logs')).to_have_text('resumed service', timeout=1500)
+    expect(page.locator('.slot.main .pane-row')).to_have_count(1)
+    expect(page.locator('.slot.main')).to_contain_text('127.0.0.1:7780')
+    port.fill('7800')
+    expect(save).to_be_disabled()
+    page.locator('#hosted-restart').click()
+    page.locator('#dialog-cancel').click()
+    assert not page.evaluate("serviceRequests.some(q=>q.op==='hosted.restart')")
+    page.locator('#hosted-restart').click()
+    page.get_by_role('button', name='Confirm', exact=True).click()
+    expect(phase).to_have_text('Stopping')
+    expect(page.locator('.slot.main .pane-row')).to_have_count(0)
+    page.evaluate("Object.assign(service,{phase:'reconnecting',pid:51})")
+    reload.click()
+    expect(launch).to_be_disabled()
+    expect(port).to_have_value('7800')
+    page.evaluate("Object.assign(service,{phase:'running',port:7781,url:'http://127.0.0.1:7781/',lanUrls:[]});registered=service.url")
+    reload.click()
+    expect(launch).to_be_enabled()
+    expect(page.locator('.hosted-url-row input')).to_have_value('http://127.0.0.1:7781/')
+    page.locator('#hosted-stop').click()
+    page.evaluate("Object.assign(service,{phase:'stopped',pid:null,url:null})")
+    reload.click()
+    expect(save).to_be_enabled()
+    save.click()
+    page.locator('#hosted-start').click()
+    expect(phase).to_have_text('Verifying')
+    assert page.evaluate("serviceRequests.filter(q=>q.op==='hosted.install').map(q=>q.source)") == ['official','official','github']
+    assert page.evaluate("serviceRequests.filter(q=>q.op==='hosted.configure').map(q=>[q.host,q.port])") == [['0.0.0.0',7779],['0.0.0.0',7800]]
+    assert page.evaluate("serviceRequests.filter(q=>q.op==='open')") == [{'op':'open','serverId':'a'*32}]
+    open_settings(page, 'network')
+    expect(page.locator('.settings-detail')).to_contain_text('direct local connection')
+    expect(page.locator('#settings-device-scope, #settings-instance-scope, #network-mode, [data-setting-key="restoreSelected"]')).to_have_count(0)
+    assert page.evaluate("serviceRequests.filter(q=>q.op.startsWith('policy.')).every(q=>q.scope==='global' && !q.serverId)")
+    assert not set(page.evaluate('serviceRequests.map(q=>q.op)')).intersection({'network.get','network.set','add','connect','disconnect','remove','rename'})
     assert not bad, bad
     context.close()
 
@@ -465,7 +652,8 @@ def main():
         try:
             preview(browser, opts.screenshots)
             management_fixture(browser, opts.screenshots)
-            print(f'{opts.channel} {browser.version}: offline preview and synthetic management checks passed; no external requests')
+            standalone_fixture(browser, opts.screenshots)
+            print(f'{opts.channel} {browser.version}: offline preview, standard and standalone management checks passed; no external requests')
         finally:
             browser.close()
 

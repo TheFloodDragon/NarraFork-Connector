@@ -62,6 +62,7 @@ FunctionEnd
     !if "${MAINBINARYNAME}" != "connector-windows-standalone"
       !error "Standalone must not stop or overwrite a hosted Connector process"
     !endif
+    !define NF_OTHER_APP "connector-windows.exe"
   !else
     !if "${PRODUCTNAME}" != "NarraFork Connector"
       !error "Hosted engine tiers must share the existing product identity"
@@ -69,7 +70,17 @@ FunctionEnd
     !if "${MAINBINARYNAME}" != "connector-windows"
       !error "Unexpected hosted Connector executable"
     !endif
+    !define NF_OTHER_APP "connector-windows-standalone.exe"
   !endif
+  ; A custom install directory can collide even with separate product names.
+  ; Both uninstallers own the same WebView2 loader and third-party notices.
+  ${If} ${FileExists} "$INSTDIR\${NF_OTHER_APP}"
+    DetailPrint "Setup stopped. $INSTDIR contains ${NF_OTHER_APP}."
+    IfSilent +2 0
+    MessageBox MB_OK|MB_ICONSTOP "Another edition of NarraFork Connector is installed in this folder. Choose a different folder for ${PRODUCTNAME}."
+    SetErrorLevel 1603
+    Abort
+  ${EndIf}
   Push $R0
   Push $R1
   Push $R2

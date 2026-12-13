@@ -18,6 +18,8 @@ mod packaging_tests;
 mod partition;
 mod preload;
 mod profile;
+#[cfg(all(test, feature = "standalone"))]
+mod standalone_tests;
 mod workspace;
 mod workspace_actions;
 
@@ -240,6 +242,12 @@ impl StartupFailure {
             return (
                 "已有实例占用本机配置。请从托盘打开已有实例，或完全退出后再试。",
                 "Another instance holds the local profile. Open it from the tray, or fully exit it before retrying.",
+            );
+        }
+        if self.stage == Stage::ProfileRoot && self.reason == Reason::DirectoryMismatch {
+            return (
+                "独立版数据目录与初始化记录不符。请确认原磁盘已连接，所选目录和身份标记已恢复。请勿删除已有数据。",
+                "The Standalone data folder does not match the saved location. Reconnect the original drive and restore the selected folder and its identity marker. Keep existing data.",
             );
         }
         if let Some(check) = self.check {

@@ -7,10 +7,13 @@ mod addresses;
 mod config;
 #[path = "hosted/runtime.rs"]
 mod runtime;
+#[cfg(test)]
+#[path = "hosted/tests.rs"]
+mod tests;
 
 use crate::{
     bootstrap,
-    managed_process::{Activity, ManagedProcess, ProcessState},
+    managed_process::{Activity, HandoffImage, Listener, ManagedProcess, ProcessState},
     profile::StandalonePaths,
 };
 use config::Config;
@@ -114,7 +117,6 @@ enum Command {
     Confirmed {
         epoch: u64,
         pid: u32,
-        port: u16,
         version: String,
         result: Result<Artifact, String>,
     },
@@ -144,6 +146,17 @@ impl Hosted {
         paths: StandalonePaths,
         notify: impl Fn(Event) + Send + 'static,
     ) -> Result<Self, String> {
+        let (hosted, worker, receiver) = Self::controller(paths, notify);
+        thread::Builder::new()
+            .name("nf-hosted-controller".into())
+            .spawn(move || worker.run(receiver))
+            .map_err(|_| "hostedControllerUnavailable".to_owned())?;
+        Ok(hosted)
+    }
+    fn controller(
+        paths: StandalonePaths,
+        notify: impl Fn(Event) + Send + 'static,
+    ) -> (Self, Worker, Receiver<Command>) {
         // Invalid local settings are shown in the Manager, never overwritten with guessed defaults.
         let loaded = Config::load(&paths);
         let mut view = View::initial(loaded.as_ref().unwrap_or(&Config::default()));
@@ -186,11 +199,7 @@ impl Hosted {
             last_exit_code: None,
             config_valid: loaded.is_ok(),
         };
-        thread::Builder::new()
-            .name("nf-hosted-controller".into())
-            .spawn(move || worker.run(receiver))
-            .map_err(|_| "hostedControllerUnavailable".to_owned())?;
-        Ok(Self { shared, commands })
+        (Self { shared, commands }, worker, receiver)
     }
     /// Memory-only projection: the privileged UI never receives tokens, paths or launch options.
     pub(crate) fn status(&self) -> Result<Value, String> {
@@ -257,7 +266,7 @@ struct Worker {
     confirmed_pid: Option<u32>,
     failed_pid: Option<u32>,
     last_handoff: Option<(u32, PathBuf)>,
-    announced: Option<(u32, u16, String)>,
+    announced: Option<(u32, Listener, String)>,
     stop_since: Option<Instant>,
     stop_token: Option<u64>,
     stop_notice: bool,
@@ -292,10 +301,9 @@ impl Worker {
                 Ok(Command::Confirmed {
                     epoch,
                     pid,
-                    port,
                     version,
                     result,
-                }) => self.confirmed(epoch, pid, port, version, result),
+                }) => self.confirmed(epoch, pid, version, result),
                 Ok(Command::SignalDone(epoch, pid, result)) => {
                     if self.epoch == epoch
                         && self.stop_since.is_some()
@@ -412,12 +420,13 @@ impl Worker {
                         .and_then(Value::as_str)
                         .ok_or_else(|| "invalidHostedConfiguration".to_owned())?,
                 )?;
-                let port = request
-                    .get("port")
-                    .and_then(Value::as_u64)
-                    .filter(|p| (1024..=65535).contains(p))
-                    .ok_or_else(|| "invalidHostedConfiguration".to_owned())?
-                    as u16;
+                let port = config::listen_port(
+                    request
+                        .get("port")
+                        .and_then(Value::as_u64)
+                        .and_then(|p| u16::try_from(p).ok())
+                        .ok_or_else(|| "invalidHostedConfiguration".to_owned())?,
+                )?;
                 let mut next = self.config.clone();
                 next.host = host;
                 next.port = port;
@@ -594,11 +603,9 @@ impl Worker {
             self.config.port,
         ) {
             Ok(process) => {
-                // The initial image was hashed while locked before this atomic Job launch.
-                // Only a different PID/image needs another adoption digest pass.
-                if let ProcessState::Starting { pid } = process.poll() {
-                    self.confirmed_pid = Some(pid);
-                }
+                // Startup may pass through Starting before our first poll. Only the PID
+                // launched from the pre-verified image can skip the adoption digest.
+                self.confirmed_pid = Some(process.initial_pid);
                 self.process = Some(Arc::new(process));
             }
             Err(error) => self.fail(&error),
@@ -608,9 +615,6 @@ impl Worker {
         let Some(process) = self.process.clone() else {
             return;
         };
-        if let Some(handoff) = process.handoff_image() {
-            self.remember_handoff(handoff.pid, &handoff.image, &handoff.version);
-        }
         let lines = process.take_logs();
         self.shared.update(|v| {
             for line in lines {
@@ -623,13 +627,15 @@ impl Worker {
             }
             return;
         }
-        let (state, activity) = process.snapshot();
+        let (state, activity, proof) = process.snapshot();
+        // Freeze a launched successor before *any* signal. After the first Windows update
+        // stdout is detached, so the next handoff can arrive directly as a Ready snapshot.
+        let ready_pid = self.record_snapshot(&state, proof.as_ref());
         if matches!(
             state,
             ProcessState::LockConflict { .. } | ProcessState::Fault(_)
         ) && process.tree_exited().is_ok_and(|done| done)
         {
-            self.unavailable();
             self.last_exit_code = Some(1);
             self.stopped();
             return;
@@ -641,11 +647,8 @@ impl Worker {
                 process.force_stop();
                 return;
             }
-            let ready_pid = match state {
-                ProcessState::Ready { pid, .. } => Some(pid),
-                _ => None,
-            };
             if let Some(pid) = ready_pid {
+                self.shared.update(|v| v.pid = Some(pid));
                 if !self.signal_pending
                     && (self.signal_pid != Some(pid)
                         || self.signal_retry
@@ -668,7 +671,6 @@ impl Worker {
                 if let Some(pid) = ready_pid {
                     if process.force_stop_if_idle(pid).is_ok_and(|stopped| stopped) {
                         self.cancel_pending();
-                        self.unavailable();
                         self.forced = true;
                         self.terminating = true;
                         self.shared
@@ -698,22 +700,31 @@ impl Worker {
         }
         match state {
             ProcessState::Ready {
-                pid, port, version, ..
+                pid,
+                listener,
+                version,
+                ..
             } => {
                 if self.failed_pid == Some(pid) {
                     return;
                 }
+                if let Err(error) = config::listen_port(listener.bind.port()) {
+                    // Keep the last valid settings and native control, while declining a
+                    // low-port browser origin. A later valid rebind can recover on this PID.
+                    self.shared.update(|v| v.pid = Some(pid));
+                    self.fail(&error);
+                    return;
+                }
                 if self.confirmed_pid == Some(pid) {
-                    let key = (pid, port, version.clone());
+                    let key = (pid, listener, version.clone());
                     if self.announced.as_ref() != Some(&key) {
-                        self.publish_ready(pid, port, version);
+                        self.publish_ready(pid, listener, version, None);
                     }
                 } else if self.pending.is_none() {
-                    let image = match process.ready_image(pid) {
-                        Ok(image) => image,
-                        Err(_) => return,
+                    let Some(proof) = proof.filter(|p| p.pid == pid && p.version == version) else {
+                        return;
                     };
-                    self.remember_handoff(pid, &image, &version);
+                    let image = proof.image;
                     self.epoch = self.epoch.wrapping_add(1);
                     let epoch = self.epoch;
                     let cancel = Arc::new(AtomicBool::new(false));
@@ -726,9 +737,10 @@ impl Worker {
                     let previous = self.config.artifact.clone();
                     let commands = self.commands.clone();
                     let confirming_version = version.clone();
-                    self.shared.update(|v| {
+                    self.unavailable(|v| {
                         v.pid = Some(pid);
                         v.phase = "reconnecting";
+                        v.error = None;
                     });
                     if thread::Builder::new()
                         .name("nf-hosted-confirm".into())
@@ -743,7 +755,6 @@ impl Worker {
                             let _ = commands.send(Command::Confirmed {
                                 epoch,
                                 pid,
-                                port,
                                 version: confirming_version,
                                 result,
                             });
@@ -756,44 +767,37 @@ impl Worker {
                 }
             }
             ProcessState::Starting { pid } | ProcessState::Migrating { pid } => {
-                self.unavailable();
-                self.shared.update(|v| {
+                self.unavailable(|v| {
                     v.pid = Some(pid);
                     v.phase = "starting";
                     v.error = None;
                 });
             }
             ProcessState::Handoff { previous_pid } => {
-                self.unavailable();
-                self.shared.update(|v| {
+                self.unavailable(|v| {
                     v.pid = Some(previous_pid);
                     v.phase = "reconnecting";
                     v.error = None;
                 });
             }
             ProcessState::LockConflict { holder } => {
-                self.unavailable();
                 self.shared
                     .update(|v| v.log(format!("managedLockConflict holder={holder}")));
                 self.fail("hostedInstanceConflict");
             }
             ProcessState::Exited { code } => {
-                self.unavailable();
+                self.unavailable(|v| v.phase = "stopping");
                 self.last_exit_code = code;
                 self.terminating = true;
                 process.force_stop();
             }
-            ProcessState::Fault(error) => {
-                self.unavailable();
-                self.fail(&error);
-            }
+            ProcessState::Fault(error) => self.fail(&error),
         }
     }
     fn confirmed(
         &mut self,
         epoch: u64,
         pid: u32,
-        port: u16,
         version: String,
         result: Result<Artifact, String>,
     ) {
@@ -805,31 +809,44 @@ impl Worker {
             return;
         }
         self.pending = None;
-        if !self.process.as_ref().is_some_and(|p| matches!(p.poll(), ProcessState::Ready { pid: now, port: current, version: ref observed, .. } if now == pid && current == port && observed == &version)) { return; }
+        // The server can rebind during hashing. Use the latest verified listener for the
+        // same image version and PID, never the address captured before hashing.
+        let Some(ProcessState::Ready {
+            pid: current,
+            listener,
+            version: observed,
+            ..
+        }) = self.process.as_ref().map(|process| process.poll())
+        else {
+            return;
+        };
+        if current != pid || observed != version {
+            return;
+        }
         match result {
-            Ok(artifact) => {
-                let mut next = self.config.clone();
-                next.artifact = Some(artifact);
-                next.port = port;
-                if let Err(error) = next.save(&self.paths) {
-                    self.failed_pid = Some(pid);
-                    self.fail(&error);
-                    return;
-                }
-                self.config = next;
-                self.confirmed_pid = Some(pid);
-                self.publish_ready(pid, port, version);
-            }
+            Ok(artifact) => self.publish_ready(pid, listener, version, Some(artifact)),
             Err(error) => {
                 self.failed_pid = Some(pid);
                 self.fail(&error);
             }
         }
     }
-    fn publish_ready(&mut self, pid: u32, port: u16, version: String) {
-        if self.config.port != port {
-            let mut next = self.config.clone();
-            next.port = port;
+    fn publish_ready(
+        &mut self,
+        pid: u32,
+        listener: Listener,
+        version: String,
+        artifact: Option<Artifact>,
+    ) {
+        let mut next = self.config.clone();
+        if let Err(error) = next.set_listener(listener.bind) {
+            self.fail(&error);
+            return;
+        }
+        if artifact.is_some() || self.config.host != next.host || self.config.port != next.port {
+            if let Some(artifact) = artifact {
+                next.artifact = Some(artifact);
+            }
             if let Err(error) = next.save(&self.paths) {
                 self.failed_pid = Some(pid);
                 self.fail(&error);
@@ -837,18 +854,20 @@ impl Worker {
             }
             self.config = next;
         }
+        self.confirmed_pid = Some(pid);
         if let Some(artifact) = &self.config.artifact {
             if runtime::complete_handoff(&self.paths, artifact).is_err() {
                 self.shared
                     .update(|v| v.log("hostedHandoffCleanupPending".into()));
             }
         }
-        let url = self.config.url(port);
-        let lan = addresses::lan_urls(&self.config.host, port);
+        let url = format!("http://{}/", listener.endpoint);
+        let lan = addresses::lan_urls(listener);
         self.shared.update(|v| {
             v.phase = "running";
             v.pid = Some(pid);
-            v.port = port;
+            v.host = self.config.host.clone();
+            v.port = self.config.port;
             v.version = Some(version.clone());
             v.url = Some(url.clone());
             v.lan_urls = lan;
@@ -856,27 +875,52 @@ impl Worker {
             v.installed = true;
             v.prerelease = self.config.artifact.as_ref().is_some_and(|a| a.prerelease);
         });
-        self.announced = Some((pid, port, version.clone()));
+        self.announced = Some((pid, listener, version.clone()));
         (self.notify)(Event::Ready { pid, url, version });
     }
-    fn remember_handoff(
+    /// A stop can only target the Ready PID whose proof was captured and durably recorded.
+    fn record_snapshot(
         &mut self,
-        pid: u32,
-        image: &crate::managed_process::LockedImage,
-        version: &str,
-    ) {
-        let key = (pid, image.path().to_owned());
-        if self.last_handoff.as_ref() == Some(&key) {
-            return;
+        state: &ProcessState,
+        proof: Option<&HandoffImage>,
+    ) -> Option<u32> {
+        let proof = proof?;
+        let ready_pid = match state {
+            ProcessState::Ready {
+                pid,
+                version,
+                image,
+                ..
+            } => {
+                if *pid != proof.pid || version != &proof.version || image != proof.image.path() {
+                    return None;
+                }
+                Some(*pid)
+            }
+            _ => None,
+        };
+        if self.confirmed_pid == Some(proof.pid) {
+            return ready_pid;
         }
-        match runtime::record_handoff(&self.paths, image, version) {
-            Ok(()) => self.last_handoff = Some(key),
-            Err(_) => self
-                .shared
-                .update(|v| v.log("hostedHandoffPersistencePending".into())),
+        let key = (proof.pid, proof.image.path().to_owned());
+        if self.last_handoff.as_ref() != Some(&key) {
+            if runtime::record_handoff(&self.paths, &proof.image, &proof.version).is_err() {
+                self.shared
+                    .update(|v| v.log("hostedHandoffPersistencePending".into()));
+                return None;
+            }
+            self.last_handoff = Some(key);
         }
+        ready_pid
     }
-    fn unavailable(&mut self) {
+    fn unavailable(&mut self, update: impl FnOnce(&mut View)) {
+        // The event consumer reads status synchronously and ignores stale notifications if
+        // another listener is already running. Commit the transition before enqueueing it.
+        self.shared.update(|v| {
+            v.url = None;
+            v.lan_urls.clear();
+            update(v);
+        });
         if self.announced.take().is_some() {
             (self.notify)(Event::Unavailable);
         }
@@ -886,8 +930,7 @@ impl Worker {
             return;
         }
         self.cancel_pending();
-        self.unavailable();
-        self.shared.update(|v| {
+        self.unavailable(|v| {
             v.phase = "stopping";
             v.error = None;
             v.log("managedGracefulStopRequested".into());
@@ -905,11 +948,8 @@ impl Worker {
         self.signal_accepted_at = None;
         self.signal_retry = false;
         self.signal_attempt_at = None;
-        if let Some(process) = &self.process {
-            if let ProcessState::Ready { pid, .. } = process.poll() {
-                self.request_signal(pid);
-            }
-        }
+        // The actor calls observe immediately after this command. Use that single path
+        // so even an already-Ready successor gets its recovery record before signalling.
     }
     fn request_signal(&mut self, pid: u32) {
         let Some(process) = self.process.as_ref().cloned() else {
@@ -936,17 +976,15 @@ impl Worker {
     }
     fn force(&mut self) {
         self.cancel_pending();
-        self.unavailable();
         self.forced = true;
-        self.shared.update(|v| {
+        self.unavailable(|v| {
             v.phase = "stopping";
             v.error = None;
             v.log("managedForcedStopRequested".into());
         });
         if let Some(process) = self.process.as_ref().cloned() {
-            if let Some(handoff) = process.handoff_image() {
-                self.remember_handoff(handoff.pid, &handoff.image, &handoff.version);
-            }
+            let (state, _, proof) = process.snapshot();
+            let _ = self.record_snapshot(&state, proof.as_ref());
             self.terminating = true;
             process.force_stop();
         } else {
@@ -957,7 +995,6 @@ impl Worker {
         self.process = None;
         self.confirmed_pid = None;
         self.failed_pid = None;
-        self.announced = None;
         self.stop_since = None;
         self.stop_token = None;
         self.shared.stop_token.store(0, Ordering::Release);
@@ -966,12 +1003,11 @@ impl Worker {
         self.signal_accepted_at = None;
         self.terminating = false;
         let clean = !self.forced && self.last_exit_code.is_none_or(|code| code == 0);
-        self.shared.update(|v| {
+        let show_error = !clean && !self.exit_requested && !self.restart_requested;
+        self.unavailable(|v| {
             v.pid = None;
-            v.url = None;
-            v.lan_urls.clear();
             v.stopped_clean = Some(clean);
-            v.phase = if !clean && !self.exit_requested && !self.restart_requested {
+            v.phase = if show_error {
                 "error"
             } else if v.installed {
                 "stopped"
@@ -997,12 +1033,14 @@ impl Worker {
         self.epoch = self.epoch.wrapping_add(1);
         self.shared.epoch.store(self.epoch, Ordering::Release);
     }
-    fn fail(&self, error: &str) {
+    fn fail(&mut self, error: &str) {
         let code = safe_code(error);
-        self.shared.update(|v| {
+        self.unavailable(|v| {
+            if v.phase != "error" || v.error.as_ref() != Some(&code) {
+                v.log(code.clone());
+            }
             v.phase = "error";
-            v.error = Some(code.clone());
-            v.log(code);
+            v.error = Some(code);
         });
     }
 }

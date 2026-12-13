@@ -10,6 +10,8 @@
 mod http;
 #[path = "bootstrap/metadata.rs"]
 mod metadata;
+#[cfg(test)]
+mod tests;
 
 use metadata::version_cmp;
 use serde::{Deserialize, Serialize};

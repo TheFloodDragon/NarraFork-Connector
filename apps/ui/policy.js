@@ -121,7 +121,7 @@
   const webLoadingKeys = new Set(groups.find(group => group[0] === 'webLoading')[3].map(row => row[0]));
   const appearance = ['language', 'theme', 'reduceMotion', 'shortcutMode', 'maxPanes'];
   const closeKeys = ['askOnClose', 'keepRunningOnClose'];
-  const singleLabels = {pauseAll:['暂停后台同步','Pause background sync'],restoreSelected:['启动时恢复已保存的连接','Restore saved connection on startup'],messageBudgetMiB:['消息上限（MiB）','Message limit (MiB)']};
+  const singleLabels = {pauseAll:['暂停后台同步','Pause background sync'],messageBudgetMiB:['消息上限（MiB）','Message limit (MiB)']};
   const settingLabels = (standalone,key) => standalone && own(singleLabels,key) ? singleLabels[key] : labels.get(key);
   const sync = new Set(groups.find(group => group[0] === 'sync')[3].map(row => row[0]));
   const volumeKey = key => key === 'soundMasterVolume' || key.startsWith('soundVolume');
@@ -397,6 +397,12 @@
     if (!p) return;
     const { t, body, node, button, message, current } = p, server = ctx.standalone ? null : ctx.server;
     const scope = server ? { scope:'server', serverId:server.id } : { scope:'global' };
+    function settingsSnapshot(reply) {
+      const data = snapshot(reply,scope);
+      // The standalone host always connects on Ready and skips restore_selected. Exclude it from resets too.
+      if (ctx.standalone) data.rows.delete('restoreSelected');
+      return data;
+    }
     // Presentation-only route aliases keep existing settings links useful.
     const view = ctx.settingsView ?? {};
     if (view.group==='webLoading') view.group='workspace';
@@ -826,7 +832,7 @@
       const release=previous?disableControls():()=>{};if(previous)showFeedback();else draw();
       try {
         const reply=await ctx.call('policy.get',scope);if(!current())return;
-        const next=snapshot(reply,scope);if(previous&&next.revision<previous.revision)throw invalidReply();
+        const next=settingsSnapshot(reply);if(previous&&next.revision<previous.revision)throw invalidReply();
         model=next;feedback=null;
         if(previous)publish(reply,null);
       } catch(e) {if(current()){failure=e;feedback={key:null,code:'unavailable'};}}
@@ -844,7 +850,7 @@
         if(confirmText&&(!await ctx.confirm(...confirmText)||!current()))return;
         sent=true;rememberPatch(patch);feedback={key:target,code:'saving'};showFeedback();
         const reply=await ctx.call('policy.set',{...scope,expectedRevision,patch});
-        const saved=snapshot(reply,scope);
+        const saved=settingsSnapshot(reply);
         if(saved.revision<=expectedRevision||!patchMatches(saved,patch))throw invalidReply();
         if(!current()){if(!server)publish(reply,null,saved);return;}
         model=saved;failure=null;editing=null;clearConfirmed(patch);feedback={key:target,code:'saved'};confirmation++;
@@ -854,7 +860,7 @@
           editing=null;
           try {
             const reply=await ctx.call('policy.get',scope);
-            const read=snapshot(reply,scope);if(read.revision<expectedRevision)throw invalidReply();
+            const read=settingsSnapshot(reply);if(read.revision<expectedRevision)throw invalidReply();
             if(!current()){if(!server)publish(reply,null,read);return;}
             model=read;failure=null;
             if(error?.code==='revisionConflict')feedback={key:target,code:'conflict'};

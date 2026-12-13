@@ -80,7 +80,7 @@
     const download=button(t('下载并安装服务','Download and install service'),'archive-restore',null,false,true);download.type='submit';download.id='hosted-install';
     const cancel=button(t('取消安装','Cancel installation'),'x',()=>ctx.hostedAction('hosted.cancel'));cancel.id='hosted-cancel';
     const installActions=node('div','actions');installActions.append(download,cancel);
-    install.append(node('p','subtle',t('首次使用需要下载服务安装包。初装兼容版可能是 Beta/预发布版；宿主负责下载和校验，成功后自动启动并打开工作页。失败时不会自动切换下载源。','First use requires a service package; the compatible initial version may be beta/prerelease. The host downloads and verifies it, then starts the service and opens its work page. Sources are not switched automatically on failure.')),
+    install.append(node('p','subtle',t('服务程序和数据将保存在初始化时选定的目录中。首次下载的兼容版本可能是 Beta/预发布版。宿主校验成功后会自动启动服务并打开工作页。失败时不会自动切换下载源。','The service and its data will be stored in the folder selected during setup. The initial download may be a beta or prerelease. After verification, the host starts the service and opens its work page. Sources are not switched automatically on failure.')),
       field(source,t('下载源','Download source')),installActions);card.append(install);
     let sourceDirty=false,configurationDirty=false;
     source.addEventListener('change',()=>{sourceDirty=true;});

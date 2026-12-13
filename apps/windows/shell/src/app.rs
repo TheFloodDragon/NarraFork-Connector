@@ -752,6 +752,10 @@ impl Worker {
         };
         if let Ok(records) = servers(&self.engine) {
             if let Some(old) = records.first().filter(|s| s.url != url) {
+                // A live rebind may keep its PID while retiring every window at the old URL.
+                if let Ok(mut opened) = self.auto_open_pid.lock() {
+                    *opened = None;
+                }
                 self.cancel_preload_for_open(&old.id);
                 let id = old.id.clone();
                 let _ = ui(&self.app, move || {
@@ -804,7 +808,7 @@ impl Worker {
         let Ok(mut opened) = self.auto_open_pid.lock() else {
             return;
         };
-        if opened.is_some() {
+        if *opened == Some(pid) {
             return;
         }
         if !ui(&self.app, workspace::list)
@@ -2259,7 +2263,7 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
         return Err("unsafeWebViewConfiguration".into());
     }
     let mode = crate::profile::ProductMode::current();
-    if mode.is_standalone() && app.config().identifier != "app.narrafork.connector.standalone" {
+    if mode.is_standalone() != (app.config().identifier == "app.narrafork.connector.standalone") {
         return Err("productProfileMismatch".into());
     }
     // Shell known-folder lookup belongs on the initialized UI apartment, not this worker.
@@ -2267,15 +2271,19 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
     let path_app = app.clone();
     let raw_product_root = ui(&app, move || mode.data_root(&path_app))??;
     let product_root = crate::profile::resolve_product_root(&raw_product_root)?;
-    let standalone_paths = if mode.is_standalone() {
-        Some(crate::profile::ensure_layout(&product_root)?)
-    } else {
-        None
+    #[cfg(feature = "standalone")]
+    let Some(standalone_paths) = crate::profile::location::open(&product_root, || {
+        let default = product_root.clone();
+        ui(&app, move || crate::profile::location::choose(&default))?
+    })?
+    else {
+        app.exit(0);
+        return Ok(());
     };
-    let client_root = standalone_paths
-        .as_ref()
-        .map(|paths| paths.client.clone())
-        .unwrap_or(product_root);
+    #[cfg(feature = "standalone")]
+    let client_root = standalone_paths.client.clone();
+    #[cfg(not(feature = "standalone"))]
+    let client_root = product_root;
     let manager_dir = if mode.is_standalone() {
         "webview"
     } else {
@@ -2323,12 +2331,9 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
     let hosted = {
         let hosted_host = host.clone();
         Some(
-            crate::hosted::Hosted::open(
-                standalone_paths.ok_or("profileRootUnavailable")?,
-                move |event| {
-                    let _ = hosted_host.tx.send(Job::Hosted(event));
-                },
-            )
+            crate::hosted::Hosted::open(standalone_paths, move |event| {
+                let _ = hosted_host.tx.send(Job::Hosted(event));
+            })
             .map_err(|code| StartupFailure::local(StartupStage::Core, &code))?,
         )
     };
@@ -2673,6 +2678,21 @@ mod tests {
             "https://name@tauri.localhost/",
         ] {
             assert!(!trusted(&url::Url::parse(u).unwrap()));
+        }
+    }
+    #[test]
+    fn standalone_data_location_is_not_a_renderer_option() {
+        assert_eq!(
+            validate(&json!({"op":"hosted.install", "source":"github"})),
+            Ok("hosted.install")
+        );
+        for q in [
+            json!({"op":"hosted.install","source":"official","path":"C:\\other"}),
+            json!({"op":"hosted.configure","host":"127.0.0.1","port":7778,"dataRoot":"other"}),
+            json!({"op":"hosted.start","home":"other"}),
+            json!({"op":"edition","directory":"other"}),
+        ] {
+            assert_eq!(validate(&q), Err("invalidArguments"));
         }
     }
     #[test]

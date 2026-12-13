@@ -6,6 +6,7 @@ use std::{fs::File, path::PathBuf};
 pub(super) enum Event {
     Listener {
         port: u16,
+        host: Option<std::net::IpAddr>,
         tls: bool,
         startup: bool,
     },
@@ -131,5 +132,12 @@ pub(super) fn parse(line: &str) -> Option<Event> {
     port.parse::<u16>()
         .ok()
         .filter(|p| *p != 0)
-        .map(|port| Event::Listener { port, tls, startup })
+        .map(|port| Event::Listener {
+            port,
+            host: json
+                .as_ref()
+                .and_then(|v| v.get("listenHost")?.as_str()?.parse().ok()),
+            tls,
+            startup,
+        })
 }

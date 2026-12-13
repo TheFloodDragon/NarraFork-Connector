@@ -18,6 +18,24 @@ test('native DTO stays nested, no arbitrary bridge, secrets or native lifecycle/
   for(const [op,args] of [['cleaned',{serverId:A}],['assets.rebuild',{serverId:A}],['device.scope',{serverId:A}],['open',{serverId:A,profile:X}],['open',{serverId:A,url:'https://else.invalid/'}],['nativeLogin',{serverId:A,password:'fixture'}],['policy.set',{scope:'global',op:'remove'}],['toString',{}],['back',{paneId:'wrong'}],['movePane',{paneId:X,slot:'other'}],['tile',{ratio:99}],['restoreLayout',{revision:-1}]])await assert.rejects(f(op,args));
   assert.equal(calls.length,1);await assert.rejects(m.client(null)('list'),{code:'preview'});
 });
+test('standalone commands project service facts only and never pass a profile path to or from the Manager',async()=>{
+  const calls=[],status={phase:'missing',host:'127.0.0.1',port:7778,source:'github',installed:false,prerelease:false,
+    received:0,total:null,pid:null,url:null,version:null,error:null,lanUrls:[],logs:[]};
+  const client=m.client(async(cmd,{request})=>{calls.push([cmd,request]);return {ok:true,data:{...(request.op==='edition'?{standalone:true}:status),root:'excluded',args:['excluded']}};});
+  assert.deepEqual(await client('edition'),{standalone:true});
+  assert.deepEqual(await client('hosted.status'),status);
+  await client('hosted.configure',{host:'LOCALHOST',port:1024});await client('hosted.configure',{host:'::',port:65535});
+  await client('hosted.install',{source:'official'});
+  for(const [op,args] of [['hosted.status',{path:'excluded'}],['hosted.install',{source:'mirror'}],['hosted.install',{source:'github',root:'excluded'}],
+    ['hosted.start',{args:[]}],['hosted.configure',{host:'0.0.0.0',port:1023}],['hosted.configure',{host:'::1',port:65536}],
+    ['hosted.configure',{host:'172.16.0.1',port:7778}],['hosted.configure',{host:'fixture.invalid',port:7778}]])await assert.rejects(client(op,args));
+  assert.deepEqual(calls,[{op:'edition'},{op:'hosted.status'},{op:'hosted.configure',host:'127.0.0.1',port:1024},
+    {op:'hosted.configure',host:'::',port:65535},{op:'hosted.install',source:'official'}].map(request=>['connector',request]));
+  for(const bad of [{phase:'unknown'},{host:'invalid'},{port:443},{pid:0},{lanUrls:['file:///local']},{logs:[null]},{total:-1}])
+    assert.throws(()=>m.hostedStatus({...status,...bad}),{code:'invalidCoreReply'});
+  assert.throws(()=>m.edition({standalone:'false'}),{code:'invalidCoreReply'});
+});
+
 test('reader management IPC requires scoped positive handles and keeps host consent native', async()=>{
   const requests=[],client=m.client(async(_,body)=>{requests.push(body.request);return {ok:true,data:null};});
   const server={serverId:A}, subject={...server,narratorId:'thread_1'}, pane={...subject,paneHandle:3};

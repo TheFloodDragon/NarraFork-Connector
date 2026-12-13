@@ -7,6 +7,9 @@ mod http;
 mod logs;
 #[path = "managed_process/platform.rs"]
 mod platform;
+#[cfg(test)]
+#[path = "managed_process/tests.rs"]
+mod tests;
 
 pub(crate) use platform::LockedImage;
 use platform::{Job, Process, TcpRow};
@@ -29,6 +32,38 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use zeroize::Zeroizing;
 
+/// Keep the browser's verified loopback destination separate from the actual socket bind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Listener {
+    pub endpoint: SocketAddr,
+    pub bind: SocketAddr,
+    pub dual_stack: bool,
+}
+impl Listener {
+    fn confirmed(rows: &[TcpRow], pid: u32, endpoint: SocketAddr) -> Option<Self> {
+        let bind = rows
+            .iter()
+            .filter(|r| r.pid == pid && r.probe_address() == Some(endpoint))
+            .map(|r| r.local)
+            .min_by_key(|addr| addr.ip().is_unspecified())?;
+        // Windows can report a wildcard on both families. Only advertise both when this
+        // same process has a LISTEN row for each family on the verified service port.
+        let dual_stack = bind.ip().is_unspecified()
+            && rows.iter().any(|r| {
+                r.pid == pid
+                    && r.state == 2
+                    && r.local.port() == bind.port()
+                    && r.local.ip().is_unspecified()
+                    && r.local.is_ipv4() != bind.is_ipv4()
+            });
+        Some(Self {
+            endpoint,
+            bind,
+            dual_stack,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProcessState {
     Starting {
@@ -39,7 +74,7 @@ pub(crate) enum ProcessState {
     },
     Ready {
         pid: u32,
-        port: u16,
+        listener: Listener,
         version: String,
         image: PathBuf,
     },
@@ -82,8 +117,7 @@ struct Snapshot {
     state: ProcessState,
     activity: Activity,
     observed: Instant,
-    image: Option<Arc<LockedImage>>,
-    handoff_image: Option<HandoffImage>,
+    proof: Option<HandoffImage>,
 }
 struct Shared {
     snapshot: Mutex<Snapshot>,
@@ -96,32 +130,41 @@ impl Shared {
             snapshot.state = state;
             snapshot.activity = activity;
             snapshot.observed = Instant::now();
-            snapshot.image = None;
-            // A verified candidate may be migrating with no HTTP listener. Status updates must
-            // not erase its early image proof before the controller can freeze its intent.
+            // Preserve a verified successor across transient failures, even if a fast
+            // transition through Ready disappeared before the controller could freeze it.
         }
     }
-    fn ready(&self, process: &Process, endpoint: SocketAddr, version: String, activity: Activity) {
+    fn ready(&self, process: &Process, listener: Listener, version: String, activity: Activity) {
         if let Ok(mut snapshot) = self.snapshot.lock() {
+            if self.cancel.load(Ordering::Acquire) {
+                return;
+            }
             *snapshot = Snapshot {
                 state: ProcessState::Ready {
                     pid: process.pid,
-                    port: endpoint.port(),
-                    version,
+                    listener,
+                    version: version.clone(),
                     image: process.image.path().to_owned(),
                 },
                 activity,
                 observed: Instant::now(),
-                image: Some(process.image.clone()),
-                handoff_image: None,
+                proof: Some(HandoffImage {
+                    pid: process.pid,
+                    version,
+                    image: process.image.clone(),
+                }),
             };
         }
     }
     fn set_handoff(&self, image: Option<HandoffImage>) {
         if let Ok(mut snapshot) = self.snapshot.lock() {
-            // Force-stop may race an in-progress native adoption. Do not resurrect a cancelled
-            // proof after the controller has cleared it and terminated this job.
-            snapshot.handoff_image = if self.cancel.load(Ordering::Acquire) {
+            // A candidate may become visible even before the next HTTP poll. Retire any
+            // old Ready state atomically so it cannot be paired with another PID's proof.
+            if let ProcessState::Ready { pid, .. } = snapshot.state {
+                snapshot.state = ProcessState::Handoff { previous_pid: pid };
+                snapshot.activity = Activity::Unknown;
+            }
+            snapshot.proof = if self.cancel.load(Ordering::Acquire) {
                 None
             } else {
                 image
@@ -156,6 +199,7 @@ enum Command {
 }
 
 pub(crate) struct ManagedProcess {
+    pub(crate) initial_pid: u32,
     shared: Arc<Shared>,
     job: Arc<Job>,
     commands: SyncSender<Command>,
@@ -187,7 +231,9 @@ impl ManagedProcess {
         if !home.is_absolute() || !home.is_dir() {
             return Err("managedHomeInvalid".into());
         }
-        let home = std::fs::canonicalize(home).map_err(|_| "managedHomeUnavailable".to_owned())?;
+        // Bun's embedded SQLite migrations fail when HOME/TEMP use verbatim Windows paths.
+        // Preserve file identity checks on the host, but give NF a conventional absolute path.
+        let home = dunce::canonicalize(home).map_err(|_| "managedHomeUnavailable".to_owned())?;
         let directory = image
             .path()
             .parent()
@@ -201,15 +247,14 @@ impl ManagedProcess {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         ));
-        let spawned = platform::spawn(&job, Arc::new(image), &home, host, port, &token)?;
+        let spawned = platform::spawn(&job, Arc::new(image), &home, &token)?;
         let pid = spawned.process.pid;
         let shared = Arc::new(Shared {
             snapshot: Mutex::new(Snapshot {
                 state: ProcessState::Starting { pid },
                 activity: Activity::Unknown,
                 observed: Instant::now(),
-                image: None,
-                handoff_image: None,
+                proof: None,
             }),
             logs: Mutex::new(VecDeque::new()),
             cancel: AtomicBool::new(false),
@@ -225,6 +270,7 @@ impl ManagedProcess {
             home,
             expected_version: expected_version.to_owned(),
             configured_port: port,
+            preferred_family_v6: host_ip.is_ipv6(),
             listener_hint: None,
             tls_hint: None,
             endpoint: None,
@@ -259,15 +305,16 @@ impl ManagedProcess {
                 "managedSupervisorThreadUnavailable".to_owned()
             })?;
         Ok(Self {
+            initial_pid: pid,
             shared,
             job,
             commands,
         })
     }
 
-    /// One lock and one freshness decision bind activity to the same Ready PID. No OS/network
-    /// I/O is performed here; an old Ready snapshot can never supply a fresh Idle for another PID.
-    pub(crate) fn snapshot(&self) -> (ProcessState, Activity) {
+    /// One lock binds the state, activity and pinned image to the same observation. A Ready
+    /// state always carries the image we probed, even when no replacement log was inherited.
+    pub(crate) fn snapshot(&self) -> (ProcessState, Activity, Option<HandoffImage>) {
         self.shared
             .snapshot
             .lock()
@@ -280,12 +327,13 @@ impl ManagedProcess {
                 } else {
                     Activity::Unknown
                 };
-                (snapshot.state.clone(), activity)
+                (snapshot.state.clone(), activity, snapshot.proof.clone())
             })
             .unwrap_or_else(|_| {
                 (
                     ProcessState::Fault("managedSupervisorStateUnavailable".into()),
                     Activity::Unknown,
+                    None,
                 )
             })
     }
@@ -376,34 +424,6 @@ impl ManagedProcess {
     pub(crate) fn tree_exited(&self) -> Result<bool, String> {
         self.job.pids().map(|pids| pids.is_empty())
     }
-    /// Clone a native-verified pending replacement's image lease without any OS/network I/O.
-    /// Pure exit waiting and unannounced sibling processes are not update intent evidence.
-    pub(crate) fn handoff_image(&self) -> Option<HandoffImage> {
-        if self.shared.cancel.load(Ordering::Acquire) {
-            return None;
-        }
-        self.shared
-            .snapshot
-            .lock()
-            .ok()
-            .and_then(|snapshot| snapshot.handoff_image.clone())
-    }
-    /// Pin the *same* executable associated with a Ready PID while the controller verifies its
-    /// release digest. The lease remains valid even if a later update swaps the worker's image.
-    pub(crate) fn ready_image(&self, pid: u32) -> Result<Arc<LockedImage>, String> {
-        let snapshot = self
-            .shared
-            .snapshot
-            .lock()
-            .map_err(|_| "managedImageSnapshotUnavailable".to_owned())?;
-        if !matches!(snapshot.state, ProcessState::Ready { pid: current, .. } if current == pid) {
-            return Err("managedImageSnapshotChanged".into());
-        }
-        snapshot
-            .image
-            .clone()
-            .ok_or_else(|| "managedImageSnapshotUnavailable".into())
-    }
     /// Synthetic, bounded, secret-free lifecycle lines, not arbitrary untrusted service output.
     pub(crate) fn take_logs(&self) -> Vec<String> {
         self.shared
@@ -428,6 +448,24 @@ struct Rejected {
     error: String,
     _lease: platform::PidLease,
 }
+
+fn replacement_pids(
+    members: &HashSet<u32>,
+    current: u32,
+    pending: Option<u32>,
+    holder: Option<u32>,
+) -> Vec<u32> {
+    // A log narrows the search but never establishes ownership. Without a log, prefer the
+    // current HOME lock's PID over any tools using this same executable.
+    let mut candidates: Vec<_> = members
+        .iter()
+        .copied()
+        .filter(|pid| *pid != current && pending.is_none_or(|hint| *pid == hint))
+        .collect();
+    candidates.sort_unstable_by_key(|pid| (Some(*pid) != holder, *pid));
+    candidates
+}
+
 struct Worker {
     shared: Arc<Shared>,
     job: Arc<Job>,
@@ -438,6 +476,7 @@ struct Worker {
     home: PathBuf,
     expected_version: String,
     configured_port: u16,
+    preferred_family_v6: bool,
     listener_hint: Option<u16>,
     tls_hint: Option<u16>,
     endpoint: Option<SocketAddr>,
@@ -477,7 +516,7 @@ impl Worker {
             }
         }
     }
-    fn idle_stop_endpoint(&self, stop: &IdleStop) -> Option<SocketAddr> {
+    fn idle_stop_listener(&self, stop: &IdleStop) -> Option<Listener> {
         if stop.phase.load(Ordering::Acquire) != IDLE_STOP_PENDING
             || Instant::now() >= stop.deadline
             || self.shared.cancel.load(Ordering::Acquire)
@@ -492,11 +531,18 @@ impl Worker {
         let endpoint = self
             .endpoint
             .filter(|address| address.ip().is_loopback() && address.port() != 0)?;
-        self.shared.snapshot.lock().ok().and_then(|snapshot| {
-            (matches!(snapshot.state, ProcessState::Ready { pid, port, .. } if pid == stop.expected_pid && port == endpoint.port())
-                && snapshot.observed.elapsed() <= SNAPSHOT_MAX_AGE && snapshot.activity == Activity::Idle)
-                .then_some(endpoint)
-        })
+        let snapshot = self.shared.snapshot.lock().ok()?;
+        match snapshot.state {
+            ProcessState::Ready { pid, listener, .. }
+                if pid == stop.expected_pid
+                    && listener.endpoint == endpoint
+                    && snapshot.observed.elapsed() <= SNAPSHOT_MAX_AGE
+                    && snapshot.activity == Activity::Idle =>
+            {
+                Some(listener)
+            }
+            _ => None,
+        }
     }
     fn stop_if_idle(&mut self, stop: IdleStop) {
         let result = self.try_stop_if_idle(&stop);
@@ -511,9 +557,10 @@ impl Worker {
         let _ = stop.reply.try_send(result);
     }
     fn try_stop_if_idle(&mut self, stop: &IdleStop) -> Result<bool, String> {
-        let Some(endpoint) = self.idle_stop_endpoint(stop) else {
+        let Some(listener) = self.idle_stop_listener(stop) else {
             return Ok(false);
         };
+        let endpoint = listener.endpoint;
         if !self.current.running()?
             || !self.job.contains(&self.current)
             || !self.owns_instance(&self.current)
@@ -524,9 +571,7 @@ impl Worker {
         // another worker iteration's Ready B activity. Re-read native sockets rather than trust
         // the controller's cache (or even our earlier cached Idle) at this destructive boundary.
         let rows = platform::tcp_rows()?;
-        if !rows
-            .iter()
-            .any(|row| row.pid == stop.expected_pid && row.probe_address() == Some(endpoint))
+        if Listener::confirmed(&rows, stop.expected_pid, endpoint) != Some(listener)
             || http::activity(&rows, &self.current, endpoint, &self.probes) != Activity::Idle
         {
             return Ok(false);
@@ -540,13 +585,11 @@ impl Worker {
         // Re-sample sockets after filesystem/ownership checks, then bind the final fresh Ready
         // decision and accepted marker under one short lock. Never hold that lock for OS I/O.
         let fresh = platform::tcp_rows()?;
-        if !fresh
-            .iter()
-            .any(|row| row.pid == stop.expected_pid && row.probe_address() == Some(endpoint))
+        if Listener::confirmed(&fresh, stop.expected_pid, endpoint) != Some(listener)
             || http::activity(&fresh, &self.current, endpoint, &self.probes) != Activity::Idle
             || !self.current.running()?
             || !self.job.contains(&self.current)
-            || self.idle_stop_endpoint(stop) != Some(endpoint)
+            || self.idle_stop_listener(stop) != Some(listener)
         {
             return Ok(false);
         }
@@ -558,7 +601,7 @@ impl Worker {
             .map_err(|_| "managedSupervisorStateUnavailable".to_owned())?;
         if Instant::now() >= stop.deadline
             || self.shared.cancel.load(Ordering::Acquire)
-            || !matches!(snapshot.state, ProcessState::Ready { pid, port, .. } if pid == stop.expected_pid && port == endpoint.port())
+            || !matches!(snapshot.state, ProcessState::Ready { pid, listener: now, .. } if pid == stop.expected_pid && now == listener)
             || snapshot.observed.elapsed() > SNAPSHOT_MAX_AGE
             || snapshot.activity != Activity::Idle
             || stop
@@ -579,8 +622,7 @@ impl Worker {
         snapshot.state = marker;
         snapshot.activity = Activity::Unknown;
         snapshot.observed = Instant::now();
-        snapshot.image = None;
-        snapshot.handoff_image = None;
+        snapshot.proof = None;
         self.shared.cancel.store(true, Ordering::Release);
         drop(snapshot);
         // No further locks or fallible/allocating work between acceptance and the native stop.
@@ -603,7 +645,15 @@ impl Worker {
     }
     fn event(&mut self, event: logs::Event) {
         match event {
-            logs::Event::Listener { port, tls, startup } => {
+            logs::Event::Listener {
+                port,
+                host,
+                tls,
+                startup,
+            } => {
+                if let Some(host) = host {
+                    self.preferred_family_v6 = host.is_ipv6();
+                }
                 self.shared.log(format!(
                     "managedListenerHint port={port} startup={startup} tls={tls}"
                 ));
@@ -680,20 +730,18 @@ impl Worker {
             return Err("managedTlsListenerUnsupported".into());
         }
         if self.pending.is_some() || !alive {
-            self.find_replacement(&rows)?;
+            self.find_replacement(alive)?;
             if self.candidate.is_some() {
-                self.observe_candidate(&rows, alive)?;
-                return Ok(());
+                return self.observe_candidate(&rows, alive);
             }
             if self.pending.is_some() {
-                self.shared.publish(
-                    ProcessState::Handoff {
-                        previous_pid: self.current.pid,
-                    },
-                    Activity::Unknown,
-                );
-                return Ok(());
+                return Err("managedReplacementIdentityMismatch".into());
             }
+        }
+        // A confirmed failed replacement may leave the original process running. It must
+        // pass all normal job, health, database lock and listener checks again below. Never
+        // restart the old image or discard the persisted update intent here.
+        if !alive {
             // Job membership is atomic at creation, but allow two snapshots for the exiting
             // process's final pipe line and the successor's first listener to become observable.
             let seen = self.exit_seen.get_or_insert_with(Instant::now);
@@ -758,17 +806,16 @@ impl Worker {
                 return Err("managedInstanceOwnershipUnconfirmed".into());
             }
             let fresh = platform::tcp_rows()?;
-            if !fresh
-                .iter()
-                .any(|r| r.pid == self.current.pid && r.probe_address() == Some(endpoint))
-            {
-                return Err("managedListenerChangedDuringProbe".into());
+            let listener = Listener::confirmed(&fresh, self.current.pid, endpoint)
+                .ok_or_else(|| "managedListenerChangedDuringProbe".to_owned())?;
+            if !self.current.running()? || !self.job.contains(&self.current) {
+                return Err("managedProcessOwnershipLost".into());
             }
             self.endpoint = Some(endpoint);
             let activity = http::activity(&fresh, &self.current, endpoint, &self.probes);
             self.shared.ready(
                 &self.current,
-                endpoint,
+                listener,
                 reply.json["version"]
                     .as_str()
                     .unwrap_or_default()
@@ -807,8 +854,9 @@ impl Worker {
         endpoints.sort_by_key(|e| {
             (
                 Some(e.port()) != self.listener_hint,
-                Some(*e) != self.endpoint,
+                Some(e.port()) != self.endpoint.map(|old| old.port()),
                 e.port() != self.configured_port,
+                e.is_ipv6() != self.preferred_family_v6,
             )
         });
         // Prefer the observed/confirmed service port; round-robin only when none is confirmed so
@@ -825,49 +873,62 @@ impl Worker {
         self.probe_cursor = self.probe_cursor.wrapping_add(1);
         Some(endpoints[chosen])
     }
-    fn find_replacement(&mut self, rows: &[TcpRow]) -> Result<(), String> {
+    fn find_replacement(&mut self, old_alive: bool) -> Result<(), String> {
+        let holder = self
+            .instance_lock()
+            .and_then(|lock| u32::try_from(lock["pid"].as_u64()?).ok());
         if let Some(candidate) = &self.candidate {
-            if candidate.running()? && self.job.contains(candidate) {
-                return Ok(());
+            if candidate.running()? {
+                if !self.job.contains(candidate) {
+                    return Err("managedReplacementOutsideJob".into());
+                }
+                // An unannounced candidate without a lock is tentative. Never let an
+                // unrelated child hold up the actual lock owner, even once selected.
+                if self.pending.is_some()
+                    || holder == Some(candidate.pid)
+                    || holder.is_none() && !candidate.image.same_file(&self.current.image)
+                {
+                    return Ok(());
+                }
+            } else {
+                self.shared.log(format!(
+                    "managedReplacementExited pid={} code={:?}",
+                    candidate.pid,
+                    candidate.exit_code()
+                ));
+                self.pending = None;
             }
-            self.shared.log(format!(
-                "managedReplacementExited pid={} code={:?}",
-                candidate.pid,
-                candidate.exit_code()
-            ));
             self.candidate = None;
             self.shared.set_handoff(None);
-            if self.pending.is_some() {
-                return Err("managedReplacementExitedBeforeReady".into());
+            if old_alive {
+                return Ok(());
             }
         }
         let members: HashSet<u32> = self.job.pids()?.into_iter().collect();
         // At most one entry per bounded job member (8192). Do not repeatedly open/adopt a process
         // which already failed qualification; disappearance or a new explicit handoff releases it.
         self.rejected.retain(|pid, _| members.contains(pid));
-        let mut candidates = Vec::new();
         if let Some(pending) = &self.pending {
-            candidates.push(pending.pid);
-        }
-        candidates.extend(
-            rows.iter()
-                .filter(|r| r.state == 2 && r.pid != self.current.pid && members.contains(&r.pid))
-                .map(|r| r.pid),
-        );
-        // A successor may be legitimately migrating with no listening socket yet. Query handles
-        // only after the original exited; tool children are rejected by image/dir/job validation.
-        if !self.current.running()? {
-            candidates.extend(members.iter().copied().filter(|p| *p != self.current.pid));
-        }
-        candidates.sort();
-        candidates.dedup();
-        for pid in candidates {
-            if !members.contains(&pid) {
-                if self.pending.as_ref().is_some_and(|p| p.pid == pid) {
+            if !members.contains(&pending.pid) {
+                if !platform::exited(pending.pid) {
                     return Err("managedReplacementOutsideJob".into());
                 }
-                continue;
+                self.shared
+                    .log(format!("managedReplacementExited pid={}", pending.pid));
+                self.pending = None;
+                self.shared.set_handoff(None);
+                if old_alive {
+                    return Ok(());
+                }
             }
+        }
+        let candidates = replacement_pids(
+            &members,
+            self.current.pid,
+            self.pending.as_ref().map(|p| p.pid),
+            holder,
+        );
+        for pid in candidates {
             if let Some(rejected) = self.rejected.get(&pid) {
                 if self
                     .pending
@@ -951,14 +1012,37 @@ impl Worker {
                     version: pending.version.clone(),
                     image: candidate.image.clone(),
                 }));
+            } else if candidate.image.same_file(&self.current.image)
+                && !self.owns_instance(&candidate)
+            {
+                // NF launches plugin, integrity and watcher workers from its own EXE. They
+                // never own the instance lock. Reconsider on the next poll if it appears.
+                continue;
             }
+            self.exit_seen = None;
             self.candidate = Some(candidate);
             return Ok(());
         }
         Ok(())
     }
     fn observe_candidate(&mut self, rows: &[TcpRow], old_alive: bool) -> Result<(), String> {
-        let pid = self.candidate.as_ref().unwrap().pid;
+        let candidate = self.candidate.as_ref().unwrap();
+        let pid = candidate.pid;
+        let expected = self
+            .pending
+            .as_ref()
+            .map(|p| p.version.clone())
+            .or_else(|| platform::release_version(candidate.image.path()))
+            .ok_or_else(|| "managedReplacementVersionUnavailable".to_owned())?;
+        if self.pending.is_none() && !old_alive && self.owns_instance(candidate) {
+            // Detached Windows successors don't inherit the first child's log pipe. The
+            // next migration can still be pinned once the new process owns this HOME.
+            self.shared.set_handoff(Some(HandoffImage {
+                pid,
+                image: candidate.image.clone(),
+                version: expected.clone(),
+            }));
+        }
         let Some(endpoint) = self.choose_endpoint(rows, pid) else {
             self.shared.publish(
                 ProcessState::Handoff {
@@ -970,12 +1054,6 @@ impl Worker {
             return Ok(());
         };
         let candidate = self.candidate.as_ref().unwrap();
-        let expected = self
-            .pending
-            .as_ref()
-            .map(|p| p.version.clone())
-            .or_else(|| platform::release_version(candidate.image.path()))
-            .ok_or_else(|| "managedReplacementVersionUnavailable".to_owned())?;
         let reply = match http::request(
             &self.job,
             candidate,
@@ -1035,12 +1113,9 @@ impl Worker {
             return Ok(());
         }
         let fresh = platform::tcp_rows()?;
-        if !candidate.running()?
-            || !self.job.contains(candidate)
-            || !fresh
-                .iter()
-                .any(|r| r.pid == pid && r.probe_address() == Some(endpoint))
-        {
+        let listener = Listener::confirmed(&fresh, pid, endpoint)
+            .ok_or_else(|| "managedReplacementOwnershipChanged".to_owned())?;
+        if !candidate.running()? || !self.job.contains(candidate) {
             return Err("managedReplacementOwnershipChanged".into());
         }
         self.shared.log(format!(
@@ -1050,7 +1125,6 @@ impl Worker {
         ));
         // Swap only after the new process, its actual locked executable, this HOME's instance lock,
         // its TCP listener and version-bearing ready JSON all agree. No blind restart of old exe.
-        self.shared.set_handoff(None);
         self.current = self.candidate.take().unwrap();
         self.accepted_signal_pid = None;
         self.expected_version = expected;
@@ -1058,9 +1132,10 @@ impl Worker {
         self.exit_seen = None;
         self.endpoint = Some(endpoint);
         self.listener_hint = Some(endpoint.port());
+        self.preferred_family_v6 = endpoint.is_ipv6();
         self.shared.ready(
             &self.current,
-            endpoint,
+            listener,
             reply.json["version"]
                 .as_str()
                 .unwrap_or_default()
@@ -1090,29 +1165,28 @@ impl Worker {
                 .and_then(|k| k.as_str())
                 == Some("migrating")
     }
-    fn owns_instance(&self, process: &Process) -> bool {
-        let path = self.home.join("narrafork.lock");
-        let Ok(mut file) = OpenOptions::new()
+    fn instance_lock(&self) -> Option<serde_json::Value> {
+        let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-        else {
-            return false;
-        };
-        let Ok(metadata) = file.metadata() else {
-            return false;
-        };
+            .open(self.home.join("narrafork.lock"))
+            .ok()?;
+        let metadata = file.metadata().ok()?;
         if !metadata.is_file()
             || metadata.len() > 32768
             || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
         {
-            return false;
+            return None;
         }
         let mut bytes = Vec::new();
-        if (&mut file).take(32769).read_to_end(&mut bytes).is_err() || bytes.len() > 32768 {
-            return false;
+        (&mut file).take(32769).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > 32768 {
+            return None;
         }
-        let Ok(lock) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        serde_json::from_slice(&bytes).ok()
+    }
+    fn owns_instance(&self, process: &Process) -> bool {
+        let Some(lock) = self.instance_lock() else {
             return false;
         };
         if lock.get("pid").and_then(|p| p.as_u64()) != Some(process.pid as u64) {
@@ -1169,25 +1243,31 @@ impl Worker {
             if self.terminal || self.pending.is_some() || self.candidate.is_some() {
                 return Err(not_ready("managedSignalStateNotReady"));
             }
-            let state_ready = self.shared.snapshot.lock().is_ok_and(
-                |s| matches!(s.state, ProcessState::Ready { pid, port, .. } if pid == requested_pid
-                    && self.endpoint.is_some_and(|endpoint| endpoint.ip().is_loopback() && endpoint.port() == port)),
-            );
-            if !state_ready || !self.owns_instance(&self.current) {
+            let listener = self
+                .shared
+                .snapshot
+                .lock()
+                .ok()
+                .and_then(|snapshot| match snapshot.state {
+                    ProcessState::Ready { pid, listener, .. } if pid == requested_pid => {
+                        Some(listener)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| not_ready("managedSignalStateNotReady"))?;
+            let endpoint = listener.endpoint;
+            if self.endpoint != Some(endpoint)
+                || !endpoint.ip().is_loopback()
+                || !self.owns_instance(&self.current)
+            {
                 return Err(not_ready("managedSignalOwnershipUnconfirmed"));
             }
-            let endpoint = self
-                .endpoint
-                .ok_or_else(|| not_ready("managedSignalEndpointUnavailable"))?;
             if pid_bound {
                 if !self.current.running().unwrap_or(false) || !self.job.contains(&self.current) {
                     return Err("managedSignalNotReady".into());
                 }
                 let rows = platform::tcp_rows().map_err(|_| "managedSignalNotReady".to_owned())?;
-                if !rows
-                    .iter()
-                    .any(|row| row.pid == requested_pid && row.probe_address() == Some(endpoint))
-                {
+                if Listener::confirmed(&rows, requested_pid, endpoint) != Some(listener) {
                     return Err("managedSignalNotReady".into());
                 }
             }
@@ -1206,21 +1286,12 @@ impl Worker {
                 &mut self.probes,
                 &signal.cancel,
             )
-            .map_err(|error| {
-                if pid_bound
-                    && matches!(
-                        error.as_str(),
-                        "managedRequestProcessNotOwned"
-                            | "managedRequestSocketNotOwned"
-                            | "managedResponseOwnerExited"
-                    )
-                {
-                    "managedSignalNotReady".to_owned()
-                } else {
-                    error
-                }
-            })?;
-            if health(&ready, &self.expected_version)? != Health::Ready {
+            // No POST has been attempted. The controller can retry a failed probe after it
+            // observes this PID Ready again, including transient TCP/HTTP read failures.
+            .map_err(|error| not_ready(&error))?;
+            if health(&ready, &self.expected_version).map_err(|error| not_ready(&error))?
+                != Health::Ready
+            {
                 return Err(not_ready("managedSignalServiceNotReady"));
             }
             if requested_pid != self.current.pid {
@@ -1229,6 +1300,7 @@ impl Worker {
             if Instant::now() >= signal.deadline || self.shared.cancel.load(Ordering::Acquire) {
                 return Err("managedSignalCancelled".into());
             }
+            self.accepted_signal_pid = None;
             let reply = http::request(
                 &self.job,
                 &self.current,
@@ -1238,45 +1310,47 @@ impl Worker {
                 Some(&self.token),
                 &mut self.probes,
                 &signal.cancel,
-            )
-            .map_err(|error| {
-                if pid_bound
-                    && matches!(
-                        error.as_str(),
-                        "managedRequestProcessNotOwned"
-                            | "managedRequestSocketNotOwned"
-                            | "managedResponseOwnerExited"
-                    )
-                {
-                    "managedSignalNotReady".to_owned()
-                } else {
-                    error
-                }
-            })?;
-            if (reply.status == 202 && reply.json["success"].as_bool() == Some(true))
-                || (reply.status == 409 && reply.json["success"].as_bool() == Some(false))
-            {
-                self.accepted_signal_pid = Some(requested_pid);
-                self.shared.log(format!(
-                    "managedGracefulSignalAccepted pid={}",
-                    self.current.pid
-                ));
-                Ok(())
-            } else {
-                Err("managedGracefulSignalRejected".into())
+            )?;
+            // After the POST even an inconclusive transport failure must not be replayed.
+            if !signal_accepted(&reply) {
+                return Err("managedGracefulSignalRejected".into());
             }
+            self.accepted_signal_pid = Some(requested_pid);
+            self.shared.log(format!(
+                "managedGracefulSignalAccepted pid={}",
+                self.current.pid
+            ));
+            Ok(())
         })();
         let _ = signal.reply.try_send(result);
     }
 }
 
-#[derive(PartialEq, Eq)]
+// 409/false also covers a missing shutdown handler. Only an explicit acceptance starts
+// the idle termination grace period.
+fn signal_accepted(reply: &http::Reply) -> bool {
+    reply.status == 202 && reply.json["success"].as_bool() == Some(true)
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Health {
     Ready,
     Starting,
     Migrating,
 }
 fn health(reply: &http::Reply, expected_version: &str) -> Result<Health, String> {
+    // The startup page can precede its version snapshot. The main dispatcher also returns
+    // 503/not_ready while database readers are unavailable, regardless of recovery status.
+    if reply.status == 503 {
+        return Ok(if reply.json["status"] == "migrating" {
+            Health::Migrating
+        } else {
+            Health::Starting
+        });
+    }
+    if reply.status != 200 {
+        return Err("managedHealthHttpStatusInvalid".into());
+    }
     let version = reply
         .json
         .get("version")
@@ -1298,16 +1372,6 @@ fn health(reply: &http::Reply, expected_version: &str) -> Result<Health, String>
         .and_then(|s| s.as_str())
         .ok_or_else(|| "managedHealthStatusMissing".to_owned())?;
     let readiness = reply.json.get("readiness").and_then(|s| s.as_str());
-    if reply.status == 503 && (status == "starting" || status == "migrating") {
-        return Ok(if status == "migrating" {
-            Health::Migrating
-        } else {
-            Health::Starting
-        });
-    }
-    if reply.status != 200 {
-        return Err("managedHealthHttpStatusInvalid".into());
-    }
     if reply.json.get("platform").and_then(|s| s.as_str()) != Some("windows")
         || !reply
             .json
@@ -1320,15 +1384,13 @@ fn health(reply: &http::Reply, expected_version: &str) -> Result<Health, String>
     {
         return Err("managedHealthShapeInvalid".into());
     }
-    if status == "failed" || readiness == Some("failed") {
-        return Err("managedStartupRecoveryFailed".into());
-    }
-    if status == "recovering" || matches!(readiness, Some("starting" | "recovering")) {
-        return Ok(Health::Migrating);
-    }
-    if status == "ok" && matches!(readiness, None | Some("ready")) {
-        Ok(Health::Ready)
-    } else {
-        Err("managedHealthNotReady".into())
+    // Recovery describes narrator continuations. NF deliberately keeps the work page and
+    // repair controls available while a continuation awaits input or recovery has failed.
+    match (status, readiness) {
+        ("ok", None | Some("ready"))
+        | ("recovering", Some("recovering"))
+        | ("failed", Some("failed")) => Ok(Health::Ready),
+        (_, Some("starting")) => Ok(Health::Starting),
+        _ => Err("managedHealthNotReady".into()),
     }
 }
