@@ -568,7 +568,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         check(before.pid == livePid(active) && before.task == main { manager.taskId } && before.task > 0)
         // Resume the existing task as Recents does, with no new launcher intent.
         @Suppress("DEPRECATION")
-        val task = am.appTasks.single { it.taskInfo.id == before.task }
+        val task = am.appTasks.single { it.taskInfo?.id == before.task }
         val recentsHome = home()
         observe(1_000) { check(atHome() && originalPages() && gate.releasedAt.get() == 0L) }
         task.moveToFront()
