@@ -292,6 +292,129 @@ public class WebContinuityTest {
         paneLimit=1;activity.policyChanged$main(false,activity.getPolicyGeneration$main());idle();
         assertShown(loads.get(1));assertEquals(ID2,activity.getCurrent$main());assertEquals(2,loads.size());
     }
+    @Test public void offlineSettingsSurviveHomeWithoutResettingTheRoute() {
+        click(findDescription(root(),"Global settings"),"global settings");
+        click(entry("Appearance"),"appearance");
+        ConnectivityManager cm=activity.getSystemService(ConnectivityManager.class);
+        Shadows.shadowOf(cm).setNetworkCapabilities(cm.getActiveNetwork(),ShadowNetworkCapabilities.newInstance());idle();
+        leave();resume();
+        assertEquals("settingsCategory",activity.getScreen$main());
+        assertNotNull(findDescription(root(),"Theme"));
+    }
+    @Test public void ordinaryHomeDoesNotReplaceThePageWithAHiddenNotice() throws Exception {
+        loadFirstTab();WebView first=loads.get(0);
+        openNewTabFromOverview("New tab on "+NAME);WebView active=loads.get(1);
+        String selection=activity.getSelectedTabId$main();
+        for(int visit=0;visit<2;visit++) {
+            leave();
+            assertNull(find(root(),v->v instanceof TextView && "Site hidden.".contentEquals(((TextView)v).getText())));
+            assertNoHiddenUi(active);
+            deferList=deferNetwork=true;
+            if(visit==1)controller.newIntent(Intent.makeMainActivity(activity.getComponentName()));
+            resume();assertNoBackgroundViewOrLaunch();releaseList();idle();assertNoBackgroundViewOrLaunch();
+            releaseNetwork();idle();assertShown(active);assertEquals(selection,activity.getSelectedTabId$main());
+            assertFalse(first.isAttachedToWindow());assertEquals(List.of(first,active),loads);assertEquals(2,opens);
+            assertEquals(0,Shadows.shadowOf(active).getReloadInvocations());
+        }
+    }
+    @Test public void losingOneRendererWhileAwayRecoversTheOtherLiveTab() throws Exception {
+        loadFirstTab();WebView first=loads.get(0);String original=activity.getSelectedTabId$main();
+        openNewTabFromOverview("New tab on "+NAME);WebView active=loads.get(1);
+        leave();
+        assertTrue(Shadows.shadowOf(active).getWebViewClient().onRenderProcessGone(active,new android.webkit.RenderProcessGoneDetail(){
+            @Override public boolean didCrash(){return false;}
+            @Override public int rendererPriorityAtExit(){return WebView.RENDERER_PRIORITY_WAIVED;}
+        }));
+        idle();assertTrue(Shadows.shadowOf(active).wasDestroyCalled());assertNoBackgroundViewOrLaunch();
+        resume();assertShown(first);assertEquals(original,activity.getSelectedTabId$main());assertEquals(2,opens);
+        assertEquals(List.of(first,active),loads);assertEquals(0,Shadows.shadowOf(first).getReloadInvocations());
+    }
+    @Test public void disconnectedServerHasADirectSiteAction() throws Exception {
+        menuItem("Disconnect");assertFalse(selected);
+        button("Open site");assertTrue(selected);assertEquals(1,opens);
+        releaseOpen();idle();assertShown(loads.get(0));assertSingleNavigation(loads.get(0));
+    }
+    @Test public void duplicateLauncherAboveTheBrowserDoesNotReplaceTheLiveManager() throws Exception {
+        loadFirstTab();WebView web=loads.get(0);leave();
+        int commands=operations.size();
+        ActivityController<MainActivity> duplicate=Robolectric.buildActivity(MainActivity.class,
+                Intent.makeMainActivity(activity.getComponentName()));
+        MainActivity extra=duplicate.get();
+        Shadows.shadowOf(extra).setIsTaskRoot(false);
+        duplicate.create();assertEquals(activity.getTaskId(),extra.getTaskId());
+        assertTrue(extra.isFinishing());duplicate.destroy();idle();
+        assertEquals("duplicate launcher opened a second core",commands,operations.size());
+        resume();assertShown(web);assertSingleNavigation(web);
+    }
+    @Test public void connectOnlyDoesNotChooseWebsiteSignIn() {
+        menuItem("Disconnect");button("Connect only");
+        assertTrue(selected);assertEquals(0,opens);assertTrue(loads.isEmpty());
+        assertNotNull(findDescription(root(),"Open site, "+NAME));
+    }
+    @Test public void connectionResponseAfterLeavingHomeCannotOpenASite() throws Exception {
+        menuItem("Disconnect");deferList=true;button("Open site");
+        assertNotNull(pendingList);assertEquals(0,opens);
+        click(findDescription(root(),"Global settings"),"leave the server list");
+        releaseList();idle();assertEquals("settings",activity.getScreen$main());
+        assertNoBackgroundViewOrLaunch();assertEquals(0,opens);
+    }
+    @Test public void losingConnectivityStillRevokesTheSiteAndFileAccess() throws Exception {
+        loadFirstTab();WebView first=loads.get(0);
+        ConnectivityManager cm=activity.getSystemService(ConnectivityManager.class);
+        Shadows.shadowOf(cm).setNetworkCapabilities(cm.getActiveNetwork(),ShadowNetworkCapabilities.newInstance());idle();
+        leave();resume();assertNoBackgroundViewOrLaunch();
+        assertTrue(Shadows.shadowOf(first).wasDestroyCalled());assertEquals("home",activity.getScreen$main());
+        assertSingleNavigation(first);
+    }
+    private void checkPhoneActions(int width,float fontScale,boolean dark,boolean chinese) throws Exception {
+        menuItem("Disconnect");
+        Configuration config=new Configuration(activity.getResources().getConfiguration());
+        config.fontScale=fontScale;
+        activity.getUi$main().setLanguage(chinese?"zh":"en");
+        activity.getUi$main().setTheme(dark?"dark":"light");
+        applyConfiguration(config);
+        assertEquals(width,draw(root()).getWidth());noHorizontalOverflow(root());
+        String open=chinese?"打开网页":"Open site";
+        Button primary=root().findViewWithTag(ID);
+        assertNotNull(primary);assertEquals(open,primary.getText().toString());assertTrue(primary.isShown());
+        assertEquals(open+", "+NAME,primary.getContentDescription().toString());
+        assertTrue(primary.getHeight()>=48 && primary.getWidth()>=100);
+        android.graphics.Rect visible=new android.graphics.Rect();assertTrue(primary.getGlobalVisibleRect(visible));
+        assertEquals(primary.getWidth(),visible.width());assertEquals(primary.getHeight(),visible.height());
+        View secondary=find(root(),v->v instanceof Button && (chinese?"仅连接":"Connect only").contentEquals(((Button)v).getText()));
+        assertNotNull(secondary);assertTrue(secondary.isEnabled() && secondary.getHeight()>=48);
+        if(width<360 || fontScale>1.15f)assertTrue(secondary.getTop()>=primary.getBottom());
+        else assertTrue(secondary.getLeft()>=primary.getRight());
+        click(primary,"direct web action");assertEquals(1,opens);releaseOpen();idle();
+        assertShown(loads.get(0));draw(root());noHorizontalOverflow(root());
+        View actions=findDescription(root(),chinese?"网页操作":"Page actions");
+        assertNotNull(actions);assertTrue(actions.getWidth()>=48 && actions.getHeight()>=48);
+        AlertDialog overview=showOverview();draw(dialogRoot(overview));noHorizontalOverflow(dialogRoot(overview));
+        assertNotNull(findDescription(dialogRoot(overview),(chinese?"关闭标签 ":"Close tab ")+NAME));
+        overview.dismiss();assertSingleNavigation(loads.get(0));
+    }
+    @Test @Config(qualifiers="en-rUS-w320dp-h640dp-mdpi")
+    public void narrowDarkChinesePhoneShowsBothActionsAtLargeScale() throws Exception { checkPhoneActions(320,1.65f,true,true); }
+    @Test @Config(qualifiers="en-rUS-w360dp-h720dp-mdpi")
+    public void lightPhoneFitsBothActionsSideBySide() throws Exception { checkPhoneActions(360,1f,false,false); }
+    @Test @Config(qualifiers="en-rUS-w393dp-h810dp-mdpi")
+    public void englishLargeTextUsesSeparateActionRows() throws Exception { checkPhoneActions(393,1.5f,false,false); }
+    @Test @Config(qualifiers="en-rUS-w640dp-h360dp-land-mdpi")
+    public void landscapePhoneKeepsRoomForTheWebView() throws Exception {
+        loadFirstTab();draw(root());noHorizontalOverflow(root());
+        // ShadowWebView has no layout provider. Measure the actual content slot with the same
+        // LayoutParams on a framework View so LinearLayout distributes the remaining height.
+        WebView pane=loads.get(0);assertShown(pane);
+        ViewGroup parent=(ViewGroup)pane.getParent();int index=parent.indexOfChild(pane);
+        View slot=new View(activity);ViewGroup.LayoutParams params=pane.getLayoutParams();
+        parent.removeViewAt(index);
+        try {
+            parent.addView(slot,index,params);draw(root());
+            assertTrue("landscape content height="+slot.getHeight(),slot.getHeight()>=200);
+            assertEquals(640,slot.getWidth());
+        } finally {parent.removeView(slot);parent.addView(pane,index,params);}
+        assertNotNull(findDescription(root(),"Page actions"));
+    }
     @Test public void settingsKeepTheCurrentCategoryAcrossHomeAndRespectTheBackStack() {
         click(findDescription(root(),"Global settings"),"global settings");
         click(entry("Appearance"),"appearance");

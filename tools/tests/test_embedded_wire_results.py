@@ -45,6 +45,7 @@ def sample():
                         relayDocuments=int(preload), relayChallenges=2*int(preload), relayReports=2*int(preload),
                         prior=dict.fromkeys(storage, prior), saved=dict.fromkeys(storage, marker))
             item['return'] = 80
+            item['openSiteClick'] = 15 if name == 'home_resume' else 0
         elif name.endswith('_outage'):
             item = dict(home=20, pid=pid, denials=1, originRequests=0, quietMs=15000)
         elif name == 'pending_manager_cancel':
@@ -53,8 +54,8 @@ def sample():
             if name == 'multi_tab_close':
                 item = dict(start=10, firstLoaded=20, secondLoaded=30, firstReturned=40, secondReturned=50, returnedAgain=60,
                             closeB=70, finalClose=80, gone=90, ownerPid=pid, exit='shutdown', nonFinalReceipt=False,
-                            nonFinalShutdown=False, finalReceipt=True, finalShutdown=False, firstMemory=f'{i:032x}',
-                            secondMemory=f'{i + 1:032x}', firstLoadingProgress=True, firstLoadedProgress=True,
+                            nonFinalShutdown=False, finalReceipt=True, finalShutdown=False, firstMemory=f'{2*i:032x}',
+                            secondMemory=f'{2*i + 1:032x}', firstLoadingProgress=True, firstLoadedProgress=True,
                             secondLoadingProgress=True, secondLoadedProgress=True, firstDocuments=1, secondDocuments=1,
                             firstPulses=2, secondPulses=3,
                             firstRequestsBeforeClose=10, firstRequestsAfterClose=15, secondRequestsBeforeClose=10,
@@ -62,8 +63,8 @@ def sample():
             else:
                 item = dict(start=10, firstLoaded=20, secondLoaded=30, firstReturned=40, secondReturned=50, returnedAgain=60,
                             home=70, permissionAttempt=80, stop=90, revoked=100, gone=110, ownerPid=pid, exit='shutdown',
-                            shutdownReceipt=True, shutdownEvent=False, servicePermissionDenied=True, firstMemory=f'{i:032x}',
-                            secondMemory=f'{i + 1:032x}', firstLoadingProgress=True, firstLoadedProgress=True,
+                            shutdownReceipt=True, shutdownEvent=False, servicePermissionDenied=True, firstMemory=f'{2*i:032x}',
+                            secondMemory=f'{2*i + 1:032x}', firstLoadingProgress=True, firstLoadedProgress=True,
                             secondLoadingProgress=True, secondLoadedProgress=True, firstDocuments=1, secondDocuments=1,
                             firstPulses=2, secondPulses=3,
                             denialTrafficFirstBefore=5, denialTrafficFirstAfter=7, denialTrafficSecondBefore=5,
@@ -76,7 +77,7 @@ def sample():
                         quietMs=2500, returnQuietMs=2500, exit='killed' if name == 'process_loss' else 'shutdown')
 
         if name in TAB:
-            root_counts = {'document': 2}
+            root_counts = {'document': 3 if name == 'multi_tab_close' else 2}
             first_counts = {'document': 1, 'script': 1, 'subresource': 1, 'challenge': 2, 'report': 2, 'pulse': 2}
             second_counts = dict(first_counts)
             if name == 'multi_tab_close':
@@ -85,8 +86,8 @@ def sample():
                 first_requests, second_requests = item['firstRequestsAfterStop'], item['secondRequestsAfterStop']
             second_counts['pulse'] = item['secondPulses']
             records = [
-                dict(bindingId=f'{i:08x}-1234-4abc-8abc-{1:012x}', requests=2, boundRequests=0,
-                     pulseMemoryMatches=0, pulseMemoryMismatches=0, hits=2, counts=root_counts),
+                dict(bindingId=f'{i:08x}-1234-4abc-8abc-{1:012x}', requests=root_counts['document'], boundRequests=0,
+                     pulseMemoryMatches=0, pulseMemoryMismatches=0, hits=sum(root_counts.values()), counts=root_counts),
                 dict(bindingId=f'{i:08x}-1234-4abc-8abc-{2:012x}', requests=first_requests, boundRequests=first_requests,
                      pulseMemoryMatches=first_counts['pulse'], pulseMemoryMismatches=0,
                      hits=sum(first_counts.values()), counts=first_counts),
@@ -94,6 +95,19 @@ def sample():
                      pulseMemoryMatches=second_counts['pulse'], pulseMemoryMismatches=0,
                      hits=sum(second_counts.values()), counts=second_counts),
             ]
+            item['launcherReturn'] = dict(request=35, recentsHome=51, recentsShown=52, home=53, homeQuietMs=1500, stopped=54, flags=0x10200000,
+                                          shown=56, release=57, tap=58, report=59, sameActivity=True, sameRecord=True,
+                                          taskBefore=42, taskAtHome=42, taskAfter=42, pidBefore=pid, pidAtHome=pid, pidAfter=pid,
+                                          selectedBefore=2, selectedAfter=2, overviewSelected=2, visibility='visible', trustedTap=True,
+                                          bindingId=records[2]['bindingId'], memory=item['secondMemory'], rootDocuments=2,
+                                          firstDocuments=1, secondDocuments=1)
+            item['launcherReturn']['return'] = 55
+            # Insert the observed 1500 ms interval into the ordered nanoTime samples.
+            for field in ('stopped', 'return', 'shown', 'release', 'tap', 'report'):
+                item['launcherReturn'][field] += 1_500_000_000
+            for field in ('returnedAgain', 'closeB', 'finalClose', 'home', 'permissionAttempt', 'stop', 'revoked', 'gone'):
+                if field in item:
+                    item[field] += 1_500_000_000
         else:
             if name in WIRE[:4]:
                 observed = {'document': 1, 'script': 1, 'subresource': 1, 'challenge': 2, 'report': 2}
@@ -114,6 +128,44 @@ def sample():
                                        hitTotal=sum(record['hits'] for record in records), stages=records)
         out['nf_wire_' + name] = item
     return out
+
+
+def current_sample():
+    """Include v2 preload, notification and revoke timing alongside the new launcher evidence."""
+    data = sample()
+    for name in WIRE:
+        item = data['nf_wire_' + name]
+        current = name in ('background_close', 'pending_cancel')
+        item.update(lifecycleVersion=2, backgroundMode='all' if name in TAB else 'current' if current else 'off')
+        if name in WIRE[:4]:
+            preload = name.startswith('preload_')
+            item.update(noWebTask=True, homeQuietMs=1500, firstWindow='manager' if preload else 'browser',
+                        preloadTrigger={'preload_http': 'manual', 'preload_socks': 'automatic'}.get(name, 'none'),
+                        notificationsEnabled=name not in ('pending_open_home', 'preload_http'))
+            if name == 'pending_open_home':
+                item['return'] = 30
+                item.update(shown=36, documentRelease=37)
+            else:
+                item.update(home=75, documentRelease=36 if preload else 0)
+        elif name.endswith('_outage'):
+            item.update(noWebTask=True, proxyAttempt=10, preShowQuietMs=750)
+        elif name in REVOKE:
+            item.update(shown=10, notificationAt=15 if current else 0, noWebTask=not current,
+                        preShowQuietMs=750 if current else 0, permissionLoss=None)
+            if name == 'background_close':
+                item['permissionLoss'] = dict(lost=41, enabled=42, shown=44, notificationAt=45, home=46,
+                                              deniedQuietMs=1500, unpresentedQuietMs=1500, pid=item['pid'], documents=1)
+                item['permissionLoss']['return'] = 43
+            elif name == 'pending_cancel':
+                item['priorRequest'] = 5
+            else:
+                item['home'] = 45
+        elif name in TAB:
+            item.update(shown=12, notificationAt=15, preShowQuietMs=750)
+        elif name == 'pending_manager_cancel':
+            item.update(noWebTask=True, disconnect=dict(priorRequest=10, stop=20, lateRelease=30, gone=40,
+                        preShowQuietMs=750, quietMs=2500, documents=1, lateReports=0, lateRequests=0, pid=3000))
+    return data
 
 
 def transcript(fields):
@@ -163,6 +215,13 @@ class EmbeddedWireResults(unittest.TestCase):
         self.invalid('home_resume', dict(home=39, firstRelease=49, firstReport=81, secondRelease=89, tap=111, trustedTap=False,
                     firstProof='wrong', secondNonce='f'*32, shownPid=123, documents=2, blocked=1, blockedAttempts=0))
 
+    def test_home_requires_the_selected_server_button_before_navigation(self):
+        for clicked in (False, None, 10, 35):
+            self.invalid('home_resume', {'openSiteClick': clicked})
+        self.invalid('preload_http', {'openSiteClick': 15})
+        self.data['nf_wire_home_resume'].pop('openSiteClick')
+        self.reject(self.data)
+
     def test_both_preloads_require_delayed_document_and_each_proxy_hop(self):
         for name in ['preload_http', 'preload_socks']:
             self.invalid(name, dict(documentRelease=19, firstRequest=29, earlyBrowserWindows=1, relayDocuments=0,
@@ -188,6 +247,68 @@ class EmbeddedWireResults(unittest.TestCase):
                     firstRequestsAfterClose=9, quietMs=2499, exit='killed'))
         self.invalid('multi_tab_revoke', dict(servicePermissionDenied=False, shutdownReceipt=False,
                     firstPulses=0, secondPulses=0, returnQuietMs=2499, firstRequestsAfterStop=11))
+
+    def test_current_instrumentation_requires_both_launcher_returns_and_button(self):
+        self.data = current_sample()
+        result = smoke.result_fields(transcript(self.data))
+        self.assertEqual(result['wire']['home_resume']['openSiteClick'], 15)
+        self.invalid('home_resume', {'openSiteClick': 0})
+        for name in TAB:
+            resume = result['wire'][name]['launcherReturn']
+            self.assertEqual(resume['selectedAfter'], 2)
+            self.invalid(name, {'backgroundMode': 'current', 'launcherReturn': dict(resume, sameActivity=False)})
+
+    def test_each_launcher_return_field_is_required(self):
+        for name in TAB:
+            key = 'nf_wire_' + name
+            self.invalid(name, {'launcherReturn': None})
+            missing = copy.deepcopy(self.data)
+            missing[key].pop('launcherReturn')
+            self.reject(missing)
+            for field in self.data[key]['launcherReturn']:
+                with self.subTest(case=name, missing=field):
+                    data = copy.deepcopy(self.data)
+                    data[key]['launcherReturn'].pop(field)
+                    self.reject(data)
+
+    def test_launcher_requires_the_same_browser_second_tab_and_trusted_touch(self):
+        for name in TAB:
+            key = 'nf_wire_' + name
+            item = self.data[key]
+            resume = item['launcherReturn']
+            changes = dict(request=41, recentsHome=50, recentsShown=51, home=50, homeQuietMs=1499, stopped=52, flags=0x10000000,
+                           shown=resume['return'], release=resume['shown'], tap=resume['release'],
+                           report=item['returnedAgain'], sameActivity=False, sameRecord=1,
+                           taskBefore=0, taskAtHome=43, taskAfter=44, pidBefore=1, pidAtHome=2, pidAfter=3,
+                           selectedBefore=1, selectedAfter=1, overviewSelected=1, trustedTap=1, visibility='hidden',
+                           memory=item['firstMemory'], bindingId=item['fixtureEvidence']['stages'][1]['bindingId'],
+                           rootDocuments=3, firstDocuments=True, secondDocuments=2)
+            changes['return'] = 52
+            for field, value in changes.items():
+                with self.subTest(case=name, changed=field):
+                    data = copy.deepcopy(self.data)
+                    data[key]['launcherReturn'][field] = value
+                    self.reject(data)
+
+    def test_launcher_rejects_replays_and_reloads_even_with_consistent_totals(self):
+        item = self.data['nf_wire_multi_tab_close']
+        other = self.data['nf_wire_multi_tab_revoke']
+        self.invalid('multi_tab_revoke', {'firstMemory': item['secondMemory']})
+        self.invalid('multi_tab_close', {'launcherReturn': dict(item['launcherReturn'], flags=0x14200000)})
+        self.invalid('multi_tab_revoke', {'launcherReturn': dict(other['launcherReturn'], sameActivity=1)})
+        for name in TAB:
+            for index, resource in ((0, 'document'), (1, 'script'), (2, 'subresource'), (2, 'document')):
+                with self.subTest(case=name, stage=index, resource=resource):
+                    data = copy.deepcopy(self.data)
+                    proof = data['nf_wire_' + name]['fixtureEvidence']
+                    stage = proof['stages'][index]
+                    stage['counts'][resource] += 1
+                    stage['hits'] += 1
+                    proof['hitTotal'] += 1
+                    if index == 0:
+                        stage['requests'] += 1
+                        proof['requestTotal'] += 1
+                    self.reject(data)
 
     def test_wire_records_require_unique_fixture_binding_pid_and_request_totals(self):
         clone = copy.deepcopy(self.data)

@@ -131,8 +131,15 @@ internal class NativePages(private val a: MainActivity) {
                 true,
             )
         )
-        val feedback = ui.text(t("正在读取设置…", "Loading settings…"))
+        ui.gap(box, 10)
+        val feedback = ui.note(t("正在读取设置…", "Loading settings…")).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         box.addView(feedback)
+        fun report(message: String, warning: Boolean = false) {
+            ui.styleNote(feedback, warning)
+            feedback.text = message
+        }
         a.core.request(cmd("network.get")) { reply ->
             if (token != stamp || !a.ready) return@request
             val state = runCatching {
@@ -141,7 +148,8 @@ internal class NativePages(private val a: MainActivity) {
             }
                 .getOrNull()
             if (state == null) {
-                feedback.text = t("无法读取网络设置。请重试。", "Could not load network settings. Please retry.")
+                report(t("无法读取网络设置。请重试。", "Could not load network settings. Please retry."), warning = true)
+                ui.gap(box, 8)
                 box.addView(
                     ui.primary(t("重试", "Retry")) {
                         box.removeAllViews()
@@ -163,24 +171,24 @@ internal class NativePages(private val a: MainActivity) {
             fun show(value: HostNetworkState) {
                 saved.text = t("已保存：", "Saved: ") + describe(value.proxy)
                 active.text = t("当前生效：", "Active: ") + describe(value.activeProxy)
-                feedback.text =
-                    if (value.restartRequired)
-                        t(
-                            "已保存，重启应用生效。当前连接继续使用上面的生效配置。",
-                            "Saved. Restart the app to apply. Current connections keep the active configuration above.",
-                        )
-                    else t("已保存的配置正在生效。", "The saved configuration is active.")
+                val status = if (value.restartRequired) t(
+                    "已保存，重启应用生效。当前连接继续使用上面的生效配置。",
+                    "Saved. Restart the app to apply. Current connections keep the active configuration above.",
+                ) else t("已保存的配置正在生效。", "The saved configuration is active.")
+                report(status)
             }
+            box.removeView(feedback)
             val connection = ui.panel()
             connection.addView(active)
             connection.addView(saved)
+            ui.gap(connection, 6)
+            ui.rule(connection)
+            ui.gap(connection, 6)
             networkStatus = ui.text("", 14, false, true).also(connection::addView)
-            networkRetry =
-                ui.button(t("重试网页网络设置", "Retry WebView network settings")) {
-                        a.configureWebNetwork { if (token == stamp && a.ready) networkChanged() }
-                        networkChanged()
-                    }
-                    .also(connection::addView)
+            networkRetry = ui.button(t("重试网页网络设置", "Retry WebView network settings")) {
+                a.configureWebNetwork { if (token == stamp && a.ready) networkChanged() }
+                networkChanged()
+            }.also(connection::addView)
             box.addView(connection)
             networkChanged()
             val modes = listOf("direct" to t("直连（忽略系统代理）", "Direct (ignores system proxy)"), "http" to "HTTP", "socks5" to "SOCKS5")
@@ -195,47 +203,32 @@ internal class NativePages(private val a: MainActivity) {
             val buttons = modes.associate { (mode, name) ->
                 val button = RadioButton(ui.controlContext).apply {
                     id = View.generateViewId()
-                    text = name
-                    isAllCaps = false
-                    isSingleLine = false
+                    ui.option(this, name)
                     isFocusable = true
-                    isSaveEnabled = false
-                    setTextColor(ui.ink)
-                    minHeight = ui.dp(48)
-                    minimumHeight = ui.dp(48)
-                    setPaddingRelative(ui.dp(4), ui.dp(5), ui.dp(8), ui.dp(5))
                 }
                 selector.addView(button, if (across) RadioGroup.LayoutParams(0, -2, if (mode == "direct") 2f else 1f)
                     else RadioGroup.LayoutParams(-1, -2))
                 mode to button.id
             }
             selector.check(buttons.getValue(state.proxy.mode))
-            box.addView(selector)
+            val form = ui.panel().also(box::addView)
+            form.addView(selector)
             val fields = ui.column()
-            fields.addView(ui.text(t("代理主机", "Proxy host"), 15, true))
-            val host =
-                ui.field(
-                    t("主机名或 IP，不含协议和端口", "Hostname or IP, without scheme or port"),
-                    state.proxy.host.orEmpty(),
-                    max = 1024,
-                )
-            fields.addView(host)
-            fields.addView(ui.text(t("代理端口", "Proxy port"), 15, true))
-            val port =
-                ui.field(
-                    "1–65535",
-                    state.proxy.port?.toString().orEmpty(),
-                    InputType.TYPE_CLASS_NUMBER,
-                    5,
-                )
-            fields.addView(port)
+            ui.rule(fields)
+            ui.gap(fields, 10)
+            val host = ui.field("", state.proxy.host.orEmpty(), max = 1024)
+            ui.addField(fields, t("代理主机", "Proxy host"), host,
+                t("主机名或 IP，不含协议和端口", "Hostname or IP, without scheme or port"))
+            ui.gap(fields, 10)
+            val port = ui.field("1–65535", state.proxy.port?.toString().orEmpty(), InputType.TYPE_CLASS_NUMBER, 5)
+            ui.addField(fields, t("代理端口", "Proxy port"), port)
             val username = ui.field(
-                t("无认证时留空", "Leave blank for no authentication"),
+                "",
                 type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
                 max = 255,
             ).apply { id = View.generateViewId(); isSaveEnabled = false }
             val password = ui.field(
-                t("无认证时留空", "Leave blank for no authentication"),
+                "",
                 type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
                 max = 255,
             ).apply {
@@ -243,15 +236,15 @@ internal class NativePages(private val a: MainActivity) {
                 transformationMethod = PasswordTransformationMethod.getInstance()
                 isSaveEnabled = false
             }
-            fields.addView(ui.text(t("代理账号", "Proxy username"), 15, true).apply { labelFor = username.id })
-            fields.addView(username)
-            fields.addView(ui.text(t("代理密码", "Proxy password"), 15, true).apply { labelFor = password.id })
-            fields.addView(password)
+            ui.gap(fields, 12)
+            ui.rule(fields)
+            ui.gap(fields, 10)
+            ui.addField(fields, t("代理账号", "Proxy username"), username,
+                t("无认证时留空", "Leave blank for no authentication"))
+            ui.gap(fields, 10)
+            ui.addField(fields, t("代理密码", "Proxy password"), password)
             val remove = CheckBox(ui.controlContext).apply {
-                text = t("移除已保存的凭证", "Remove saved credentials")
-                setTextColor(ui.ink)
-                minHeight = ui.dp(48)
-                isSaveEnabled = false
+                ui.option(this, t("移除已保存的凭证", "Remove saved credentials"))
                 visibility = if (state.proxy.hasCredentials) View.VISIBLE else View.GONE
             }
             fields.addView(remove)
@@ -265,10 +258,8 @@ internal class NativePages(private val a: MainActivity) {
                 username.isEnabled = !checked
                 password.isEnabled = !checked
             }
-            fields.visibility =
-                if (state.proxy.mode == "direct") android.view.View.GONE
-                else android.view.View.VISIBLE
-            box.addView(fields)
+            fields.visibility = if (state.proxy.mode == "direct") View.GONE else View.VISIBLE
+            form.addView(fields)
             selector.setOnCheckedChangeListener { _, checked ->
                 val direct = checked == buttons.getValue("direct")
                 if (direct) {
@@ -277,28 +268,19 @@ internal class NativePages(private val a: MainActivity) {
                 }
                 fields.visibility = if (direct) View.GONE else View.VISIBLE
             }
-            box.addView(
-                ui.text(
-                    t(
-                        "HTTP 和 SOCKS5 均支持账号密码。地址和连接方式未改动时，留空会保留已保存的凭证。",
-                        "HTTP and SOCKS5 accept proxy credentials. Leave both fields blank to keep saved credentials for the same route.",
-                    ),
-                    14,
-                    false,
-                    true,
-                )
-            )
-            box.addView(
-                ui.text(
-                    t(
-                        "宿主公开文件保存暂不支持代理；启用手动或系统代理时，此功能停用。",
-                        "Native public-file saving does not support proxies yet and is disabled when a manual or system proxy is present.",
-                    ),
-                    14,
-                    false,
-                    true,
-                )
-            )
+            ui.gap(box, 8)
+            box.addView(ui.text(t(
+                "HTTP 和 SOCKS5 均支持账号密码。地址和连接方式未改动时，留空会保留已保存的凭证。",
+                "HTTP and SOCKS5 accept proxy credentials. Leave both fields blank to keep saved credentials for the same route.",
+            ), 14, muted = true))
+            ui.gap(box, 4)
+            box.addView(ui.text(t(
+                "宿主公开文件保存暂不支持代理；启用手动或系统代理时，此功能停用。",
+                "Native public-file saving does not support proxies yet and is disabled when a manual or system proxy is present.",
+            ), 14, muted = true))
+            ui.gap(box, 10)
+            box.addView(feedback)
+            ui.gap(box, 10)
             val save = ui.primary(t("保存，重启应用生效", "Save for next app start")) {}
             save.setOnClickListener {
                 val selected = runCatching {
@@ -310,11 +292,10 @@ internal class NativePages(private val a: MainActivity) {
                 }
                     .getOrNull()
                 if (selected == null) {
-                    feedback.text =
-                        t(
-                            "请输入有效的主机和 1–65535 端口；不要包含协议、账号、路径或 PAC 地址。",
-                            "Enter a valid host and port from 1 to 65535; omit schemes, credentials, paths and PAC URLs.",
-                        )
+                    report(t(
+                        "请输入有效的主机和 1–65535 端口；不要包含协议、账号、路径或 PAC 地址。",
+                        "Enter a valid host and port from 1 to 65535; omit schemes, credentials, paths and PAC URLs.",
+                    ), warning = true)
                     return@setOnClickListener
                 }
                 val request = cmd("network.set", "proxy" to selected.routeJson())
@@ -328,10 +309,10 @@ internal class NativePages(private val a: MainActivity) {
                                 request.put("credentials", selected.credentialInput(user, pass))
                         }
                     } catch (_: Exception) {
-                        feedback.text = t(
+                        report(t(
                             "请同时填写账号和密码，每项最多 255 个 UTF-8 字节。HTTP 代理账号不能包含冒号。",
                             "Enter both a username and password, up to 255 UTF-8 bytes each. HTTP proxy usernames cannot contain a colon.",
-                        )
+                        ), warning = true)
                         return@setOnClickListener
                     }
                 }
@@ -345,15 +326,16 @@ internal class NativePages(private val a: MainActivity) {
                     }
                         .getOrNull()
                     if (value == null) {
-                        feedback.text = if (result.optString("error") == "proxyCredentialsUnavailable") {
+                        val message = if (result.optString("error") == "proxyCredentialsUnavailable") {
                             t(
                                 "Android 凭证存储不可用，代理凭证未保存。",
                                 "Android credential storage is unavailable. Proxy credentials could not be saved.",
                             )
                         } else t(
-                                "未能保存网络设置，请检查输入后重试。",
-                                "Network settings were not saved. Check the input and retry.",
-                            )
+                            "未能保存网络设置，请检查输入后重试。",
+                            "Network settings were not saved. Check the input and retry.",
+                        )
+                        report(message, warning = true)
                     } else {
                         clearCredentialInputs()
                         remove.isChecked = false
@@ -393,7 +375,7 @@ internal class NativePages(private val a: MainActivity) {
                 box.addView(ui.note(t("收件箱已锁定。请先验证当前账号。", "Inbox locked. Verify your account to read it."), true))
                 return@request
             }
-            var shown = 0
+            val alerts = ui.listPanel()
             for (i in 0 until rows.length()) {
                 val item = rows.optJSONObject(i) ?: continue
                 val id = item.optString("actionId")
@@ -405,13 +387,18 @@ internal class NativePages(private val a: MainActivity) {
                     "review" -> t("审核提醒", "Review alert")
                     else -> t("提醒", "Alert")
                 }
-                val status =
-                    if (item.optBoolean("resolved")) t("已处理", "Resolved")
-                    else if (item.optBoolean("read")) t("已查看", "Viewed") else t("未读", "Unread")
-                box.addView(ui.entry(name, status) { if (current()) viewAction(id) })
-                shown++
+                val resolved = item.optBoolean("resolved")
+                val read = item.optBoolean("read")
+                val status = when {
+                    resolved -> t("已处理", "Resolved")
+                    read -> t("已查看", "Viewed")
+                    else -> t("未读", "Unread")
+                }
+                alerts.addView(ui.entry(name, status, unread = !resolved && !read) { if (current()) viewAction(id) })
             }
-            if (shown == 0) box.addView(ui.note(t("没有已确认的提醒。", "No confirmed notifications.")))
+            ui.gap(box, 6)
+            if (alerts.childCount > 0) box.addView(alerts)
+            else box.addView(ui.note(t("没有已确认的提醒。", "No confirmed notifications.")))
             if (v.optBoolean("truncated")) box.addView(ui.text(t("仅显示最近的提醒。", "Showing recent alerts only."), 14, false, true))
         }
     }
@@ -464,9 +451,12 @@ internal class NativePages(private val a: MainActivity) {
         if (!a.canRequestWeb || !sameBinding(s, a.servers[s.id])) return
         readerChooser?.dismiss()
         val generation = a.generation
-        val panel = ui.column().apply { setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(8)) }
-        val dialog = ui.dialog(ui.dialogBuilder().setTitle(t("打开会话历史", "Open history"))
-            .setView(ScrollView(ui.controlContext).apply { addView(panel) })
+        val panel = ui.column()
+        val input = ui.field(t("叙述者 ID", "Narrator ID"), max = 128)
+        // AlertDialog determines keyboard availability from the controls present at show time.
+        panel.addView(input)
+        ui.gap(panel, 8)
+        val dialog = ui.dialog(ui.formDialog(t("打开会话历史", "Open history"), panel)
             .setNegativeButton(t("关闭", "Close"), null))
         readerChooser = dialog
         dialog.setOnDismissListener { if (readerChooser === dialog) readerChooser = null }
@@ -477,12 +467,6 @@ internal class NativePages(private val a: MainActivity) {
             dialog.dismiss()
             a.openReader(s, topic)
         }
-        val input = android.widget.EditText(ui.controlContext).apply {
-            hint = t("叙述者 ID", "Narrator ID")
-            setSingleLine(true)
-            filters = arrayOf(android.text.InputFilter.LengthFilter(128))
-        }
-        panel.addView(input)
         panel.addView(ui.primary(t("按 ID 打开", "Open by ID")) {
             val topic = input.text.toString().trim()
             if (narratorId.matches(topic)) open(topic)

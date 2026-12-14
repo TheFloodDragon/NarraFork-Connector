@@ -2,7 +2,6 @@ package dev.narrafork.connector
 
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
-import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Rect
@@ -13,8 +12,8 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.text.format.Formatter
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewTreeObserver
-import android.view.WindowManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -294,9 +293,12 @@ internal class NativeSettings(
             group != null -> target
             else -> t("未单独设置的服务器会使用这些默认值。", "Servers without their own overrides use these defaults.")
         }, 14, false, true))
-        if (server != null && group == null) ui.transportWarning(server.url)?.let(box::addView)
-        ui.gap(box, 6)
-        statusArea = ui.column().also(box::addView)
+        if (server != null && group == null) ui.transportWarning(server.url)?.let { warning ->
+            ui.gap(box, 8)
+            box.addView(warning)
+        }
+        ui.gap(box, 10)
+        statusArea = ui.column().apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }.also(box::addView)
         val content = ui.column().also(box::addView)
         content.addView(ui.note(t("正在读取设置…", "Loading settings…")))
         updateStatus()
@@ -357,20 +359,26 @@ internal class NativeSettings(
         val parent = format(key, row.opt("parentValue"))
         val inherit = if (server == null) t("使用内置默认：$parent", "Use built-in default: $parent")
             else t("继承本机默认：$parent", "Inherit device default: $parent")
-        val title = ui.column().apply {
-            setPadding(ui.dp(24), ui.dp(16), ui.dp(24), ui.dp(4))
-            addView(ui.text(label(key), 20, true))
-            addView(ui.text(target, 14, false, true))
-        }
-        val cancel = t("取消", "Cancel")
-        val builder = ui.dialogBuilder().setCustomTitle(title).setNegativeButton(cancel, null)
+        val form = ui.column().apply { addView(ui.text(target, 14, muted = true)) }
+        val builder = ui.formDialog(label(key), form).setNegativeButton(t("取消", "Cancel"), null)
         val save = t("保存", "Save")
         if (row.optString("type") != "integer") {
             val options: List<Any?> = listOf(null) + if (row.optString("type") == "boolean") listOf(true, false) else choices(row)
-            var selected = options.indexOf(local)
-            val labels = options.map { if (it == null) inherit else format(key, it) }.toTypedArray()
-            open(builder.setSingleChoiceItems(labels, selected) { _, i -> selected = i }
-                .setPositiveButton(save) { _, _ -> if (selected in options.indices) change(model, key, options[selected]) })
+            val group = android.widget.RadioGroup(ui.controlContext)
+            val ids = options.map { value ->
+                val option = android.widget.RadioButton(ui.controlContext).apply {
+                    id = View.generateViewId()
+                    ui.option(this, if (value == null) inherit else format(key, value))
+                }
+                group.addView(option, -1, -2)
+                option.id
+            }
+            ids.getOrNull(options.indexOf(local))?.let(group::check)
+            form.addView(group)
+            open(builder.setPositiveButton(save) { _, _ ->
+                val selected = ids.indexOf(group.checkedRadioButtonId)
+                if (selected in options.indices) change(model, key, options[selected])
+            })
             return
         }
         val range = bounds(row) ?: return
@@ -379,13 +387,11 @@ internal class NativeSettings(
         val limits = format(key, range.first) + " – " + format(key, range.last)
         val field = ui.field(label(key), initial.toString(), InputType.TYPE_CLASS_NUMBER, 19)
         field.selectAll()
-        val form = ui.column().apply {
-            setPadding(ui.dp(16), ui.dp(4), ui.dp(16), 0)
-            addView(ui.text(inherit, 14, false, true))
-            addView(ui.text(t("允许范围：", "Allowed range: ") + limits, 14, false, true))
-            addView(field)
-        }
-        val d = open(builder.setView(ScrollView(ui.controlContext).apply { addView(form) })
+        form.addView(ui.text(inherit, 14, muted = true))
+        form.addView(ui.text(t("允许范围：", "Allowed range: ") + limits, 14, muted = true))
+        ui.gap(form, 8)
+        form.addView(field)
+        val d = open(builder
             .setNeutralButton(restore) { _, _ -> change(model, key, null) }
             .setPositiveButton(save, null))
         d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
@@ -422,13 +428,13 @@ internal class NativeSettings(
 
     private fun renderResetControl(p: LinearLayout, model: Snapshot) {
         val keys = resetKeys(model)
-        ui.gap(p, 12)
         p.addView(ui.section(t("恢复默认值", "Restore defaults")))
+        val card = ui.panel().also(p::addView)
         if (keys.isNullOrEmpty()) {
-            p.addView(ui.text(if (keys == null) t("无法验证此范围的覆盖，不能重置。", "Cannot verify this scope’s overrides; reset is unavailable.")
+            card.addView(ui.text(if (keys == null) t("无法验证此范围的覆盖，不能重置。", "Cannot verify this scope’s overrides; reset is unavailable.")
                 else t("此范围没有可重置的可见覆盖。", "No visible overrides can be reset in this scope."), 14, false, true))
         }
-        p.addView(ui.destructive(t("重置可见设置的覆盖", "Reset visible overrides")) {
+        card.addView(ui.destructive(t("重置可见设置的覆盖", "Reset visible overrides")) {
             if (current() && !saving && snapshot === model && !keys.isNullOrEmpty()) {
                 val summary = if (server != null) t("仅重置“${server.name}”的以下设置，恢复继承本机值。", "Reset only these settings for ${server.name} and inherit device defaults.")
                     else t("仅重置以下本机设置，恢复内置默认值。继承这些值的服务器也会随之更改。", "Restore only these device settings to built-in defaults. Servers inheriting them will also change.")
@@ -511,7 +517,10 @@ internal class NativeSettings(
             "already" -> t("草稿已与当前值一致，没有重复写入。", "The draft already matches the current value; no duplicate write was made.")
             else -> ""
         }
-        if (status.isNotEmpty()) parent.addView(ui.note(status, viewState.status in setOf("failed", "conflict", "unavailable")))
+        if (status.isNotEmpty()) {
+            parent.addView(ui.note(status, viewState.status in setOf("failed", "conflict", "unavailable")))
+            ui.gap(parent, 8)
+        }
         if (viewState.drafts.length() > 0 && !saving) {
             parent.addView(ui.text(t("未保存的修改：", "Unsaved changes: ") + viewState.drafts.keys().asSequence().joinToString(t("；", "; ")) {
                 label(it) + " · " + format(it, viewState.drafts.opt(it))
@@ -573,7 +582,7 @@ internal class NativeSettings(
     }
 
     private fun confirm(title: String, message: String, action: String, done: () -> Unit) {
-        if (current()) open(ui.dialogBuilder().setTitle(title).setMessage(message)
+        if (current()) open(ui.formDialog(title, ui.text(message))
             .setNegativeButton(t("取消", "Cancel"), null)
             .setPositiveButton(action) { _, _ -> if (current()) done() })
     }
@@ -654,8 +663,8 @@ internal class NativeSettings(
             }
         }
         if (Build.VERSION.SDK_INT >= 33 && a.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            open(ui.dialogBuilder().setTitle(t("系统通知权限", "System notification permission"))
-                .setMessage(t("允许 Android 显示网页后台任务的系统通知，不会启用原生消息提醒。如果之前已拒绝，也可前往系统设置修改。", "Allow Android to show system notifications for web background tasks, not native message alerts. You can also change a previous denial in system settings."))
+            val message = t("允许 Android 显示网页后台任务的系统通知，不会启用原生消息提醒。如果之前已拒绝，也可前往系统设置修改。", "Allow Android to show system notifications for web background tasks, not native message alerts. You can also change a previous denial in system settings.")
+            open(ui.formDialog(t("系统通知权限", "System notification permission"), ui.text(message))
                 .setPositiveButton(t("请求权限", "Request permission")) { _, _ -> if (current()) a.notifications.requestPermission(a) }
                 .setNeutralButton(t("系统设置", "System settings")) { _, _ -> systemSettings() }
                 .setNegativeButton(t("取消", "Cancel"), null))
@@ -691,15 +700,20 @@ internal class NativeSettings(
                     serverAction(s, "reader.clear") { storage(s) }
                 }
             }
-            val title = ui.column().apply {
-                setPadding(ui.dp(24), ui.dp(16), ui.dp(24), ui.dp(4))
-                addView(ui.text(s.name, 20, true))
+            val content = ui.column().apply {
                 addView(ui.text(t("公共资源：$count 项，$summary", "Public assets: $count items, $summary")))
-                addView(ui.text(t("原页提供网络响应", "Responses come from the original site"), 14, false, true))
+                addView(ui.text(t("原页提供网络响应", "Responses come from the original site"), 14, muted = true))
+                ui.gap(this, 8)
+                menu.forEach { (label, action) -> addView(ui.destructive(label) { if (current()) action() }) }
             }
-            open(ui.dialogBuilder().setCustomTitle(title).setItems(menu.keys.toTypedArray()) { _, i -> if (current()) menu.values.elementAt(i)() }
-                .setNegativeButton(t("取消", "Cancel"), null))
+            open(ui.formDialog(s.name, content).setNegativeButton(t("取消", "Cancel"), null))
         }
+    }
+
+    private fun addSearch(p: LinearLayout, label: String, search: EditText) {
+        if (p.childCount > 0) ui.gap(p, 10)
+        search.hint = t("搜索", "Search")
+        ui.addField(p, label, search)
     }
 
     private fun directory(p: LinearLayout, model: Snapshot?) {
@@ -708,17 +722,13 @@ internal class NativeSettings(
             if (current()) a.navigate("settings")
         })
         val searchLabel = t("搜索当前范围的设置、分类与高级项", "Search settings, categories and advanced options in this scope")
-        val search = EditText(ui.controlContext).apply {
-            hint = searchLabel
+        val search = ui.field("", max = Int.MAX_VALUE).apply {
             contentDescription = searchLabel
-            inputType = InputType.TYPE_CLASS_TEXT
             imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             isSaveEnabled = false
-            setSingleLine(true)
-            minHeight = ui.dp(48)
         }
         searchInput = search
-        p.addView(search)
+        addSearch(p, searchLabel, search)
         val list = ui.column().also(p::addView)
         fun filter(value: String) {
             if (!current()) return
@@ -730,6 +740,7 @@ internal class NativeSettings(
             val hits = if (value.isBlank()) emptyList() else SettingsCatalog.searchRows(value, server != null, rows, capabilities)
             if (hits.isNotEmpty()) {
                 list.addView(ui.section(t("定位设置项（不会修改）", "Locate settings without changing them")))
+                val results = ui.listPanel().also(list::addView)
                 for (hit in hits) {
                     val focus = "result:${hit.key}"
                     val entry = ui.entry(label(hit.key), t(hit.group.zh, hit.group.en) + " · " +
@@ -740,19 +751,25 @@ internal class NativeSettings(
                         rememberTarget(focus); viewState.locate(hit)
                         a.openSettingsCategory(hit.group.key)
                     }
-                    trackFocus(entry, focus); list.addView(entry)
+                    trackFocus(entry, focus); results.addView(entry)
                 }
             }
-            if (visible.isNotEmpty()) list.addView(ui.section(t("设置分类", "Categories")))
-            for (category in visible) {
-                val focus = "category:${category.key}"
-                val entry = ui.entry(t(category.zh, category.en), t(category.hintZh, category.hintEn)) {
-                    if (!current() || category !in SettingsCatalog.groups(server != null, snapshot?.rows ?: JSONObject(), capabilities)) return@entry
-                    rememberTarget(focus); a.openSettingsCategory(category.key)
+            if (visible.isNotEmpty()) {
+                list.addView(ui.section(t("设置分类", "Categories")))
+                val categories = ui.listPanel().also(list::addView)
+                for (category in visible) {
+                    val focus = "category:${category.key}"
+                    val entry = ui.entry(t(category.zh, category.en), t(category.hintZh, category.hintEn)) {
+                        if (!current() || category !in SettingsCatalog.groups(server != null, snapshot?.rows ?: JSONObject(), capabilities)) return@entry
+                        rememberTarget(focus); a.openSettingsCategory(category.key)
+                    }
+                    trackFocus(entry, focus); categories.addView(entry)
                 }
-                trackFocus(entry, focus); list.addView(entry)
             }
-            if (visible.isEmpty() && hits.isEmpty()) list.addView(ui.note(t("当前范围没有匹配的可用设置。", "No available settings match in this scope.")))
+            if (visible.isEmpty() && hits.isEmpty()) {
+                ui.gap(list, 8)
+                list.addView(ui.note(t("当前范围没有匹配的可用设置。", "No available settings match in this scope.")))
+            }
         }
         search.setText(pageState.query); filter(pageState.query)
         search.addTextChangedListener(object : TextWatcher {
@@ -809,7 +826,10 @@ internal class NativeSettings(
                 "此版本不运行原生消息后台同步，离开应用后自动跟踪暂停。以下条件与会话上限仅限制前台自动发现/跟踪，不阻断人工阅读。网页后台任务由网页权限单独控制。",
                 "Native message background sync is unavailable in this edition; automatic tracking pauses outside the app. These conditions and session limits restrict only foreground automatic discovery/tracking, not manual reading. Web background tasks use separate web permissions.")))
             val limits = reasons(model?.data?.optJSONArray("blockedReasons"))
-            if (limits.isNotEmpty()) p.addView(ui.note(t("当前自动跟踪限制：", "Current automatic tracking restrictions: ") + limits.joinToString(t("；", "; ")), true))
+            if (limits.isNotEmpty()) {
+                ui.gap(p, 8)
+                p.addView(ui.note(t("当前自动跟踪限制：", "Current automatic tracking restrictions: ") + limits.joinToString(t("；", "; ")), true))
+            }
         }
         val action = categoryActions(p, category)
         if (category == SettingsGroup.SYNC && server != null) legacyStreaming(p, server)
@@ -823,31 +843,30 @@ internal class NativeSettings(
             "连接后可预加载已有网页登录授权、尚未打开的原页，不开启通知或音效。关闭后台渲染不会关闭已打开的网页。",
             "Preload unopened pages for connected servers with website sign-in, without enabling notifications or audio. Turning off background rendering does not close open pages.",
         )))
-        val shown = if (category == SettingsGroup.SYNC) reasons(model.data.optJSONArray("blockedReasons")).toSet() else emptySet()
         if (category == SettingsGroup.SYNC) {
-            p.addView(ui.note(t("仅控制自动发现，不影响打开的阅读窗格或最近人工查看。",
-                "Controls automatic discovery, not open readers or recent manual views.")))
-            p.addView(ui.note(t("移动端实际运行上限：正文 6 个会话，总量 16 个；总量至少包含正文预算。策略值不是实际容量，也不是预分配。",
-                "Mobile runtime ceilings: 6 message sessions and 16 total; the total includes the message budget. Policy values are not actual capacity or preallocation.")))
-            trackingStatus = ui.note("").also(p::addView)
+            ui.gap(p, 8)
+            val budget = ui.panel().also(p::addView)
+            budget.addView(ui.text(t("仅控制自动发现，不影响打开的阅读窗格或最近人工查看。",
+                "Controls automatic discovery, not open readers or recent manual views."), 14, muted = true))
+            budget.addView(ui.text(t("移动端实际运行上限：正文 6 个会话，总量 16 个；总量至少包含正文预算。策略值不是实际容量，也不是预分配。",
+                "Mobile runtime ceilings: 6 message sessions and 16 total; the total includes the message budget. Policy values are not actual capacity or preallocation."), 14, muted = true))
+            trackingStatus = ui.text("", 14, true).also(budget::addView)
             updateTracking(model)
-
         }
-        if (category == SettingsGroup.STORAGE) p.addView(ui.note(t(
-            "缓存配额是限定上限，不会预分配空间；仍按当前配额和保留时间管理。",
-            "Cache quotas are limits, not preallocated storage; current quotas and retention still apply.")))
+        if (category == SettingsGroup.STORAGE) {
+            if (action) ui.gap(p, 8)
+            p.addView(ui.note(t(
+                "缓存配额是限定上限，不会预分配空间；仍按当前配额和保留时间管理。",
+                "Cache quotas are limits, not preallocated storage; current quotas and retention still apply.")))
+        }
         val searchLabel = t("搜索此分类（含高级设置）", "Search this category, including advanced settings")
-        val search = EditText(ui.controlContext).apply {
-            hint = searchLabel
+        val search = ui.field("", max = Int.MAX_VALUE).apply {
             contentDescription = searchLabel
-            inputType = InputType.TYPE_CLASS_TEXT
             imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             isSaveEnabled = false
-            setSingleLine(true)
-            minHeight = ui.dp(48)
         }
         searchInput = search
-        p.addView(search)
+        addSearch(p, searchLabel, search)
         val list = ui.column().also(p::addView)
         var advancedExpanded = pageState.advanced
         fun filter(query: String) {
@@ -859,7 +878,8 @@ internal class NativeSettings(
             val selection = SettingsCatalog.detailSelection(category, query, advancedExpanded, server != null, actual.rows, capabilities)
             if (selection.basic.isNotEmpty()) {
                 list.addView(ui.section(t("常用设置", "Common settings")))
-                selection.basic.forEach { settingRow(list, actual, it, currentShown) }
+                val basic = ui.listPanel().also(list::addView)
+                selection.basic.forEach { settingRow(basic, actual, it, currentShown) }
             }
             if (selection.advanced.isNotEmpty()) {
                 val searchingAdvanced = query.isNotBlank()
@@ -871,11 +891,17 @@ internal class NativeSettings(
                     pageState.advanced = advancedExpanded
                     filter(search.text.toString()); expansionMotionTarget = list; restorePresentation()
                 }.apply { isEnabled = !searchingAdvanced }
-                trackFocus(advanced, "advanced"); list.addView(advanced)
-                if (selection.expanded) selection.advanced.forEach { settingRow(list, actual, it, currentShown) }
+                trackFocus(advanced, "advanced")
+                ui.gap(list, 6)
+                list.addView(advanced)
+                val extra = ui.listPanel()
+                if (selection.expanded) selection.advanced.forEach { settingRow(extra, actual, it, currentShown) }
+                if (extra.childCount > 0) list.addView(extra)
             }
-            if (selection.basic.isEmpty() && selection.advanced.isEmpty())
+            if (selection.basic.isEmpty() && selection.advanced.isEmpty()) {
+                ui.gap(list, 8)
                 list.addView(ui.note(t("没有匹配的设置。", "No matching settings.")))
+            }
             controls.forEach { it.isEnabled = !saving }
         }
         search.setText(pageState.query); filter(pageState.query)
@@ -898,15 +924,38 @@ internal class NativeSettings(
         return actual.takeIf { it.rows.has(key) }
     }
 
+    // The platform spinner and its drop-down both force a single line; the latter also fixes the row height.
+    private fun choiceAdapter(captions: List<String>) = object : ArrayAdapter<String>(
+        ui.controlContext, android.R.layout.simple_spinner_item, captions,
+    ) {
+        init { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+
+        private fun wrap(view: View): View = (view as android.widget.TextView).apply {
+            ui.wrapLabel(this)
+            layoutParams?.height = ViewGroup.LayoutParams.WRAP_CONTENT
+            minimumHeight = ui.dp(48)
+            setTextSize(15f)
+            setTextColor(ui.ink)
+            setPaddingRelative(paddingStart, ui.dp(6), paddingEnd, ui.dp(6))
+        }
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup) =
+            wrap(super.getView(position, convertView, parent))
+
+        override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup) =
+            wrap(super.getDropDownView(position, convertView, parent))
+    }
+
     private fun instantRow(p: LinearLayout, model: Snapshot, key: String, row: JSONObject, summary: String): Boolean {
         val type = row.optString("type")
         if (type != "boolean" && type != "choice") return false
         val local = if (row.isNull("override")) null else row.opt("override")
-        val group = ui.column()
+        val group = ui.column().apply { setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8)) }
         if (type == "boolean" && server == null) {
             val currentValue = row.getBoolean("value")
             val toggle = Switch(ui.controlContext).apply {
-                text = label(key); contentDescription = label(key); minHeight = ui.dp(48)
+                ui.option(this, label(key))
+                contentDescription = label(key)
                 isChecked = currentValue
                 setOnCheckedChangeListener { _, enabled ->
                     val actual = rowSnapshot(p, key) ?: return@setOnCheckedChangeListener
@@ -928,10 +977,10 @@ internal class NativeSettings(
             val captions = values.map { if (it == null) inherited else format(key, it) }
             group.addView(ui.text(label(key), 16, true))
             val selection = Spinner(ui.controlContext).apply {
-                contentDescription = label(key); minimumHeight = ui.dp(48)
-                adapter = ArrayAdapter(ui.controlContext, android.R.layout.simple_spinner_item, captions).apply {
-                    setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-                }
+                contentDescription = label(key)
+                minimumHeight = ui.dp(48)
+                dropDownWidth = ViewGroup.LayoutParams.MATCH_PARENT
+                adapter = choiceAdapter(captions)
                 setSelection(initial, false)
             }
             selection.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -944,7 +993,8 @@ internal class NativeSettings(
             }
             controls.add(selection); group.addView(selection); group.addView(ui.text(summary, 14, false, true))
         }
-        p.addView(group); ui.rule(p); return true
+        p.addView(group)
+        return true
     }
 
     private fun settingRow(p: LinearLayout, model: Snapshot, key: String, shown: Set<String>, index: Int? = null) {
@@ -994,9 +1044,9 @@ internal class NativeSettings(
             if (instantRow(p, model, key, row, summary)) return
             p.addView(ui.entry(label(key), summary) { rowSnapshot(p, key)?.let { edit(it, key, it.rows.getJSONObject(key)) } }.also(controls::add))
         } else {
+            p.setPadding(ui.dp(12), ui.dp(9), ui.dp(12), ui.dp(9))
             p.addView(ui.text(label(key), 16, true))
             p.addView(ui.text(summary + " · " + t("只读", "Read only"), 14, false, true))
-            ui.rule(p)
         }
     }
 }

@@ -2,11 +2,9 @@ package dev.narrafork.connector
 
 import android.app.AlertDialog
 import android.text.InputType
-import android.view.View
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import java.nio.CharBuffer
 
 /** All passwords, challenges, tokens and data keys stay out of JSON and out of the WebView. */
@@ -57,31 +55,28 @@ internal class NativeAuth(private val a: MainActivity) {
         }
         box.addView(ui.heading(s.name))
         box.addView(ui.text(s.url, 14, false, true))
-        ui.transportWarning(s.url)?.let(box::addView)
         if (s.id to s.epoch in a.verified)
-            box.addView(ui.text(a.t("已验证：", "Verified: ") + (s.user ?: ""), 14, true))
+            box.addView(ui.connectionState(a.t("已验证：", "Verified: ") + s.user.orEmpty(), NativeUi.ConnectionMark.VERIFIED))
+        ui.transportWarning(s.url)?.let { warning ->
+            ui.gap(box, 8)
+            box.addView(warning)
+        }
         ui.gap(box, 12)
         val form = ui.panel()
         box.addView(form)
-        val user = ui.field("", s.user ?: "", max = 128).apply { id = View.generateViewId() }
-        val pass =
-            ui.field(
-                "",
-                type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
-                max = 4096,
-            ).apply { id = View.generateViewId() }
-        val remember =
-            CheckBox(ui.controlContext).apply {
-                text = a.t("在此设备记住此账号的密码", "Remember this password on this device")
-                setTextColor(ui.ink)
-                minimumHeight = ui.dp(48)
-                isSaveEnabled = false
-            }
-        form.addView(ui.text(a.t("用户名", "Username"), 14, true).apply { labelFor = user.id })
-        form.addView(user)
-        ui.gap(form, 8)
-        form.addView(ui.text(a.t("密码", "Password"), 14, true).apply { labelFor = pass.id })
-        form.addView(pass)
+        val user = ui.field("", s.user ?: "", max = 128)
+        val pass = ui.field(
+            "",
+            type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            max = 4096,
+        )
+        val remember = CheckBox(ui.controlContext).apply {
+            ui.option(this, a.t("在此设备记住此账号的密码", "Remember this password on this device"))
+        }
+        ui.addField(form, a.t("用户名", "Username"), user)
+        ui.gap(form, 10)
+        ui.addField(form, a.t("密码", "Password"), pass)
+        ui.gap(form, 4)
         form.addView(remember)
         ui.gap(form, 8)
         form.addView(
@@ -163,29 +158,21 @@ internal class NativeAuth(private val a: MainActivity) {
         when {
             rc == 0 -> authorized(s, n)
             rc == 1 && canMfa -> {
-                val f =
-                    ui.field(
-                        a.t("验证码或备用码", "TOTP or backup code"),
-                        type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
-                        max = 128,
-                    )
+                val f = ui.field(
+                    "",
+                    type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                    max = 128,
+                )
                 val backup = CheckBox(ui.controlContext).apply {
-                    text = a.t("使用备用码", "Use backup code")
-                    setTextColor(ui.ink)
-                    minimumHeight = ui.dp(48)
-                    isSaveEnabled = false
+                    ui.option(this, a.t("使用备用码", "Use backup code"))
                 }
-                val box =
-                    ui.column().apply {
-                        setPadding(ui.dp(22), 0, ui.dp(22), 0)
-                        addView(f)
-                        addView(backup)
-                    }
+                val box = ui.column()
+                ui.addField(box, a.t("验证码或备用码", "TOTP or backup code"), f)
+                ui.gap(box, 4)
+                box.addView(backup)
                 challenge =
                     ui.dialog(
-                        ui.dialogBuilder()
-                            .setTitle(a.t("多因素验证", "Multi-factor verification"))
-                            .setView(ScrollView(ui.controlContext).apply { addView(box) })
+                        ui.formDialog(a.t("多因素验证", "Multi-factor verification"), box)
                             .setNegativeButton(android.R.string.cancel) { _, _ -> abort() }
                             .setOnCancelListener { abort() }
                             .setPositiveButton(android.R.string.ok) { _, _ ->

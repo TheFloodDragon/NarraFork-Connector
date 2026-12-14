@@ -71,7 +71,7 @@ internal object EmbeddedBrowserHost {
             if (!EmbeddedProfiles.presentable(activity, token)) return false
             activity.startActivity(Intent(activity, EmbeddedBrowserActivity::class.java)
                 .setAction(activity.packageName + ".embedded.PRESENT").putExtra(EmbeddedLaunch.TOKEN, token)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
             true
         } catch (_: Exception) { false }
     }

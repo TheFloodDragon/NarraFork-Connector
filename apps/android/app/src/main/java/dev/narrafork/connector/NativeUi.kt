@@ -118,9 +118,21 @@ internal class NativeUi(val a: Activity) {
         setPaddingRelative(dp(8), dp(2), dp(8), dp(2))
     }
 
+    private val compact get() = a.resources.configuration.let { it.screenWidthDp < 360 || it.fontScale > 1.2f }
+    private val inset get() = dp(if (compact) 12 else 16)
+
     fun panel() = column().apply {
-        background = shape(surface, 8, line)
-        setPadding(dp(16), dp(12), dp(16), dp(12))
+        background = shape(surface, 12, line)
+        setPadding(inset, dp(12), inset, dp(12))
+    }
+
+    /** Dividers follow the visible rows, including when filtered settings are replaced in place. */
+    fun listPanel() = column().apply {
+        background = shape(surface, 12, line)
+        setPadding(dp(1), dp(1), dp(1), dp(1))
+        dividerDrawable = shape(line, 0).apply { setSize(1, dp(1)) }
+        dividerPadding = dp(12)
+        showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
     }
 
     fun gap(p: LinearLayout, height: Int) {
@@ -142,18 +154,22 @@ internal class NativeUi(val a: Activity) {
         if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
     }
 
-    fun heading(s: String) = markHeading(text(s, 26, true)).apply {
-        setPadding(0, dp(2), 0, dp(8))
+    fun heading(s: String) = markHeading(text(s, if (compact) 23 else 26, true)).apply {
+        setPadding(0, 0, 0, dp(4))
     }
 
     fun section(s: String) = markHeading(text(s, 17, true)).apply {
-        setPadding(0, dp(12), 0, dp(6))
+        setPadding(0, dp(14), 0, dp(6))
     }
 
     fun note(s: String, warning: Boolean = false) = text(s, 14).apply {
+        styleNote(this, warning)
+    }
+
+    fun styleNote(view: TextView, warning: Boolean) = with(view) {
         setTextColor(if (warning) colors.danger else ink)
-        background = shape(if (warning) colors.dangerTint else tint, 4)
-        setPadding(dp(12), dp(8), dp(12), dp(8))
+        background = shape(if (warning) colors.dangerTint else tint, 10)
+        setPadding(dp(12), dp(9), dp(12), dp(9))
     }
 
     enum class ConnectionMark { INACTIVE, SELECTED, VERIFIED, ATTENTION }
@@ -180,6 +196,12 @@ internal class NativeUi(val a: Activity) {
                 "Unencrypted HTTP: account data and content may be read or changed."), warning = true)
         else null
 
+    fun wrapLabel(view: TextView) = with(view) {
+        isSingleLine = false
+        maxLines = Int.MAX_VALUE
+        ellipsize = null
+    }
+
     private fun actionButton(s: String, fill: Int, foreground: Int, tap: () -> Unit) =
         Button(controlContext, null, android.R.attr.borderlessButtonStyle).apply {
             text = s
@@ -192,14 +214,14 @@ internal class NativeUi(val a: Activity) {
             val disabled = if (fill == accent) colors.onAccent else quiet
             setTextColor(ColorStateList(arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
                 intArrayOf((disabled and 0x00ffffff) or 0x99000000.toInt(), foreground)))
-            background = actionable(fill, 6, foreground)
+            background = actionable(fill, 10, foreground)
             minHeight = dp(48)
             minimumHeight = dp(48)
             minWidth = dp(48)
             minimumWidth = dp(48)
-            maxLines = Int.MAX_VALUE
+            wrapLabel(this)
             gravity = Gravity.CENTER
-            setPadding(dp(12), dp(5), dp(12), dp(5))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             setOnClickListener { tap() }
         }
 
@@ -220,14 +242,18 @@ internal class NativeUi(val a: Activity) {
         }
 
     /** One focus stop for a title, its current value/summary, and the disclosure affordance. */
-    fun entry(title: String, summary: String, tap: () -> Unit): View = row().apply {
+    fun entry(title: String, summary: String, tap: () -> Unit) = entry(title, summary, false, tap)
+
+    fun entry(title: String, summary: String, unread: Boolean, tap: () -> Unit): View = row().apply {
         minimumHeight = dp(56)
-        setPaddingRelative(dp(10), dp(8), dp(8), dp(8))
-        background = actionable(surface, 4)
+        setPaddingRelative(dp(12), dp(9), dp(10), dp(9))
+        background = actionable(surface, 11)
         val info = column().apply {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             addView(text(title, 16, true))
-            if (summary.isNotBlank()) addView(text(summary, 14, muted = true))
+            if (summary.isNotBlank()) addView(text(summary, 14, bold = unread, muted = true).apply {
+                if (unread) setTextColor(accent)
+            })
         }
         stretch(info)
         addView(info)
@@ -258,7 +284,10 @@ internal class NativeUi(val a: Activity) {
     }
 
     fun page(p: LinearLayout): LinearLayout {
-        val inner = column().apply { setPadding(dp(18), dp(16), dp(18), dp(24)) }
+        val inner = column().apply {
+            val top = if (resources.configuration.screenHeightDp < 420) 8 else 12
+            setPadding(inset, dp(top), inset, dp(24))
+        }
         // Keep the reader's direct scroll parent; only the outer gutters grow on wide devices.
         val scroll = object : ScrollView(a) {
             override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -281,8 +310,9 @@ internal class NativeUi(val a: Activity) {
         type: Int = InputType.TYPE_CLASS_TEXT,
         max: Int = 256,
     ) = EditText(controlContext).apply {
-        inputType = type
         isSingleLine = true
+        // Applying the input type last keeps Android's password transformation in place.
+        inputType = type
         this.hint = hint
         setText(value)
         setTextColor(ink)
@@ -291,8 +321,9 @@ internal class NativeUi(val a: Activity) {
         minimumHeight = dp(48)
         backgroundTintList = null
         background = StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_focused), shape(surface, 6, accent, 2))
-            addState(intArrayOf(), shape(surface, 6, quiet))
+            addState(intArrayOf(-android.R.attr.state_enabled), shape(paper, 10, line))
+            addState(intArrayOf(android.R.attr.state_focused), shape(surface, 10, accent, 2))
+            addState(intArrayOf(), shape(surface, 10, quiet))
         }
         setPaddingRelative(dp(12), dp(8), dp(12), dp(8))
         isSaveEnabled = false
@@ -300,10 +331,59 @@ internal class NativeUi(val a: Activity) {
         filters = arrayOf(InputFilter.LengthFilter(max))
     }
 
+    fun addField(form: LinearLayout, label: String, input: EditText, help: String? = null) {
+        if (input.id == View.NO_ID) input.id = View.generateViewId()
+        form.addView(text(label, 14, true).apply { labelFor = input.id })
+        if (help != null) form.addView(text(help, 14, muted = true))
+        gap(form, 3)
+        form.addView(input)
+    }
+
+    fun option(view: CompoundButton, label: String) = with(view) {
+        text = label
+        isAllCaps = false
+        wrapLabel(this)
+        isSaveEnabled = false
+        val disabled = intArrayOf(-android.R.attr.state_enabled)
+        val checked = arrayOf(disabled, intArrayOf(android.R.attr.state_checked), intArrayOf())
+        val mark = ColorStateList(checked, intArrayOf(line, accent, quiet))
+        setTextColor(ColorStateList(arrayOf(disabled, intArrayOf()), intArrayOf(quiet, ink)))
+        if (this is Switch) {
+            typeface = medium
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            switchPadding = dp(10)
+            thumbTintList = mark
+            trackTintList = ColorStateList(checked, intArrayOf(paper, tint, line))
+            setPaddingRelative(0, dp(5), 0, dp(5))
+        } else {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            buttonTintList = mark
+            setPaddingRelative(dp(5), dp(6), dp(4), dp(6))
+        }
+        minHeight = dp(48)
+        minimumHeight = dp(48)
+    }
+
     fun dialogBuilder() = AlertDialog.Builder(controlContext)
 
+    /** Keep long headings in the same scrollable region as their fields when the IME reduces height. */
+    fun formDialog(title: String, content: View): AlertDialog.Builder {
+        val body = column().apply {
+            val padding = dp(if (compact) 16 else 20)
+            setPadding(padding, dp(16), padding, dp(8))
+            addView(markHeading(text(title, 20, true)))
+            gap(this, 8)
+            addView(content)
+        }
+        return dialogBuilder().setView(ScrollView(controlContext).apply {
+            isSaveEnabled = false
+            if (Build.VERSION.SDK_INT >= 28) accessibilityPaneTitle = title
+            addView(body)
+        })
+    }
+
     fun confirm(title: String, body: String, yes: String, act: () -> Unit) = dialog(
-        dialogBuilder().setTitle(title).setMessage(body)
+        formDialog(title, text(body))
             .setPositiveButton(yes) { _, _ -> act() }
             .setNegativeButton(t("取消", "Cancel"), null)
     )
@@ -317,11 +397,7 @@ internal class NativeUi(val a: Activity) {
         act: (String) -> Unit,
     ) {
         val f = field(hint, value, type, max)
-        val box = column().apply {
-            setPadding(dp(22), dp(6), dp(22), 0)
-            addView(f)
-        }
-        dialog(dialogBuilder().setTitle(title).setView(box)
+        dialog(formDialog(title, f)
             .setNegativeButton(t("取消", "Cancel"), null)
             .setPositiveButton(t("确定", "OK")) { _, _ -> act(f.text.toString().trim()) })
     }
@@ -330,7 +406,14 @@ internal class NativeUi(val a: Activity) {
         d.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         d.show()
         for (which in listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL)) {
-            d.getButton(which)?.apply { setTextColor(accent); isAllCaps = false }
+            d.getButton(which)?.apply {
+                setTextColor(accent)
+                isAllCaps = false
+                wrapLabel(this)
+                minimumHeight = dp(48)
+                minHeight = dp(48)
+                setPaddingRelative(dp(10), dp(6), dp(10), dp(6))
+            }
         }
     }
 

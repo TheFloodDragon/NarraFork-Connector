@@ -657,7 +657,7 @@ internal class EmbeddedPageOwner private constructor(
             EmbeddedTabState.LOADED -> "本服务器 · 独立持久存储" to "This server · separate persistent storage"
             EmbeddedTabState.FAILED -> "网页连接失败，请检查服务器与代理后重试。" to "Page connection failed. Check the server and proxy, then retry."
         }
-        window?.showStatus(message.first, message.second)
+        window?.showStatus(message.first, message.second, tab.state, tab.progress)
     }
 
     private fun notice(cn: String, en: String) {
@@ -764,7 +764,7 @@ internal class EmbeddedPageOwner private constructor(
         activity.renderTabs(launch.server.name, tabs, currentTabId)
         val current = currentTabId?.let { ownedTabs[it]?.session }
         if (current != null) {
-            activity.display(current)
+            activity.resumeDisplay(current)
             everPresented = true
             renderPolicyChanged()
             ownedTabs[currentTabId]?.let(::showCurrentTabStatus)
@@ -776,8 +776,8 @@ internal class EmbeddedPageOwner private constructor(
         if (window !== activity) return
         window = null
         try {
-            activity.releaseDisplay()
-            // GeckoView releases only the presentation. The binding owns the session.
+            // The tab and overview survive Home. Only the owner controls background rendering.
+            activity.pauseDisplay()
             renderPolicyChanged()
         } catch (_: Exception) { closeBrowser() }
     }

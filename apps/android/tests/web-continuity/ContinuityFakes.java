@@ -126,6 +126,7 @@ public final class ContinuityFakes {
                     if (deferNetwork) { assertNull(pendingNetwork); pendingNetwork = done; }
                     else done.invoke(networkReply()); return;
                 case "policy.get": done.invoke(policyReply()); return;
+                case "connect": assertEquals(ID,req.getString("serverId")); selected = true; done.invoke(ok(record())); return;
                 case "disconnect": disconnects++; selected = false; done.invoke(ok(new JSONObject())); return;
                 case "logout": logouts++; selected = false; done.invoke(ok(new JSONObject())); return;
                 case "device.scope": case "device.update": case "device.revoke": done.invoke(ok(new JSONObject())); return;
