@@ -1035,7 +1035,13 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         waitFor("tab_index_not_painted", 15_000) {
             browserVisible() && !overviewOpen() && index.count("painted") == number
         }
-        check(stage.count("document") == 0)
+        // A preloaded index can finish painting before the Android window transition ends.
+        // Wait for the native controls and a quiet UI before the single navigation tap.
+        waitFor("tab_window_not_visible", 12_000) {
+            browserVisible() && !overviewOpen() && visibleNodes("embedded_new_tab").singleOrNull()?.isEnabled == true
+        }
+        automation.waitForIdle(500, 10_000)
+        check(browserVisible() && !overviewOpen() && stage.count("document") == 0)
         tapDocument(xFraction)
         waitFor("tab_link_did_not_navigate", 15_000) {
             check(browserVisible() && !overviewOpen())
