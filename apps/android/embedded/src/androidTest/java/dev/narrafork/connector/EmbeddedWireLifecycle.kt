@@ -274,6 +274,11 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             else { late.release(); late.releasedAt.get() }
         stopped(active, killed = name == "process_loss")
         val gone = System.nanoTime()
+        if (name == "process_loss") {
+            // A delayed manager cleanup must be idempotent, even after the exact process died.
+            main { BrowserEdition.stopTask(ctx, active.token) }
+            check(processes().isEmpty() && noWebTask()) { "cleanup_restarted_dead_browser" }
+        }
         if (name == "background_clear") check(clearResult.poll(60, TimeUnit.SECONDS) == true &&
             !File(ctx.noBackupFilesDir, "embedded-profiles/${site.profile}").exists() &&
             File(ctx.noBackupFilesDir, "embedded-profiles/${b.profile}").isDirectory) { "clear_not_targeted" }
