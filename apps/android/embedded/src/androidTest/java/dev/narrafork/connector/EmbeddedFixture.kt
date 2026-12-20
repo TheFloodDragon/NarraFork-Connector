@@ -27,6 +27,23 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONObject
 
+/** API 28 reports the two non-exported component denials in the system log, not am's stdout. */
+internal fun newComponentDenials(before: Set<String>, after: Sequence<String>, app: String, uid: Int): Boolean {
+    val service = "$app/dev.narrafork.connector.WebTaskService"
+    val receiver = "$app/dev.narrafork.connector.EmbeddedBrowserControlReceiver"
+    var serviceDenied = false
+    var receiverDenied = false
+    for (line in after) {
+        if (line in before) continue
+        if ("ActivityManager: Permission Denial: Accessing service ComponentInfo{$service}" in line &&
+            line.endsWith("uid=2000 that is not exported from uid $uid")) serviceDenied = true
+        if ("BroadcastQueue: Permission Denial: broadcasting Intent" in line &&
+            "act=$app.embedded.CLOSE " in line && "cmp=$receiver " in line &&
+            "uid=2000) is not exported from uid $uid due to receiver $receiver" in line) receiverDenied = true
+    }
+    return serviceDenied && receiverDenied
+}
+
 /** Test-APK-only HTTP server; lives in the instrumentation/manager process across browser exits. */
 internal class EmbeddedFixture(private val script: String) : Closeable {
     data class IndexLink(val label: String, val path: String, val stage: Int, val bindingId: String)
@@ -48,6 +65,7 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
     ) {
         val bindingId: String = UUID.randomUUID().toString()
         val reports = ArrayBlockingQueue<JSONObject>(8)
+        val scriptErrors = AtomicInteger()
         val requests = AtomicInteger()
         val boundRequests = AtomicInteger()
         val pulseMemoryMatches = AtomicInteger()
@@ -121,6 +139,13 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
         val stage = active.get()
         val counts = listOf("document", "script", "subresource", "cache", "fetch", "socket", "challenge", "report", "blocked")
             .associateWith { stage?.count(it) ?: 0 }.toMutableMap()
+        counts["javascript_errors"] = stage?.scriptErrors?.get() ?: 0
+        stage?.indexLinks?.forEachIndexed { i, link ->
+            val tab = activeStages[link.stage] ?: return@forEachIndexed
+            for (key in listOf("document", "script", "challenge", "report", "pulse")) {
+                counts["tab${i + 1}_$key"] = tab.count(key)
+            }
+        }
         stage?.wire?.gates?.forEach { (name, gate) ->
             counts["${name}_requested"] = if (gate.requestedAt.get() > 0) 1 else 0
             counts["${name}_released"] = if (gate.releasedAt.get() > 0) 1 else 0
@@ -220,11 +245,16 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
                 stage.hit("document")
                 stage.firstDocumentAt.compareAndSet(0, System.nanoTime())
                 if (stage.indexPage) {
-                    val links = stage.indexLinks.joinToString(" ") { link ->
-                        "<a href=\"${link.path}?stage=${link.stage}&binding=${link.bindingId}\">${link.label}</a>"
+                    val links = stage.indexLinks.joinToString("") { link ->
+                        "<a style=\"flex:1;display:grid;place-items:center\" " +
+                            "href=\"${link.path}?stage=${link.stage}&amp;binding=${link.bindingId}\">${link.label}</a>"
                     }
                     FixtureHttp.respond(socket, 200, "<!doctype html><meta charset=utf-8><title>Fixture tabs</title>" +
-                        "<body style=\"font:24px sans-serif\"><main>$links</main></body>", "text/html; charset=utf-8")
+                        "<meta name=viewport content=\"width=device-width,initial-scale=1\">" +
+                        "<body style=\"font:24px sans-serif;margin:0\"><main style=\"position:fixed;inset:0;display:flex\">" +
+                        "$links</main><script>requestAnimationFrame(() => requestAnimationFrame(() => " +
+                        "fetch('${stage.mount}painted?stage=${stage.sequence}&binding=${stage.bindingId}'," +
+                        "{cache:'no-store'})));</script></body>", "text/html; charset=utf-8")
                     return
                 }
                 stage.wire?.let { check(it.document.await(90, TimeUnit.SECONDS)) }
@@ -240,6 +270,14 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
                     <script src="${stage.mount}step.js?stage=${stage.sequence}&binding=${stage.bindingId}"></script>
                     </body></html>
                 """.trimIndent(), "text/html; charset=utf-8")
+            }
+            "painted" -> {
+                if (!stage.indexPage || requestBinding != stage.bindingId) {
+                    FixtureHttp.respond(socket, 410, "inactive index")
+                    return
+                }
+                stage.hit("painted")
+                FixtureHttp.respond(socket, 200, "ready")
             }
             "step.js" -> { stage.hit("script"); FixtureHttp.respond(socket, 200, script, "application/javascript") }
             "resource.js" -> {
@@ -286,6 +324,7 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
                     return
                 }
                 stage.hit("report")
+                if (value.optString("phase") == "javascript-error") stage.scriptErrors.incrementAndGet()
                 stage.wire?.gates?.get(value.optString("phase"))?.accept(value)
                 if (value.optString("phase") == "proxy-failure-armed") stage.armedAtNanos.set(System.nanoTime())
                 if (!stage.reports.offer(value)) fault.compareAndSet(null, "report_queue_full")

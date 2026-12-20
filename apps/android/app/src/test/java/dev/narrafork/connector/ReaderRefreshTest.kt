@@ -95,6 +95,173 @@ class ReaderRefreshTest {
         assertEquals(listOf(old, new, abandoned), released)
     }
 
+    private val server = Server("server", "name", "https://test", "profile", true, 3, "user", null)
+
+    private fun status(verified: Any, epoch: Any = server.epoch) = JSONObject().put("ok", true)
+        .put("data", JSONObject().put("verified", verified).put("authEpoch", epoch))
+
+    private inner class History {
+        var bound = server
+        var generation = 1L
+        var unlocked = true
+        val calls = mutableListOf<JSONObject>()
+        val ops get() = calls.map { it.getString("op") }
+        val slot = ReaderPaneSlot { calls += it.release() }
+        val displayed = mutableListOf<JSONObject?>()
+        lateinit var onStatus: (JSONObject) -> Unit
+        lateinit var onRestore: (Boolean) -> Unit
+        lateinit var onOpen: (JSONObject) -> Unit
+        var restores = 0
+        var renders = 0
+        val verified = mutableSetOf<Pair<String, Long>>()
+        val session = NativeSessionCheck(verified, { command, result ->
+            calls += command
+            onStatus = result
+        }, {}, { renders++ })
+
+        fun check(online: Boolean = true, ready: ((Boolean) -> Unit)? = null) {
+            val visit = generation
+            session.verify(server, visit, online, ready, { bound.takeIf { unlocked && visit == generation } }) { _, done ->
+                restores++
+                onRestore = done
+            }
+        }
+
+        fun open(manual: Boolean = true, offline: Boolean = false) {
+            val visit = generation
+            slot.open(server.id, "story", manual, { generation == visit && unlocked },
+                { ready -> check(!offline, ready) },
+                { command, result -> calls += command; onOpen = result }, displayed::add,
+                { calls += slot.pane!!.read(null) })
+        }
+
+        fun opened(handle: Any = 7L) {
+            onOpen(JSONObject().put("ok", true).put("data", JSONObject().put("paneHandle", handle)
+                .put("preview", JSONObject().put("status", "firstSync"))))
+        }
+    }
+
+    @Test
+    fun coldManualOpenWaitsForRestoreAndFetchesExactlyOnce() {
+        val h = History()
+        h.open()
+        assertEquals(listOf("service.status"), h.ops)
+        h.onStatus(status(false))
+        h.onStatus(status(false))
+        assertEquals(1, h.restores)
+        assertEquals(listOf("service.status"), h.ops)
+        h.onRestore(true)
+        h.onRestore(true)
+        h.opened()
+        assertEquals(listOf("service.status", "reader.open", "reader.view"), h.ops)
+        assertTrue(h.calls[1].getBoolean("manual"))
+        assertEquals(7L, h.calls.last().getLong("paneHandle"))
+        assertEquals("firstSync", h.displayed.single()?.getString("status"))
+    }
+
+    @Test
+    fun manualRefreshJoinsCurrentRestorationButCannotReviveAnAbortedCheck() {
+        val h = History()
+        h.check(); h.onStatus(status(false))
+        h.open()
+        h.onRestore(true); h.opened()
+        assertEquals(listOf("service.status", "reader.open", "reader.view"), h.ops)
+        assertEquals(1, h.restores)
+        assertEquals(0, h.renders)
+        h.generation++; h.slot.clear(); h.verified.clear()
+        h.open(); h.onStatus(status(false))
+        val stale = h.onRestore
+        h.session.cancel(); h.slot.clear()
+        h.open()
+        stale(true)
+        assertTrue(h.verified.isEmpty())
+        assertEquals("service.status", h.ops.last())
+        h.onStatus(status(true)); h.opened(9)
+        assertEquals(2, h.ops.count { it == "reader.view" })
+    }
+
+    @Test
+    fun returningThroughHomeReusesLiveCoreProofAndExpiredProofRequiresRestore() {
+        val h = History()
+        h.open(); h.onStatus(status(true)); h.opened()
+        val binding = server.id to server.epoch
+        assertTrue(binding in h.verified)
+        h.generation++; h.slot.clear(); h.verified.clear() // Home
+        h.check() // Inbox
+        h.onStatus(status(true))
+        assertTrue(binding in h.verified)
+        assertEquals(1, h.renders)
+        h.generation++; h.verified.clear()
+        h.open(); h.onStatus(status(true)); h.opened(8)
+        assertEquals(0, h.restores)
+        assertTrue(binding in h.verified)
+        assertEquals(listOf("service.status", "reader.open", "reader.view", "reader.release",
+            "service.status", "service.status", "reader.open", "reader.view"), h.ops)
+        h.generation++
+        h.check()
+        h.onStatus(status(false))
+        assertFalse(binding in h.verified)
+        assertEquals(1, h.restores)
+        h.onRestore(false)
+        assertFalse(binding in h.verified)
+        assertEquals(2, h.renders)
+    }
+
+    @Test
+    fun failedStatusMissingHandleAndFailedRestoreCannotReplayOnRedraw() {
+        for (reply in listOf(status(true, 4), status(true, "3"), status("true"), status(true).put("ok", false), status(false))) {
+            val h = History()
+            h.open(); h.onStatus(reply)
+            if (h.restores > 0) { h.onRestore(false); h.onRestore(true) }
+            assertEquals(listOf("service.status"), h.ops)
+            assertNull(h.displayed.single())
+            h.open(manual = false); h.opened()
+            assertFalse(h.calls.last().getBoolean("manual"))
+            assertEquals(listOf("service.status", "reader.open"), h.ops)
+        }
+        val h = History()
+        h.open(); h.onStatus(status(true)); h.opened(JSONObject.NULL)
+        assertNull(h.slot.pane)
+        assertEquals(listOf("service.status", "reader.open"), h.ops)
+    }
+
+    @Test
+    fun changedBindingLockedOrSupersededReaderDropsPendingIntentAndLateHandle() {
+        for (replacement in listOf(server.copy(id = "other"), server.copy(user = "other"), server.copy(epoch = 4),
+            server.copy(url = "https://other"), server.copy(profile = "other"), server.copy(selected = false),
+            server.copy(cleanup = "logout"))) {
+            val h = History()
+            h.open(); h.onStatus(status(false))
+            h.bound = replacement
+            h.onRestore(true)
+            assertEquals(listOf("service.status"), h.ops)
+        }
+        val h = History()
+        h.open(); h.unlocked = false; h.onStatus(status(false))
+        assertEquals(0, h.restores)
+        h.unlocked = true; h.generation++
+        h.open(); h.onStatus(status(false))
+        h.generation++; h.slot.clear()
+        h.open(manual = false); h.opened(8)
+        h.onRestore(true)
+        assertEquals(8L, h.slot.pane?.handle)
+        assertEquals(listOf("service.status", "service.status", "reader.open"), h.ops)
+        h.open(); h.onStatus(status(true))
+        h.generation++; h.slot.clear(); h.opened(9)
+        assertEquals("reader.release", h.ops.last())
+        assertEquals(9L, h.calls.last().getLong("paneHandle"))
+        assertFalse("reader.view" in h.ops)
+    }
+
+    @Test
+    fun offlineManualOpenUsesCoreWithoutNetworkRestore() {
+        val h = History()
+        h.open(offline = true); h.opened()
+        assertEquals(listOf("reader.open", "reader.view"), h.ops)
+        assertTrue(h.calls.first().getBoolean("manual"))
+        assertEquals(0, h.restores)
+    }
+
     @Test
     fun recentViewsAreBoundedAndDoNotInterpretUrlsOrNonIntegerDates() {
         val recent = JSONObject("""{"items":[{"narratorId":"story","lastViewedAt":100,"trackingUntil":200},

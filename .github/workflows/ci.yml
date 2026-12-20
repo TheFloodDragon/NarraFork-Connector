@@ -48,7 +48,7 @@ jobs:
           cargo fmt --all -- --check
           cargo test --locked --workspace --all-targets
           cargo test --locked --workspace --doc
-          node --test apps/ui/tests/*.test.cjs
+          node --test apps/ui/tests/*.test.cjs apps/android/tests/*.test.cjs
           bun test apps/harmony/tests
           python3 -B -m unittest discover -s apps/android/probe -p 'test_*.py'
           python3 -B -m unittest discover -s tools/tests -p 'test_*.py'
@@ -275,3 +275,8 @@ jobs:
           overwrite: true
           if-no-files-found: error
           retention-days: 14
+
+  android9:
+    needs: build
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/nf/test-android-all-aspects-a93337357c' }}
+    uses: ./.github/workflows/android-api28.yml

@@ -150,6 +150,13 @@ internal class WebPageTasks(private val a: MainActivity) {
     fun tab(id: String) = registry.get(id)
     fun tabId(pane: SitePane) = work.values.firstOrNull { pane in it.panes }?.tab?.id
     fun tabPane(id: String) = work.values.firstOrNull { it.tab.id == id }?.panes?.firstOrNull()
+    // Only an actually displayed, still-bound document can replace a renderer lost behind Home.
+    fun retainedPane(preferred: String?): SitePane? {
+        val candidates = work.values.filter { it.presented && matches(it) && entitled(it) }
+        return candidates.asReversed().sortedByDescending { it.tab.id == preferred }
+            .firstNotNullOfOrNull { w -> w.panes.firstOrNull { !it.closed && it.canKeepInBackground } }
+    }
+    val hasBundledWindow get() = lastBundledWindow?.let(work::get)?.presented == true
     fun hasPreload(id: String) = waiting(id) != null
     fun status(id: String): String? {
         val w = waiting(id) ?: return messages[id]
@@ -417,7 +424,11 @@ internal class WebPageTasks(private val a: MainActivity) {
         if (w.panes.isEmpty()) stop(w)
     }
     fun contains(p: SitePane) = work.values.any { p in it.panes }
-    fun failedHidden(p: SitePane) { work.values.firstOrNull { !it.presented && p in it.panes }?.let(::failLoad) }
+    fun failUnpresented(p: SitePane): Boolean {
+        val pending = work.values.firstOrNull { !it.presented && p in it.panes } ?: return false
+        failLoad(pending)
+        return true
+    }
     fun allPanes() = work.values.flatMap { it.panes }.distinct()
     fun reconcile() {
         work.values.filterNot { matches(it) && entitled(it) }.toList().forEach { stop(it) }

@@ -1,0 +1,79 @@
+name: Android 9 device checks
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  emulator:
+    name: API 28 (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {variant: standard, harness: run-api28-smoke.py}
+          - {variant: baseline, harness: run-embedded-smoke.py}
+    env:
+      VARIANT: ${{ matrix.variant }}
+      HARNESS: ${{ matrix.harness }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          verify-signature: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: NarraFork-Connector-*-android-${{ matrix.variant }}-x86_64-*
+          path: candidate
+          merge-multiple: true
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Match the audited APK pair to this build
+        run: |
+          python3 -B - <<'PY'
+          import hashlib, json, os, pathlib
+          root = pathlib.Path('candidate')
+          manifest, = root.glob('*-app-debug-build.json')
+          info = json.loads(manifest.read_text())
+          assert info['sourceCommit'] == os.environ['GITHUB_SHA'] and info['runId'] == os.environ['GITHUB_RUN_ID']
+          assert info['variant'] == os.environ['VARIANT'] and info['abi'] == 'x86_64' and info['api28SignatureVerified'] is True
+          assert info['applicationId'] == 'dev.narrafork.connector.debug'
+          for key, digest, role in [('artifact', 'sha256', 'app'), ('testArtifact', 'testArtifactSha256', 'test')]:
+              apk, = root.glob(f'*-{role}-debug.apk')
+              assert apk.name == info[key] and not apk.is_symlink()
+              with apk.open('rb') as stream:
+                  assert hashlib.file_digest(stream, 'sha256').hexdigest() == info[digest]
+              print(apk.name, info[digest])
+          PY
+      - name: Prepare a clean, accelerated Android 9 runner
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$ANDROID_HOME" = /usr/local/lib/android/sdk
+          test -f "$ANDROID_HOME/licenses/android-sdk-license"
+          test -c /dev/kvm
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          # The dedicated ephemeral emulator job never builds native code.
+          sudo rm -rf -- /usr/local/lib/android/sdk/ndk
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'emulator' 'platform-tools' 'system-images;android-28;google_apis;x86_64' < /dev/null
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          df -h .
+      - name: Install and run the full application on API 28
+        run: |
+          python3 -B "apps/android/tests/$HARNESS" --sdk "$ANDROID_HOME" \
+            --apk candidate/*-app-debug.apk --test-apk candidate/*-test-debug.apk --output evidence-api28
+      - name: Preserve device results without the virtual disk
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api28-${{ matrix.variant }}-${{ github.run_attempt }}
+          path: |
+            evidence-api28/*.json
+            evidence-api28/*.txt
+          if-no-files-found: warn
+          retention-days: 7

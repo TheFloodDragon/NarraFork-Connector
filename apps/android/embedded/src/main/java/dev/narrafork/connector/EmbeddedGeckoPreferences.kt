@@ -64,6 +64,8 @@ internal object EmbeddedGeckoPreferences {
             "datareporting.policy.dataSubmissionEnabled" to false,
             "toolkit.telemetry.enabled" to false,
             "toolkit.telemetry.unified" to false,
+            // Short-lived browser processes must not start Glean during Gecko teardown.
+            "telemetry.fog.init_on_shutdown" to false,
             "app.normandy.enabled" to false,
             "app.shield.optoutstudies.enabled" to false,
             "extensions.update.enabled" to false,

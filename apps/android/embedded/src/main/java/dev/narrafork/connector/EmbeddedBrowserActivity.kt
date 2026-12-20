@@ -32,6 +32,8 @@ class EmbeddedBrowserActivity : Activity() {
     private var ui: NativeUi? = null
     private var view: GeckoView? = null
     private var status: TextView? = null
+    private var loadProgress: android.widget.ProgressBar? = null
+    private var overviewButton: TextView? = null
     private var tabScroll: HorizontalScrollView? = null
     private var tabStrip: LinearLayout? = null
     private var overviewPanel: ScrollView? = null
@@ -155,23 +157,29 @@ class EmbeddedBrowserActivity : Activity() {
             ins
         }
         val bar = native.toolbar()
-        bar.addView(native.icon(android.R.drawable.ic_media_previous, native.t("后退", "Back")) { back() })
-        bar.addView(native.column().apply {
+        bar.addView(native.icon(android.R.drawable.ic_menu_revert, native.t("后退", "Back")) { back() })
+        bar.addView(native.text(launch.server.name, 17, true).apply {
             native.stretch(this)
-            addView(native.text(launch.server.name, 17, true).apply {
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-            })
-            addView(native.text(native.t("内置 GeckoView", "Bundled GeckoView"), 13, false, true))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         })
         bar.addView(native.icon(android.R.drawable.ic_popup_sync, native.t("刷新", "Reload")) { owner?.reload(this) })
         bar.addView(native.icon(android.R.drawable.ic_input_add, native.t("新建标签", "New tab")) { owner?.createTab() }.apply {
             id = R.id.embedded_new_tab
         })
-        bar.addView(native.icon(android.R.drawable.ic_menu_view, native.t("标签总览", "Tab overview")) { owner?.showOverview(this) }.apply {
+        val overviewAction = native.button("1") { owner?.showOverview(this) }.apply {
             id = R.id.embedded_overview
-        })
-        bar.addView(native.icon(android.R.drawable.ic_menu_close_clear_cancel, native.t("关闭", "Close")) { closeRequested() })
+            contentDescription = native.t("标签总览", "Tab overview")
+            tooltipText = contentDescription
+            setPadding(0, 0, 0, 0)
+            setTextSize(15f)
+            background = GradientDrawable().apply {
+                setColor(native.tint)
+                cornerRadius = native.dp(10).toFloat()
+            }
+        }
+        overviewButton = overviewAction
+        bar.addView(overviewAction, LinearLayout.LayoutParams(native.dp(48), ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(bar)
 
         val strip = native.row().apply { setPadding(native.dp(6), native.dp(2), native.dp(6), native.dp(2)) }
@@ -180,11 +188,17 @@ class EmbeddedBrowserActivity : Activity() {
             id = R.id.embedded_tab_strip
             isHorizontalScrollBarEnabled = false
             setBackgroundColor(native.surface)
-            addView(strip, ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(strip, ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         tabScroll = tabsScroll
-        root.addView(tabsScroll, LinearLayout.LayoutParams(-1, native.dp(52)))
-        native.rule(root)
+        root.addView(tabsScroll, LinearLayout.LayoutParams(-1, -2))
+        loadProgress = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressTintList = android.content.res.ColorStateList.valueOf(native.accent)
+            contentDescription = native.t("网页加载进度", "Site loading progress")
+            visibility = View.GONE
+        }
+        root.addView(loadProgress, LinearLayout.LayoutParams(-1, native.dp(3)))
 
         status = native.text(native.t("正在验证网页网络配置…", "Verifying browser network settings…"), 14, false, true).apply {
             setPadding(native.dp(16), native.dp(4), native.dp(16), native.dp(6))
@@ -212,7 +226,20 @@ class EmbeddedBrowserActivity : Activity() {
         val overviewContent = native.column().apply {
             setPadding(native.dp(18), native.dp(18), native.dp(18), native.dp(24))
         }
-        overviewContent.addView(native.text(native.t("标签总览", "Tab overview"), 22, true))
+        val closeAll = native.destructive(native.t("全部关闭", "Close all")) {
+            if (mayNotify()) alert = native.confirm(native.t("关闭所有标签？", "Close all tabs?"), native.t(
+                "未提交的输入可能丢失。登录和网站数据会保留。",
+                "Unsaved input may be lost. Sign-in and site data will be kept."),
+                native.t("关闭", "Close")) { if (resumed && !isFinishing && overviewVisible) closeRequested() }
+        }
+        val heading = native.text(native.t("标签总览", "Tab overview"), 20, true)
+        if (resources.configuration.fontScale > 1.25f && resources.configuration.screenWidthDp < 400) {
+            overviewContent.addView(heading)
+            overviewContent.addView(closeAll)
+        } else overviewContent.addView(native.row().apply {
+            addView(heading.also(native::stretch))
+            addView(closeAll)
+        })
         val serverTitle = native.text(launch.server.name, 16, true).apply {
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
@@ -220,6 +247,8 @@ class EmbeddedBrowserActivity : Activity() {
         }
         overviewTitle = serverTitle
         overviewContent.addView(serverTitle)
+        overviewContent.addView(native.text(native.t("内置 GeckoView · 每台服务器独立存储", "GeckoView · Separate storage for each server"), 13, muted = true))
+        native.gap(overviewContent, 10)
         val list = native.column().apply { id = R.id.embedded_overview_list }
         overviewList = list
         overviewContent.addView(list)
@@ -253,6 +282,11 @@ class EmbeddedBrowserActivity : Activity() {
         val native = ui ?: return
         val strip = tabStrip ?: return
         overviewServerName = serverName
+        overviewButton?.apply {
+            text = tabs.size.toString()
+            contentDescription = native.t("${tabs.size} 个标签页，打开标签总览", "${tabs.size} tabs, open overview")
+        }
+        tabScroll?.visibility = if (tabs.size > 1) View.VISIBLE else View.GONE
         val previousScroll = tabScroll?.scrollX ?: 0
         strip.removeAllViews()
         tabNumbers.clear()
@@ -264,9 +298,9 @@ class EmbeddedBrowserActivity : Activity() {
             val title = native.t("标签 $number", "Tab $number")
             val chip = native.row().apply {
                 id = R.id.embedded_tab_select
-                minimumWidth = native.dp(132)
-                minimumHeight = native.dp(46)
-                setPadding(native.dp(7), native.dp(2), native.dp(2), native.dp(2))
+                isSelected = info.id == currentTabId
+                minimumHeight = native.dp(48)
+                setPaddingRelative(native.dp(12), 0, 0, 0)
                 background = GradientDrawable().apply {
                     cornerRadius = native.dp(8).toFloat()
                     setColor(if (info.id == currentTabId) native.tint else native.paper)
@@ -290,10 +324,11 @@ class EmbeddedBrowserActivity : Activity() {
             chip.addView(native.icon(android.R.drawable.ic_menu_close_clear_cancel,
                 native.t("关闭标签 $number", "Close tab $number")) { owner?.closeTab(info.id) }.apply {
                 id = R.id.embedded_tab_close
-                layoutParams = LinearLayout.LayoutParams(native.dp(38), native.dp(44))
+                layoutParams = LinearLayout.LayoutParams(native.dp(48), native.dp(48))
             })
             tabChipViews[info.id] = chip
-            strip.addView(chip, LinearLayout.LayoutParams(native.dp(148), native.dp(48)).apply {
+            val width = native.dp(if (resources.configuration.fontScale > 1.2f) 205 else 150)
+            strip.addView(chip, LinearLayout.LayoutParams(width, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = native.dp(5)
             })
         }
@@ -301,7 +336,7 @@ class EmbeddedBrowserActivity : Activity() {
         tabScroll?.post {
             val selected = tabs.indexOfFirst { it.id == currentTabId }
             val child = strip.getChildAt(selected)
-            if (child != null) tabScroll?.smoothScrollTo(child.left, 0)
+            if (child != null) child.requestRectangleOnScreen(android.graphics.Rect(0, 0, child.width, child.height), true)
             else tabScroll?.scrollTo(previousScroll, 0)
         }
     }
@@ -342,6 +377,7 @@ class EmbeddedBrowserActivity : Activity() {
             val title = native.t("标签 $number", "Tab $number")
             val row = native.row().apply {
                 id = R.id.embedded_overview_item
+                isSelected = tab.id == currentTabId
                 minimumHeight = native.dp(68)
                 setPadding(native.dp(12), native.dp(6), native.dp(4), native.dp(6))
                 background = GradientDrawable().apply {
@@ -368,7 +404,7 @@ class EmbeddedBrowserActivity : Activity() {
             row.addView(native.icon(android.R.drawable.ic_menu_close_clear_cancel,
                 native.t("关闭标签 $number", "Close tab $number")) { closeOverviewTab(tab.id) }.apply {
                 id = R.id.embedded_overview_close
-                layoutParams = LinearLayout.LayoutParams(native.dp(42), native.dp(48))
+                layoutParams = LinearLayout.LayoutParams(native.dp(48), native.dp(48))
             })
             overviewRowViews[tab.id] = row
             list.addView(row, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -377,7 +413,16 @@ class EmbeddedBrowserActivity : Activity() {
         }
     }
 
-    internal fun showStatus(cn: String, en: String) { status?.text = ui?.t(cn, en) }
+    internal fun showStatus(cn: String, en: String, state: EmbeddedTabState? = null, progress: Int = 0) {
+        loadProgress?.apply {
+            this.progress = progress
+            visibility = if (state == EmbeddedTabState.LOADING) View.VISIBLE else View.GONE
+        }
+        status?.apply {
+            text = ui?.t(cn, en)
+            visibility = if (state == EmbeddedTabState.LOADED || state == EmbeddedTabState.LOADING) View.GONE else View.VISIBLE
+        }
+    }
 
     private fun mayNotify() = resumed && !isFinishing && !isDestroyed && hasWindowFocus() &&
         EmbeddedPageOwner.unlocked(this)
@@ -397,15 +442,25 @@ class EmbeddedBrowserActivity : Activity() {
             .setPositiveButton(android.R.string.ok, null))
     }
 
-    internal fun releaseDisplay() {
+    internal fun pauseDisplay() {
         alert?.dismiss()
         alert = null
         toast?.cancel()
         toast = null
+        // Surface destruction can deactivate a bound session after the owner's policy runs.
+        // Give up only the surface, keeping the selected tab and the current UI in place.
+        if (view?.session != null) view?.releaseSession()
+    }
+
+    internal fun resumeDisplay(session: GeckoSession) {
+        if (!overviewVisible) display(session)
+    }
+
+    internal fun releaseDisplay() {
+        pauseDisplay()
         overviewVisible = false
         overviewPanel?.visibility = View.GONE
         view?.visibility = View.INVISIBLE
-        if (view?.session != null) view?.releaseSession()
     }
 
     internal fun ownerClosed() {
@@ -432,19 +487,18 @@ class EmbeddedBrowserActivity : Activity() {
     override fun onPause() {
         resumed = false
         main.removeCallbacks(waitForStage)
-        // Relinquish only the presentation. GeckoView releases its display, not the document.
         owner?.detach(this)
         super.onPause()
     }
 
     override fun onStop() {
-        // A normal Home/app switch detaches the display, not the bound Gecko session.
         owner?.windowStopped(this, isChangingConfigurations)
         super.onStop()
     }
 
     override fun onDestroy() {
         main.removeCallbacks(waitForStage)
+        runCatching { releaseDisplay() }
         owner?.forgetWindow(this)
         owner = null
         super.onDestroy()

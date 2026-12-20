@@ -16,8 +16,8 @@ import java.nio.file.Files
 import org.json.JSONObject
 
 /**
- * Runs against the installed, complete application and its real shared libraries on API 28. Only
- * this class belongs in the test APK; never package a copy of CoreBindings or native fixtures.
+ * Runs against the installed application and its real shared libraries on API 28.
+ * Keep all checks in the test APK; never package a copy of CoreBindings or native fixtures.
  *
  * Use a dedicated, unlocked emulator with fresh target-app data. The runner refuses an existing
  * connection store so MainActivity cannot restore real accounts. Repeated runs require the harness
@@ -38,6 +38,7 @@ class Api28SmokeInstrumentation : Instrumentation() {
     private var temporaryDirectory: File? = null
     private var activity: Activity? = null
     private var profileCapability = "not_checked"
+    private var serviceChecked = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -47,6 +48,10 @@ class Api28SmokeInstrumentation : Instrumentation() {
 
     override fun onStart() {
         super.onStart()
+        if (arguments.getString("suite") == "webTaskService") {
+            WebTaskServiceCheck(this).runStandalone(arguments)
+            return
+        }
         try {
             exerciseApplication()
         } catch (error: Throwable) {
@@ -87,6 +92,7 @@ class Api28SmokeInstrumentation : Instrumentation() {
                 putString("nf_multi_profile", profileCapability)
                 putString("nf_original_page_isolation", "not_tested")
                 if (failed == null) {
+                    if (serviceChecked) putString("nf_web_task_service", "passed")
                     putString("stream", "\nNF_API28_SMOKE_OK steps=$passed\n")
                 } else {
                     putString("nf_failed_step", failed.step)
@@ -275,6 +281,8 @@ class Api28SmokeInstrumentation : Instrumentation() {
             waitForIdleSync()
             requireSmoke(homeState(launched).ready, "home_not_alive_after_idle")
         }
+        step("activity.web_task_service") { WebTaskServiceCheck(this).runOnFreshActivity(launched) }
+        serviceChecked = true
         checkSettingsNavigation(launched)
         step("activity.android9_back") {
             sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
@@ -301,7 +309,7 @@ class Api28SmokeInstrumentation : Instrumentation() {
                 view.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null)
             }
         }
-        fun directory() = control("通用与外观", "General and appearance") &&
+        fun directory() = control("外观", "Appearance") &&
             control("通知与声音", "Notifications and sound") && control("连接与代理", "Connections and proxy")
         fun back() = sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
         step("settings.open_index") {
@@ -310,20 +318,24 @@ class Api28SmokeInstrumentation : Instrumentation() {
             requireSmoke(!control("界面主题", "Theme"), "index_shows_unfiltered_fields")
         }
         step("settings.open_appearance") {
-            requireSmoke(control("通用与外观", "General and appearance", click = true), "appearance_missing")
+            requireSmoke(control("外观", "Appearance", click = true), "appearance_missing")
             await(10_000, "appearance_not_rendered") { control("界面主题", "Theme") && control("界面语言", "Interface language") }
-            requireSmoke(!control("勿扰开始时间", "Quiet hours start"), "wrong_category_fields")
+            requireSmoke(!control("系统通知权限", "System notification permission"), "wrong_category_fields")
         }
         step("settings.back_to_index") {
             back()
             await(10_000, "category_back_lost_index", ::directory)
         }
-        step("settings.open_quiet_hours") {
-            requireSmoke(control("通知与声音", "Notifications and sound", click = true), "quiet_category_missing")
-            await(10_000, "quiet_fields_missing") { control("勿扰开始时间", "Quiet hours start") && control("勿扰结束时间", "Quiet hours end") }
-            requireSmoke(!control("界面主题", "Theme"), "quiet_category_shows_appearance")
+        step("settings.open_notifications") {
+            requireSmoke(control("通知与声音", "Notifications and sound", click = true), "notifications_category_missing")
+            await(10_000, "notification_permission_missing") { control("系统通知权限", "System notification permission") }
+            requireSmoke(!control("界面主题", "Theme"), "notifications_category_shows_appearance")
+            requireSmoke(
+                !control("勿扰开始时间", "Quiet hours start", "勿扰结束时间", "Quiet hours end"),
+                "retired_quiet_hours_visible",
+            )
             back()
-            await(10_000, "quiet_back_lost_index", ::directory)
+            await(10_000, "notifications_back_lost_index", ::directory)
         }
         step("settings.open_network") {
             requireSmoke(control("连接与代理", "Connections and proxy", click = true), "network_category_missing")

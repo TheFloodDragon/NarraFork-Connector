@@ -71,7 +71,7 @@ internal object EmbeddedBrowserHost {
             if (!EmbeddedProfiles.presentable(activity, token)) return false
             activity.startActivity(Intent(activity, EmbeddedBrowserActivity::class.java)
                 .setAction(activity.packageName + ".embedded.PRESENT").putExtra(EmbeddedLaunch.TOKEN, token)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
             true
         } catch (_: Exception) { false }
     }
@@ -79,10 +79,11 @@ internal object EmbeddedBrowserHost {
     fun stopTask(context: Context, token: String) {
         if (!opaqueId.matches(token) || EmbeddedProfiles.inBrowserProcess(context)) return
         val app = context.applicationContext
-        runCatching {
-            EmbeddedProfiles.closeTarget(app, null)?.takeIf { it.nonce == token }?.let { sendClose(app, it) }
-        }
-        // Also covers the gap between binding the page owner and publishing a STAGE reservation.
+        // Managed pages already have a generation-specific Binder. A manifest CLOSE broadcast
+        // here could start a fresh browser process from the previous one's death callback.
+        // Invalidate an unclaimed STAGE first. A claimed owner holds the profile lock until
+        // exit and is closed by END or by the service's onUnbind for this exact binding.
+        runCatching { EmbeddedProfiles.cancelPending(app, nonce = token) }
         EmbeddedPageBinding.end(app, token)
     }
 

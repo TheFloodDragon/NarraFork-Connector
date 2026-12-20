@@ -103,6 +103,8 @@ internal class EmbeddedPageOwner private constructor(
     private var failedPreferenceKeys: List<String> = emptyList()
     var closing = false
         private set
+    private var shutdownStarted = false
+    private val guardStopTimeout = Runnable { finishClose() }
     private var screenRegistered = false
     private var networkRegistered = false
     private var admittedRoute: Network? = null
@@ -213,6 +215,8 @@ internal class EmbeddedPageOwner private constructor(
                     failureReason = EmbeddedFailure.SHUTDOWN_RECEIPT_WRITE
                 }
                 closing = true
+                shutdownStarted = true
+                main.removeCallbacks(guardStopTimeout)
                 finishWindow()
                 releaseRendering()
                 if (bound) EmbeddedPageBinding.end(app, token)
@@ -321,7 +325,13 @@ internal class EmbeddedPageOwner private constructor(
             port = connected
             connected.setDelegate(object : WebExtension.PortDelegate {
                 override fun onPortMessage(message: Any, incoming: WebExtension.Port) {
-                    if (closing || incoming !== port) return
+                    if (incoming !== port) return
+                    if (closing) {
+                        val ack = message as? JSONObject ?: return
+                        if (ack.length() == 3 && ack.opt("type") == "stopped" && ack.opt("version") == 1 &&
+                            ack.opt("nonce") == token && trusted(incoming.sender)) finishClose()
+                        return
+                    }
                     try {
                         check(guardConnectionsAllowed && trusted(incoming.sender) && !guardReady)
                         val receipt = message as? JSONObject ?: throw IllegalArgumentException()
@@ -338,9 +348,10 @@ internal class EmbeddedPageOwner private constructor(
                 }
 
                 override fun onDisconnect(disconnected: WebExtension.Port) {
-                    if (disconnected !== port || closing) return
+                    if (disconnected !== port) return
                     port = null
                     guardReady = false
+                    if (closing) { finishClose(); return }
                     fail(EmbeddedFailure.GUARD_DISCONNECTED, "请求过滤器已断开，网页已停止。", "Request guard disconnected. The page was stopped.")
                 }
             })
@@ -646,7 +657,7 @@ internal class EmbeddedPageOwner private constructor(
             EmbeddedTabState.LOADED -> "本服务器 · 独立持久存储" to "This server · separate persistent storage"
             EmbeddedTabState.FAILED -> "网页连接失败，请检查服务器与代理后重试。" to "Page connection failed. Check the server and proxy, then retry."
         }
-        window?.showStatus(message.first, message.second)
+        window?.showStatus(message.first, message.second, tab.state, tab.progress)
     }
 
     private fun notice(cn: String, en: String) {
@@ -689,23 +700,38 @@ internal class EmbeddedPageOwner private constructor(
         if (closing || EmbeddedBrowserProcess.owner !== this) return
         closing = true
         main.removeCallbacksAndMessages(null)
-        emitState("closing")
-        if (screenRegistered) runCatching { app.unregisterReceiver(screenReceiver) }
-        if (networkRegistered) runCatching { network?.unregisterNetworkCallback(routes) }
-        val sessions = ownedTabs.values.map { it.session }
-        sessions.forEach { session ->
-            runCatching { session.stop() }
-            runCatching { session.setActive(false) }
-        }
-        finishWindow()
-        sessions.forEach { session -> runCatching { session.close() } }
-        ownedTabs.clear()
-        currentTabId = null
+        val activeGuard = port?.takeIf { guardReady && ownedTabs.isNotEmpty() }
         guardReady = false
         guardConnectionsAllowed = false
-        runCatching { port?.disconnect() }
-        port = null
+        if (screenRegistered) runCatching { app.unregisterReceiver(screenReceiver) }
+        if (networkRegistered) runCatching { network?.unregisterNetworkCallback(routes) }
+        finishWindow()
         releaseRendering()
+        ownedTabs.values.forEach { tab -> runCatching { tab.session.setActive(false) } }
+        // Stop may reject a pending fetch and let its error handler issue another request.
+        // Keep the blocking listener installed until the sessions are closed.
+        if (activeGuard != null) {
+            main.postDelayed(guardStopTimeout, 1000)
+            val stop = JSONObject().put("type", "stop").put("version", 1).put("nonce", token)
+            if (runCatching { activeGuard.postMessage(stop) }.isSuccess) return
+        }
+        finishClose()
+    }
+
+    private fun finishClose() {
+        if (shutdownStarted || EmbeddedBrowserProcess.owner !== this) return
+        shutdownStarted = true
+        main.removeCallbacks(guardStopTimeout)
+        val activePort = port
+        port = null
+        runCatching { activePort?.disconnect() }
+        ownedTabs.values.toList().forEach { tab ->
+            runCatching { tab.session.stop() }
+            runCatching { tab.session.close() }
+        }
+        ownedTabs.clear()
+        currentTabId = null
+        emitState("closing")
         if (bound) EmbeddedPageBinding.end(app, token)
         val engine = runtime
         if (engine != null) {
@@ -738,7 +764,7 @@ internal class EmbeddedPageOwner private constructor(
         activity.renderTabs(launch.server.name, tabs, currentTabId)
         val current = currentTabId?.let { ownedTabs[it]?.session }
         if (current != null) {
-            activity.display(current)
+            activity.resumeDisplay(current)
             everPresented = true
             renderPolicyChanged()
             ownedTabs[currentTabId]?.let(::showCurrentTabStatus)
@@ -750,8 +776,8 @@ internal class EmbeddedPageOwner private constructor(
         if (window !== activity) return
         window = null
         try {
-            activity.releaseDisplay()
-            // GeckoView releases only the presentation. The binding owns the session.
+            // The tab and overview survive Home. Only the owner controls background rendering.
+            activity.pauseDisplay()
             renderPolicyChanged()
         } catch (_: Exception) { closeBrowser() }
     }
@@ -773,7 +799,9 @@ internal class EmbeddedPageOwner private constructor(
 
     fun back(activity: EmbeddedBrowserActivity): Boolean {
         val current = currentTabId?.let { ownedTabs[it] } ?: return false
-        if (window !== activity || !current.canGoBack || !prefsReady || !guardReady || !enforceAdmission()) return false
+        if (window !== activity || !prefsReady || !guardReady || !enforceAdmission()) return false
+        // Back at a tab's root must not tear down the other tabs and their unsaved documents.
+        if (!current.canGoBack) return ownedTabs.size > 1 && removeTab(current.id)
         current.session.goBack()
         return true
     }
