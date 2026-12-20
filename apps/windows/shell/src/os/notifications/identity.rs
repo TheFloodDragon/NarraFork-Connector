@@ -18,9 +18,20 @@ use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::*;
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
 
+#[cfg(not(feature = "standalone"))]
 const APP_KEY: &str = r"Software\Classes\AppUserModelId\app.narrafork.connector";
+#[cfg(feature = "standalone")]
+const APP_KEY: &str = r"Software\Classes\AppUserModelId\app.narrafork.connector.standalone";
+#[cfg(not(feature = "standalone"))]
 const SERVER_KEY: &str =
     r"Software\Classes\CLSID\{6DAFD726-F00D-4025-8A44-C4D8C5FD7449}\LocalServer32";
+#[cfg(feature = "standalone")]
+const SERVER_KEY: &str =
+    r"Software\Classes\CLSID\{F8026E70-84F0-48C7-B5B8-01AE5E6F0C05}\LocalServer32";
+#[cfg(not(feature = "standalone"))]
+const SHORTCUT_NAME: &str = "NarraFork Connector.lnk";
+#[cfg(feature = "standalone")]
+const SHORTCUT_NAME: &str = "NarraFork Connector Standalone.lnk";
 
 fn read_reg(key: &str, value: PCWSTR) -> io::Result<OsString> {
     let key = HSTRING::from(key);
@@ -113,7 +124,7 @@ fn shortcut_file() -> io::Result<PathBuf> {
         return Err(denied());
     }
     let root = PathBuf::from(OsString::from_wide(unsafe { root.0.as_wide() }));
-    if file.file_name() != Some(std::ffi::OsStr::new("NarraFork Connector.lnk"))
+    if file.file_name() != Some(std::ffi::OsStr::new(SHORTCUT_NAME))
         || !file.is_absolute()
         || !fs::canonicalize(&file)?.starts_with(fs::canonicalize(&root)?)
     {

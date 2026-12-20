@@ -22,7 +22,33 @@ Android 两版按 `armv7`（`armeabi-v7a`）、`arm64`（`arm64-v8a`）和 `x86_
 
 Android 两版都显示为 **NarraFork Connector**，内部 `versionCode` 由 4 升至 5，共用[应用标识](apps/android/gradle.properties) `dev.narrafork.connector`（调试版追加 `.debug`），同一构建类型不能并装。更换引擎不会自动迁移网站登录；当前 baseline 也不会接管旧 `dev.narrafork.connector.embedded.debug` 的数据。不同 CI 运行的开发签名可能不同。若需卸载重装，先保存未提交的内容，卸载会清除本机数据。
 
-Windows 的 `-shell-unsigned.exe` 是测试任务产出的裸 EXE，不是安装器，也不内置或安装引擎，需要已有的 WebView2 Evergreen（132 或更高版本）；`-installer-unsigned.exe` 才是安装器。Windows 安装器和鸿蒙 `-app-unsigned.hap` 仅在受保护的默认分支推送、且隔离构建机和审核材料就绪时构建。两者均未签名，HAP 不能直接安装到设备。`standalone` 和 `standalone-baseline` 尚未实现。各组合见[分发矩阵](distribution-matrix.json)。
+Windows x64 / ARM64 另有 `standalone` 和 `standalone-baseline`：用于操控本机 NF；后者只增加同架构的离线 WebView2 安装材料。**两档均不内置 NF 服务端**，WebView2 的离线安装不等于已经准备好本机服务端。普通版的 `standard` / `baseline` 共用 `app.narrafork.connector`；Standalone 两档共用 `app.narrafork.connector.standalone`，与普通版可并装，安装目录、应用数据、通知和本机凭据互不串用；同一产品的两档会互相升级替换。
+
+Windows 的 `-shell-unsigned.exe` 是检查任务产出的裸 EXE，不是安装器，也不内置或安装引擎，需要已有的 WebView2 Evergreen（132 或更高版本）；工件名区分 `standard` / `standalone`，x64 两版均运行离线宿主测试。`-installer-unsigned.exe` 才是安装器。Windows 四档安装器和鸿蒙 `-app-unsigned.hap` 仅在受保护的默认分支推送、且隔离构建机与对应审核材料就绪时构建；Windows 每档均需独立审核的 NSIS 组件策略。它们仍是未签名开发预览，不代表正式签名或真机验收通过；HAP 不能直接安装到设备。各组合见[分发矩阵](distribution-matrix.json)。
+
+### Windows Standalone（尝试版）
+
+Standalone 沿用同一个 Connector Manager、WebView2 标签、分栏、下载中心和设置界面，只管理一个本机 NarraFork 服务。首次打开可选择 GitHub 或官方更新源；宿主按 Windows 原生架构获取完整程序，校验发布元数据、SHA-256/SHA-512 和 PE 架构后启动。兼容初装版本可能是 Beta，界面会明确标注。下载取消或校验失败不会执行不完整程序；目前尚未实现断点续传，重试会重新获取完整包。官方源缺少完整包时须由用户主动改选源，不会自动跨源回退。摘要依赖 HTTPS 发行源，不是独立发布者签名。
+
+首次启动先在 Windows 对话框选择数据目录。直接使用默认目录会沿用 `%USERPROFILE%\.narrafork\.connector`，也可以选择其他本机文件夹，例如选择 `D:\NF` 后数据保存在 `D:\NF\.connector`。选择自己的可写目录，其中的 `.connector` 须为空或尚未创建。取消初始化会退出，下次启动可重新选择。已有默认数据的安装会直接沿用原目录，不迁移数据。
+
+自定义位置记录在 `%USERPROFILE%\.narrafork\.connector-location.json`，下次启动会核对目标目录中的 `.profile-id`。如果磁盘离线或目录被替换，程序会停止启动，请恢复原盘符和对应的数据目录再重试。备份时保留位置记录和整个 `.connector` 目录。
+
+所选目录下的 `.connector` 包含服务程序 `runtime/versions`、服务的 `NARRAFORK_HOME` 目录 `server-data`、Connector 数据和 WebView 分区 `client`，以及默认项目和终端工作目录 `workspaces`。用户明确选择的外部项目以及系统运行时可能仍使用其它路径。
+
+默认 HTTP、`127.0.0.1:7778`，端口占用时显示并保存服务的实际端口。可停止服务后选择 `0.0.0.0` / `::` 监听内网，并复制宿主列出的本机和内网地址；不会自动开放防火墙。尝试版监督器暂只支持本机 HTTP，不跳过 TLS 证书验证或静默关闭原站已配置的 TLS。本机连接固定直连，模型和出站代理仍在 NarraFork Web 中配置；连接器设置只有一份，不提供全局与单服务覆盖切换。
+
+关闭窗口默认收至托盘并保留服务；托盘完全退出先请求服务优雅关闭，再确认整个受管进程树退出。迁移、更新或连接状态不明时不自动判为无人访问；可继续等待，或在原生提示中明确强制退出。NarraFork 的终端和 Web“更新”仍使用原页面，Connector 会重新确认更新后的程序、进程与端口并保存冷启动记录；中断更新有未确认的目标时不会盲目退回旧程序。
+
+在配置好的 Windows 构建环境、`apps/windows/shell` 目录中使用现有 Tauri 流程：
+
+```powershell
+cargo tauri build --features standalone --config tauri.standalone.conf.json -- --locked
+# 同一应用身份，附带离线 WebView2 安装材料；仍需首启获取服务程序
+cargo tauri build --features standalone --config tauri.standalone-baseline.conf.json -- --locked
+```
+
+功能代码和发行矩阵已接入；本机交叉类型检查不等于普通权限 Windows 的启停、自更新、NSIS 安装及卸载验收，正式发行签名也尚未验收。未签名 CI 工件仍不能当作正式发行包。
 
 ## 连接第一台服务器
 

@@ -18,7 +18,9 @@ from release_policy import SOURCE, digest, dump, must
 ANDROID = ROOT / "apps/android"
 EMBEDDED = ANDROID / "embedded"
 ABI_ELF = {"armeabi-v7a": (1, 40), "arm64-v8a": (2, 183), "x86_64": (2, 62)}
-BUILD_RETRY_DELAYS = (2, 5)
+# Shared hosted-runner egress can remain rate-limited beyond a few seconds.
+# Allow recovery without changing repositories or retrying non-download failures.
+BUILD_RETRY_DELAYS = (20, 60, 120)
 MAX_FAILURE_SUMMARY = 65536
 MAX_FAILURE_SUMMARIES = 16
 TRANSIENT_DOWNLOAD = re.compile(

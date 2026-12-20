@@ -74,7 +74,12 @@ fn current() -> Option<Rc<Tray>> {
 impl Tray {
     fn data(&self) -> NOTIFYICONDATAW {
         let mut tip = [0; 128];
-        for (to, ch) in tip.iter_mut().zip("NarraFork Connector".encode_utf16()) {
+        let title = if cfg!(feature = "standalone") {
+            "NarraFork Connector Standalone"
+        } else {
+            "NarraFork Connector"
+        };
+        for (to, ch) in tip.iter_mut().zip(title.encode_utf16()) {
             *to = ch;
         }
         NOTIFYICONDATAW {
@@ -291,18 +296,34 @@ pub fn ask_close(hwnd: HWND, background: bool, prefer_background: bool, download
     if hwnd.is_null() {
         return Choice::once(Close::Cancel);
     }
-    let caption = wide("NarraFork Connector");
+    let caption = wide(if cfg!(feature = "standalone") {
+        "NarraFork Connector Standalone"
+    } else {
+        "NarraFork Connector"
+    });
     let heading = wide("关闭最后一个窗口？");
-    let detail = match (background, downloads) {
-        (true, false) => "留在托盘会隐藏窗口并保留已打开的页面。",
-        (true, true) => "留在托盘会保留页面；完全退出将中止未完成的下载。",
-        (false, false) => "系统托盘当前不可用。完全退出将停止后台同步，登录信息会保留。",
-        (false, true) => "系统托盘当前不可用。完全退出将中止下载并停止后台同步，登录信息会保留。",
+    let detail = match (cfg!(feature = "standalone"), background, downloads) {
+        (true, true, _) => "窗口将收至托盘并保留页面，NarraFork 服务继续运行。登录信息会保留。",
+        (true, false, _) => "系统托盘不可用。完全退出也会停止受管 NarraFork 服务，登录信息会保留。",
+        (false, true, false) => "留在托盘会隐藏窗口并保留已打开的页面。",
+        (false, true, true) => "留在托盘会保留页面；完全退出将中止未完成的下载。",
+        (false, false, false) => "系统托盘当前不可用。完全退出将停止后台同步，登录信息会保留。",
+        (false, false, true) => {
+            "系统托盘当前不可用。完全退出将中止下载并停止后台同步，登录信息会保留。"
+        }
     };
     let content = wide(detail);
     let remember = wide("记住我的选择（下次不再提醒）");
-    let run = wide("留在系统托盘\n保留已打开的页面；后台渲染与同步分别按设置运行。");
-    let quit = wide("完全退出\n关闭所有页面，并停止后台工作。");
+    let run = wide(if cfg!(feature = "standalone") {
+        "留在系统托盘\n受管 NarraFork 服务继续运行并保留页面；后台渲染与同步分别按设置运行。"
+    } else {
+        "留在系统托盘\n保留已打开的页面；后台渲染与同步分别按设置运行。"
+    });
+    let quit = wide(if cfg!(feature = "standalone") {
+        "完全退出\n关闭所有页面，并停止受管 NarraFork 服务及其终端。"
+    } else {
+        "完全退出\n关闭所有页面，并停止后台工作。"
+    });
     let mut buttons = Vec::new();
     if background {
         buttons.push(TASKDIALOG_BUTTON {
@@ -385,7 +406,9 @@ pub fn preference_not_saved(hwnd: HWND) {
 }
 
 pub fn confirm_exit(hwnd: HWND, downloads: bool) -> bool {
-    let msg = if downloads {
+    let msg = if cfg!(feature = "standalone") {
+        "要关闭原页并停止受管 NarraFork 服务及其终端吗？会先请求优雅关闭，登录和服务数据会保留。"
+    } else if downloads {
         "完全退出将中止未完成的下载，并关闭所有页面。仍要退出吗？"
     } else {
         "要完全退出并停止后台同步吗？打开的页面将关闭，登录信息会保留。"
@@ -395,6 +418,30 @@ pub fn confirm_exit(hwnd: HWND, downloads: bool) -> bool {
             hwnd,
             wide(msg).as_ptr(),
             wide("NarraFork Connector").as_ptr(),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+        ) == IDYES
+    }
+}
+
+#[cfg(feature = "standalone")]
+pub fn confirm_forced_service_exit(hwnd: HWND, activity: crate::managed_process::Activity) -> bool {
+    let detail = match activity {
+        crate::managed_process::Activity::Active(count) => {
+            format!("仍检测到 {count} 个客户端连接。")
+        }
+        crate::managed_process::Activity::Unknown => {
+            "当前无法确认客户端连接状态；服务可能正在迁移或更新。".into()
+        }
+        crate::managed_process::Activity::Idle => "未检测到客户端连接，但服务尚未结束。".into(),
+    };
+    let message = format!(
+        "NarraFork 尚未完成优雅关闭。{detail}\n\n强制终止会中断正在运行的任务和终端，未保存的数据可能丢失。\n\n是：强制终止服务并退出\n否：继续等待（也可稍后从托盘再次选择退出）"
+    );
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            wide(&message).as_ptr(),
+            wide("NarraFork Connector Standalone").as_ptr(),
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
         ) == IDYES
     }

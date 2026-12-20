@@ -613,6 +613,12 @@ mod notice_tests {
             )
         };
         assert!(!content.is_null());
+        // Child creation does not guarantee top-of-z-order placement. Establish
+        // the overlap explicitly, without activating either fixture window.
+        assert_ne!(
+            unsafe { SetWindowPos(content, HWND_TOP, 0, 0, 640, 360, SWP_NOACTIVATE) },
+            0
+        );
         assert_eq!(unsafe { GetTopWindow(surface.hwnd) }, content);
         surface.zoom_changed(1.25).unwrap();
         assert_eq!(unsafe { GetTopWindow(surface.hwnd) }, surface.badge.hwnd);
@@ -635,9 +641,10 @@ mod notice_tests {
             assert_eq!(alpha, 255, "the readout must not be fully transparent");
             assert_ne!(flags & LWA_ALPHA, 0);
         }
-        unsafe {
-            SetWindowPos(content, HWND_TOP, 0, 0, 640, 360, SWP_NOACTIVATE);
-        }
+        assert_ne!(
+            unsafe { SetWindowPos(content, HWND_TOP, 0, 0, 640, 360, SWP_NOACTIVATE) },
+            0
+        );
         surface.place(0, 0, 480, 240, 31).unwrap();
         assert_eq!(unsafe { GetTopWindow(surface.hwnd) }, surface.badge.hwnd);
         assert!(visible(&surface));

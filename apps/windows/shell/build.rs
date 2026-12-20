@@ -27,6 +27,7 @@ fn stage_ui() -> Result<(), Box<dyn std::error::Error>> {
         "policy.js",
         "settings.css",
         "reader.js",
+        "hosted.js",
         "workbench.js",
         "workbench.css",
         "desktop-tabs.js",
@@ -52,6 +53,13 @@ fn stage_ui() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut overlay: serde_json::Value =
         serde_json::from_str(&env::var("TAURI_CONFIG").unwrap_or_else(|_| "{}".into()))?;
+    let standalone = env::var_os("CARGO_FEATURE_STANDALONE").is_some();
+    if standalone != (overlay["identifier"] == "app.narrafork.connector.standalone") {
+        return Err(
+            "the standalone feature and Standalone Tauri configuration must be used together"
+                .into(),
+        );
+    }
     // A bare Windows drive path also parses as a c: URL and Tauri then embeds nothing.
     // The Files variant is unambiguous; codegen walks its one directory using that directory as prefix.
     overlay["build"]["frontendDist"] =

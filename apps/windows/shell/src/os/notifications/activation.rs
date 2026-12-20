@@ -200,6 +200,7 @@ impl Drop for NotificationRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::os::notifications::card::valid_action;
     use windows::Win32::System::Com::{CoCreateGuid, CoCreateInstance};
     use windows::core::HSTRING;
     #[test]
@@ -232,6 +233,9 @@ mod tests {
             "0123456789abcdefedcba98765432100",
             "0123456789ABCDEFedcba98765432100",
         );
+        assert!(valid_action(t1));
+        assert_eq!(t2.len(), t1.len());
+        assert!(!valid_action(t2));
         std::thread::scope(|s| {
             s.spawn(|| {
                 let _mta = RtApartment::enter().unwrap();
@@ -245,6 +249,12 @@ mod tests {
                 assert!(activate(AUMID, &format!("{t1}:approve")).is_err());
                 assert!(activate(AUMID, &format!("{t1}:{}", "a".repeat(33))).is_err());
                 assert!(activate("other.app", t1).is_err());
+                let other_product = if cfg!(feature = "standalone") {
+                    "app.narrafork.connector"
+                } else {
+                    "app.narrafork.connector.standalone"
+                };
+                assert!(activate(other_product, t1).is_err());
                 assert!(activate(AUMID, t2).is_err());
                 assert!(activate(AUMID, "https://example.org/").is_err());
                 assert!(

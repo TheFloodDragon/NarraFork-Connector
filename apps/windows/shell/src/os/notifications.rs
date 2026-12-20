@@ -36,9 +36,23 @@ pub(crate) use card::{
     Activation as ToastActivation, Buttons as ToastButtons, Card as ToastCard,
     Category as ToastCategory,
 };
+// Must match the Tauri overlays and installer/notification.nsh for each product.
+#[cfg(not(feature = "standalone"))]
 const AUMID: &str = "app.narrafork.connector";
+#[cfg(feature = "standalone")]
+const AUMID: &str = "app.narrafork.connector.standalone";
+#[cfg(not(feature = "standalone"))]
 const CLASS_TEXT: &str = "{6DAFD726-F00D-4025-8A44-C4D8C5FD7449}";
+#[cfg(feature = "standalone")]
+const CLASS_TEXT: &str = "{F8026E70-84F0-48C7-B5B8-01AE5E6F0C05}";
+#[cfg(not(feature = "standalone"))]
 const CLSID: GUID = GUID::from_u128(0x6dafd726_f00d_4025_8a44_c4d8c5fd7449);
+#[cfg(feature = "standalone")]
+const CLSID: GUID = GUID::from_u128(0xf8026e70_84f0_48c7_b5b8_01ae5e6f0c05);
+#[cfg(not(feature = "standalone"))]
+const PRODUCT_NAME: &str = "NarraFork Connector";
+#[cfg(feature = "standalone")]
+const PRODUCT_NAME: &str = "NarraFork Connector Standalone";
 static READY: AtomicU8 = AtomicU8::new(0); // absent -> registering -> class registered
 
 fn denied() -> io::Error {
@@ -308,6 +322,7 @@ pub fn notification_installer_mode() -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::os::notifications::card::valid_action;
     #[test]
     fn shell_and_token_facts_do_not_enable_delivery() {
         assert_eq!(shell_advice(0, QUNS_ACCEPTS_NOTIFICATIONS), Some(true));
@@ -343,7 +358,25 @@ mod tests {
     }
 
     #[test]
-    fn real_winrt_toasts_use_fixed_templates_and_opaque_handles() {
+    fn local_actions_require_exactly_32_lowercase_hex_bytes() {
+        let id = "0123456789abcdefedcba98765432100";
+        assert!(valid_action(id));
+        let (tag, group) = tags(id).unwrap();
+        assert_eq!((tag.len(), group.len()), (16, 16));
+        for bad in [
+            id[..31].to_owned(),
+            format!("{id}0"),
+            id.to_ascii_uppercase(),
+            "g".repeat(32),
+            "é".repeat(16),
+        ] {
+            assert!(!valid_action(&bad));
+            assert!(tags(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn real_winrt_toast_has_fixed_text_and_only_an_opaque_identifier() {
         let _rt = RtApartment::enter().unwrap();
         let id = "0123456789abcdefedcba98765432100";
         let (tag, group) = tags(id).unwrap();

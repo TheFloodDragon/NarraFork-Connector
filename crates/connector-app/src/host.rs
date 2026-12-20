@@ -3,6 +3,14 @@ impl Engine {
     pub(crate) fn network_settings(&self, request: &Value) -> Result<Value> {
         let op = text(request, "op")?;
         let fields = request.as_object().ok_or("invalidRequest")?;
+        if self.single_server {
+            if op != "network.get" || fields.len() != 1 {
+                return Err("managedProxyFixed".into());
+            }
+            return Ok(
+                json!({"restartRequired":false,"proxy":{"mode":"direct"},"activeProxy":{"mode":"direct"}}),
+            );
+        }
         let set = op == "network.set";
         if (set
             && (!fields.contains_key("proxy")
@@ -311,5 +319,40 @@ impl Engine {
             self.with_layout(|l| l.dispatch(req, &context))?
         };
         Ok(json!(doc))
+    }
+}
+
+impl Engine {
+    /// The caller has independently proved the managed process, socket and private server HOME.
+    /// This typed native API is deliberately absent from the renderer's string dispatcher.
+    pub fn ensure_managed_endpoint(&self, url: &str) -> Result<Server> {
+        if !self.single_server || self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("managedModeRequired".into());
+        }
+        let url = crate::registry::managed_endpoint(url)?;
+        let _gate = lock(&self.mutations)?;
+        let old = lock(&self.registry)?.list()?;
+        if old.len() > 1 {
+            return Err("managedServerConflict".into());
+        }
+        if let Some(previous) = old.first() {
+            if previous.cleanup.is_some() {
+                return Err("cleanupPending".into());
+            }
+            if previous.url == url && previous.selected {
+                return Ok(previous.clone());
+            }
+            if previous.url != url {
+                self.service_disconnect(&previous.id, false)?;
+                lock(&self.policy)?.dispatch_native(&json!({"op":"device.revoke","serverId":previous.id,"authEpoch":previous.auth_epoch}))?;
+            }
+        }
+        let server = lock(&self.registry)?.managed_at(&url)?;
+        let server = lock(&self.registry)?.select(&server.id, true)?;
+        self.service_selected(&server.id)?;
+        let scope = json!({"op":"device.scope","serverId":server.id,"selected":true,"visiblePanes":lock(&self.policy)?.visible_panes(&server.id)});
+        self.services.apply_scope(&scope)?;
+        self.service_reconcile(&scope)?;
+        Ok(server)
     }
 }
