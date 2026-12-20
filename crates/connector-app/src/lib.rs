@@ -248,9 +248,10 @@ impl Engine {
             (true, "device.update" | "device.state" | "device.scope" | "device.revoke") => {
                 self.native_device(&r)
             }
-            (true, "service.actions" | "service.streaming" | "service.notice" | "service.decision") => {
-                self.service_native(&r)
-            }
+            (
+                true,
+                "service.actions" | "service.streaming" | "service.notice" | "service.decision",
+            ) => self.service_native(&r),
             _ => Err("unknownOperation".into()),
         }
     }

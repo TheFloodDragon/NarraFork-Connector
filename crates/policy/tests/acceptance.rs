@@ -91,10 +91,19 @@ fn narrator_follow_defaults_on_without_granting_background_execution() {
     assert_eq!(unread["advanced"], false);
     set(&mut p, "", json!({"autoFollowUnread": false}));
     set(&mut p, A, json!({"autoFollowUnread": true}));
-    assert_eq!(get(&mut p, A)["settings"]["autoFollowUnread"]["value"], true);
-    assert_eq!(get(&mut p, B)["settings"]["autoFollowUnread"]["value"], false);
+    assert_eq!(
+        get(&mut p, A)["settings"]["autoFollowUnread"]["value"],
+        true
+    );
+    assert_eq!(
+        get(&mut p, B)["settings"]["autoFollowUnread"]["value"],
+        false
+    );
     set(&mut p, A, json!({"autoFollowUnread": null}));
-    assert_eq!(get(&mut p, A)["settings"]["autoFollowUnread"]["source"], "global");
+    assert_eq!(
+        get(&mut p, A)["settings"]["autoFollowUnread"]["source"],
+        "global"
+    );
     assert!(!p.allowed(A, "messages"));
     set(&mut p, A, json!({"autoFollowActive":false}));
     assert_eq!(

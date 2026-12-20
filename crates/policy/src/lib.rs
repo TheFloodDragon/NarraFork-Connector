@@ -305,7 +305,10 @@ impl PolicyStore {
     pub fn may_restore_background(&self, id: &str, epoch: u64, subject: &str) -> bool {
         !self.device.foreground
             && self.retained_scope_binding(id, epoch, subject)
-            && self.blockers(id).iter().all(|reason| reason == "identityUnverified")
+            && self
+                .blockers(id)
+                .iter()
+                .all(|reason| reason == "identityUnverified")
             && ["status", "messages", "chat", "review"]
                 .iter()
                 .any(|domain| self.cfg.b(id, domain) && self.domain_limits(id, domain).is_empty())

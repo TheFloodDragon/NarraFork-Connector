@@ -95,7 +95,9 @@ impl Services {
         reader.set_hint(feed.hint_handle());
         let viewing = Arc::downgrade(&reader);
         feed.set_viewing(Arc::new(move |target| {
-            viewing.upgrade().is_some_and(|reader| reader.is_viewing(target))
+            viewing
+                .upgrade()
+                .is_some_and(|reader| reader.is_viewing(target))
         }));
         reader.set_completed(feed.completed_handle());
         feed.set_owner_check(reader.owner_check());

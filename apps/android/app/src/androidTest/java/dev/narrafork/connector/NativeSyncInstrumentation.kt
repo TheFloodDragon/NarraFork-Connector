@@ -51,7 +51,7 @@ internal class NativeSyncCheck(private val runner: Instrumentation) {
         check(expected in setOf(28, 34, 36) && Build.VERSION.SDK_INT == expected)
         check(app.packageName == "dev.narrafork.connector.debug" && !a.isFinishing)
         val info = app.packageManager.getServiceInfo(ComponentName(app, NativeSyncJob::class.java), 0)
-        check(!info.exported && info.permission == Manifest.permission.BIND_JOB_SERVICE && info.processName == app.applicationInfo.processName)
+        check(!info.exported && info.permission == "android.permission.BIND_JOB_SERVICE" && info.processName == app.applicationInfo.processName)
         val nm = requireNotNull(app.getSystemService(NotificationManager::class.java))
         val scheduler = requireNotNull(app.getSystemService(JobScheduler::class.java))
         val notices = HostNotifications(app)

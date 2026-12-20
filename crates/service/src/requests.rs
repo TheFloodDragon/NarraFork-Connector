@@ -370,7 +370,10 @@ impl Services {
         let mut st = lock(&s.state);
         if epoch != s.epoch
             || !self.core.policy_proof(&s, &st)
-            || !self.core.facts(id).is_ok_and(|f| f.interactive() || f.messages)
+            || !self
+                .core
+                .facts(id)
+                .is_ok_and(|f| f.interactive() || f.messages)
         {
             return -2;
         }
