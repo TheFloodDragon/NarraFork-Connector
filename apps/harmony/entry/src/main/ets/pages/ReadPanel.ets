@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { Connector, Inbox, InboxItem, NoticeBinding, NoticeRoute, ReaderBlock, ReaderPage, ReaderPane, ReaderRow, RecentNarrator, Server, displayLeaseMs, lockedPage } from '../host/Connector';
+import { Connector, Inbox, InboxItem, NoticeBinding, NoticeRoute, ReaderBlock, ReaderPage, ReaderPane, ReaderRow, RecentNarrator, Server, displayLeaseMs, lockedPage, noticeCategory } from '../host/Connector';
 import { syncDeviceNotices } from '../host/NoticeDelivery';
 import { host } from '../host/SessionHost';
 import { text } from '../host/Appearance';
@@ -221,6 +221,10 @@ export struct ReadPanel {
     switch (k) { case 'done': return this.t('已完成','Completed'); case 'waiting': return this.t('等待处理','Waiting');
       case 'chat': return this.t('聊天','Chat'); case 'review': return this.t('待审核','Review'); default: return this.t('待查看','To review'); }
   }
+  private itemKind(item: InboxItem): string {
+    const category=noticeCategory(item.kind,item.detail);
+    return category==='outline'?this.t('大纲变更','Outline change'):category==='plan'?this.t('计划审批','Plan approval'):this.kind(item.kind);
+  }
   private stamp(): string { return this.page.confirmedAt !== null ? new Date(this.page.confirmedAt * 1000).toLocaleString() : ''; }
   private recentTime(item: RecentNarrator): string {
     const date = new Date(item.lastViewedAt * 1000).toLocaleString(), until = item.trackingUntil;
@@ -236,12 +240,13 @@ export struct ReadPanel {
       if (!this.selected) { Text(this.t('此服务器未连接。','This server is disconnected.')).fontColor($r('app.color.caution')) }
       if (this.mode === 'inbox') {
         Text(this.t('本服收件箱','Server inbox')).fontSize(23).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        Text(this.t('关闭或划掉系统提醒不处理请求，也不标记已读。大纲与计划暂无本端原生详情时，请在原站或已支持的客户端处理。','Disabling or dismissing system alerts neither decides requests nor marks them read. If native outline or plan details are unavailable here, use the original site or a supported client.')).fontSize(13).fontColor($r('app.color.muted'))
         if (!this.reveal || this.inbox.locked) { Text(this.t('已锁定，未验证当前账号。','Locked. The current account has not been verified.')).fontColor($r('app.color.muted')) }
         else if (!this.inbox.items.length) { Text(this.t('没有已确认的提醒。','No confirmed alerts.')).fontColor($r('app.color.muted')) }
         if (this.reveal && !this.inbox.locked) {
           ForEach(this.inbox.items, (item: InboxItem) => {
             Row({ space: 10 }) {
-              Text(this.kind(item.kind)).fontColor($r('app.color.ink')).layoutWeight(1)
+              Text(this.itemKind(item)).fontColor($r('app.color.ink')).layoutWeight(1)
               Text(item.resolved ? this.t('已处理','Resolved') : (item.read ? this.t('已读','Read') : this.t('未读','Unread'))).fontSize(13).fontColor($r('app.color.muted'))
               this.action(this.t('查看','View'), () => this.viewItem(item), !item.resolved)
             }.width('100%')

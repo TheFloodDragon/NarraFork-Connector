@@ -2,7 +2,6 @@ package dev.narrafork.connector
 
 import android.app.Activity
 import android.app.KeyguardManager
-import android.app.NotificationManager
 import android.content.*
 import android.content.res.Configuration
 import android.net.*
@@ -72,6 +71,9 @@ internal class MainActivity : Activity(), SitePane.Events {
     private var pendingPicker: Triple<Int, Int, Intent?>? = null
     private var root: LinearLayout? = null
     private var global = JSONObject()
+    private val noticeInFlight = mutableSetOf<String>()
+    private val noticeSyncAt = mutableMapOf<String, Long>()
+    internal val systemNotificationsEnabled get() = NotificationPolicy.enabled(global, "systemNotifications")
     internal val webBackgroundMode get() = WebBackgroundMode.parse(global.optJSONObject("backgroundWebRendering")?.opt("value"))
     private var maxPanes = 2
     private var restoreLayout = false
@@ -122,7 +124,8 @@ internal class MainActivity : Activity(), SitePane.Events {
                 if (!ready) return
                 facts()
                 if (screen == "reader") pages.recheck()
-                serviceActions()
+                // list is read-only: keep identity labels current without probing or signing in.
+                reload(renderAfter = screen == "home") { serviceActions() }
                 main.postDelayed(this, 15_000)
             }
         }
@@ -316,6 +319,8 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     private fun facts() {
         val cal = Calendar.getInstance()
+        notifications.setPostingAllowed(ready && online && systemNotificationsEnabled)
+        if (locked() || !online || !notifications.permissionGranted()) notifications.withdrawAll()
         sendChanged(
             sentFacts,
             "device",
@@ -328,8 +333,7 @@ internal class MainActivity : Activity(), SitePane.Events {
                 "metered" to network.isActiveNetworkMetered,
                 "powerSaving" to getSystemService(PowerManager::class.java).isPowerSaveMode,
                 "charging" to getSystemService(BatteryManager::class.java).isCharging,
-                "notificationPermission" to
-                    getSystemService(NotificationManager::class.java).areNotificationsEnabled(),
+                "notificationPermission" to notifications.permissionGranted(),
                 "minuteOfDay" to (cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)),
             ),
         )
@@ -401,13 +405,16 @@ internal class MainActivity : Activity(), SitePane.Events {
                 pendingPicker?.let { files.onActivityResult(it.first, it.second, it.third) }
                 pendingPicker = null
                 restoreCurrent()
+                val decision = notifications.takePendingDecision()
                 val notification = notifications.takePendingAction()
-                pageTasks.managerReturned(launcherReturn && notification == null)
+                pageTasks.managerReturned(launcherReturn && notification == null && decision == null)
                 launcherReturn = false
-                if (notification != null) {
+                if (decision != null || notification != null) {
                     startup.cancel(); preloadPreference.clearPending()
-                    pageTasks.cancelPendingWindows(); pages.viewAction(notification)
+                    pageTasks.cancelPendingWindows()
+                    if (decision != null) decideNotice(decision) else pages.viewAction(notification!!)
                 }
+                serviceActions()
                 pageTasks.advance(); maybeRestoreLayout(); maybeAutomaticPreload()
             }
         }
@@ -482,6 +489,8 @@ internal class MainActivity : Activity(), SitePane.Events {
     }
 
     private fun protectionReset() {
+        notifications.setPostingAllowed(false)
+        notifications.withdrawAll()
         startup.cancel()
         restorePass++; restoring = false; blockedUntilReload = true
         auth.abort()
@@ -523,6 +532,14 @@ internal class MainActivity : Activity(), SitePane.Events {
         super.onDestroy()
     }
 
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (permissions.contains(android.Manifest.permission.POST_NOTIFICATIONS)) {
+            facts()
+            if (ready) { serviceActions(); render() }
+        }
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (files.isPicking && !locked()) {
@@ -537,12 +554,14 @@ internal class MainActivity : Activity(), SitePane.Events {
         launcherReturn = isLauncher(intent)
         // A notification hop can use the same launcher Intent: the private handoff always wins.
         if (canRequestWeb) {
+            val decision = notifications.takePendingDecision()
             val notification = notifications.takePendingAction()
-            pageTasks.managerReturned(launcherReturn && notification == null)
+            pageTasks.managerReturned(launcherReturn && notification == null && decision == null)
             launcherReturn = false
-            if (notification != null) {
+            if (decision != null || notification != null) {
                 preloadPreference.clearPending()
-                pageTasks.cancelPendingWindows(); pages.viewAction(notification)
+                pageTasks.cancelPendingWindows()
+                if (decision != null) decideNotice(decision) else pages.viewAction(notification!!)
             }
             pageTasks.advance()
         }
@@ -612,6 +631,8 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     internal fun reload(renderAfter: Boolean = true, done: () -> Unit = {}) {
         fun unavailable(code: String) {
+            notifications.setPostingAllowed(false)
+            notifications.withdrawAll()
             lastError = code
             revokeWeb()
             if (restoring && ready) {
@@ -629,7 +650,7 @@ internal class MainActivity : Activity(), SitePane.Events {
             val values = runCatching {
                 val a = r.getJSONArray("data")
                 (0 until a.length())
-                    .map { Server.parse(a.getJSONObject(it)) }
+                    .map { Server.parse(a.getJSONObject(it), loginSnapshot = true) }
                     .also { entries ->
                         require(
                             entries.distinctBy { it.id }.size == entries.size &&
@@ -652,6 +673,13 @@ internal class MainActivity : Activity(), SitePane.Events {
                 val replacement = values.find { it.id == reading.id }
                 if (!sameBinding(reading, replacement) || reading.user != replacement?.user)
                     pages.invalidate()
+            }
+            servers.values.filter { old ->
+                val next = values.firstOrNull { it.id == old.id }
+                next == null || !sameBinding(old, next) || next.profile != old.profile || next.url != old.url || next.user != old.user || next.loginState != "verified"
+            }.forEach { old ->
+                notifications.withdrawServer(old.id)
+                noticeSyncAt.remove(old.id)
             }
             val oldMounts = servers.mapValues { it.value.url }
             servers.values.filter { old -> !webBinding(old, values.firstOrNull { it.id == old.id }) }
@@ -724,6 +752,9 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     private fun applyGlobal(settings: JSONObject, enablePreload: Boolean = false) {
         global = settings
+        notifications.setEnabled(systemNotificationsEnabled)
+        notifications.setPostingAllowed(ready && online && systemNotificationsEnabled)
+        serviceActions()
         preloadPolicyPass = restorePass
         preloadPreference.update(global.optJSONObject("preloadWebPage")?.opt("value") == true, enablePreload, unopenedServers())
         refreshWebRendering()
@@ -1047,12 +1078,20 @@ internal class MainActivity : Activity(), SitePane.Events {
         row.addView(identity)
         row.addView(ui.icon(android.R.drawable.ic_menu_more, t("管理 ", "Manage ") + s.name) { actions(s) })
         body.addView(row)
-        val (label, mark) = when {
-            s.cleanup != null -> t("清理待完成", "Cleanup pending") to NativeUi.ConnectionMark.ATTENTION
-            !s.selected -> t("未选择", "Not selected") to NativeUi.ConnectionMark.INACTIVE
-            !online -> t("已选择，离线", "Selected, offline") to NativeUi.ConnectionMark.ATTENTION
-            s.id to s.epoch in verified -> (t("已验证：", "Verified: ") + s.user.orEmpty()) to NativeUi.ConnectionMark.VERIFIED
-            else -> t("已选择，身份未验证", "Selected, identity unverified") to NativeUi.ConnectionMark.SELECTED
+        val chinese = t("zh", "en") == "zh"
+        val loginState = LoginStatus.state(s, locked(), online)
+        val connection = when {
+            s.cleanup != null -> t("清理中", "Cleaning up")
+            !s.selected -> t("未选择", "Not selected")
+            !online -> t("已选择，离线", "Selected, offline")
+            else -> t("已选择", "Selected")
+        }
+        val label = connection + " · " + LoginStatus.label(loginState, s.user, chinese)
+        val mark = when (loginState) {
+            "verified" -> NativeUi.ConnectionMark.VERIFIED
+            "disconnected" -> NativeUi.ConnectionMark.INACTIVE
+            "unverified", "webUnknown", "checking" -> NativeUi.ConnectionMark.SELECTED
+            else -> NativeUi.ConnectionMark.ATTENTION
         }
         ui.transportWarning(s.url)?.let(body::addView)
         ui.gap(body, 6)
@@ -1079,6 +1118,8 @@ internal class MainActivity : Activity(), SitePane.Events {
             ui.gap(body, 6)
             body.addView(openButton, -2, -2)
         }
+        body.addView(ui.text(LoginStatus.source(s.loginMode, chinese) + " · " + LoginStatus.checkedAt(s.verifiedAt, chinese), 14, muted = true))
+        body.addView(ui.text(notificationState(s), 14, muted = true))
         pageTasks.status(s.id)?.let { body.addView(ui.text(it, 14, muted = true)) }
         ui.gap(body, 12)
     }
@@ -1181,6 +1222,8 @@ internal class MainActivity : Activity(), SitePane.Events {
                 }
             }
         }
+        options[t("刷新登录状态", "Refresh sign-in status")] = { reload { serviceActions() } }
+        options[t("此服务器提醒", "Server alerts")] = { navigate("settingsCategory", s.id, SettingsGroup.NOTIFICATIONS.key) }
         options[t("此服务器设置", "Server settings")] = { navigate("settings", s.id) }
         options[t("收件箱", "Inbox")] = { navigate("inbox", s.id) }
         options[t("重命名", "Rename")] = {
@@ -1776,34 +1819,106 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     override fun download(url: String?) = files.unsupportedWebDownload(url)
 
-    private fun serviceActions() {
-        if (!ready || !online) return
-        servers.values
-            .filter { it.selected && it.cleanup == null && (it.id to it.epoch) in verified }
+    internal fun notificationState(server: Server? = null): String {
+        val state = when {
+            !systemNotificationsEnabled -> t("本机系统通知已关闭", "Device system notifications are off")
+            !notifications.permissionGranted() -> t("Android 通知权限未开启", "Android notification permission is off")
+            !ready -> t("接收已暂停；仅前台接收", "Reception paused; foreground only")
+            !online -> t("离线，回前台后补读", "Offline; catch up when the app is active")
+            server != null && (!server.selected || server.cleanup != null || server.loginState != "verified") ->
+                t("账号待核验，提醒暂停", "Account needs verification; alerts paused")
+            else -> t("仅前台接收；离开应用后暂停", "Foreground delivery only; pauses outside the app")
+        }
+        val last = (if (server == null) noticeSyncAt.values.maxOrNull() else noticeSyncAt[server.id]) ?: return state
+        val at = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(last))
+        return state + "\n" + t("最后成功读取提醒：$at", "Last successful alert sync: $at")
+    }
+
+    internal fun notificationPolicyChanged(server: Server?, rows: JSONObject) {
+        notifications.invalidateDelivery()
+        if (server == null) {
+            notifications.setEnabled(NotificationPolicy.enabled(rows, "systemNotifications"))
+            notifications.withdrawAll()
+        } else notifications.withdrawServer(server.id)
+    }
+
+    /** A button handoff is already one-shot. Every read/submit is bounded to that explicit gesture. */
+    private fun decideNotice(decision: NoticeDecision) {
+        val pass = restorePass
+        val stamp = generation
+        val s = servers[decision.serverId]
+        fun current() = ready && online && canRequestWeb && pass == restorePass && stamp == generation &&
+            decision.fresh(SystemClock.elapsedRealtime()) && s != null && sameBinding(s, servers[s.id]) &&
+            s.user == servers[s.id]?.user && s.url == servers[s.id]?.url && s.epoch == decision.epoch
+        fun result(status: String) {
+            if (!ready) return
+            val chinese = t("zh", "en") == "zh"
+            val text = NoticeDecision.result(status, chinese)
+            tell(text)
+            if (s != null && sameBinding(s, servers[s.id]) && s.epoch == decision.epoch) {
+                val version = notifications.deliveryVersion
+                storage.execute { notifications.post(s.id, decision.noticeId, false, s.epoch,
+                    NoticeContent("result", chinese, result = text), version) }
+            }
+        }
+        if (!current()) { result("unavailable"); return }
+        // Read the current device switch and server-specific consent; neither old OS data nor a
+        // defaults reset can authorize a direct decision. No write or retry is performed here.
+        core.request(cmd("policy.get", "scope" to "global")) globalRead@{ globalReply ->
+            if (!current()) { result("unavailable"); return@globalRead }
+            val defaults = globalReply.optJSONObject("data")?.optJSONObject("settings")
+            if (globalReply.opt("ok") != true || defaults == null) { result("unavailable"); return@globalRead }
+            if (!NotificationPolicy.enabled(defaults, "systemNotifications")) {
+                notifications.setEnabled(false)
+                result("denied"); return@globalRead
+            }
+            core.request(cmd("policy.get", "scope" to "server", "serverId" to decision.serverId)) serverRead@{ serverReply ->
+                if (!current()) { result("unavailable"); return@serverRead }
+                val rows = serverReply.optJSONObject("data")?.optJSONObject("settings")
+                if (serverReply.opt("ok") != true || rows == null) { result("unavailable"); return@serverRead }
+                if (!NotificationPolicy.quickAllowed(decision.detail, rows)) { result("denied"); return@serverRead }
+                core.nativeRequest(decision.request(), maySubmit = {
+                    ready && online && decision.fresh(SystemClock.elapsedRealtime())
+                }) { reply ->
+                    // The core revalidates authEpoch, ownership, permission and shown version.
+                    // Unknown/unavailable is a terminal local result, never another submission.
+                    if (pass != restorePass || stamp != generation || !ready) return@nativeRequest
+                    result(NoticeDecision.status(reply))
+                    reload()
+                }
+            }
+        }
+    }
+
+    internal fun serviceActions() {
+        if (!ready || !online || !systemNotificationsEnabled) return
+        val pass = restorePass
+        val stamp = generation
+        val chinese = t("zh", "en") == "zh"
+        servers.values.filter { it.selected && it.cleanup == null && it.user != null && it.loginState == "verified" }
             .forEach { s ->
-                core.nativeRequest(
-                    cmd("service.actions", "serverId" to s.id, "authEpoch" to s.epoch)
-                ) { reply ->
-                    val data = reply.optJSONObject("data") ?: return@nativeRequest
-                    if (!ready || !sameBinding(s, servers[s.id]) || (s.id to s.epoch) !in verified)
+                val key = "${s.id}:${s.epoch}"
+                if (!noticeInFlight.add(key)) return@forEach
+                val version = notifications.deliveryVersion
+                core.nativeRequest(cmd("service.actions", "serverId" to s.id, "authEpoch" to s.epoch)) { reply ->
+                    noticeInFlight.remove(key)
+                    val data = reply.optJSONObject("data").takeIf { reply.opt("ok") == true } ?: return@nativeRequest
+                    if (!ready || !online || pass != restorePass || stamp != generation || !webBinding(s, servers[s.id]) ||
+                        servers[s.id]?.loginState != "verified" || version != notifications.deliveryVersion)
                         return@nativeRequest
+                    noticeSyncAt[s.id] = System.currentTimeMillis()
                     val withdrawn = data.optJSONArray("withdrawnActionIds") ?: JSONArray()
+                    val removed = (0 until withdrawn.length()).mapNotNull { (withdrawn.opt(it) as? String)?.takeIf(opaqueId::matches) }
                     val post = data.optJSONArray("notifications") ?: JSONArray()
+                    val events = (0 until post.length()).mapNotNull { i ->
+                        val item = post.optJSONObject(i) ?: return@mapNotNull null
+                        val id = (item.opt("actionId") as? String)?.takeIf(opaqueId::matches) ?: return@mapNotNull null
+                        Triple(id, item.opt("sound") == true, NoticeContent.parse(item, chinese))
+                    }
                     storage.execute {
-                        for (i in 0 until withdrawn.length()) withdrawn
-                            .optString(i)
-                            .takeIf(opaqueId::matches)
-                            ?.let(notifications::cancel)
-                        for (i in 0 until post.length()) {
-                            val item = post.optJSONObject(i) ?: continue
-                            val actionId = item.optString("actionId")
-                            if (opaqueId.matches(actionId))
-                                notifications.post(
-                                    s.id,
-                                    actionId,
-                                    item.optBoolean("sound", false),
-                                    s.epoch,
-                                )
+                        removed.forEach(notifications::cancel)
+                        events.filterNot { it.first in removed }.forEach { (id, sound, content) ->
+                            notifications.post(s.id, id, sound, s.epoch, content, version)
                         }
                     }
                 }

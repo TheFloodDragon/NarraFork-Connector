@@ -8,6 +8,50 @@ enum Proof {
     Mfa(MfaMethod, VerificationCode),
     Restore(SessionToken),
 }
+impl Core {
+    pub(super) fn login_snapshot(&self, s: &Scope, st: &State, f: Facts) -> LoginSnapshot {
+        let now = Instant::now();
+        let login_state = if f.locked {
+            LoginState::Locked
+        } else if st.dead {
+            LoginState::Disconnected
+        } else if st.login_state == LoginState::Mismatch {
+            LoginState::Mismatch
+        } else if !f.online {
+            LoginState::Offline
+        } else if st.auth_busy {
+            LoginState::Checking
+        } else if st.auth_until.is_some_and(|t| t <= now)
+            || st.challenge.as_ref().is_some_and(|(_, t)| *t <= now)
+        {
+            LoginState::Expired
+        } else if self.policy_proof(s, st) {
+            LoginState::Verified
+        } else if st.challenge.is_some() {
+            LoginState::Mfa
+        } else if matches!(
+            st.login_state,
+            LoginState::SignedOut | LoginState::Expired | LoginState::Unavailable
+        ) {
+            st.login_state
+        } else if matches!(st.probe, ProbePhase::Failed(_)) {
+            LoginState::Unavailable
+        } else if matches!(st.probe, ProbePhase::Running) {
+            LoginState::Checking
+        } else {
+            LoginState::Unverified
+        };
+        LoginSnapshot {
+            auth_epoch: s.epoch,
+            login_state,
+            verified_at: if matches!(login_state, LoginState::Locked | LoginState::Mismatch) {
+                None
+            } else {
+                st.verified_at
+            },
+        }
+    }
+}
 impl State {
     pub(super) fn proven(&self, s: &Scope, epoch: u64) -> bool {
         !self.dead
@@ -52,6 +96,8 @@ impl Services {
                     })
                 {
                     core.stop(&s, &mut st, false, true);
+                    // This is the local verification/challenge lease, not proof of remote token expiry.
+                    st.login_state = LoginState::Expired;
                 }
             }
         });
@@ -115,6 +161,12 @@ impl Services {
         let expires = Instant::now() + TOKEN_TTL;
         st.auth_until = Some(expires);
         st.verified = true;
+        st.login_state = LoginState::Verified;
+        st.verified_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|t| u64::try_from(t.as_millis()).ok())
+            .filter(|t| *t > 0 && *t <= MAX_EPOCH);
         st.private = Some(BoundReader { reader, feed, stop });
         self.expire(s, st, expires, false);
         Ok(())
@@ -242,6 +294,7 @@ impl Services {
                 };
                 if Instant::now() >= expires {
                     self.core.stop(&s, &mut st, false, true);
+                    st.login_state = LoginState::Expired;
                     return Err(-2);
                 }
                 Some(h)
@@ -251,8 +304,16 @@ impl Services {
                 }
                 None
             };
-            let net = self.core.transport(&s, &mut st).map_err(net_code)?;
+            let net = match self.core.transport(&s, &mut st) {
+                Ok(net) => net,
+                Err(e) => {
+                    self.core.stop(&s, &mut st, false, true);
+                    st.login_state = LoginState::Unavailable;
+                    return Err(net_code(e));
+                }
+            };
             st.auth_busy = true;
+            st.login_state = LoginState::Checking;
             (net, challenge, st.generation)
         };
         let n = net.clone();
@@ -280,10 +341,20 @@ impl Services {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 self.core.stop(&s, &mut st, false, true);
+                st.login_state = match &e {
+                    NetError::AccountMismatch => LoginState::Mismatch,
+                    NetError::Unauthorized(_) => LoginState::SignedOut,
+                    NetError::Cancelled
+                    | NetError::NotVerified
+                    | NetError::InvalidInput
+                    | NetError::PolicyDenied => LoginState::Unverified,
+                    _ => LoginState::Unavailable,
+                };
                 return Err(net_code(e));
             }
             Err(e) => {
                 self.core.stop(&s, &mut st, false, true);
+                st.login_state = LoginState::Unavailable;
                 return Err(e);
             }
         };
@@ -292,22 +363,30 @@ impl Services {
             AuthOutcome::Verified(v) => {
                 if st.bound.as_deref().is_some_and(|u| u != v.subject()) {
                     self.core.stop(&s, &mut st, false, true);
+                    st.login_state = LoginState::Mismatch;
                     return Err(-7);
                 }
                 // The binder is an epoch-checked local registry transaction, never a network callback.
                 if let Err(e) = bind(v.subject()) {
                     self.core.stop(&s, &mut st, false, true);
+                    st.login_state = if e == "identityChanged" {
+                        LoginState::Mismatch
+                    } else {
+                        LoginState::Unverified
+                    };
                     return Err(if e == "identityChanged" { -7 } else { -2 });
                 }
                 st.bound = Some(v.subject().to_owned());
                 if let Err(e) = self.activate(&s, &mut st, &net, v.subject()) {
                     self.core.stop(&s, &mut st, false, true);
+                    st.login_state = LoginState::Unavailable;
                     return Err(e);
                 }
                 Ok(0)
             }
             AuthOutcome::Mfa(ch) => {
                 let expires = Instant::now() + MFA_TTL;
+                st.login_state = LoginState::Mfa;
                 st.challenge = Some((ch, expires));
                 self.expire(&s, &mut st, expires, true);
                 Ok(1)

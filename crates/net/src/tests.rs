@@ -501,3 +501,116 @@ fn bearer_lexical_limits_and_json_work_are_bounded() {
     assert_eq!(http::json_budget(br#"{"text":"[[[,{{{\\\""}"#), Ok(()));
     assert_eq!(http::json_budget(&vec![b','; 262145]), Err(NetError::Limit));
 }
+
+#[tokio::test]
+async fn conditional_attention_uses_the_exact_mount_and_a_single_authenticated_post() {
+    let rev = "a".repeat(64);
+    let operation = "b".repeat(32);
+    let response = serde_json::json!({"ok":true,"attentionId":"permission:req","verb":"approvePlan",
+        "revision":rev,"operationId":operation});
+    let (_network, server) = online(vec![
+        me("u"),
+        post(
+            "narrators/human-attention/permission:req/decide",
+            200,
+            &response.to_string(),
+        ),
+    ])
+    .await;
+    server.check_decision_identity("u").await.unwrap();
+    assert_eq!(
+        server
+            .decide_attention(
+                "permission:req",
+                "approvePlan",
+                &rev,
+                &operation,
+                Arc::new(|| true)
+            )
+            .await
+            .unwrap(),
+        response
+    );
+    // Neither the read pool nor the session layer may retry a consumed write.
+    assert!(server
+        .decide_attention(
+            "permission:req",
+            "approvePlan",
+            &rev,
+            &operation,
+            Arc::new(|| true)
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn conditional_attention_rechecks_admission_after_connect_and_refuses_bad_targets() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let rev = "a".repeat(64);
+    let operation = "b".repeat(32);
+    let (_network, server) = online(vec![post(
+        "narrators/human-attention/permission:req/decide",
+        200,
+        "{\"ok\":true}",
+    )])
+    .await;
+    for (attention, verb) in [
+        ("question:req", "approvePlan"),
+        ("permission:req", "confirmOutline"),
+        ("outline:p:req", "approvePlan"),
+        ("permission:../req", "approvePlan"),
+    ] {
+        assert_eq!(
+            server
+                .decide_attention(attention, verb, &rev, &operation, Arc::new(|| true))
+                .await,
+            Err(NetError::InvalidInput)
+        );
+    }
+    let checks = Arc::new(AtomicUsize::new(0));
+    let gate = checks.clone();
+    assert_eq!(
+        server
+            .decide_attention(
+                "permission:req",
+                "approvePlan",
+                &rev,
+                &operation,
+                Arc::new(move || gate.fetch_add(1, Ordering::SeqCst) == 0)
+            )
+            .await,
+        Err(NetError::PolicyDenied)
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+    assert!(server.is_verified_subject("u"));
+    let insecure = Network::scripted_fixture(vec![])
+        .unwrap()
+        .select(
+            Endpoint::parse("http://connector-fixture.invalid/site/").unwrap(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        insecure
+            .decide_attention(
+                "permission:req",
+                "approvePlan",
+                &rev,
+                &operation,
+                Arc::new(|| true)
+            )
+            .await,
+        Err(NetError::PolicyDenied)
+    );
+}
+
+#[tokio::test]
+async fn decision_revalidation_never_rebinds_to_another_user_or_exports_rotation() {
+    let (_network, server) = online(vec![me("somebody-else")]).await;
+    assert_eq!(
+        server.check_decision_identity("u").await,
+        Err(NetError::AccountMismatch)
+    );
+    assert!(!server.is_verified_subject("u"));
+}

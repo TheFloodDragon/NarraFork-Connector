@@ -157,9 +157,18 @@ impl PolicyStore {
                     }
                     tx.execute_batch(SCHEMA).map_err(db_err)?;
                 }
-                1 => {}
+                1 => {
+                    // Only the desktop host previously exposed native alert preferences.
+                    if cfg!(windows) {
+                        tx.execute("INSERT OR IGNORE INTO settings(scope,key,value) VALUES('','systemNotifications','true')", []).map_err(db_err)?;
+                    }
+                }
+                2 => {}
                 _ => return Err(bad("unsupportedPolicySchema")),
             };
+            if version < 2 {
+                tx.pragma_update(None, "user_version", 2).map_err(db_err)?;
+            }
             tx.commit().map_err(db_err)?;
         }
         db.execute_batch(
@@ -298,6 +307,17 @@ impl PolicyStore {
             && self.blockers(s).is_empty()
             && self.domain_limits(s, domain).is_empty()
     }
+    /// Native foreground reminders do not require (or grant) background execution.
+    /// Keep the background-only `allowed` contract for lifecycle and reader scheduling.
+    pub fn feed_allowed(&self, s: &str, domain: &str) -> bool {
+        self.allowed(s, domain)
+            || (matches!(domain, "status" | "chat")
+                && self.cfg.b("", "systemNotifications")
+                && self.cfg.b(s, "notifyServer")
+                && self.cfg.b(s, "status")
+                && self.cfg.b(s, domain)
+                && self.foreground_narrator_work(s))
+    }
     fn domain_limits(&self, s: &str, d: &str) -> Vec<&'static str> {
         let mut reasons = vec![];
         if d == "git" && self.cfg.n(s, "gitLimit") == 0 {
@@ -332,8 +352,29 @@ impl PolicyStore {
             }
             if matches!(
                 key.as_str(),
-                "notifyDone" | "notifyWaiting" | "notifyChat" | "notifyReview" | "sound"
+                "systemNotifications"
+                    | "notifyServer"
+                    | "notifyOutline"
+                    | "notifyPlan"
+                    | "quickOutline"
+                    | "quickPlan"
+                    | "notifyDone"
+                    | "notifyWaiting"
+                    | "notifyChat"
+                    | "notifyReview"
+                    | "sound"
             ) {
+                if key != "systemNotifications" && !self.cfg.b("", "systemNotifications") {
+                    limits.push("systemNotificationsOff");
+                }
+                if !matches!(key.as_str(), "systemNotifications" | "notifyServer")
+                    && !self.cfg.b(s, "notifyServer")
+                {
+                    limits.push("notifyServerOff");
+                }
+                if settings::quick_setting(key) && self.identity(s).is_err() {
+                    limits.push("identityUnverified");
+                }
                 if !self.device.notification_permission {
                     limits.push("notificationPermissionDenied");
                 }
@@ -399,6 +440,16 @@ impl PolicyStore {
                 Ok(self.policy_view(&Config::scope(r)?))
             }
             "policy.set" | "policy.reset" => {
+                if ["quickPlan", "quickOutline"]
+                    .iter()
+                    .any(|k| r["patch"][*k] == true)
+                {
+                    let scope = Config::scope(r)?;
+                    if scope.is_empty() || !self.device.foreground || self.identity(&scope).is_err()
+                    {
+                        return Err(bad("identityUnverified"));
+                    }
+                }
                 let (s, c) = Config::modify(&mut self.db, r, text(r, "op")? == "policy.reset")?;
                 self.cfg = c;
                 let schedule = self.snapshot();
@@ -421,8 +472,13 @@ impl PolicyStore {
     }
     /// For OS observations, authenticated runtime reads/receipts, and native user gestures ONLY.
     pub fn dispatch_native(&mut self, r: &Value) -> PResult<Value> {
+        let op = text(r, "op")?;
+        if matches!(op, "inbox.quickEligible" | "inbox.quickClaim") {
+            let refreshed = self.refresh().is_ok();
+            return Ok(self.quick_notice_op(r, op == "inbox.quickClaim", refreshed));
+        }
         self.refresh()?;
-        match text(r, "op")? {
+        match op {
             "device.update" => self.update(r),
             "device.scope" => self.scope(r),
             "device.revoke" => self.revoke(r),
@@ -492,6 +548,9 @@ impl PolicyStore {
                 return Err(bad("invalidMinute"));
             }
             d.minute = Some(n as u16);
+        }
+        if self.device.notification_permission && !d.notification_permission {
+            self.actions.clear_all();
         }
         if d.locked || !d.online || (!self.device.foreground && d.foreground) {
             for l in self.live.values_mut() {
@@ -577,6 +636,9 @@ impl PolicyStore {
                 }
             }
             if verified {
+                if previous.as_ref().is_some_and(|(old, _, _)| *old != e) {
+                    forget_quick(&tx, s)?;
+                }
                 if previous.as_ref().is_some_and(|(_, h0, _)| h0 != &h) {
                     purge_private(&tx, s)?;
                 }
@@ -739,7 +801,20 @@ impl PolicyStore {
         self.db.query_row("SELECT EXISTS(SELECT 1 FROM interests WHERE server=?1 AND subject=?2 AND kind=?3 AND target=?4)",params![s,self.digest(&["subject",s,u]),kind,self.digest(&["interest",s,u,kind,target])],|r|r.get(0)).unwrap_or(false)
     }
 }
+fn forget_quick(tx: &Connection, s: &str) -> PResult<()> {
+    let changed = tx
+        .execute(
+            "DELETE FROM settings WHERE scope=? AND key IN ('quickOutline','quickPlan')",
+            [s],
+        )
+        .map_err(db_err)?;
+    if changed != 0 && tx.execute("UPDATE config_meta SET revision=revision+1 WHERE singleton=1 AND revision<9007199254740991", []).map_err(db_err)? != 1 {
+        return Err(bad("revisionExhausted"));
+    }
+    Ok(())
+}
 fn purge_private(tx: &Connection, s: &str) -> PResult<()> {
+    forget_quick(tx, s)?;
     for sql in [
         "DELETE FROM notices WHERE server=?",
         "DELETE FROM interests WHERE server=?",

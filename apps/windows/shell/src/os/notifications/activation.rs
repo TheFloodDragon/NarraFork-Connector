@@ -1,4 +1,7 @@
-use super::{AUMID, CLSID, READY, RtApartment, denied, elevated, identity, valid_action};
+use super::{AUMID, CLSID, READY, RtApartment, denied, elevated, identity};
+use crate::notices::Activation;
+#[path = "caller.rs"]
+mod caller;
 use std::{
     ffi::c_void,
     io,
@@ -25,7 +28,7 @@ use windows::Win32::UI::Notifications::{
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::core::{BOOL, Error, GUID, IUnknown, Interface, PCWSTR, Ref, implement};
 
-type OnOpen = Arc<dyn Fn(String) + Send + Sync>;
+type OnOpen = Arc<dyn Fn(Activation) + Send + Sync>;
 
 // Both input strings are COM-marshalled LPCWSTR. Stop on the first terminator;
 // never allocate or scan an unbounded payload supplied by another local client.
@@ -42,6 +45,25 @@ fn ascii(value: PCWSTR, count: usize) -> Option<String> {
         out.push(c as u8 as char);
     }
     (unsafe { *value.0.add(count) } == 0).then_some(out)
+}
+
+fn argument(value: PCWSTR) -> Option<Activation> {
+    if value.is_null() {
+        return None;
+    }
+    let mut out = String::with_capacity(72);
+    // An ASCII view ID is 32 bytes; a decision is decide:<view ID>:<local nonce> (72).
+    for i in 0..=72 {
+        let c = unsafe { *value.0.add(i) };
+        if c == 0 {
+            return Activation::parse(&out);
+        }
+        if c > 127 || i == 72 {
+            return None;
+        }
+        out.push(c as u8 as char);
+    }
+    None
 }
 
 #[implement(INotificationActivationCallback)]
@@ -63,12 +85,16 @@ impl INotificationActivationCallback_Impl for Activator_Impl {
         {
             return Err(Error::from_hresult(E_ACCESSDENIED));
         }
-        let id = ascii(*args, 32)
-            .filter(|v| valid_action(v))
-            .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
-        // A COM caller is not proof of an authorized action. The host only opens
-        // its local inbox, then resolves the ID against a fresh identity/epoch.
-        catch_unwind(AssertUnwindSafe(|| (self.on_open)(id)))
+        let activation = argument(*args).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+        if matches!(activation, Activation::Decide { .. })
+            && (!caller::trusted_notification_process()
+                || !NotificationRuntime::decision_desktop_unlocked())
+        {
+            return Err(Error::from_hresult(E_ACCESSDENIED));
+        }
+        // Arbitrary COM clients may at most send a view hint. A decision additionally requires
+        // a system notification RPC caller plus a live, one-use grant kept by the native host.
+        catch_unwind(AssertUnwindSafe(|| (self.on_open)(activation)))
             .map_err(|_| Error::from_hresult(E_FAIL))
     }
 }
@@ -113,7 +139,10 @@ pub struct NotificationRuntime {
     thread: Option<JoinHandle<()>>,
 }
 impl NotificationRuntime {
-    pub fn start(on_open: impl Fn(String) + Send + Sync + 'static) -> io::Result<Self> {
+    pub(crate) fn decision_desktop_unlocked() -> bool {
+        super::current_desktop() == super::DesktopState::Unlocked
+    }
+    pub fn start(on_open: impl Fn(Activation) + Send + Sync + 'static) -> io::Result<Self> {
         let (ready, result) = mpsc::channel();
         let (stop, rx) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -234,6 +263,10 @@ mod tests {
                     a.Activate(&HSTRING::from(app), &HSTRING::from(v), &[])
                 };
                 assert!(activate(AUMID, t1).is_ok());
+                // A real COM call from this test executable still cannot issue a write,
+                // even with syntactically valid IDs and the product's exact AUMID.
+                assert!(activate(AUMID, &format!("decide:{t1}:{t1}")).is_err());
+                assert!(activate(AUMID, &format!("decide:{t1}")).is_err());
                 assert!(activate("other.app", t1).is_err());
                 assert!(activate(AUMID, t2).is_err());
                 assert!(activate(AUMID, "https://example.org/").is_err());
@@ -253,6 +286,9 @@ mod tests {
             .join()
             .unwrap()
         });
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [t1]);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [Activation::View(t1.into())]
+        );
     }
 }

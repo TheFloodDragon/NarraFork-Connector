@@ -7,7 +7,7 @@ mod secrets;
 use connector_policy::PolicyStore;
 #[cfg(windows)]
 pub use connector_service::download;
-pub use connector_service::{ProxyConfig, ProxyCredentials};
+pub use connector_service::{LoginState, ProxyConfig, ProxyCredentials};
 pub use proxy_settings::validate_proxy_request;
 use proxy_settings::{ProxyKey, ProxySetting};
 pub use registry::Server;
@@ -139,7 +139,7 @@ impl Engine {
         let r: Value = serde_json::from_str(request).map_err(|_| "invalidRequest".to_owned())?;
         let op = text(&r, "op")?;
         match (native, op) {
-            (false, "list") => Ok(json!(lock(&self.registry)?.list()?)),
+            (false, "list") => self.list_servers(),
             (false, "add") => Ok(json!(lock(&self.registry)?
                 .add(text(&r, "url")?, r.get("name").and_then(Value::as_str))?)),
             (false, "diagnostics.export") => self.diagnostic_counts(&r),
@@ -191,14 +191,16 @@ impl Engine {
             (
                 false,
                 "reader.open" | "reader.preview" | "reader.view" | "reader.page" | "reader.release"
-                | "reader.recent" | "reader.forget" | "reader.clear" | "service.status",
+                | "reader.recent" | "reader.forget" | "reader.clear",
             ) => self.service_request(&r),
+            (false, "service.status") => self.login_status(&r),
             (true, "device.update" | "device.state" | "device.scope" | "device.revoke") => {
                 self.native_device(&r)
             }
-            (true, "service.actions" | "service.streaming" | "service.notice") => {
-                self.service_native(&r)
-            }
+            (
+                true,
+                "service.actions" | "service.streaming" | "service.notice" | "service.decide",
+            ) => self.service_native(&r),
             _ => Err("unknownOperation".into()),
         }
     }

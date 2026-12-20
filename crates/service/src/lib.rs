@@ -19,6 +19,7 @@ use connector_policy::PolicyStore;
 use driver::Driver;
 use feed::Feed;
 use reader::Reader;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -59,6 +60,32 @@ fn net_code(e: NetError) -> i32 {
 fn policy_err<T>(_: T) -> String {
     "policyUnavailable".into()
 }
+/// A read-only identity projection. Historical timestamps are not authorization.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginState {
+    Locked,
+    Cleanup,
+    Disconnected,
+    Offline,
+    Checking,
+    Verified,
+    #[default]
+    Unverified,
+    WebUnknown,
+    SignedOut,
+    Mfa,
+    Expired,
+    Unavailable,
+    Mismatch,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginSnapshot {
+    pub auth_epoch: u64,
+    pub login_state: LoginState,
+    pub verified_at: Option<u64>,
+}
 #[derive(Clone, Copy, Default)]
 enum ProbePhase {
     #[default]
@@ -83,6 +110,8 @@ struct State {
     challenge: Option<(MfaChallenge, Instant)>,
     bound: Option<String>,
     verified: bool,
+    login_state: LoginState,
+    verified_at: Option<u64>,
     auth_until: Option<Instant>,
     private: Option<BoundReader>,
     ws_opt_in: bool,
@@ -176,9 +205,13 @@ impl Core {
         {
             return Ok(());
         }
-        let n = self
-            .transport(s, &mut st)
-            .map_err(|_| "transportUnavailable".to_owned())?;
+        let n = match self.transport(s, &mut st) {
+            Ok(net) => net,
+            Err(e) => {
+                st.probe = ProbePhase::Failed(net_code(e));
+                return Err("transportUnavailable".into());
+            }
+        };
         let generation = st.generation;
         st.probe = ProbePhase::Running;
         let weak = Arc::downgrade(s);
@@ -205,6 +238,8 @@ impl Core {
         });
         st.auth_busy = false;
         st.verified = false;
+        st.login_state = LoginState::Unverified;
+        // Keep only the last success time, never the authority it once represented.
         st.auth_until = None;
         st.challenge = None;
         if let Some(task) = st.timer.take() {

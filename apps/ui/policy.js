@@ -89,7 +89,11 @@
       ['respectPowerSaving', '省电时暂停同步', 'Pause sync in power saving mode']
     ]],
     ['notifications', '通知与声音', 'Notifications and sound', [
+      ['systemNotifications', '系统通知总开关', 'System notifications'],
+      ['notifyServer', '服务器事件提醒', 'Server event alerts'],
       ['notifyWaiting', '等待提醒', 'Waiting alerts'], ['notifyChat', '聊天提醒', 'Chat alerts'],
+      ['notifyOutline', '大纲提醒', 'Outline alerts'], ['notifyPlan', '计划提醒', 'Plan alerts'],
+      ['quickOutline', '允许在通知中同意大纲变更', 'Allow outline approval from notifications'], ['quickPlan', '允许在通知中同意计划', 'Allow plan approval from notifications'],
       ['sound', '通知声音', 'Notification sound']
     ]],
     ['cache', '缓存与隐私', 'Cache and privacy', [
@@ -119,6 +123,7 @@
   ]);
   const labels = new Map(groups.flatMap(group => group[3].map(([key, zh, en]) => [key, [zh, en]])));
   const webLoadingKeys = new Set(groups.find(group => group[0] === 'webLoading')[3].map(row => row[0]));
+  const requiredScopes = new Map([['systemNotifications','globalOnly'],['notifyServer','both'],['notifyOutline','both'],['notifyPlan','both'],['quickOutline','both'],['quickPlan','both']]);
   const appearance = ['language', 'theme', 'reduceMotion', 'shortcutMode', 'maxPanes'];
   const closeKeys = ['askOnClose', 'keepRunningOnClose'];
   const sync = new Set(groups.find(group => group[0] === 'sync')[3].map(row => row[0]));
@@ -138,12 +143,34 @@
     offline: ['当前离线', 'Offline'], ineligible: ['系统未允许后台运行', 'Background execution not allowed'],
     metered: ['正在使用计量网络', 'Metered network'], notCharging: ['设备未在充电', 'Device not charging'],
     powerSaving: ['正在省电', 'Power saving mode'], identityUnverified: ['当前身份未验证', 'Identity not verified'],
+    systemNotificationsOff: ['本机系统通知已关闭', 'System notifications are off on this device'],
+    notifyServerOff: ['服务器事件提醒已关闭', 'Server event alerts are off'],
     globalCeiling: ['受本机全局上限约束', 'Limited by the device ceiling'],
     gitLimitZero: ['Git 工作区上限为零', 'Git workspace limit is zero'], accelerationOff: ['公共资源加速已关闭', 'Public asset acceleration is off'],
     publicBudgetZero: ['公共资源预算为零', 'Public asset budget is zero'], notificationPermissionDenied: ['系统未授权通知', 'Notification permission denied']
   };
   function reasonText(t, codes) {
     return [...new Set(codes.map(code => own(reasons, code) ? t(...reasons[code]) : t('其他原生限制', 'Other native restriction')))].join(t('；', '; '));
+  }
+  const loginStates = new Set(['locked','cleanup','disconnected','offline','checking','verified','unverified','webUnknown','signedOut','mfa','expired','unavailable','mismatch']);
+  const loginModes = new Set([null,'web','native']);
+  const loginLabels = {
+    locked:['设备已锁定','Device locked'], cleanup:['正在清理','Being removed'], disconnected:['未连接','Disconnected'],
+    offline:['离线','Offline'], checking:['正在检查登录状态','Checking login status'], verified:['已验证','Verified'],
+    unverified:['身份未验证','Identity unverified'], webUnknown:['网页登录状态未知','Web login status unknown'],
+    signedOut:['未登录','Signed out'], mfa:['需要额外验证','Additional verification required'],
+    expired:['登录已过期','Login expired'], unavailable:['登录状态不可用','Login status unavailable'], mismatch:['身份不匹配','Identity mismatch']
+  };
+  function validLoginMetadata(server) {
+    return !!server && loginStates.has(server.loginState) && loginModes.has(server.loginMode) &&
+      (server.verifiedAt === null || uint(server.verifiedAt));
+  }
+  function verifiedLogin(server) { return validLoginMetadata(server) && server.loginMode==='native' && server.loginState==='verified' && server.selected===true && server.cleanup===null; }
+  function loginText(t, server) {
+    if (!validLoginMetadata(server)) return t('登录状态不可用；不会根据账号标识推断已登录。','Login status unavailable; sign-in is not inferred from an account identifier.');
+    const [zh,en]=loginLabels[server.loginState];
+    const mode=server.loginMode==='web'?t('网页登录','Web login'):server.loginMode==='native'?t('原生登录','Native login'):'';
+    return t(`登录状态：${zh}${mode?' · '+(server.loginMode==='web'?'网页登录':'原生登录'):''}`,`Login status: ${en}${mode?' · '+mode:''}`);
   }
 
   // The native resolver owns types, platform limits and per-server ceilings. Never guess an editor range.
@@ -179,6 +206,7 @@
       if (!labels.has(key)) { unknown = true; continue; }
       if (!record(r) || !['globalOnly', 'both'].includes(r.scope)) throw invalidReply();
       if (webLoadingKeys.has(key) && r.scope !== 'globalOnly') throw invalidReply();
+      if (requiredScopes.has(key) && r.scope !== requiredScopes.get(key)) throw invalidReply();
       if (scope.scope === 'server' && r.scope === 'globalOnly') continue;
       if (typeof r.source !== 'string' || !own(sources, r.source) || typeof r.active !== 'boolean' || !validReasons(r.blockedReasons)) throw invalidReply();
       const rule = rules(r);
@@ -383,7 +411,7 @@
         const u = new URL(server.url);
         if (['https:', 'http:'].includes(u.protocol) && !u.username && !u.password && !u.search && !u.hash) info.append(node('p', 'subtle', u.origin + u.pathname));
       } catch { /* Only canonical mount addresses belong in this view. */ }
-      info.append(node('p', 'subtle', server.userId ? t(`当前身份：${server.userId}`, `Current identity: ${server.userId}`) : t('未登录', 'Not signed in')));
+      info.append(node('p', 'subtle', loginText(t, server)));
     }
     return info;
   }
@@ -399,7 +427,7 @@
     if (view.group==='account') view.group='storage';
     let model=null, editing=null, busy=false, failure=null;
     let network=null, advancedOpen=Boolean(view.advancedOpen), footer=null, scopeStatus=null, restrictionNote=null, feedback=null, feedbackNote=null;
-    const rendered=new Map(), owner=JSON.stringify([scope.scope,scope.serverId??null,server?.profile??null,server?.authEpoch??null,server?.userId??null,server?.selected??null,server?.url??null]);
+    const rendered=new Map(), owner=JSON.stringify([scope.scope,scope.serverId??null,server?.profile??null,server?.authEpoch??null,server?.userId??null,server?.selected??null,server?.cleanup??null,server?.url??null,server?.loginMode??null,server?.loginState??null,server?.verifiedAt??null]);
     if(view.owner!==undefined&&view.owner!==owner)for(const key of ['group','query','advancedOpen','onlyOverrides','mobileDetail','returnKey','directoryTop','scrollTop','focusId','focusCategory'])delete view[key];
     view.owner=owner;
     advancedOpen=Boolean(view.advancedOpen);
@@ -512,12 +540,20 @@
         rule:{type:'choice',opts:['ask','exit','tray']}};
     }
     const rowFor=(key,data=model)=>key==='askOnClose'?closeRow(data):data?.rows.get(key);
+    const quickActionKeys=new Set(['quickOutline','quickPlan']);
+    const sameServer=()=>!server||Boolean(ctx.server&&ctx.server.id===server.id&&ctx.server.userId===server.userId&&ctx.server.authEpoch===server.authEpoch&&
+      ctx.server.selected===server.selected&&ctx.server.cleanup===server.cleanup&&ctx.server.loginMode===server.loginMode&&ctx.server.loginState===server.loginState&&ctx.server.verifiedAt===server.verifiedAt);
+    const currentlyVerified=()=>Boolean(server&&sameServer()&&verifiedLogin(ctx.server));
+    const keyEditable=(key,row=rowFor(key))=>Boolean(row?.editable&&(!quickActionKeys.has(key)||server&&sameServer()&&row.scope==='both'&&(currentlyVerified()||row.value===true)));
+    const quickValueAllowed=(key,value,row=rowFor(key))=>!quickActionKeys.has(key)||Boolean(server&&sameServer()&&row?.scope==='both'&&(value===false||currentlyVerified()||value===null&&row.parentValue===false));
+    const keyResettable=(key,row)=>keyEditable(key,row)&&(!quickActionKeys.has(key)||currentlyVerified()||row.parentValue===false);
     function visibleKeys(category, query) {
       const whole = !query || matches(categoryText(category),query);
       return category.keys.filter(key => {
         if (key==='keepRunningOnClose') return false;
         const row=rowFor(key);
         if (model && !row) return false;
+        if (quickActionKeys.has(key) && (!server || row?.scope !== 'both')) return false;
         if (view.onlyOverrides && row?.override === null) return false;
         const aliases=key==='askOnClose'?closeKeys.join(' '):'';
         return whole || matches([key,...labels.get(key),aliases].join(' '),query);
@@ -553,7 +589,7 @@
       if (!entries.length) directory.append(message(t('没有匹配的设置分类。','No settings categories match.')));
     }
     function resetControl() {
-      const overrides=[...model.rows].filter(([key,r])=>r.override!==null && r.editable && (!closeKeys.includes(key)||closeRow()?.editable));
+      const overrides=[...model.rows].filter(([key,r])=>r.override!==null && keyResettable(key,r) && (!closeKeys.includes(key)||closeRow()?.editable));
       const affected=[...new Set(overrides.map(([key])=>closeKeys.includes(key)?'askOnClose':key))];
       const reset=button(server?t('重置此 NF 的可用覆盖','Reset available server overrides'):t('重置本机可用覆盖','Reset available device overrides'), () => {
         const zh=affected.map(key=>labels.get(key)[0]).join('、'), en=affected.map(key=>labels.get(key)[1]).join(', ');
@@ -570,7 +606,11 @@
     }
     function saveRow(key,value) {
       const row=rowFor(key);
-      if(!row?.editable||value===row.override||(value!==null&&!validValue(row.rule,value)))return;
+      if(!keyEditable(key,row)||!quickValueAllowed(key,value,row)||value===row.override||(value!==null&&!validValue(row.rule,value)))return;
+      if(quickActionKeys.has(key)&&value===true) return change({[key]:value},[
+        '启用后，本机通知会显示当前请求的最小摘要。点击“同意变更”“同意计划”或“按草稿执行”会在在线核验后直接提交，不再二次确认；按草稿执行会启动任务。服务器必须支持同版本审批。是否仅为此账号和服务器启用？',
+        'Notifications will show a minimal request summary. Confirm changes, Approve plan, or Execute draft will submit directly after online revalidation, without a second confirmation. Execute draft starts the work. The server must support version-checked decisions. Enable only for this account and server?'
+      ]);
       if(key!=='askOnClose')return change({[key]:value});
       const patch=value===null?{askOnClose:null,keepRunningOnClose:null}:
         {askOnClose:value==='ask',keepRunningOnClose:value==='tray'};
@@ -579,7 +619,7 @@
     const patchMatches=(data,patch)=>Object.entries(patch).every(([key,value])=>data.rows.get(key)?.override===value);
     function validPatch(data,patch) {
       return record(patch)&&Object.keys(patch).length>0&&Object.entries(patch).every(([key,value])=>{
-        const row=data?.rows.get(key);return row?.editable&&(value===null||validValue(row.rule,value)&&
+        const row=data?.rows.get(key);return keyEditable(key,row)&&quickValueAllowed(key,value,row)&&(value===null||validValue(row.rule,value)&&
           (row.rule.type!=='integer'||value>=row.rule.min&&value<=row.rule.max));
       });
     }
@@ -636,7 +676,7 @@
     }
     function refreshManagedControls() {
       for(const [key,wrap]of rendered) {
-        const disabled=busy||editing!==null||Boolean(failure)||!rowFor(key)?.editable;
+        const disabled=busy||editing!==null||Boolean(failure)||!keyEditable(key,rowFor(key));
         managedControls(wrap,control=>{if(control.getAttribute('data-setting-managed')==='true')control.disabled=disabled;});
       }
     }
@@ -656,7 +696,7 @@
       refreshManagedControls();showFeedback();focus?.focus({preventScroll:true});
     }
     function rowControl(key, focusKey) {
-      const r=rowFor(key), [zhLabel,enLabel]=labels.get(key), value=display(t,key,r.value);
+      const r=rowFor(key), editable=keyEditable(key,r), [zhLabel,enLabel]=labels.get(key), value=display(t,key,r.value);
       const wrap=node('div','settings-entry');wrap.setAttribute('data-setting-key',key);wrap.tabIndex=-1;
       const item=node('div','setting-row'), info=node('div','setting-info'), values=node('div','settings-values');
       const source=server&&r.override===null?t('继承本机','Device default (inherited)'):t(...sources[r.source]);
@@ -680,6 +720,11 @@
       if(['messageBudgetMiB','retentionDays','offlineLeaseMinutes'].includes(key)&&model.rows.get('cacheMessages')?.value===false) info.append(node('p','subtle',t('正文缓存已关闭；这些配置保留，缓存仍按当前策略管理，不会自动开启缓存。','Message caching is off. These preferences are kept and caching follows the current policy; editing them does not enable caching.')));
       if (key==='background') info.append(node('p','subtle',t('允许不表示已经在同步；还需要连接、有效授权和本机运行条件。','Permission does not mean syncing has started. A connection, valid access and device conditions are still required.')));
       if (key==='autoFollowActive') info.append(node('p','subtle',t('只控制是否自动发现活跃叙述者，不会开启后台同步或正文同步，也不影响手动查看。','Controls automatic discovery of active narrators. It does not enable background sync or message sync, or affect manual viewing.')));
+      if (key==='systemNotifications') info.append(node('p','subtle',t('这是本机设备总开关；关闭后不会发送任何系统通知。','This is the device-wide master switch. Turning it off suppresses all system notifications.')));
+      if (['notifyServer','notifyWaiting','notifyChat','notifyOutline','notifyPlan'].includes(key)) info.append(node('p','subtle',t('此事件偏好仍受本机系统通知总开关约束。','This event preference remains subject to the device-wide system notification switch.')));
+      if (quickActionKeys.has(key)) info.append(node('p','subtle',verifiedLogin(server)?
+        t('仅为此账号和服务器授权。通知显示最小摘要；点击按钮会在在线核验后直接提交，无二次确认。服务器不支持同版本审批时只有查看。','Authorized only for this account and server. Notifications show a minimal summary; buttons submit after online revalidation, without a second confirmation. Servers without version-checked decisions offer viewing only.'):
+        t('仅此 NF 可用；身份验证前不能开启。若已开启，可以将其关闭；开启或恢复到会开启它的全局值均不可用。','Available only for this server. It cannot be enabled before identity verification. If already enabled, you may turn it off; enabling it or inheriting an enabled device value is unavailable.')));
       const actions=node('div','actions');item.append(info,actions);wrap.append(item);
       if (key.startsWith('soundTone')) {
         const kind=key.slice('soundTone'.length).toLowerCase();
@@ -705,13 +750,13 @@
         draftControl(key,wrap);return {wrap,focus};
       }
       if(r.rule.type==='boolean'||r.rule.type==='choice') {
-        const instant=instantControl(p,key,r,server,v=>saveRow(key,v),busy||editing!==null||Boolean(failure));
+        const instant=instantControl(p,key,r,server,v=>saveRow(key,v),busy||editing!==null||Boolean(failure)||!editable);
         managedControls(instant.box,control=>control.setAttribute('data-setting-managed','true'));actions.append(instant.box);
         if(focusKey===key)focus=instant.control.disabled?wrap:instant.control;
         draftControl(key,wrap);
         return {wrap,focus};
       }
-      if (editing===key&&!busy&&r.editable&&!failure) {
+      if (editing===key&&!busy&&editable&&!failure) {
         const editField=r.rule.type==='shortcut'?globalThis.NFShortcuts.editor:editor;
         const ed=editField(p,key,r,server,v=>saveRow(key,v),()=>{editing=null;drafts.delete(key);syncDrafts();draw(key);},model.rows,
           r.rule.type==='integer'?drafts.get(key)?.value:undefined);
@@ -719,10 +764,10 @@
         if (ed.save) ctx.registerSave?.({owner:ed.box, save:ed.save});
       } else {
         const edit=button(t(`编辑${zhLabel}`,`Edit ${enLabel}`),()=>{if(!busy){editing=key;draw();}},'pencil',false,true);
-        edit.setAttribute('data-setting-managed','true');edit.disabled=busy||editing!==null||!r.editable||Boolean(failure);actions.append(edit);
+        edit.setAttribute('data-setting-managed','true');edit.disabled=busy||editing!==null||!editable||Boolean(failure);actions.append(edit);
         if (server&&r.override!==null) {
           const inherit=button(t('恢复继承：'+zhLabel,'Restore inheritance: '+enLabel),()=>change({[key]:null}),'rotate-ccw',false,true);
-          inherit.setAttribute('data-setting-managed','true');inherit.disabled=edit.disabled;actions.append(inherit);
+          inherit.setAttribute('data-setting-managed','true');inherit.disabled=busy||editing!==null||Boolean(failure)||!keyResettable(key,r);actions.append(inherit);
         }
         if (focusKey===key) focus=edit.disabled?wrap:edit;
       }
@@ -757,6 +802,9 @@
         if (selected.id==='workspace'&&!server) content.push(node('p','subtle',t(
           '连接后可预加载已有网页登录授权、尚未打开的原页，不开启通知或音效。关闭后台渲染不会关闭已打开的网页。',
           'Preload unopened pages for connected servers with website sign-in, without enabling notifications or audio. Turning off background rendering does not close open pages.')));
+        if (selected.id==='notifications') content.push(node('p','subtle',t(
+          '系统通知是本机总开关；事件偏好不会绕过它。快捷大纲与计划仅在单个 NF 的已验证身份下可开启。',
+          'System notifications are controlled by the device-wide switch. Event preferences cannot bypass it. Quick outline and plan actions can only be enabled for a single server with a verified identity.')));
         if (selected.id==='network'&&!server) showNetwork(content);
         if (!ctx.native) {
           if (selected.id==='appearance') {
@@ -833,6 +881,7 @@
       busy=true;ctx.registerSave?.(null);const release=disableControls();let sent=false;
       try {
         if(confirmText&&(!await ctx.confirm(...confirmText)||!current()))return;
+        if(!current()||!validPatch(model,patch))return;
         sent=true;rememberPatch(patch);feedback={key:target,code:'saving'};showFeedback();
         const reply=await ctx.call('policy.set',{...scope,expectedRevision,patch});
         const saved=snapshot(reply,scope);
@@ -875,6 +924,7 @@
   }
 
   const kinds = { done: ['完成提醒', 'Completion alert'], waiting: ['等待提醒', 'Waiting alert'], chat: ['聊天提醒', 'Chat alert'], review: ['审核提醒', 'Review alert'] };
+  const detailTypes={outline:['大纲','Outline'],plan:['计划','Plan']};
   async function renderInbox(ctx) {
     const p = mount(ctx);
     if (!p) return;
@@ -884,8 +934,9 @@
       body.append(message(!ctx.native ? t('未连接原生宿主，收件箱不可用。', 'Native host unavailable. The inbox cannot be read.') : t('请选择一个 NF 查看收件箱。', 'Select a server to view its inbox.')));
       return;
     }
-    const { id, userId, authEpoch } = s;
-    const current = () => p.current() && ctx.server?.id === id && ctx.server.userId === userId && ctx.server.authEpoch === authEpoch;
+    const { id, userId, authEpoch, loginMode, loginState, verifiedAt } = s;
+    const current = () => p.current() && ctx.server?.id === id && ctx.server.userId === userId && ctx.server.authEpoch === authEpoch &&
+      ctx.server.loginMode===loginMode && ctx.server.loginState===loginState && ctx.server.verifiedAt===verifiedAt;
     const reloadLabel = t('刷新收件箱', 'Refresh inbox');
     let busy = false;
     function notice(text) { body.replaceChildren(message(text), button(reloadLabel, load, 'refresh-cw')); }
@@ -932,8 +983,11 @@
           return;
         }
         const items = data.items.map(r => {
-          if (!record(r) || !opaque(r.actionId) || typeof r.kind !== 'string' || !own(kinds, r.kind) || typeof r.read !== 'boolean' || typeof r.resolved !== 'boolean') throw invalidReply();
-          return { actionId: r.actionId, kind: r.kind, read: r.read, resolved: r.resolved, uncertain: r.writeState === 'uncertain' || r.writeState === 'unknown' };
+          if (!record(r) || !opaque(r.actionId) || typeof r.kind !== 'string' || !own(kinds, r.kind) || typeof r.read !== 'boolean' || typeof r.resolved !== 'boolean' ||
+              (r.detail!==undefined&&typeof r.detail!=='string') || (r.writeState!==undefined&&typeof r.writeState!=='string')) throw invalidReply();
+          const writeState=r.writeState??'';
+          return { actionId: r.actionId, kind: r.kind, detail:r.detail??'other', read: r.read, resolved: r.resolved, writeState,
+            uncertain: writeState!==''&&writeState!=='success'&&writeState!=='handled' };
         });
         if (new Set(items.map(r => r.actionId)).size !== items.length) throw invalidReply();
         const nodes = [];
@@ -946,8 +1000,11 @@
           nodes.push(node('h3', 'section-title', resolved ? t('已处理历史', 'Resolved history') : t('未标为已处理', 'Not marked resolved')));
           for (const item of group) {
             const row = node('div', 'setting-row'), info = node('div', 'setting-info'), slot = node('div', 'actions');
-            info.append(node('strong', '', t(...kinds[item.kind])), node('span', 'tag', item.read ? t('已读', 'Read') : t('未读', 'Unread')));
+            const detail=own(detailTypes,item.detail)?detailTypes[item.detail]:['其他类型','Other type'];
+            info.append(node('strong', '', t(...kinds[item.kind])),node('span','tag',t(...detail)),node('span', 'tag', item.read ? t('已读', 'Read') : t('未读', 'Unread')));
             if (item.uncertain) info.append(node('p', 'subtle', t('操作回执未确认，请到原站核对。', 'The action receipt is unconfirmed. Check the original site.')));
+            else if(item.writeState) info.append(node('p','subtle',t('操作回执已确认。','The action receipt is confirmed.')));
+            if(item.detail==='outline'||item.detail==='plan') info.append(node('p','subtle',t('此处仅查看。通知内同意需为此账号开启快捷同意，且服务器支持同版本审批；否则请到原站处理。','This inbox offers viewing. Notification approval requires consent for this account and server support for version-checked decisions; otherwise use the original site.')));
             const check = button(t('查看', 'View'), () => {
               if (!current() || busy) return;
               if (previous && previous !== slot) previous.replaceChildren();

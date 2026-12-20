@@ -60,6 +60,116 @@ fn reader(id: &str) -> Value {
 }
 
 #[test]
+fn login_snapshot_never_promotes_historical_subject_or_timestamp_to_proof() {
+    let (_dir, s) = fixture(vec![]);
+    device(&s, false, true, false);
+    s.select(ID, URL, 7, Some("historical-account")).unwrap();
+    let scope = s.core.scope(ID).unwrap();
+    {
+        let mut st = lock(&scope.state);
+        st.verified = true;
+        st.verified_at = Some(1700000000000);
+        st.auth_until = Some(Instant::now() + TOKEN_TTL);
+        st.login_state = LoginState::Verified;
+    }
+    let snapshot = s.login_snapshot(ID, 7).unwrap();
+    assert_eq!(snapshot.login_state, LoginState::Unverified);
+    assert_eq!(snapshot.verified_at, Some(1700000000000));
+    assert!(s.login_snapshot(ID, 8).is_err());
+    let status = s
+        .request(&json!({"op":"service.status","serverId":ID}))
+        .unwrap();
+    assert_eq!(status["verified"], false);
+    assert_eq!(status["loginState"], "unverified");
+    assert_eq!(status["probe"], "deferred");
+    device(&s, false, false, false);
+    let offline = s.login_snapshot(ID, 7).unwrap();
+    assert_eq!(offline.login_state, LoginState::Offline);
+    assert_eq!(offline.verified_at, snapshot.verified_at);
+    device(&s, true, false, false);
+    let locked = s.login_snapshot(ID, 7).unwrap();
+    assert_eq!(locked.login_state, LoginState::Locked);
+    assert_eq!(locked.verified_at, None);
+}
+
+#[test]
+fn local_verification_expiry_is_not_server_sign_out() {
+    let mut script = probe();
+    script.push(me("account"));
+    let (_dir, s) = fixture(script);
+    device(&s, false, true, true);
+    s.select(ID, URL, 7, None).unwrap();
+    assert_eq!(s.restore(ID, 7, b"nfs_fixture", true, |_| Ok(())), 0);
+    let before = s.login_snapshot(ID, 7).unwrap();
+    assert_eq!(before.login_state, LoginState::Verified);
+    let scope = s.core.scope(ID).unwrap();
+    lock(&scope.state).auth_until = Some(Instant::now() - Duration::from_millis(1));
+    let after = s.login_snapshot(ID, 7).unwrap();
+    assert_eq!(after.login_state, LoginState::Expired);
+    assert_eq!(after.verified_at, before.verified_at);
+    assert!(!s.is_verified(ID, 7));
+    let status = s
+        .request(&json!({"op":"service.status","serverId":ID}))
+        .unwrap();
+    assert_eq!(status["verified"], false);
+    assert_eq!(status["loginState"], "expired");
+    assert_eq!(status["tracking"], Value::Null);
+    assert_eq!(status["feed"], Value::Null);
+}
+
+#[test]
+fn expired_mfa_challenge_cannot_grant_identity_or_be_replayed() {
+    let mut script = probe();
+    script.push(reply(
+        "POST",
+        "api/auth/login",
+        json!({"mfaRequired":true,"mfaToken":"fixture-challenge","methods":["totp"]}),
+    ));
+    let (_dir, s) = fixture(script);
+    device(&s, false, true, true);
+    s.select(ID, URL, 7, None).unwrap();
+    assert_eq!(
+        s.authenticate(ID, 7, b"fixture", b"fixture-password", true, |_| panic!()),
+        1
+    );
+    let scope = s.core.scope(ID).unwrap();
+    lock(&scope.state).challenge.as_mut().unwrap().1 = Instant::now() - Duration::from_millis(1);
+    assert_eq!(
+        s.login_snapshot(ID, 7).unwrap().login_state,
+        LoginState::Expired
+    );
+    assert_eq!(s.mfa(ID, 7, 1, b"123456", true, |_| panic!()), -2);
+    assert_eq!(
+        s.login_snapshot(ID, 7).unwrap().login_state,
+        LoginState::Expired
+    );
+    assert_eq!(s.login_snapshot(ID, 7).unwrap().verified_at, None);
+    assert!(!s.is_verified(ID, 7));
+}
+
+#[test]
+fn authentication_denial_and_service_failure_have_distinct_login_states() {
+    for (code, state) in [
+        (401, LoginState::SignedOut),
+        (403, LoginState::Unavailable),
+        (503, LoginState::Unavailable),
+    ] {
+        let mut script = probe();
+        script.push(
+            SyntheticReply::json("GET", "/mount/api/auth/me", code, "{\"error\":\"fixture\"}")
+                .unwrap(),
+        );
+        let (_dir, s) = fixture(script);
+        device(&s, false, true, true);
+        s.select(ID, URL, 7, Some("account")).unwrap();
+        assert!(s.restore(ID, 7, b"nfs_fixture", true, |_| panic!()) < 0);
+        assert_eq!(s.login_snapshot(ID, 7).unwrap().login_state, state);
+        assert_eq!(s.login_snapshot(ID, 7).unwrap().verified_at, None);
+        assert!(!s.is_verified(ID, 7));
+    }
+}
+
+#[test]
 fn selection_defers_network_until_trusted_facts_and_ignores_claimed_subject() {
     let (_d, s) = fixture(vec![]);
     s.select(ID, URL, 1, None).unwrap();
@@ -101,6 +211,9 @@ fn password_mfa_and_real_me_bind_reader_no_store_and_lock_erases_access() {
         1
     );
     assert!(!s.is_verified(ID, 7));
+    let pending = s.login_snapshot(ID, 7).unwrap();
+    assert_eq!(pending.login_state, LoginState::Mfa);
+    assert_eq!(pending.verified_at, None);
     let mut got = String::new();
     assert_eq!(
         s.mfa(ID, 7, 1, b"123456", true, |u| {
@@ -110,6 +223,14 @@ fn password_mfa_and_real_me_bind_reader_no_store_and_lock_erases_access() {
         0
     );
     assert_eq!(got, "me-subject");
+    let verified = s.login_snapshot(ID, 7).unwrap();
+    assert_eq!(verified.login_state, LoginState::Verified);
+    assert!(verified.verified_at.is_some_and(|t| t > 0));
+    let status = s
+        .request(&json!({"op":"service.status","serverId":ID}))
+        .unwrap();
+    assert_eq!(status["loginState"], "verified");
+    assert_eq!(status["verifiedAt"], json!(verified.verified_at));
     let mut copy = vec![0x42; 16384];
     let size = s.session_copy(ID, 7, &mut copy, true);
     assert_eq!(&copy[..size as usize], b"nfs_not_a_credential");
@@ -117,6 +238,11 @@ fn password_mfa_and_real_me_bind_reader_no_store_and_lock_erases_access() {
     assert_eq!(r["status"], "syncing");
     assert_eq!(r["rows"][0]["blocks"][0]["text"], "synthetic reading");
     device(&s, true, true, true);
+    assert_eq!(
+        s.login_snapshot(ID, 7).unwrap().login_state,
+        LoginState::Locked
+    );
+    assert_eq!(s.login_snapshot(ID, 7).unwrap().verified_at, None);
     assert_eq!(s.session_copy(ID, 7, &mut copy, true), -2);
     assert!(copy.iter().all(|b| *b == 0));
     assert!(s.request(&reader(ID)).unwrap()["rows"]
@@ -136,6 +262,9 @@ fn wrong_me_never_binds_and_a_stale_socket_cannot_cancel_a_reselected_scope() {
     s.select(ID, URL, 4, Some("bound")).unwrap();
     visible(&s, ID);
     assert_eq!(s.restore(ID, 4, b"nfs_fixture", true, |_| panic!()), -7);
+    let mismatch = s.login_snapshot(ID, 4).unwrap();
+    assert_eq!(mismatch.login_state, LoginState::Mismatch);
+    assert_eq!(mismatch.verified_at, None);
     let old = s.core.scope(ID).unwrap();
     s.disconnect(ID, URL, false).unwrap();
     s.select(ID, URL, 4, Some("bound")).unwrap();
@@ -150,7 +279,11 @@ fn wrong_me_never_binds_and_a_stale_socket_cannot_cancel_a_reselected_scope() {
     Core::freeze(&Arc::downgrade(&s.core), &Arc::downgrade(&old), 0);
     assert!(s.is_verified(ID, 4));
     assert!(!s.is_verified(OTHER, 4));
+    let verified = s.login_snapshot(ID, 4).unwrap();
     device(&s, false, false, true);
+    let offline = s.login_snapshot(ID, 4).unwrap();
+    assert_eq!(offline.login_state, LoginState::Offline);
+    assert_eq!(offline.verified_at, verified.verified_at);
     assert!(!s.is_verified(ID, 4));
     assert_eq!(s.request(&reader(ID)).unwrap()["rows"], json!([]));
 }
@@ -250,6 +383,11 @@ fn locking_while_the_first_party_me_is_in_flight_aborts_without_waiting_or_bindi
             .await
             .unwrap()
     });
+    assert_eq!(
+        s.login_snapshot(ID, 1).unwrap().login_state,
+        LoginState::Checking
+    );
+    assert_eq!(s.login_snapshot(ID, 1).unwrap().verified_at, None);
     device(&s, true, true, true);
     assert_eq!(result.recv_timeout(Duration::from_secs(2)).unwrap(), -2);
     never.notify_one();

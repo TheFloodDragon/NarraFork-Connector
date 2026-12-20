@@ -4,7 +4,11 @@ use connector_profile_scope::Endpoint;
 use connector_service::ProxyConfig;
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::Serialize;
-use std::{path::Path, sync::Mutex, time::Duration};
+use std::{
+    path::Path,
+    sync::Mutex,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 // Schema migration and the following journal-mode transition form one initialization unit.
 // Serialize local opens so one caller cannot change journal mode under another's migration.
@@ -24,6 +28,9 @@ pub struct Server {
     pub auth_epoch: u64,
     pub user_id: Option<String>,
     pub cleanup: Option<String>,
+    pub login_mode: Option<String>,
+    /// Historical same-mount /me success, never an access grant.
+    pub verified_at: Option<u64>,
 }
 
 pub(crate) fn valid_id(value: &str) -> bool {
@@ -51,7 +58,7 @@ fn db(_: rusqlite::Error) -> String {
     "registryUnavailable".into()
 }
 
-const FIELDS: &str = "SELECT id,name,url,profile,auth_epoch,user_id,cleanup,EXISTS(SELECT 1 FROM selected s WHERE s.server_id=servers.id) FROM servers";
+const FIELDS: &str = "SELECT id,name,url,profile,auth_epoch,user_id,cleanup,EXISTS(SELECT 1 FROM selected s WHERE s.server_id=servers.id),login_mode,verified_at FROM servers";
 
 fn record(row: &Row<'_>) -> rusqlite::Result<Server> {
     let item = Server {
@@ -66,11 +73,20 @@ fn record(row: &Row<'_>) -> rusqlite::Result<Server> {
         user_id: row.get(5)?,
         cleanup: row.get(6)?,
         selected: row.get(7)?,
+        login_mode: row.get(8)?,
+        verified_at: row.get(9)?,
     };
     // The profile is used by OS hosts as a path component. Check even disk reads.
     if !valid_id(&item.id)
         || !valid_id(&item.profile)
         || item.auth_epoch == 0
+        || item
+            .login_mode
+            .as_deref()
+            .is_some_and(|v| !matches!(v, "web" | "native"))
+        || item
+            .verified_at
+            .is_some_and(|v| v == 0 || v > 9_007_199_254_740_991)
         || item
             .cleanup
             .as_deref()
@@ -163,7 +179,7 @@ impl Registry {
                     wanted INTEGER NOT NULL DEFAULT 0 CHECK(wanted IN (0,1))
                 ) STRICT; PRAGMA user_version=1;").map_err(db)?;
             }
-            1..=4 => (),
+            1..=5 => (),
             _ => return Err("unsupportedRegistry".into()),
         }
         if version < 2 {
@@ -191,6 +207,14 @@ impl Registry {
                 "ALTER TABLE network_settings ADD COLUMN proxy_secret BLOB
                  CHECK(proxy_secret IS NULL OR length(proxy_secret) BETWEEN 43 AND 551);
                  PRAGMA user_version=4;",
+            )
+            .map_err(db)?;
+        }
+        if version < 5 {
+            tx.execute_batch(
+                "ALTER TABLE servers ADD COLUMN verified_at INTEGER
+                CHECK(verified_at IS NULL OR verified_at BETWEEN 1 AND 9007199254740991);
+                PRAGMA user_version=5;",
             )
             .map_err(db)?;
         }
@@ -248,12 +272,7 @@ impl Registry {
         let tx = self.conn.transaction().map_err(db)?;
         let s = get(&tx, id)?;
         check_open_binding(&s, epoch)?;
-        let mode: Option<String> = tx
-            .query_row("SELECT login_mode FROM servers WHERE id=?1", [id], |row| {
-                row.get(0)
-            })
-            .map_err(db)?;
-        if mode.as_deref() != Some("web") {
+        if s.login_mode.as_deref() != Some("web") {
             return Err("webModeNotSelected".into());
         }
         tx.commit().map_err(db)?;
@@ -274,8 +293,9 @@ impl Registry {
         if changed != 1 {
             return Err("identityModeConflict".into());
         }
+        let result = get(&tx, id)?;
         tx.commit().map_err(db)?;
-        Ok(s)
+        Ok(result)
     }
 
     pub fn add(&mut self, url: &str, name: Option<&str>) -> Result<Server> {
@@ -379,9 +399,14 @@ impl Registry {
         if entry.user_id.as_deref().is_some_and(|old| old != subject) {
             return Err("identityChanged".into());
         }
+        let verified_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|t| u64::try_from(t.as_millis()).ok())
+            .filter(|t| *t > 0 && *t <= 9_007_199_254_740_991);
         tx.execute(
-            "UPDATE servers SET user_id=? WHERE id=?",
-            params![subject, id],
+            "UPDATE servers SET user_id=?1,verified_at=?2 WHERE id=?3",
+            params![subject, verified_at, id],
         )
         .map_err(db)?;
         let result = get(&tx, id)?;
@@ -397,7 +422,7 @@ impl Registry {
         let entry = get(&tx, id)?;
         match entry.cleanup.as_deref() {
             None => {
-                tx.execute("UPDATE servers SET auth_epoch=auth_epoch+1,cleanup=?,wanted=0,user_id=NULL WHERE id=?", params![if remove {"remove"} else {"logout"},id]).map_err(db)?;
+                tx.execute("UPDATE servers SET auth_epoch=auth_epoch+1,cleanup=?,wanted=0,user_id=NULL,verified_at=NULL WHERE id=?", params![if remove {"remove"} else {"logout"},id]).map_err(db)?;
             }
             Some("logout") if remove => {
                 tx.execute("UPDATE servers SET cleanup='remove' WHERE id=?", [id])
@@ -432,7 +457,7 @@ impl Registry {
             None
         } else {
             tx.execute(
-                "UPDATE servers SET cleanup=NULL,login_mode=NULL,profile=lower(hex(randomblob(16))) WHERE id=?",
+                "UPDATE servers SET cleanup=NULL,login_mode=NULL,verified_at=NULL,profile=lower(hex(randomblob(16))) WHERE id=?",
                 [id],
             )
             .map_err(db)?;
@@ -440,5 +465,57 @@ impl Registry {
         };
         tx.commit().map_err(db)?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_verification_is_historical_and_only_current_binding_can_update_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        let s = registry
+            .add("https://fixture.invalid/mount/", None)
+            .unwrap();
+        registry.select(&s.id, true).unwrap();
+        registry.reserve(&s.id, s.auth_epoch, "native").unwrap();
+        let bound = registry
+            .bind(&s.id, s.auth_epoch, "fixture-subject")
+            .unwrap();
+        assert_eq!(bound.login_mode.as_deref(), Some("native"));
+        assert!(bound.verified_at.is_some_and(|t| t > 0));
+        assert_eq!(
+            registry
+                .bind(&s.id, s.auth_epoch, "different-subject")
+                .unwrap_err(),
+            "identityChanged"
+        );
+        assert_eq!(registry.get(&s.id).unwrap().verified_at, bound.verified_at);
+        registry.select(&s.id, false).unwrap();
+        assert_eq!(registry.get(&s.id).unwrap().verified_at, bound.verified_at);
+        assert_eq!(
+            registry
+                .bind(&s.id, s.auth_epoch, "fixture-subject")
+                .unwrap_err(),
+            "staleIdentity"
+        );
+        let pending = registry.begin_cleanup(&s.id, false).unwrap();
+        assert_eq!(pending.user_id, None);
+        assert_eq!(pending.verified_at, None);
+        assert_eq!(
+            registry
+                .bind(&s.id, s.auth_epoch, "fixture-subject")
+                .unwrap_err(),
+            "staleIdentity"
+        );
+        let clean = registry
+            .finish_cleanup(&s.id, pending.auth_epoch, &pending.profile)
+            .unwrap()
+            .unwrap();
+        assert_eq!(clean.login_mode, None);
+        assert_eq!(clean.verified_at, None);
+        assert_ne!(clean.profile, s.profile);
     }
 }

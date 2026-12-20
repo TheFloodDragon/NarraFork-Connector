@@ -56,8 +56,9 @@ internal class NativeAuth(private val a: MainActivity) {
         box.addView(ui.heading(s.name))
         box.addView(ui.text(s.url, 14, false, true))
         ui.transportWarning(s.url)?.let(box::addView)
-        if (s.id to s.epoch in a.verified)
-            box.addView(ui.text(a.t("已验证：", "Verified: ") + (s.user ?: ""), 14, true))
+        val chinese = a.t("zh", "en") == "zh"
+        box.addView(ui.text(LoginStatus.label(s.loginState, s.user, chinese), 14, true))
+        box.addView(ui.text(LoginStatus.source(s.loginMode, chinese) + " · " + LoginStatus.checkedAt(s.verifiedAt, chinese), 14, muted = true))
         ui.gap(box, 12)
         val form = ui.panel()
         box.addView(form)
@@ -234,6 +235,7 @@ internal class NativeAuth(private val a: MainActivity) {
             a.verified.add(s.id to s.epoch)
             a.scopes()
             a.render()
+            a.serviceActions()
             if (password != null)
                 a.storage.execute {
                     try {

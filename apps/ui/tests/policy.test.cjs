@@ -130,7 +130,7 @@ test('the desktop catalogue explicitly separates available and retired native po
   const rust=readFileSync(path.resolve(__dirname,'../../../crates/policy/src/settings.rs'),'utf8');
   const defs=rust.match(/const DEFS: &\[Def\] = &\[([\s\S]+?)\];/)[1];
   const keys=[...defs.matchAll(/\b(global|both|cap)\(\s*"([A-Za-z]+)"/g)];
-  assert.equal(keys.length,66,'Every shared policy stays classified when the catalogue changes');
+  assert.equal(keys.length,72,'Every shared policy stays classified when the catalogue changes');
   const retired=new Set(['git','tasks','prefetch','gitLimit','gitIntervalSeconds','taskIntervalSeconds',
     'accelerate','publicBudgetMiB','notifyDone','notifyReview','allowApprove',
     'soundVolumeDone','soundToneDone','soundVolumeReview','soundToneReview','restoreLayout','quietEnabled','quietStart','quietEnd']);
@@ -148,7 +148,8 @@ test('the desktop catalogue explicitly separates available and retired native po
     placed.push(...all(h.root).map(n=>n.getAttribute('data-setting-key')).filter(Boolean));
   }
   const nativePlaced=placed.flatMap(key=>key==='askOnClose'?['askOnClose','keepRunningOnClose']:[key]);
-  assert.deepEqual(nativePlaced.sort(),Object.keys(rows).filter(key=>!retired.has(key)).sort());
+  const globalOnlyHidden=new Set(['quickOutline','quickPlan']);
+  assert.deepEqual(nativePlaced.sort(),Object.keys(rows).filter(key=>!retired.has(key)&&!globalOnlyHidden.has(key)).sort());
   assert.equal(placed.filter(key=>key==='askOnClose').length,1);
   assert.ok(!placed.includes('keepRunningOnClose'));
   assert.ok(placed.every(key=>!retired.has(key)));
@@ -162,6 +163,64 @@ const closeRows=(ask,keep,explicit=true,rest={})=>({
 const settingNode=(h,key)=>all(h.root).find(n=>n.getAttribute('data-setting-key')===key);
 const isAdvanced=node=>{for(let p=node?.parentNode;p;p=p.parentNode)if(p.tagName==='DETAILS')return true;return false;};
 const categoryButton=(h,id)=>btns(h.root).find(n=>n.getAttribute('data-setting-category')===id);
+
+test('notification catalogue keeps the device master global, event toggles shared, and quick actions server-only',async()=>{
+  const notifications={notifyServer:row(true),notifyWaiting:row(true),notifyChat:row(true),notifyOutline:row(true),notifyPlan:row(false),sound:row(true),
+    quickOutline:row(false),quickPlan:row(false)};
+  const globalInitial={systemNotifications:deviceRow(true),...notifications};
+  const globalChanged={...globalInitial,systemNotifications:deviceRow(false,{parentValue:true,override:false,source:'global'})};
+  const device=fixture([model(null,1,globalInitial),model(null,2,globalChanged)],{server:null,settingsView:{group:'notifications'}});
+  await renderSettings(device.ctx);
+  for(const key of ['systemNotifications','notifyServer','notifyWaiting','notifyChat','notifyOutline','notifyPlan','sound'])assert.ok(settingNode(device,key),key);
+  assert.equal(isAdvanced(settingNode(device,'systemNotifications')),false);
+  assert.equal(settingNode(device,'quickOutline'),undefined);assert.equal(settingNode(device,'quickPlan'),undefined);
+  const master=instant(device,'System notifications');master.checked=false;await master.fire('change');
+  assert.deepEqual(device.calls[1],['policy.set',{scope:'global',expectedRevision:1,patch:{systemNotifications:false}}]);
+  assert.match(device.root.textContent,/device-wide switch/);
+
+  const verifiedServer={...a,selected:true,cleanup:null,loginMode:'native',loginState:'verified',verifiedAt:1700000000000};
+  const initial={...notifications,quickOutline:row(false),quickPlan:row(false)};
+  const enabled={...initial,quickOutline:row(true,{parentValue:false,override:true,source:'server'})};
+  const single=fixture([model(verifiedServer,4,initial),model(verifiedServer,5,enabled)],{server:verifiedServer,settingsView:{group:'notifications'}});
+  await renderSettings(single.ctx);
+  for(const key of ['notifyServer','notifyWaiting','notifyChat','notifyOutline','notifyPlan','sound','quickOutline','quickPlan'])assert.ok(settingNode(single,key),key);
+  assert.doesNotMatch(single.root.textContent,/owner/);assert.match(single.root.textContent,/Login status: Verified/);
+  const quick=instant(single,'Allow outline approval from notifications');assert.equal(quick.disabled,false);quick.value='true';await quick.fire('change');
+  assert.match(single.confirmations[0][1],/summary/i);
+  assert.match(single.confirmations[0][1],/submit directly.*without a second confirmation/);
+  assert.match(single.confirmations[0][1],/Execute draft starts the work/);
+  assert.deepEqual(single.calls[1],['policy.set',{...sid(verifiedServer),expectedRevision:4,patch:{quickOutline:true}}]);
+});
+
+test('new notification policies reject a response with the wrong native scope',async()=>{
+  for(const [server,setting] of [[null,['systemNotifications',row(true)]],[a,['notifyServer',deviceRow(true)]],[a,['quickPlan',deviceRow(false)]]]) {
+    const h=fixture([model(server,1,{[setting[0]]:setting[1]})],{server,settingsView:{group:'notifications'}});
+    await renderSettings(h.ctx);assert.match(h.root.textContent,/Invalid native response/);
+    assert.equal(h.calls.length,1);
+  }
+});
+
+test('unverified server can disable an existing quick action but cannot enable one',async()=>{
+  const unverified={...a,loginMode:'web',loginState:'unverified',verifiedAt:null};
+  const rows={quickOutline:row(false),quickPlan:row(true,{parentValue:false,override:true,source:'server'})};
+  const disabled={...rows,quickPlan:row(false,{parentValue:false,override:false,source:'server'})};
+  const h=fixture([model(unverified,2,rows),model(unverified,3,disabled)],{server:unverified,settingsView:{group:'notifications'}});
+  await renderSettings(h.ctx);
+  assert.equal(instant(h,'Allow outline approval from notifications').disabled,true);
+  const plan=instant(h,'Allow plan approval from notifications');assert.equal(plan.disabled,false);plan.value='false';await plan.fire('change');
+  assert.deepEqual(h.calls,[['policy.get',sid(unverified)],['policy.set',{...sid(unverified),expectedRevision:2,patch:{quickPlan:false}}]]);
+  assert.equal(h.confirmations.length,0);  assert.match(h.root.textContent,/cannot be enabled before identity verification/i);
+});
+
+test('quick action consent is cancelled if the server identity changes before the write',async()=>{
+  const verifiedServer={...a,selected:true,cleanup:null,loginMode:'native',loginState:'verified',verifiedAt:1700000000000};
+  const rows={quickOutline:row(false)};
+  const h=fixture([model(verifiedServer,4,rows)],{server:verifiedServer,settingsView:{group:'notifications'}});
+  h.ctx.confirm=async(...args)=>{h.confirmations.push(args);h.ctx.server={...verifiedServer,loginState:'unverified',verifiedAt:null};return true;};
+  await renderSettings(h.ctx);const quick=instant(h,'Allow outline approval from notifications');quick.value='true';await quick.fire('change');
+  assert.equal(h.calls.filter(([op])=>op==='policy.set').length,0);
+  assert.equal(h.confirmations.length,1);
+});
 
 test('legacy page-loading and account category links resolve to current categories without writes',async()=>{
   for(const [alias,group,title,rows] of [
@@ -726,7 +785,8 @@ test("an unlocked list cannot display private entries if local server identity i
 });
 
 test("a locked or malformed inbox never renders rows or an empty-success message", async () => {
-  for (const result of [{ items: [entry] }, { locked: true, items: [entry] }, list({ ...entry, actionId: "https://bad.invalid/private" }), list(entry, entry)]) {
+  for (const result of [{ items: [entry] }, { locked: true, items: [entry] }, list({ ...entry, actionId: "https://bad.invalid/private" }), list(entry, entry),
+    list({...entry,detail:{bad:true}}),list({...entry,writeState:7})]) {
     const h = fixture([result]);
     await renderInbox(h.ctx);
     assert.doesNotMatch(h.root.textContent, /Waiting alert|No confirmed alerts|bad.invalid/);
@@ -739,15 +799,20 @@ test("a locked or malformed inbox never renders rows or an empty-success message
 });
 
 test("view requests only a local action ID; it cannot mark read, approve, claim delivery or open a target", async () => {
-  const summary = { ...list({ ...entry, presentationClaimed: true, writeState: "uncertain", secret: "private-body" }, { ...entry, kind: "chat", actionId: other, read: false, resolved: true }), truncated: true };
+  const summary = { ...list({ ...entry, detail:'outline', presentationClaimed: true, writeState: "uncertain", secret: "private-body" },
+    { ...entry, kind: "chat", detail:'plan', actionId: other, read: false, resolved: true, writeState:'success' },
+    { ...entry, kind:'review',actionId:'3'.repeat(32),detail:'future-private-marker',writeState:'future-state' }), truncated: true };
   const h = fixture([summary, { ...verified, challengeId: "challenge-do-not-display", token: "credential-do-not-send", targetUrl: "https://wrong.invalid/" }]);
   await renderInbox(h.ctx);
   assert.match(h.root.textContent, /Not marked resolved/);
   assert.match(h.root.textContent, /Resolved history/);
   assert.match(h.root.textContent, /receipt is unconfirmed/);
+  assert.match(h.root.textContent, /receipt is confirmed/);
   assert.match(h.root.textContent, /older entries are not listed/);
   assert.match(h.root.textContent, /Unread/);
-  assert.doesNotMatch(h.root.textContent, /private-body|delivered|1{32}/i);
+  assert.match(h.root.textContent, /Outline|Plan|Other type/);
+  assert.match(h.root.textContent, /version-checked decisions/);
+  assert.doesNotMatch(h.root.textContent, /private-body|delivered|future-private-marker|1{32}/i);
   await element(h.root, "BUTTON", "View Waiting alert").fire("click");
   assert.deepEqual(h.opens, []);
   assert.match(h.root.textContent, /still needs an online check/);

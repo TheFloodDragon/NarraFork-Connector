@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { Connector, displayLeaseMs, displayPage, isPlainHttp, lockedPage, proxyCredentialInput, proxyInput, validId } from '../entry/src/main/ets/host/Connector';
+import { Connector, NOTIFICATION_KEYS, displayLeaseMs, displayPage, isPlainHttp, lockedPage, loginSnapshot, notificationCategoryAllowed,
+  notificationPolicyReply, notificationSettingAvailable, notificationSwitch, proxyCredentialInput, proxyInput, validId } from '../entry/src/main/ets/host/Connector';
 import type { Bridge, Isolation, NetworkSettings, Policy, ProxyConfig, ProxyStatus, ReaderPage, Scalar, Server, Setting } from '../entry/src/main/ets/host/Connector';
 const A='a'.repeat(32), B='b'.repeat(32), P='1'.repeat(32), Q='2'.repeat(32), NEXT='3'.repeat(32);
 const record=(id=A,p=P,url='https://same.invalid/a/'):Server=>({id,profile:p,name:'NF',url,selected:false,authEpoch:1,userId:null,cleanup:null});
@@ -257,8 +258,8 @@ test('Huawei settings catalogue assigns every existing option exactly once and h
   const ui=await Bun.file(new URL('../entry/src/main/ets/pages/PreferencePanel.ets',import.meta.url)).text();
   const keys=[...ui.matchAll(/new Option\('([^']+)'/g)].map(row=>row[1]);
   const categories=[...ui.matchAll(/new PreferenceCategory\('([^']+)'.*?\[(.*?)\](,true)?\)/g)];
-  expect(categories.map(row=>row[1])).toEqual(['appearance','connection','sync','storage','about']);
-  expect(categories.filter(row=>!row[3]).map(row=>row[1])).toEqual(['sync','storage']);
+  expect(categories.map(row=>row[1])).toEqual(['appearance','connection','sync','notifications','storage','about']);
+  expect(categories.filter(row=>!row[3]).map(row=>row[1])).toEqual(['sync','notifications','storage']);
   const placed=categories.flatMap(row=>[...row[2].matchAll(/'([^']+)'/g)].map(key=>key[1]));
   expect(placed.sort()).toEqual(keys.sort());
   expect(new Set(placed).size).toBe(keys.length);
@@ -270,7 +271,7 @@ const preferenceSource=()=>Bun.file(new URL('../entry/src/main/ets/pages/Prefere
 function preferenceHarness(ui:string,core:Connector, exerciseWrites=false) {
   const methods=['groups','activeGroup','scopeMatches','policyEditable','editable','options','resettable','clearResetDraft','prepareReset','resetVisible','canReset','resetDescription','update',
     'legacyCharging','canRecoverCharging','clearCharging','prepareCharging','recoverCharging','advanced','visibleOptions','visibleGroups','foregroundReasons','trackingHint','changeCategory','inheritedLabel','selectValue','label','timeKey',
-    'policyReply','policyMatches','allowPolicyPatch','rememberPolicy','clearPolicy','writePolicy','applyPolicyDraft','discardPolicyDraft','policyStatusText','conceal','clearProxyCredentialsDraft',
+    'policyReply','policyMatches','allowPolicyPatch','rememberPolicy','clearPolicy','writePolicy','applyPolicyDraft','discardPolicyDraft','policyStatusText','conceal','clearProxyCredentialsDraft','syncNoticeSettings',
     'target','layoutTarget','currentTarget','specialTargets','availableTarget','directoryTargets','searchTargets','rowId','directoryId','searchId','scrollOffset','cancelLocation','invalidateLayout','clearNavigation',
     'search','toggleAdvanced','locate','applyLocation','queueLocation','recordContent','recordLayout','recordPosition','restoreLocation','reload','aboutToDisappear'];
   const declarations=methods.map(name=>{
@@ -281,11 +282,12 @@ function preferenceHarness(ui:string,core:Connector, exerciseWrites=false) {
   });
   const catalogue=ui.slice(ui.indexOf('class Option {'),ui.indexOf('@Component'));
   const js=new Bun.Transpiler({loader:'ts'}).transformSync(`${catalogue}\nclass PreferenceModel {\n${declarations.join('\n')}\n}`);
-  const liveHost:{core:Connector|undefined}={core};
+  const noticeUpdates:Policy[]=[];
+  const liveHost={core:core as Connector|undefined,notificationSettingsChanged:async(policy:Policy)=>{noticeUpdates.push(policy);},recheck:async()=>{}};
   const appearances:Policy[]=[],frames:(()=>void)[]=[],focus:string[]=[],scroll:{xOffset:number,yOffset:number,animation:boolean}[]=[];
-  const panel=new Function('host','applyAppearance','setTimeout',`${js}\nreturn new PreferenceModel();`)(liveHost,
+  const panel=new Function('host','applyAppearance','setTimeout','NOTIFICATION_KEYS','notificationSettingAvailable',`${js}\nreturn new PreferenceModel();`)(liveHost,
     (policy:Policy,_context:unknown,owner:Connector)=>{if(owner.acceptGlobalAppearance(policy))appearances.push(policy);},
-    (job:()=>void)=>{frames.push(job);return frames.length;});
+    (job:()=>void)=>{frames.push(job);return frames.length;},NOTIFICATION_KEYS,notificationSettingAvailable);
   const pending:Promise<void>[]=[];
   Object.assign(panel,{serverId:A,profile:'',authEpoch:0,selected:false,generation:1,values:null,busy:false,confirm:'',message:'',resetKeys:[],resetNames:[],query:'',advancedOpen:false,category:'',wide:false,
     targetKey:'',layoutVersion:0,readyLayout:-1,advancedCategories:[],directoryTarget:null,directoryOffset:0,entryTarget:null,pendingTarget:null,pendingFocus:'',pendingOffset:-1,navigationSerial:0,navigationVisible:true,rowPositions:{},contentTop:undefined,legacy:null,
@@ -299,7 +301,7 @@ function preferenceHarness(ui:string,core:Connector, exerciseWrites=false) {
   panel.reloadCalls=0;panel.reload=()=>{panel.reloadCalls++;panel.generation++;};
   if(exerciseWrites){const write=panel.writePolicy.bind(panel);panel.writePolicy=(patch:Record<string,Scalar|null>)=>{const job=write(patch);pending.push(job);return job;};}
   else panel.writePolicy=(patch:Record<string,Scalar|null>)=>{const job=core.patchSettings(panel.serverId,panel.values.revision,patch);pending.push(job);return job;};
-  return {panel,pending,liveHost,appearances,frames,focus,scroll,reads,actualReload,setScroll:(value:number)=>{scrollY=value;},flushFrames:()=>{while(frames.length)frames.shift()!();}};
+  return {panel,pending,liveHost,appearances,noticeUpdates,frames,focus,scroll,reads,actualReload,setScroll:(value:number)=>{scrollY=value;},flushFrames:()=>{while(frames.length)frames.shift()!();}};
 }
 const policySetting=(value:Scalar,override:Scalar|null=value,metadata:Partial<Setting>={}):Setting=>
   ({value,override,source:override===null?'global':'server',...metadata});
@@ -311,9 +313,10 @@ describe('Huawei executable preferences and preservation of hidden historical ov
     for(const key of ['git','tasks','prefetch','gitLimit','gitIntervalSeconds','taskIntervalSeconds','publicBudgetMiB','accelerate','notifyDone','notifyReview','allowApprove']) {
       expect(keys).not.toContain(key);expect(ui).not.toContain(`'${key}'`);
     }
-    for(const key of ['background','status','messages','chat','review','notifyWaiting','notifyChat','sound','quietEnabled','quietStart','quietEnd','reduceMotion','chargingOnly','respectPowerSaving'])expect(keys).not.toContain(key);
-    for(const key of ['autoFollowActive','pauseAll','unmeteredOnly','cacheMessages','offlineLeaseMinutes','hotLimit','activityLimit'])expect(keys).toContain(key);
-    expect(ui).not.toMatch(/notificationPermission\(\)|requestNotificationPermission\(/);
+    for(const key of ['background','status','messages','chat','review','quietEnabled','quietStart','quietEnd','reduceMotion','chargingOnly','respectPowerSaving','quickOutline','quickPlan'])expect(keys).not.toContain(key);
+    for(const key of ['autoFollowActive','pauseAll','unmeteredOnly','cacheMessages','offlineLeaseMinutes','hotLimit','activityLimit',...NOTIFICATION_KEYS])expect(keys).toContain(key);
+    expect(ui).toContain('notificationPermission()');expect(ui).toContain('requestNotificationPermission(this.ctx())');
+    expect(ui).toContain('Only this explicit click requests permission');expect(ui).toContain('no unverified approval buttons');
     expect(ui).not.toMatch(/Request rebuild|请求重建索引|\.rebuild\s*\(|\.reset\s*\(|policy\.reset/);
     expect(ui).toContain('this.prepareReset()');expect(ui).toContain('this.resetNames.join');
     expect(ui).toContain('this.writePolicy(patch)');expect(ui).toContain('core.saveSettings(id,revision,patch)');
@@ -516,9 +519,9 @@ describe('Huawei host capabilities, explicit legacy charging recovery and advanc
   test('only available category subsets are shown and historical category aliases stay nonmutating',async()=>{
     const {c,e}=await create();e.requests=[];const {panel}=preferenceHarness(await preferenceSource(),c);panel.serverId='';panel.wide=true;
     panel.values=globalPolicy({theme:policySetting('system'),language:policySetting('system'),autoFollowActive:policySetting(true),cacheMessages:policySetting(true)});
-    expect(panel.groups().map((group:any)=>group.id)).toEqual(['appearance','connection','sync','storage','about']);
-    expect(panel.groups().map((group:any)=>group.zh)).toEqual(['外观','连接与代理','同步与跟踪','隐私与存储','关于与维护']);
-    panel.category='account';expect(panel.activeGroup().id).toBe('storage');panel.category='notifications';expect(panel.activeGroup().id).toBe('about');
+    expect(panel.groups().map((group:any)=>group.id)).toEqual(['appearance','connection','sync','notifications','storage','about']);
+    expect(panel.groups().map((group:any)=>group.zh)).toEqual(['外观','连接与代理','同步与跟踪','通知','隐私与存储','关于与维护']);
+    panel.category='account';expect(panel.activeGroup().id).toBe('storage');panel.category='notifications';expect(panel.activeGroup().id).toBe('notifications');
     panel.serverId=A;panel.values=serverPolicy({autoFollowActive:policySetting(true),cacheMessages:policySetting(true)});
     expect(panel.groups().map((group:any)=>group.id)).toEqual(['sync','storage']);expect(e.requests).toEqual([]);
   });
@@ -932,4 +935,195 @@ test('retired quiet settings stay absent from Harmony entries, search and select
   for(const query of ['quietEnabled','quietStart','quietEnd','quiet hours','免打扰','勿扰']){panel.search(query);expect(panel.visibleGroups()).toEqual([]);expect(panel.groups().flatMap((group:any)=>panel.searchTargets(group))).toEqual([]);}
   panel.search('');panel.prepareReset();expect(panel.resetKeys).toEqual(['theme']);expect(panel.resetNames).toEqual(['界面主题']);const after=globalPolicy({...quiet,theme:policySetting('system',null,{type:'choice',scope:'globalOnly',parentValue:'system'})},22);e.replies.set('policy.set',after);panel.resetVisible();await Promise.all(pending);
   expect(e.requests).toEqual([{op:'policy.set',scope:'global',expectedRevision:21,patch:{theme:null}}]);for(const key of Object.keys(quiet))expect(panel.values.settings[key].override).toEqual(before.settings[key].override);expect(s.log).toEqual([]);
+});
+
+describe('Harmony read-only sign-in snapshots',()=>{
+  test('list accepts all shared states without any implicit auth or service request',async()=>{
+    const {c,e}=await create();e.requests=[];
+    for(const loginState of ['locked','cleanup','disconnected','offline','checking','verified','unverified','webUnknown','signedOut','mfa','expired','unavailable','mismatch'] as const){
+      const row:Server={...record(),selected:true,userId:'subject',loginMode:'native',loginState,verifiedAt:1730000000000};
+      e.rows.set(A,row);const [received]=await c.list();expect(loginSnapshot(received)).toEqual({loginMode:'native',loginState,verifiedAt:1730000000000});
+    }
+    expect(e.requests.every(q=>q.op==='list'&&Object.keys(q).length===1)).toBe(true);
+  });
+  test('retained bindings and older allocation replies are never inferred as verified',async()=>{
+    const {c,e}=await create();const legacy={...record(),selected:true,userId:'retained'};e.rows.set(A,legacy);
+    expect(loginSnapshot((await c.list())[0])).toEqual({loginMode:null,loginState:'unverified',verifiedAt:null});
+    expect(loginSnapshot({...legacy,loginMode:'web'}).loginState).toBe('webUnknown');
+    expect(loginSnapshot({...legacy,loginMode:null,loginState:'verified'}).loginState).toBe('unverified');
+    expect(loginSnapshot({...legacy,loginMode:'native',loginState:'verified',selected:false}).loginState).toBe('disconnected');
+    expect(loginSnapshot({...legacy,loginMode:'native',loginState:'verified',cleanup:'logout'}).loginState).toBe('cleanup');
+    expect(loginSnapshot({...legacy,userId:null,loginMode:'native',loginState:'verified'}).loginState).toBe('unverified');
+    const added=await c.add('https://new.invalid/','new');expect(added.loginState).toBeUndefined();
+  });
+  test('malformed login enum or timestamp is rejected, not displayed as a success',async()=>{
+    const {c,e}=await create();
+    for(const patch of [{loginMode:'cookie'},{loginMode:7},{loginState:'futureSuccess'},{verifiedAt:-1},{verifiedAt:1.5},{verifiedAt:'1730000000000'},{verifiedAt:Number.MAX_SAFE_INTEGER}]){
+      e.rows.set(A,{...record(),...patch} as Server);await expect(c.list()).rejects.toThrow('BAD_SERVER_RECORD');
+    }
+    e.rows.set(A,{...record(),verifiedAt:0});expect(loginSnapshot((await c.list())[0]).verifiedAt).toBe(0);
+  });
+});
+
+// Execute production display/permission helpers without compiling ArkUI or claiming device evidence.
+function sourceMethods(source:string,names:string[]):string {
+  return names.map(name=>{
+    let start=source.indexOf(`  private ${name}(`);if(start<0)start=source.indexOf(`  private async ${name}(`);if(start<0)start=source.indexOf(`  ${name}(`);
+    expect(start).toBeGreaterThanOrEqual(0);const open=source.indexOf('{',start);let end=open+1,depth=1;
+    while(depth&&end<source.length){if(source[end]==='{')depth++;else if(source[end]==='}')depth--;end++;}
+    expect(depth).toBe(0);return source.slice(start,end);
+  }).join('\n');
+}
+async function indexModel(core:Connector, permission:()=>Promise<string>=async()=> 'enabled') {
+  const ui=await Bun.file(new URL('../entry/src/main/ets/pages/Index.ets',import.meta.url)).text();
+  const methods=sourceMethods(ui,['state','loginLabel','identity','loginSource','noticeLabel','verifiedTime','loadNoticeStatus','refreshBinding','cancelStatus','scheduleStatus','changeVisibility']);
+  const js=new Bun.Transpiler({loader:'ts'}).transformSync(`class IndexModel {${methods}}`),liveHost={core};
+  const panel=new Function('host','loginSnapshot','notificationCategoryAllowed','notificationPolicyReply','notificationSettingAvailable','notificationSwitch','notificationPermission','setTimeout','clearTimeout',
+    `${js}\nreturn new IndexModel();`)(liveHost,loginSnapshot,notificationCategoryAllowed,notificationPolicyReply,notificationSettingAvailable,notificationSwitch,permission,()=>0,()=>{});
+  Object.assign(panel,{attached:true,reveal:true,phase:'ready',gen:1,statusSerial:0,statusTimer:-1,servers:[],noticeMaster:null,noticeSettings:{},noticePermission:'unavailable',
+    t:(zh:string)=>zh,syncPresented:()=>{},refreshDelivery:()=>{},hideWeb:()=>{},setPresented:()=>{},noticeArrived:()=>{}});
+  return {panel,ui,liveHost};
+}
+
+describe('Harmony identity display and late-result isolation',()=>{
+  test('only a verified native/web snapshot displays an account, and lock hides names, addresses and accessibility identities',async()=>{
+    const {c}=await create(),{panel,ui}=await indexModel(c);
+    const row:Server={...record(),selected:true,userId:'private-account',loginMode:'native',loginState:'unverified',verifiedAt:1730000000000};
+    expect(panel.identity(row)).not.toContain(row.userId);expect(panel.identity({...row,loginState:'verified'})).toContain(row.userId);
+    expect(panel.loginLabel({...row,loginMode:'web',loginState:'webUnknown'})).toContain('状态待核验');
+    expect(panel.verifiedTime(row)).not.toContain('Invalid');expect(panel.verifiedTime({...row,verifiedAt:null})).toContain('尚无');
+    panel.reveal=false;expect(panel.identity({...row,loginState:'verified'})).not.toContain(row.userId);expect(panel.state(row)).toBe('已锁定');
+    expect(ui).toContain("this.reveal ? row.name : this.t('服务器','Server')");expect(ui).toContain('if (this.reveal) { Text(row.url)');
+    expect(ui).not.toContain("this.reveal && row.userId ? this.t('当前绑定：'");expect(ui).toContain('foreground reception only');
+  });
+  test('an old list reply cannot replace a newly displayed account/profile/epoch',async()=>{
+    const {c,e}=await create();e.rows.set(A,{...record(),selected:true,userId:'old-account',loginMode:'native',loginState:'verified'});
+    const {panel}=await indexModel(c);let release=()=>{},entered=()=>{},first=true;
+    const pause=new Promise<void>(r=>{release=r;}),started=new Promise<void>(r=>{entered=r;}),call=e.call.bind(e);
+    e.call=async(h,body)=>{const answer=await call(h,body);if(JSON.parse(body).op==='list'&&first){first=false;entered();await pause;}return answer;};
+    const old=panel.refreshBinding();await started;
+    e.rows.set(A,{...record(),profile:Q,authEpoch:2,selected:true,userId:'new-account',loginMode:'native',loginState:'verified'});
+    await panel.refreshBinding();release();await old;
+    expect(panel.servers[0].userId).toBe('new-account');expect(panel.servers[0].profile).toBe(Q);expect(panel.servers[0].authEpoch).toBe(2);
+  });
+  test('a permission reply captured before lock cannot restore notification state after concealment',async()=>{
+    const {c,e}=await create();e.rows.set(A,{...record(),selected:true,userId:'private-account',loginMode:'native',loginState:'verified'});
+    e.replies.set('policy.get',globalPolicy({systemNotifications:policySetting(true,true,{type:'boolean',scope:'globalOnly'})}));
+    let finish=()=>{},entered=()=>{};const wait=new Promise<void>(r=>{finish=r;}),started=new Promise<void>(r=>{entered=r;});
+    const {panel}=await indexModel(c,async()=>{entered();await wait;return 'enabled';});
+    const pending=panel.refreshBinding();await started;panel.reveal=false;panel.changeVisibility();finish();await pending;
+    expect(panel.noticeMaster).toBeNull();expect(panel.noticeSettings).toEqual({});expect(panel.noticePermission).toBe('unavailable');
+    expect(panel.identity(panel.servers[0])).not.toContain('private-account');
+  });
+});
+
+describe('Harmony scoped notification settings',()=>{
+  test('supported typed switches are available by scope, while unknown quick actions and historical untyped sound stay hidden',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending}=preferenceHarness(await preferenceSource(),c);
+    const typed=(key:string)=>policySetting(true,true,{type:'boolean',scope:key==='systemNotifications'?'globalOnly':'both'});
+    panel.values=serverPolicy(Object.fromEntries(NOTIFICATION_KEYS.map(key=>[key,typed(key)])));
+    const group=panel.groups().find((g:any)=>g.id==='notifications');
+    expect(panel.options(group).map((o:any)=>o.key)).toEqual(['notifyServer','notifyOutline','notifyPlan','notifyWaiting','notifyChat','sound']);
+    panel.update('systemNotifications',false);panel.update('quickOutline',true);panel.update('quickPlan',true);expect(pending).toEqual([]);
+    panel.values.settings.sound=policySetting(true);expect(panel.options(group).some((o:any)=>o.key==='sound')).toBe(false);
+    panel.serverId='';panel.values=globalPolicy(Object.fromEntries(NOTIFICATION_KEYS.map(key=>[key,typed(key)])));
+    expect(panel.options(group).map((o:any)=>o.key)).toEqual(NOTIFICATION_KEYS);expect(e.requests).toEqual([]);
+  });
+  test('per-server inherit/on/off remains a CAS choice; confirmed notification writes reach the host without enabling OS permission',async()=>{
+    const {c,e,s}=await create();e.requests=[];const {panel,pending,noticeUpdates}=preferenceHarness(await preferenceSource(),c,true);
+    const initial=policySetting(true,null,{type:'boolean',scope:'both',parentValue:true});panel.values=serverPolicy({notifyOutline:initial});
+    const saved=serverPolicy({notifyOutline:policySetting(false,false,{type:'boolean',scope:'both',parentValue:true})},22);e.replies.set('policy.set',saved);
+    const option=panel.options(panel.groups().find((g:any)=>g.id==='notifications'))[0];
+    panel.selectValue(option,initial,2);await Promise.all(pending);
+    expect(e.requests).toEqual([{op:'policy.set',scope:'server',serverId:A,expectedRevision:21,patch:{notifyOutline:false}}]);
+    expect(noticeUpdates).toEqual([saved]);expect(panel.policyStatus).toBe('saved');expect(s.log).toEqual([]);
+  });
+  test('a late global notification confirmation revokes through the live host but cannot overwrite a new scope',async()=>{
+    const {c,e}=await create();e.requests=[];const {panel,pending,noticeUpdates}=preferenceHarness(await preferenceSource(),c,true);panel.serverId='';
+    panel.values=globalPolicy({systemNotifications:policySetting(true,true,{type:'boolean',scope:'globalOnly'})});
+    const saved=globalPolicy({systemNotifications:policySetting(false,false,{type:'boolean',scope:'globalOnly'})},22);e.replies.set('policy.set',saved);
+    let finish=()=>{};const hold=new Promise<void>(r=>{finish=r;}),call=e.call.bind(e);
+    e.call=async(h,body)=>{const result=await call(h,body);if(JSON.parse(body).op==='policy.set')await hold;return result;};
+    panel.update('systemNotifications',false);panel.generation++;panel.serverId=B;const newer={...serverPolicy({cacheMessages:policySetting(true)}),serverId:B};panel.values=newer;panel.busy=false;
+    finish();await Promise.all(pending);expect(panel.values).toBe(newer);expect(noticeUpdates).toEqual([saved]);expect(e.requests).toHaveLength(1);
+  });
+});
+
+async function permissionModel(core:Connector, request:()=>Promise<string>, query:()=>Promise<string>=async()=> 'disabled') {
+  const ui=await preferenceSource(),methods=sourceMethods(ui,['loadNoticePermission','refreshNoticePermission','requestNoticePermission','conceal']);
+  const js=new Bun.Transpiler({loader:'ts'}).transformSync(`class PermissionModel {${methods}}`);let rechecks=0;
+  const panel=new Function('host','notificationPermission','requestNotificationPermission','notificationPolicyReply','notificationSwitch',`${js}\nreturn new PermissionModel();`)(
+    {core,recheck:async()=>{rechecks++;}},query,request,notificationPolicyReply,notificationSwitch);
+  Object.assign(panel,{reveal:true,serverId:'',generation:1,permissionSerial:0,permissionBusy:false,busy:false,noticePermission:'unavailable',permissionMessage:'',
+    t:(zh:string)=>zh,ctx:()=>({}),clearCharging:()=>{},clearResetDraft:()=>{},clearProxyCredentialsDraft:()=>{},clearNavigation:()=>{},reload:()=>{}});
+  return {panel,rechecks:()=>rechecks};
+}
+
+describe('Harmony explicit system-notification authorization',()=>{
+  test('loading only queries permission; the actual disabled device master prevents a request',async()=>{
+    const {c,e}=await create();let requests=0;const {panel}=await permissionModel(c,async()=>{requests++;return 'enabled';});
+    e.replies.set('policy.get',globalPolicy({systemNotifications:policySetting(false,false,{type:'boolean',scope:'globalOnly'})}));
+    await panel.loadNoticePermission(1);expect(panel.noticePermission).toBe('disabled');expect(requests).toBe(0);
+    await panel.requestNoticePermission();expect(requests).toBe(0);expect(panel.permissionBusy).toBe(false);expect(panel.permissionMessage).toContain('先开启');
+  });
+  test('an explicit click may request, but a duplicate click/query cannot cancel its ownership or leave the panel busy',async()=>{
+    const {c,e}=await create();e.replies.set('policy.get',globalPolicy({systemNotifications:policySetting(true,true,{type:'boolean',scope:'globalOnly'})}));
+    let requests=0,finish=()=>{},entered=()=>{};const hold=new Promise<void>(r=>{finish=r;}),started=new Promise<void>(r=>{entered=r;});
+    const {panel,rechecks}=await permissionModel(c,async()=>{requests++;entered();await hold;return 'disabled';});
+    const first=panel.requestNoticePermission();await started;await panel.requestNoticePermission();await panel.loadNoticePermission(1);
+    finish();await first;expect(requests).toBe(1);expect(panel.permissionBusy).toBe(false);expect(panel.noticePermission).toBe('disabled');expect(rechecks()).toBe(1);
+  });
+  test('a late authorization result after locking cannot restore private panel state or automatically request again',async()=>{
+    const {c,e}=await create();e.replies.set('policy.get',globalPolicy({systemNotifications:policySetting(true,true,{type:'boolean',scope:'globalOnly'})}));
+    let finish=()=>{},entered=()=>{};const hold=new Promise<void>(r=>{finish=r;}),started=new Promise<void>(r=>{entered=r;});
+    const {panel,rechecks}=await permissionModel(c,async()=>{entered();await hold;return 'enabled';});
+    const first=panel.requestNoticePermission();await started;panel.reveal=false;panel.conceal();finish();await first;
+    expect(panel.permissionBusy).toBe(false);expect(panel.noticePermission).toBe('unavailable');expect(panel.permissionMessage).toBe('');expect(rechecks()).toBe(0);
+  });
+});
+
+async function authPanelModel(row:Server,result:number,proof:boolean) {
+  const ui=await Bun.file(new URL('../entry/src/main/ets/pages/AuthPanel.ets',import.meta.url)).text();
+  const methods=sourceMethods(ui,['reset','knownBinding','rebind','submit','explain']);
+  const js=new Bun.Transpiler({loader:'ts'}).transformSync(`class AuthModel {${methods}}`);let auth=0,checks=0,changes=0,saves=0;
+  const core={list:async()=>[row],allocation:async()=>row,bound:async()=>true,verified:async()=>{checks++;return proof;},signIn:async()=>{auth++;return result;}};
+  const panel=new Function('host','util','loginSnapshot','saveSession','restoreSession','forgetSession','cacheKey',`${js}\nreturn new AuthModel();`)(
+    {core},{TextEncoder:class {encodeInto(text:string){return new TextEncoder().encode(text);}}},loginSnapshot,async()=>{saves++;},async()=>null,async()=>{},async()=>new Uint8Array(32));
+  Object.assign(panel,{serverId:row.id,profile:row.profile,authEpoch:row.authEpoch,visible:true,busy:false,generation:1,username:'example',password:'private-password',code:'',
+    pendingInput:[],status:'',verified:false,needsMfa:false,backup:false,remember:true,privateCache:false,t:(zh:string)=>zh,changed:()=>{changes++;}});
+  return {panel,auth:()=>auth,checks:()=>checks,changes:()=>changes,saves:()=>saves};
+}
+
+describe('Harmony native authentication UI remains mode- and proof-bound',()=>{
+  test('a selected web identity cannot be reported as native verified or dispatched through the native password worker',async()=>{
+    const row:Server={...record(),selected:true,userId:'subject',loginMode:'web',loginState:'verified'};
+    const x=await authPanelModel(row,0,true);await x.panel.knownBinding();expect(x.panel.verified).toBe(false);expect(x.checks()).toBe(0);
+    await x.panel.submit('sign');expect(x.auth()).toBe(0);expect(x.saves()).toBe(0);expect(x.panel.password).toBe('');expect(x.panel.status).toContain('显式退出');
+  });
+  test('an MFA response refreshes the shared snapshot immediately without claiming sign-in or saving a session',async()=>{
+    const row:Server={...record(),selected:true,userId:null,loginMode:'native',loginState:'mfa'};
+    const x=await authPanelModel(row,1,false);await x.panel.submit('sign');
+    expect(x.auth()).toBe(1);expect(x.changes()).toBe(1);expect(x.panel.needsMfa).toBe(true);expect(x.panel.verified).toBe(false);expect(x.saves()).toBe(0);expect(x.panel.password).toBe('');
+  });
+  test('success from a typed worker still needs a current verified core binding before the UI or vault reports success',async()=>{
+    const row:Server={...record(),selected:true,userId:'subject',loginMode:'native',loginState:'unverified'};
+    const x=await authPanelModel(row,0,false);await x.panel.submit('sign');
+    expect(x.auth()).toBe(1);expect(x.checks()).toBe(1);expect(x.changes()).toBe(1);expect(x.panel.verified).toBe(false);expect(x.saves()).toBe(0);expect(x.panel.status).toContain('尚未核验');
+  });
+});
+
+test('the commercial session host scans once to withdraw the last disconnected scope, but never manufactures background entitlement',async()=>{
+  const source=await Bun.file(new URL('../entry/src/main/ets/host/SessionHost.ets',import.meta.url)).text();
+  const js=new Bun.Transpiler({loader:'ts'}).transformSync(`class NoticeHost {${sourceMethods(source,['refreshNotices'])}}`);
+  let scans=0;const timers:(()=>void)[]=[];
+  const model=new Function('syncDeviceNotices','AppStorage','setTimeout','clearTimeout',`${js}\nreturn new NoticeHost();`)(
+    async(_ctx:unknown,_core:unknown,live:()=>boolean)=>{expect(live()).toBe(true);scans++;},{get:()=>true},(job:()=>void)=>{timers.push(job);return timers.length;},()=>{});
+  Object.assign(model,{foreground:true,shield:true,listening:true,core:{},context:{},cycle:1,noticeTimer:-1,authorizedSource:true});
+  model.refreshNotices(false);await Promise.resolve();await Promise.resolve();await Promise.resolve();
+  expect(scans).toBe(1);expect(timers).toHaveLength(0);
+  model.refreshNotices(true);await Promise.resolve();await Promise.resolve();await Promise.resolve();expect(scans).toBe(2);expect(timers).toHaveLength(1);
+  model.foreground=false;model.refreshNotices(true);expect(scans).toBe(2);
+  expect(source).toContain('eligible: false');expect(source).toContain('notificationPermission()');
+  const manifest=JSON.parse(await Bun.file(new URL('../entry/src/main/module.json5',import.meta.url)).text());
+  expect(manifest.module.extensionAbilities).toBeUndefined();expect(JSON.stringify(manifest)).not.toContain('KEEP_BACKGROUND_RUNNING');
 });

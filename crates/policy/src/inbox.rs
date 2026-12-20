@@ -70,7 +70,7 @@ fn valid_type(k: &str, d: &str) -> bool {
         ("done", "done")
             | (
                 "waiting",
-                "waiting" | "permission" | "question" | "plan" | "reflection"
+                "waiting" | "permission" | "question" | "plan" | "outline" | "reflection"
             )
             | ("chat", "chat")
             | ("review", "review")
@@ -86,6 +86,228 @@ fn disabled() -> Value {
     json!({"status":"disabled","refresh":true})
 }
 impl PolicyStore {
+    /// Last synchronous admission before a claimed decision writes to the network.
+    /// A receipt records uncertainty, not authority: recheck consent, identity and mute.
+    pub fn quick_is_current(
+        &mut self,
+        server: &str,
+        user: &str,
+        epoch: u64,
+        receipt: &str,
+        revision: u64,
+    ) -> bool {
+        if self.refresh().is_err()
+            || self.cfg.revision != revision
+            || !self.verified_scope(server, epoch, user)
+        {
+            return false;
+        }
+        let Some(c) = self
+            .actions
+            .receipts
+            .get(receipt)
+            .filter(|c| c.ticket.server == server)
+        else {
+            return false;
+        };
+        let Ok(Some(n)) = notice(&self.db, &c.ticket.aid) else {
+            return false;
+        };
+        let (category, consent) = match (n.detail.as_str(), c.verb.as_str()) {
+            ("outline", "confirmOutline") => ("notifyOutline", "quickOutline"),
+            ("plan", "approvePlan" | "executeDraft") => ("notifyPlan", "quickPlan"),
+            _ => return false,
+        };
+        n.kind == "waiting"
+            && n.server == server
+            && n.epoch == epoch
+            && self.belongs(&n)
+            && self.matched(&n, user, &c.business, &c.target)
+            && n.presented
+            && !n.resolved
+            && n.write == "uncertain"
+            && self.device.notification_permission
+            && self.cfg.b("", "systemNotifications")
+            && self.cfg.b(server, "notifyServer")
+            && self.cfg.b(server, category)
+            && self.cfg.b(server, consent)
+            && self
+                .notice_muted(server, user, &c.target)
+                .is_ok_and(|muted| !muted)
+    }
+    /// Callers refresh trusted lifecycle/config facts before using this read-only projection.
+    pub fn policy_revision(&self) -> u64 {
+        self.cfg.revision
+    }
+    pub fn notification_allowed(&self, s: &str, kind: &str, detail: &str, target: &str) -> bool {
+        if id(s).is_err() || id(target).is_err() || !valid_type(kind, detail) {
+            return false;
+        }
+        self.identity(s).is_ok_and(|(user, _)| {
+            self.notice_muted(s, user, target)
+                .is_ok_and(|muted| !muted && self.can_present(s, user, kind, detail, target))
+        })
+    }
+    fn notice_muted(&self, s: &str, user: &str, target: &str) -> PResult<bool> {
+        self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interests WHERE server=?1 AND subject=?2 AND kind='mute' AND target=?3)",
+            params![s, self.digest(&["subject", s, user]), self.digest(&["interest", s, user, "mute", target])],
+            |r| r.get(0),
+        ).map_err(db_err)
+    }
+    pub(super) fn quick_notice_op(&mut self, r: &Value, claim: bool, refreshed: bool) -> Value {
+        let revision = self.cfg.revision;
+        let no = || {
+            if claim {
+                disabled()
+            } else {
+                json!({"allowed":false,"revision":revision})
+            }
+        };
+        if !refreshed {
+            return no();
+        }
+        self.actions.expire();
+        self.quick_notice(r, claim).unwrap_or_else(|_| no())
+    }
+    fn quick_allowed(
+        &self,
+        s: &str,
+        user: &str,
+        n: &Notice,
+        business: &str,
+        target: &str,
+        verb: &str,
+        claim: bool,
+    ) -> PResult<bool> {
+        let (category, quick) = match (n.kind.as_str(), n.detail.as_str(), verb) {
+            ("waiting", "outline", "confirmOutline") => ("notifyOutline", "quickOutline"),
+            ("waiting", "plan", "approvePlan" | "executeDraft") => ("notifyPlan", "quickPlan"),
+            _ => return Ok(false),
+        };
+        if n.server != s
+            || !self.belongs(n)
+            || !self.matched(n, user, business, target)
+            || n.resolved
+            || !n.write.is_empty()
+            || (claim && !n.presented)
+            || !self.device.notification_permission
+            || !self.cfg.b("", "systemNotifications")
+            || !self.cfg.b(s, "notifyServer")
+            || !self.cfg.b(s, category)
+            || !self.cfg.b(s, quick)
+        {
+            return Ok(false);
+        }
+        // A single native user gesture is not background work and must not manufacture foreground.
+        // The caller separately rechecks the business target online before the claim.
+        Ok(!self.notice_muted(s, user, target)?)
+    }
+    fn quick_notice(&mut self, r: &Value, claim: bool) -> PResult<Value> {
+        let mut fields = vec![
+            "op",
+            "serverId",
+            "userId",
+            "authEpoch",
+            "actionId",
+            "businessId",
+            "targetId",
+            "verb",
+        ];
+        if claim {
+            fields.push("expectedRevision");
+        }
+        keys(r, &fields)?;
+        let s = self.check_actor(r)?;
+        let user = text(r, "userId")?;
+        let epoch = num(r, "authEpoch")?;
+        let aid = opaque(text(r, "actionId")?)?;
+        let business = id(text(r, "businessId")?)?;
+        let target = id(text(r, "targetId")?)?;
+        let verb = text(r, "verb")?;
+        let no = || {
+            if claim {
+                disabled()
+            } else {
+                json!({"allowed":false,"revision":self.cfg.revision})
+            }
+        };
+        let Some(n) = notice(&self.db, aid)? else {
+            return Ok(no());
+        };
+        let allowed = self.quick_allowed(&s, user, &n, business, target, verb, claim)?;
+        if !claim {
+            return Ok(json!({"allowed":allowed,"revision":self.cfg.revision}));
+        }
+        let expected = num(r, "expectedRevision")?;
+        if !allowed || self.cfg.revision != expected {
+            return Ok(disabled());
+        }
+        let reusable = self
+            .actions
+            .receipts
+            .iter()
+            .find(|(_, c)| {
+                c.ticket.server == s
+                    && c.ticket.aid == aid
+                    && c.verb == verb
+                    && c.business == business
+                    && c.target == target
+            })
+            .map(|(key, _)| key.clone());
+        if reusable.is_none() && self.actions.receipts.len() >= 32 {
+            return Ok(disabled());
+        }
+        let subject = self.digest(&["subject", &s, user]);
+        let mute = self.digest(&["interest", &s, user, "mute", target]);
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let revision: u64 = tx
+            .query_row(
+                "SELECT revision FROM config_meta WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if revision != expected {
+            return Ok(disabled());
+        }
+        let receipt = if let Some(key) = reusable {
+            key
+        } else {
+            random_id(&tx)?
+        };
+        // This durable CAS is only a prohibition on replay, never a queued write or restored consent.
+        // Recheck binding and mute inside the same transaction as revision and presentation state.
+        let changed = tx.execute(
+            "UPDATE notices SET write_state='uncertain' WHERE aid=?1 AND server=?2 AND subject=?3 AND epoch=?4
+             AND kind='waiting' AND business=?5 AND target=?6 AND detail=?7 AND presented=1 AND resolved=0 AND write_state=''
+             AND EXISTS(SELECT 1 FROM bindings WHERE server=?2 AND subject=?3 AND epoch=?4 AND revoked=0)
+             AND NOT EXISTS(SELECT 1 FROM interests WHERE server=?2 AND subject=?3 AND kind='mute' AND target=?8)",
+            params![aid, s, subject, epoch, n.business, n.target, n.detail, mute],
+        ).map_err(db_err)?;
+        if changed != 1 {
+            return Ok(disabled());
+        }
+        tx.commit().map_err(db_err)?;
+        self.actions.receipts.insert(
+            receipt.clone(),
+            Confirm {
+                ticket: Ticket {
+                    server: s,
+                    aid: aid.into(),
+                    issued: Instant::now(),
+                },
+                verb: verb.into(),
+                business: business.into(),
+                target: target.into(),
+                watermark: None,
+            },
+        );
+        Ok(json!({"status":"sendOnce","receiptId":receipt}))
+    }
     fn belongs(&self, n: &Notice) -> bool {
         self.identity(&n.server).is_ok_and(|(u, e)| {
             e == n.epoch && self.digest(&["subject", &n.server, u]) == n.subject
@@ -98,18 +320,22 @@ impl PolicyStore {
     fn can_present(&self, s: &str, u: &str, kind: &str, detail: &str, target: &str) -> bool {
         let key = match kind {
             "done" => "notifyDone",
+            "waiting" if detail == "plan" => "notifyPlan",
+            "waiting" if detail == "outline" => "notifyOutline",
             "waiting" => "notifyWaiting",
             "chat" => "notifyChat",
             "review" => "notifyReview",
             _ => return false,
         };
         self.device.notification_permission
+            && self.cfg.b("", "systemNotifications")
+            && self.cfg.b(s, "notifyServer")
             && !self.device.locked
             && detail != "reflection"
             && self.cfg.b(s, key)
             && !self.has_interest(s, u, "mute", target)
             && (self.foreground(s)
-                || self.allowed(s, "status")
+                || self.feed_allowed(s, "status")
                 || (kind == "chat" && self.allowed(s, "chat"))
                 || (kind == "review" && self.allowed(s, "review")))
     }
@@ -118,11 +344,11 @@ impl PolicyStore {
             return Ok(json!({"items":[],"locked":true,"truncated":false}));
         };
         let h = self.digest(&["subject", s, u]);
-        let mut stmt=self.db.prepare("SELECT aid,kind,seen,resolved,presented,write_state FROM notices WHERE server=?1 AND subject=?2 AND epoch=?3 ORDER BY row_id DESC LIMIT 129").map_err(db_err)?;
+        let mut stmt=self.db.prepare("SELECT aid,kind,seen,resolved,presented,write_state,detail FROM notices WHERE server=?1 AND subject=?2 AND epoch=?3 ORDER BY row_id DESC LIMIT 129").map_err(db_err)?;
         let mut q = stmt.query(params![s, h, e]).map_err(db_err)?;
         let mut items = vec![];
         while let Some(r) = q.next().map_err(db_err)? {
-            items.push(json!({"actionId":r.get::<_,String>(0).map_err(db_err)?,"kind":r.get::<_,String>(1).map_err(db_err)?,"read":r.get::<_,bool>(2).map_err(db_err)?,"resolved":r.get::<_,bool>(3).map_err(db_err)?,"presentationClaimed":r.get::<_,bool>(4).map_err(db_err)?,"writeState":r.get::<_,String>(5).map_err(db_err)?}));
+            items.push(json!({"actionId":r.get::<_,String>(0).map_err(db_err)?,"kind":r.get::<_,String>(1).map_err(db_err)?,"read":r.get::<_,bool>(2).map_err(db_err)?,"resolved":r.get::<_,bool>(3).map_err(db_err)?,"presentationClaimed":r.get::<_,bool>(4).map_err(db_err)?,"detail":r.get::<_,String>(6).map_err(db_err)?,"writeState":r.get::<_,String>(5).map_err(db_err)?}));
         }
         let truncated = items.len() > 128;
         items.truncate(128);
@@ -383,7 +609,7 @@ impl PolicyStore {
         }
         // kind is local delivery metadata, not part of the OS activation payload.
         Ok(
-            json!({"presentable":true,"sound":self.cfg.b(s,"sound"),"kind":n.kind,
+            json!({"presentable":true,"sound":self.cfg.b(s,"sound"),"kind":n.kind,"detail":n.detail,
             "notification":{"actionId":aid}}),
         )
     }
@@ -583,7 +809,7 @@ impl PolicyStore {
         let outcome = text(r, "outcome")?;
         if !matches!(
             outcome,
-            "success" | "denied" | "gone" | "handled" | "unknown"
+            "success" | "denied" | "gone" | "handled" | "unknown" | "changed"
         ) {
             return Err(bad("invalidReceipt"));
         }

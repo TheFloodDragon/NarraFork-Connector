@@ -138,10 +138,26 @@
       return {proxy:saved,activeProxy:active,restartRequired:data.restartRequired};
     } catch { throw fail('invalidCoreReply'); }
   }
-  function serverView(x) {
+  const loginStates = Object.freeze(['locked','cleanup','disconnected','offline','checking','verified','unverified','webUnknown','signedOut','mfa','expired','unavailable','mismatch']);
+  const privateLogin = s => ['locked','cleanup','mismatch'].includes(s.loginState);
+  function verifiedIdentity(s) {
+    return !!s && s.selected === true && s.cleanup === null && positive(s.authEpoch) && s.loginMode === 'native' && s.loginState === 'verified' &&
+      cleanText(s.userId, 512);
+  }
+  function serverView(x, requireLogin = false) {
     if (!record(x) || !id(x.id) || !number(x.authEpoch) || !x.authEpoch || !cleanText(x.name, 96) || typeof x.selected !== 'boolean' || ![null,'logout','remove'].includes(x.cleanup) || !(x.userId === null || cleanText(x.userId, 512))) throw fail('invalidCoreReply');
+    // Single mutation replies can omit the snapshot; only list supplies current login authority.
+    const snapshot = ['loginMode','loginState','verifiedAt'].every(k => Object.hasOwn(x,k));
+    if ((requireLogin && !snapshot) || (Object.hasOwn(x,'loginState') && !snapshot)) throw fail('invalidCoreReply');
+    const loginMode = x.loginMode === undefined && !snapshot ? null : x.loginMode;
+    const loginState = snapshot ? x.loginState : x.cleanup ? 'cleanup' : x.selected ? 'unverified' : 'disconnected';
+    const verifiedAt = x.verifiedAt === undefined && !snapshot ? null : x.verifiedAt;
+    if (![null,'web','native'].includes(loginMode) || !loginStates.includes(loginState) || !(verifiedAt === null || positive(verifiedAt) && verifiedAt <= 253402300799999) ||
+        (loginState === 'verified' && (loginMode !== 'native' || !x.userId || !x.selected || x.cleanup)) ||
+        (loginState === 'webUnknown' && loginMode !== 'web')) throw fail('invalidCoreReply');
     // Do not copy the profile, private filesystem paths, tokens or extra host fields into the view.
-    return {id:x.id, name:x.name, url:mount(x.url), userId:x.userId, selected:x.selected, cleanup:x.cleanup, authEpoch:x.authEpoch};
+    const hidden = privateLogin({loginState});
+    return {id:x.id, name:x.name, url:mount(x.url), userId:hidden ? null : x.userId, selected:x.selected, cleanup:x.cleanup, authEpoch:x.authEpoch, loginMode, loginState, verifiedAt:hidden ? null : verifiedAt};
   }
   function paneView(x) {
     if (!record(x) || !id(x.serverId) || !id(x.paneId) || !['left','right'].includes(x.slot) || typeof x.ready !== 'boolean' || (x.detached !== undefined && typeof x.detached !== 'boolean')) throw fail('invalidCoreReply');
@@ -154,7 +170,7 @@
     if (new Set(rows.map(x => x[key])).size !== rows.length) throw fail('invalidCoreReply');
     return rows;
   }
-  const servers = data => viewList(data, serverView, 'id', 4096);
+  const servers = data => viewList(data, x => serverView(x, true), 'id', 4096);
   const panes = data => viewList(data, paneView, 'paneId', 64);
   const defaults = Object.freeze({language:'system', theme:'system', reduceMotion:false, shortcutMode:'standard', restoreLayout:true, maxPanes:6});
   function appearance(values) {
@@ -177,7 +193,13 @@
   function noticeInbox(notice, records) {
     if (!plain(notice) || !['open','inbox'].includes(notice.status) || !id(notice.serverId) || !number(notice.authEpoch) || !notice.authEpoch) return null;
     const s = records.find(r => paneMatchesServer(notice,r));
-    return s?.userId ? s.id : null; // No URL, target or action leaves this projection.
+    return verifiedIdentity(s) ? s.id : null; // No URL, target or action leaves this projection.
+  }
+  function noticeDecision(notice, records) {
+    if (!plain(notice) || notice.status !== 'decision' || !id(notice.serverId) || !positive(notice.authEpoch) ||
+        !['success','changed','denied','gone','unknown','unavailable'].includes(notice.decisionStatus)) return null;
+    const s = records.find(r => paneMatchesServer(notice,r));
+    return verifiedIdentity(s) ? notice.decisionStatus : null;
   }
   function noticeReader(notice, records) {
     const serverId = noticeInbox(notice, records);
@@ -190,7 +212,7 @@
     const slots = {left:[], right:[]}; const detached = [], main = []; let focus = null, activeTab = null;
     rows.forEach((p, i) => {
       const s = known.get(p.serverId);
-      if (!paneMatchesServer(p,s) || !s.userId) throw fail('unverified_layout_context');
+      if (!paneMatchesServer(p,s) || !verifiedIdentity(s)) throw fail('unverified_layout_context');
       if (p.failed || !p.ready) throw fail('paneNotReady');
       const tab = {id:i + 1, serverId:s.id, route:'/'};
       if (p.paneId === focused) focus = tab.id;
@@ -226,7 +248,7 @@
     if (e.target?.closest?.('input,textarea,select,[contenteditable=true],dialog')) return null;
     return {KeyN:'add', KeyL:'layout', KeyS:'servers'}[e.code] || null;
   }
-  const api={id, number, cleanText, fail, trustedInvoke, client, mount, proxy, proxyCredentials, network, serverView, servers, panes, paneMatchesServer, noticeInbox, noticeReader, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
+  const api={id, number, cleanText, fail, trustedInvoke, client, mount, proxy, proxyCredentials, network, serverView, servers, verifiedIdentity, panes, paneMatchesServer, noticeInbox, noticeReader, noticeDecision, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
   if (typeof module === 'object' && module.exports) module.exports = Object.freeze(api);
   else globalThis.NFModel = Object.freeze(api);
 })();

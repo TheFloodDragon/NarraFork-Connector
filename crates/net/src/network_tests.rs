@@ -156,6 +156,7 @@ fn call(endpoint: &Endpoint, path: &str) -> Call<'static> {
         token: None,
         body: None,
         limit: 4096,
+        admission: None,
     }
 }
 fn token() -> SessionToken {
@@ -270,6 +271,7 @@ async fn dropping_partial_response_discards_checked_out_connection_and_never_rep
             br#"{"username":"test","password":"test"}"#.to_vec(),
         )),
         limit: 4096,
+        admission: None,
     };
     let result =
         crate::http::send(&origin.endpoint, &dialer, &pool, login, life.clone(), &life).await;

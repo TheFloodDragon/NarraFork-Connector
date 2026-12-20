@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const m = require('../model.js');
 const A='1'.repeat(32), B='2'.repeat(32), X='3'.repeat(32), Y='4'.repeat(32), Z='5'.repeat(32);
-const server=(id=A)=>({id,name:'Example',url:'https://fixture.invalid/'+(id===A?'a':'b')+'/',profile:'6'.repeat(32),userId:'fixture-user',authEpoch:2,cleanup:null,selected:true});
+const server=(id=A)=>({id,name:'Example',url:'https://fixture.invalid/'+(id===A?'a':'b')+'/',profile:'6'.repeat(32),userId:'fixture-user',authEpoch:2,cleanup:null,selected:true,loginMode:'native',loginState:'verified',verifiedAt:1700000000000});
 const pane=(id=X, sid=A, slot='left', detached=false)=>({paneId:id,serverId:sid,authEpoch:2,slot,ready:true,detached});
 function host(href,top=true){const w={location:{href},__TAURI__:{core:{invoke(){return this;}}}};w.self=w;w.top=top?w:{};return w;}
 
@@ -124,6 +124,40 @@ test('network state distinguishes active and saved routing and rejects contradic
   }
   for(const reply of [null,{}, {...staged,restartRequired:false}, {...staged,restartRequired:'true'}, {...staged,activeProxy:manual}, {...staged,secret:'hidden'}, {...staged,proxy:{mode:'direct',password:'secret'}}])assert.throws(()=>m.network(reply),{code:'invalidCoreReply'});
 });
+test('actual workbench sign-in labels distinguish historical bindings from current verification',()=>{
+  const source=require('node:fs').readFileSync(require.resolve('../workbench.js'),'utf8');
+  const begin=source.indexOf('  const loginLabels='),end=source.indexOf('  function dispose()',begin);
+  assert.ok(begin>=0&&end>begin);
+  const labels=require('node:vm').runInNewContext('(()=>{'+source.slice(begin,end)+'return {account,loginMode,boundAccount,verifiedTime};})()',
+    {M:m,language:'en',t:(_,en)=>en,nameOf:pair=>pair[1]});
+  assert.match(labels.account(server()),/fixture-user.*Signed in/);
+  for(const loginState of ['unverified','checking','offline','disconnected','expired','mfa','unavailable','locked','cleanup','mismatch','webUnknown']){
+    const s={...server(),loginState,loginMode:loginState==='webUnknown'?'web':'native'};
+    assert.doesNotMatch(labels.account(s),/fixture-user|Signed in|Not signed in/);
+    if(['locked','cleanup','mismatch'].includes(loginState))assert.doesNotMatch(labels.boundAccount(s),/fixture-user/);
+  }
+  assert.match(labels.account({...server(),loginMode:'web',loginState:'webUnknown'}),/state unknown/);
+  assert.match(labels.account({...server(),userId:null,loginState:'signedOut'}),/Not signed in/);
+  assert.match(labels.loginMode(server()),/same-site \/me/);
+  assert.match(labels.verifiedTime({...server(),verifiedAt:null}),/No successful verification/);
+});
+test('login snapshots never promote a historical account or timestamp into current authority',()=>{
+  const states=['locked','cleanup','disconnected','offline','checking','unverified','webUnknown','signedOut','mfa','expired','unavailable','mismatch'];
+  for(const loginState of states){
+    const raw={...server(),loginState,loginMode:loginState==='webUnknown'?'web':'native'};
+    const projected=m.serverView(raw);
+    assert.equal(projected.loginState,loginState);assert.equal(m.verifiedIdentity(projected),false);
+    assert.throws(()=>m.layoutFromPanes([pane()],[projected]),{code:'unverified_layout_context'});
+    assert.equal(m.noticeReader({status:'open',serverId:A,authEpoch:2,targetKind:'narrator',targetId:'thread'},[projected]),null);
+    if(['locked','cleanup','mismatch'].includes(loginState)){assert.equal(projected.userId,null);assert.equal(projected.verifiedAt,null);}
+  }
+  for(const raw of [{...server(),loginMode:'bad'},{...server(),loginState:'loggedIn'},{...server(),verifiedAt:'1700000000000'},
+    {...server(),verifiedAt:0},{...server(),verifiedAt:-1},{...server(),verifiedAt:2**53},{...server(),verifiedAt:253402300800000},
+    {...server(),loginMode:'web'},{...server(),userId:null},{...server(),selected:false},{...server(),cleanup:'logout'}])assert.throws(()=>m.serverView(raw),{code:'invalidCoreReply'});
+  const raw=server();delete raw.loginState;assert.throws(()=>m.servers([raw]),{code:'invalidCoreReply'});
+  const single=m.serverView(raw);assert.equal(single.loginState,'unverified');assert.equal(m.verifiedIdentity(single),false);
+  assert.equal(m.verifiedIdentity(m.serverView({...server(),verifiedAt:null})),true);
+});
 test('projection never carries non-UI fields; mounted instances and bound identities remain distinct',()=>{
   const s=m.servers([{...server(),token:'must-not-copy',userId:'one'},server(B)]);assert.equal(s.length,2);assert.equal(s[0].userId,'one');
   assert.equal('token' in s[0],false);assert.equal('profile' in s[0],false);assert.equal(m.filterServers(s,'/B/')[0].id,B);
@@ -183,4 +217,17 @@ test('shell shortcuts never intercept composition, editable content, terminal se
   const key={code:'KeyN',altKey:true,shiftKey:true,target:{closest(){return null;}}};assert.equal(m.shellShortcut(key,'standard'),'add');
   for(const change of [{ctrlKey:true},{metaKey:true},{defaultPrevented:true},{isComposing:true},{keyCode:229},{repeat:true},{code:'KeyK'},{target:{closest(){return {};}}},{getModifierState(){return true;}}])assert.equal(m.shellShortcut({...key,...change},'standard'),null);
   assert.equal(m.shellShortcut(key,'disabled'),null);
+});
+
+test('native decision feedback is fixed, scope-bound, and never a navigation hint',()=>{
+  const make=status=>({status:'decision',serverId:A,authEpoch:2,decisionStatus:status,targetKind:'narrator',targetId:'private',text:'untrusted'});
+  for(const status of ['success','changed','denied','gone','unknown','unavailable']) {
+    assert.equal(m.noticeDecision(make(status),[server()]),status);
+    assert.equal(m.noticeInbox(make(status),[server()]),null);
+    assert.equal(m.noticeReader(make(status),[server()]),null);
+  }
+  for(const bad of [null,{},make('approved'),{...make('success'),authEpoch:3},{...make('success'),serverId:B}])
+    assert.equal(m.noticeDecision(bad,[server()]),null);
+  for(const patch of [{loginState:'offline'},{loginMode:'web',loginState:'webUnknown'},{selected:false},{cleanup:'logout'},{userId:null}])
+    assert.equal(m.noticeDecision(make('success'),[{...server(),...patch}]),null);
 });

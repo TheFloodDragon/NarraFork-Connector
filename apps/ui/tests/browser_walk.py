@@ -18,6 +18,7 @@ FIXTURE = """(() => {
   const A='a'.repeat(32), B='b'.repeat(32), X='c'.repeat(32), Y='d'.repeat(32);
   const records=[{id:A,name:'Studio A',selected:true,authEpoch:2,userId:'fixture-a',cleanup:null,url:'http://fixture.invalid/a/'},
     {id:B,name:'Studio B',selected:true,authEpoch:4,userId:'fixture-b',cleanup:null,url:'https://fixture.invalid/b/'}];
+  for(const s of records)Object.assign(s,{loginMode:'native',loginState:'verified',verifiedAt:1700000000000});
   const panes=[{paneId:X,serverId:A,authEpoch:2,slot:'left',ready:true,detached:false},{paneId:Y,serverId:B,authEpoch:4,slot:'right',ready:true,detached:false}];
   let revision=0, saved={version:1,windows:[],focusedPane:null}, ratio=50, proxy={mode:'direct'};
   const activeProxy={mode:'direct'};
@@ -73,7 +74,7 @@ FIXTURE = """(() => {
       case 'tile':ratio=q.ratio;return ok(null);
       case 'layout.get':return ok({revision,layout:saved,withheld:false});
       case 'layout.save':if(q.revision!==revision)return {ok:false,error:'layout_revision_conflict'}; saved=q.layout;return ok({revision:++revision,layout:saved,withheld:false});
-      case 'service.status':return ok({authEpoch:records.find(s=>s.id===q.serverId).authEpoch,verified:true,legacySocketConsent:streaming[q.serverId]});
+      case 'service.status':return ok({authEpoch:records.find(s=>s.id===q.serverId).authEpoch,loginMode:'native',loginState:'verified',verifiedAt:1700000000000,verified:true,legacySocketConsent:streaming[q.serverId]});
       case 'reader.streaming':streaming[q.serverId]=q.allow;return ok({allowed:q.allow});
       case 'reader.recent':return ok({items:[...recent[q.serverId].values()]});
       case 'reader.forget':if(q.narratorId)recent[q.serverId].delete(q.narratorId);else recent[q.serverId].clear();return ok({forgotten:true});

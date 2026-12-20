@@ -1,6 +1,6 @@
 //! Small, discardable projections of first-party GETs. Never forward notification previews,
 //! model text, paths, usernames, raw activity payloads or arbitrary links to the host.
-use connector_net::NetError;
+use connector_net::{AttentionId, NetError, ResourceId};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,6 +41,66 @@ fn items(v: &Value) -> Result<(&[Value], bool)> {
     Ok((rows, more))
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Quick {
+    pub attention_id: String,
+    pub revision: String,
+    pub verb: &'static str,
+    pub summary: String,
+}
+pub(super) fn quick(row: &Value) -> Option<Quick> {
+    let q = row.get("quickDecision")?.as_object()?;
+    let revision = q.get("revision")?.as_str()?;
+    let summary = q.get("summary")?.as_str()?;
+    let verb = match q.get("verb")?.as_str()? {
+        "confirmOutline" => "confirmOutline",
+        "approvePlan" => "approvePlan",
+        "executeDraft" => "executeDraft",
+        _ => return None,
+    };
+    let attention_id = field(row, "id")?;
+    AttentionId::parse(attention_id).ok()?;
+    if row["canAct"] != true
+        || !match verb {
+            "confirmOutline" => {
+                row["source"] == "outline"
+                    && row["kind"] == "outline_decision"
+                    && row["outline"]["what"] == "pending"
+                    && attention_id.starts_with("outline:p:")
+            }
+            "approvePlan" | "executeDraft" => {
+                row["source"] == "permission"
+                    && row["kind"] == "plan_approval"
+                    && row["toolName"] == "ExitPlanMode"
+                    && attention_id.starts_with("permission:")
+            }
+            _ => false,
+        }
+    {
+        return None;
+    }
+    if revision.len() != 64
+        || !revision.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !(1..=120).contains(&summary.chars().count())
+        || summary.trim().is_empty()
+        || summary.chars().any(|c| c.is_control() || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+    {
+        return None;
+    }
+    Some(Quick {
+        attention_id: field(row, "id")?.to_owned(),
+        revision: revision.to_owned(),
+        verb,
+        summary: summary.to_owned(),
+    })
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct OutlineTarget {
+    pub space: String,
+    pub pending: String,
+}
+#[derive(Clone)]
 pub(super) struct Notice {
     pub kind: &'static str,
     pub detail: &'static str,
@@ -48,10 +108,23 @@ pub(super) struct Notice {
     pub business: String,
     pub target: String,
     pub seq: Option<u64>,
+    pub attention_id: Option<String>,
+    pub outline: Option<OutlineTarget>,
+    pub quick: Option<Quick>,
+}
+struct Candidate {
+    narrator: String,
+    request: String,
+    tool: String,
+    detail: &'static str,
+    target: String,
+    quick: Option<Quick>,
+    attention_id: String,
+    outline: Option<OutlineTarget>,
+    standalone: bool,
 }
 pub(super) struct Attention {
-    // Being able to act on a team narrator does not establish that the user was the recipient.
-    rows: Vec<(String, String, String, &'static str)>,
+    rows: Vec<Candidate>,
     pub count: u64,
     pub partial: bool,
 }
@@ -60,12 +133,72 @@ pub(super) fn attention(v: &Value) -> Result<Attention> {
     let mut pending = BTreeSet::new();
     let mut candidates = Vec::new();
     for row in rows {
-        let (Some(narrator), Some(req), Some(tool), Some(row_id), Some(can_act)) = (
+        let Some(row_id) = field(row, "id") else {
+            partial = true;
+            continue;
+        };
+        let Some(can_act) = row.get("canAct").and_then(Value::as_bool) else {
+            partial = true;
+            continue;
+        };
+        if row["source"] == "outline"
+            && row["kind"] == "outline_decision"
+            && row["outline"]["what"] == "pending"
+        {
+            if !can_act {
+                continue;
+            }
+            if !pending.insert(row_id.to_owned()) {
+                partial = true;
+                continue;
+            }
+            let Some(request) = field(row, "requestId") else {
+                partial = true;
+                continue;
+            };
+            let outline = &row["outline"];
+            let Some(pending_id) = field(outline, "pendingId") else {
+                partial = true;
+                continue;
+            };
+            let Some(space) = field(outline, "spaceId") else {
+                partial = true;
+                continue;
+            };
+            let Some(target) = field(outline, "blockId").or_else(|| field(outline, "pageId"))
+            else {
+                partial = true;
+                continue;
+            };
+            if row_id != format!("outline:p:{pending_id}")
+                || request != format!("p:{pending_id}")
+                || [pending_id, space, target]
+                    .iter()
+                    .any(|id| ResourceId::parse(id).is_err())
+            {
+                partial = true;
+                continue;
+            }
+            candidates.push(Candidate {
+                narrator: String::new(),
+                request: row_id.to_owned(),
+                attention_id: row_id.to_owned(),
+                outline: Some(OutlineTarget {
+                    space: space.to_owned(),
+                    pending: pending_id.to_owned(),
+                }),
+                tool: String::new(),
+                detail: "outline",
+                target: target.to_owned(),
+                quick: quick(row),
+                standalone: true,
+            });
+            continue;
+        }
+        let (Some(narrator), Some(req), Some(tool)) = (
             field(row, "narratorId"),
             field(row, "requestId"),
             field(row, "toolCallId"),
-            field(row, "id"),
-            row.get("canAct").and_then(Value::as_bool),
         ) else {
             partial = true;
             continue;
@@ -75,7 +208,6 @@ pub(super) fn attention(v: &Value) -> Result<Attention> {
             (Some("permission"), Some("blocking_question")) => ("permission", "question"),
             (Some("question"), Some("async_question")) => ("question", "question"),
             (Some("permission"), Some("plan_approval")) => ("permission", "plan"),
-            // A reflection is never reinterpreted as a pending approval or a normal wait.
             (Some("permission"), Some("reflection")) => ("permission", "reflection"),
             _ => {
                 partial = true;
@@ -90,15 +222,24 @@ pub(super) fn attention(v: &Value) -> Result<Attention> {
             partial = true;
             continue;
         }
-        if !can_act {
-            continue;
-        }
-        if !pending.insert(row_id) {
-            partial = true;
+        if !can_act || !pending.insert(row_id.to_owned()) {
+            if can_act {
+                partial = true;
+            }
             continue;
         }
         if detail != "reflection" {
-            candidates.push((narrator.to_owned(), req.to_owned(), tool.to_owned(), detail));
+            candidates.push(Candidate {
+                narrator: narrator.to_owned(),
+                attention_id: row_id.to_owned(),
+                outline: None,
+                request: req.to_owned(),
+                tool: tool.to_owned(),
+                detail,
+                target: narrator.to_owned(),
+                quick: quick(row),
+                standalone: false,
+            });
         }
     }
     Ok(Attention {
@@ -110,8 +251,8 @@ pub(super) fn attention(v: &Value) -> Result<Attention> {
 
 #[derive(Default)]
 pub(super) struct Activities {
-    permissions: BTreeSet<(String, String)>, // (decision-owner narrator, exact tool call)
-    chats: BTreeSet<(String, String)>,       // (DM room, exact source message)
+    permissions: BTreeSet<(String, String)>,
+    chats: BTreeSet<(String, String)>,
     pub partial: bool,
 }
 pub(super) fn activities(v: &Value) -> Result<Activities> {
@@ -170,22 +311,48 @@ impl Attention {
     pub fn still_actionable(&self, request: &str, target: &str) -> bool {
         self.rows
             .iter()
-            .any(|(n, r, _, _)| r == request && n == target)
+            .any(|c| c.request == request && c.target == target)
     }
     pub fn targeted(&self, recipient: &Activities) -> Vec<Notice> {
         self.rows
             .iter()
-            .filter(|(n, _, t, _)| recipient.permissions.contains(&(n.clone(), t.clone())))
-            .map(|(n, req, _, detail)| Notice {
+            .filter(|c| {
+                c.standalone
+                    || recipient
+                        .permissions
+                        .contains(&(c.narrator.clone(), c.tool.clone()))
+            })
+            .map(|c| Notice {
                 kind: "waiting",
-                detail,
+                detail: c.detail,
                 source: "attention",
-                business: req.clone(),
-                target: n.clone(),
+                business: c.request.clone(),
+                target: c.target.clone(),
                 seq: None,
+                quick: c.quick.clone(),
+                attention_id: Some(c.attention_id.clone()),
+                outline: c.outline.clone(),
             })
             .collect()
     }
+}
+pub(super) fn single_attention(item: &Value) -> Result<Notice> {
+    let parsed = attention(&json!({"items":[item],"nextCursor":null}))?;
+    if parsed.partial {
+        return Err(NetError::Protocol);
+    }
+    let c = parsed.rows.into_iter().next().ok_or(NetError::NotFound)?;
+    Ok(Notice {
+        kind: "waiting",
+        detail: c.detail,
+        source: "attention",
+        business: c.request,
+        target: c.target,
+        seq: None,
+        attention_id: Some(c.attention_id),
+        outline: c.outline,
+        quick: c.quick,
+    })
 }
 pub(super) fn counts(v: &Value) -> Result<(u64, bool)> {
     Ok((
@@ -308,7 +475,10 @@ impl ChatPage {
                 source: "chat",
                 business: msg.clone(),
                 target: room.into(),
+                attention_id: None,
+                outline: None,
                 seq: Some(*seq),
+                quick: None,
             })
             .into_iter()
             .collect()

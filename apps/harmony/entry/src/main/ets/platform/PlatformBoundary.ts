@@ -1,5 +1,5 @@
 // Native host code only. Neither a Web bridge nor a serializer for OS/credential handles.
-import type { NoticeRoute } from '../host/Connector';
+import type { NoticeCategory, NoticeRoute } from '../host/Connector';
 
 export function partitionKey(serverId: string, profileId: string): string {
   if (!isHex(serverId, 32) || !isHex(profileId, 32)) throw new Error('INVALID_PARTITION');
@@ -72,6 +72,7 @@ export interface NativeInboxNotice {
   // Local action used only to withdraw the partition summary; never serialized into the Want.
   readonly actionId?: string;
   readonly authEpoch?: number;
+  readonly category?: NoticeCategory;
   // Includes selected server, profile, captured auth epoch and current policy/revocation.
   isCurrent(): boolean;
   // Requires a real, authorized and not-yet-announced event. Local core hints alone are not authority.
@@ -125,18 +126,23 @@ export class PendingNoticeRoutes {
   private action: string = '';
   private deadline: number = 0;
   private taken: boolean = false;
+  private category: NoticeCategory = 'other';
 
-  put(route: NoticeRoute, actionId: string, now: number): void {
+  put(route: NoticeRoute, actionId: string, now: number, category: NoticeCategory = 'other'): void {
     this.clear();
     const localInbox = route.serverId === '' && route.profile === '' && route.authEpoch === 0 && route.narratorId === '' && actionId === '';
     if (!localInbox && (!isHex(route.serverId,32) || !isHex(route.profile,32) || !isHex(actionId,32) ||
         !Number.isSafeInteger(route.authEpoch) || route.authEpoch <= 0 || typeof route.narratorId !== 'string' ||
         route.narratorId.length > 128 || /[^A-Za-z0-9_-]/.test(route.narratorId))) return;
     if (!Number.isSafeInteger(now) || now < 0) return;
-    this.route = route; this.action = actionId; this.deadline = now + ROUTE_HANDOFF_MS;
+    this.route = route; this.action = actionId; this.deadline = now + ROUTE_HANDOFF_MS; this.category = category;
   }
 
-  clear(): void { this.route = null; this.action = ''; this.deadline = 0; this.taken = false; }
+  clear(): void { this.route = null; this.action = ''; this.deadline = 0; this.taken = false; this.category = 'other'; }
+
+  reconcilePreferences(serverId: string, allowed: (category: NoticeCategory) => boolean): void {
+    if (this.route?.serverId === serverId && !allowed(this.category)) this.clear();
+  }
 
   revoke(serverId: string, profile: string, actionIds?: string[]): void {
     if (this.route?.serverId === serverId && this.route.profile === profile &&
@@ -277,14 +283,22 @@ export class ScopedNotices<C> {
   async reconcile(allowed: (event: NativeInboxNotice) => boolean): Promise<void> {
     const work: Promise<void>[] = [];
     this.slots.forEach(slot => {
-      const event = slot.pending ?? slot.ticket?.notice;
-      if (event && !allowed(event)) work.push(this.clear(event.serverId,event.profileId));
+      const pending = slot.pending, posted = slot.ticket?.notice;
+      // An allowed replacement must not keep a revoked posted card/receipt alive while it awaits publication.
+      const revoked = pending && !allowed(pending) ? pending : posted && !allowed(posted) ? posted : null;
+      if (revoked) work.push(this.clear(revoked.serverId,revoked.profileId));
     });
     await Promise.all(work);
   }
 
   async clearIfTracked(serverId: string, profileId: string): Promise<void> {
     if (this.slots.has(partitionKey(serverId,profileId))) await this.clear(serverId,profileId);
+  }
+
+  async clearIfUntracked(serverId: string, profileId: string): Promise<void> {
+    const scope = partitionKey(serverId,profileId);
+    // A previous process's quiet summary has no trustworthy category/receipt map.
+    if (!this.slots.has(scope)) await this.erase(scope);
   }
 
   async clear(serverId: string, profileId: string): Promise<void> {

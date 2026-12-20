@@ -1,7 +1,7 @@
 (() => {
   "use strict";
   const mounts = new WeakMap(), mime = "application/x-nf-local-pane";
-  const identity = s => s?.selected === true && !s.cleanup && s.authEpoch > 0 && typeof s.userId === "string" && s.userId.trim() !== "";
+  const identity = s => s?.selected === true && !s.cleanup && s.authEpoch > 0 && s.loginMode === 'native' && s.loginState === 'verified' && typeof s.userId === 'string' && s.userId.trim() !== '';
   const usable = p => p.ready === true && !p.failed;
   const validRatio = n => Number.isInteger(n) && n >= 20 && n <= 80;
 

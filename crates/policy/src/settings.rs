@@ -111,6 +111,13 @@ const DEFS: &[Def] = &[
     both("tasks", Bool(false)),
     both("review", Bool(false)),
     both("prefetch", Bool(false)),
+    global("systemNotifications", Bool(false)),
+    both("notifyServer", Bool(true)),
+    both("notifyOutline", Bool(true)),
+    both("notifyPlan", Bool(true)),
+    // Consent is server-local and retired with its account, never inherited.
+    both("quickOutline", Bool(false)),
+    both("quickPlan", Bool(false)),
     both("notifyDone", Bool(true)),
     both("notifyWaiting", Bool(true)),
     both("notifyChat", Bool(true)),
@@ -131,6 +138,9 @@ const DEFS: &[Def] = &[
 pub(crate) const DOMAINS: &[&str] = &[
     "status", "messages", "chat", "git", "tasks", "review", "prefetch",
 ];
+pub(crate) fn quick_setting(k: &str) -> bool {
+    matches!(k, "quickOutline" | "quickPlan")
+}
 fn def(k: &str) -> PResult<&'static Def> {
     DEFS.iter()
         .find(|d| d.key == k)
@@ -192,6 +202,9 @@ impl Config {
                 serde_json::from_str(&raw).map_err(|_| bad("invalidPolicyDatabase"))?;
             let d = def(&key)?;
             d.validate(&value)?;
+            if scope.is_empty() && quick_setting(&key) {
+                return Err(bad("invalidPolicyDatabase"));
+            }
             if !scope.is_empty() && (id(&scope).is_err() || d.global_only) {
                 return Err(bad("invalidPolicyDatabase"));
             }
@@ -214,6 +227,13 @@ impl Config {
             .stored("", k)
             .cloned()
             .unwrap_or_else(|| d.default_value());
+        // Until the category gets its own preference, respect a pre-upgrade waiting mute.
+        if matches!(k, "notifyPlan" | "notifyOutline")
+            && self.stored(s, k).is_none()
+            && self.stored("", k).is_none()
+        {
+            return self.val(s, "notifyWaiting");
+        }
         let mut value = if s.is_empty() || d.global_only {
             global.clone()
         } else {
@@ -243,6 +263,9 @@ impl Config {
         let mut entries = Map::new();
         for d in DEFS {
             let k = d.key;
+            if s.is_empty() && quick_setting(k) {
+                continue;
+            }
             let local = self.stored(s, k);
             let parent = if s.is_empty() {
                 d.default_value()
@@ -343,6 +366,9 @@ impl Config {
             }
             for (key, value) in patch {
                 let d = def(key)?;
+                if scope.is_empty() && quick_setting(key) {
+                    return Err(bad("serverOnly"));
+                }
                 if d.global_only && !scope.is_empty() {
                     return Err(bad("globalOnly"));
                 }

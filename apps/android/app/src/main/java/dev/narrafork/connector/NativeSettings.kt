@@ -290,7 +290,7 @@ internal class NativeSettings(
         box.addView(ui.heading(group?.let { t(it.zh, it.en) } ?: server?.name ?: t("设置", "Device defaults")))
         box.addView(ui.text(when {
             server != null -> (if (group == null) t("仅此服务器", "This server only") else target) + "\n" +
-                server.url + "\n" + (server.user ?: t("身份未验证", "Unverified identity"))
+                server.url + "\n" + LoginStatus.label(server.loginState, server.user, chinese)
             group != null -> target
             else -> t("未单独设置的服务器会使用这些默认值。", "Servers without their own overrides use these defaults.")
         }, 14, false, true))
@@ -399,7 +399,7 @@ internal class NativeSettings(
         val category = group ?: return
         if (!current() || snapshot !== model || saving || key !in SettingsCatalog.keys(category, server != null, model.rows, capabilities)) return
         val row = model.rows.optJSONObject(key) ?: return
-        if (!editable(model, row)) return
+        if (!editable(model, row) || !NotificationPolicy.editable(key, model.rows)) return
         if (value != null && !when (row.optString("type")) {
                 "boolean" -> value is Boolean
                 "choice" -> value is String && value in choices(row)
@@ -413,7 +413,10 @@ internal class NativeSettings(
 
     private fun resetKeys(model: Snapshot): List<String>? {
         if (!permitted(model.data)) return null
-        return SettingsCatalog.resetKeys(server != null, model.rows, model.data.optJSONArray("resetKeys"), capabilities) { editable(model, it) }
+        return SettingsCatalog.resetKeys(server != null, model.rows, model.data.optJSONArray("resetKeys"), capabilities) { row ->
+            editable(model, row) && model.rows.keys().asSequence().firstOrNull { model.rows.opt(it) === row }
+                ?.let { NotificationPolicy.editable(it, model.rows) } == true
+        }
     }
 
     private fun resetControl(p: LinearLayout, model: Snapshot) {
@@ -446,7 +449,7 @@ internal class NativeSettings(
         val visible = SettingsGroup.values().flatMap { SettingsCatalog.keys(it, server != null, model.rows, capabilities) }.toSet()
         return keys.isNotEmpty() && keys.all { key ->
             val row = model.rows.optJSONObject(key) ?: return@all false
-            if (key !in visible || !editable(model, row)) return@all false
+            if (key !in visible || !editable(model, row) || !NotificationPolicy.editable(key, model.rows)) return@all false
             if (patch.isNull(key)) true else when (row.optString("type")) {
                 "boolean" -> patch.opt(key) is Boolean
                 "choice" -> patch.opt(key) is String && patch.opt(key) in choices(row)
@@ -456,8 +459,24 @@ internal class NativeSettings(
         }
     }
 
-    private fun write(model: Snapshot, patch: JSONObject) {
+    private fun write(model: Snapshot, patch: JSONObject, quickConsent: Boolean = false) {
         if (!current() || snapshot !== model || saving || !validPatch(model, patch)) return
+        val consent = NotificationPolicy.consentKeys(model.rows, patch)
+        if (consent.isNotEmpty() && !quickConsent) {
+            if (server == null) return // Quick decisions are never offered as a device default.
+            viewState.focusKey = consent.singleOrNull()
+            confirm(t("允许在通知中直接同意？", "Allow direct notification decisions?"), target + "\n\n" +
+                consent.joinToString(t("、", ", "), transform = ::label) + "\n\n" + t(
+                    "启用后，系统通知会显示最小摘要。点击“同意变更”“同意计划”或“按草稿执行”会直接提交决定，不再弹窗确认。仅在设备解锁且账号、权限与所见版本仍有效时处理；失败或结果不确定不会自动重试。",
+                    "System notifications will show a minimal summary. Confirm changes, Approve plan or Execute draft submits the decision directly, without another confirmation. The device must be unlocked and the account, permission and shown version must still match. Failed or uncertain requests are never retried."),
+                t("允许直接同意", "Allow direct decisions")) { write(model, patch, quickConsent = true) }
+            val confirmation = dialog
+            confirmation?.setOnDismissListener {
+                if (dialog === confirmation) dialog = null
+                if (current() && !saving) acceptState() // A cancelled consent must restore the displayed selection.
+            }
+            return
+        }
         stopMotion()
         val core = a.core; val pass = a.policyGeneration; val expected = model.revision
         val attempted = JSONObject(patch.toString())
@@ -475,7 +494,13 @@ internal class NativeSettings(
             val enablePreload = confirmed && server == null && attempted.opt("preloadWebPage") == true &&
                 model.rows.optJSONObject("preloadWebPage")?.opt("value") != true && next?.rows?.optJSONObject("preloadWebPage")?.opt("value") == true
             // Host policy refresh is not conditional on this particular settings view still being attached.
-            if (next != null) a.policyChanged(enablePreload, pass)
+            if (next != null) {
+                if (attempted.keys().asSequence().any { it == "systemNotifications" || it in NotificationPolicy.controls })
+                    a.notificationPolicyChanged(server, next.rows)
+                a.policyChanged(enablePreload, pass)
+            }
+            if (confirmed && current() && server == null && attempted.opt("systemNotifications") == true &&
+                !NotificationPolicy.enabled(model.rows, "systemNotifications")) a.notifications.requestPermission(a)
             viewState.listener?.invoke()
         }
         core.request(cmd("policy.set", "scope" to scope, "serverId" to server?.id, "expectedRevision" to expected, "patch" to attempted)) { reply ->
@@ -551,7 +576,7 @@ internal class NativeSettings(
             if (actual != null) {
                 val shown = if (group == SettingsGroup.SYNC) reasons(actual.data.optJSONArray("blockedReasons")).toSet() else emptySet()
                 val dependencies = previous != null && (permitted(previous.data) != permitted(actual.data) ||
-                    listOf("background", "cacheMessages", "pauseAll", "privateBudgetMiB").any {
+                    listOf("background", "cacheMessages", "pauseAll", "privateBudgetMiB", "systemNotifications").any {
                         previous.rows.optJSONObject(it)?.opt("value") != actual.rows.optJSONObject(it)?.opt("value")
                     })
                 for ((key, old) in rowViews.toMap()) {
@@ -610,13 +635,20 @@ internal class NativeSettings(
                 })
             }
             s == null && category == SettingsGroup.NOTIFICATIONS -> {
-                val manager = a.getSystemService(android.app.NotificationManager::class.java)
-                val allowed = manager.areNotificationsEnabled()
+                val allowed = a.notifications.permissionGranted()
+                p.addView(ui.note(a.notificationState()))
                 p.addView(ui.entry(t("系统通知权限", "System notification permission"),
-                    t("用于网页后台任务，不启用原生消息提醒。", "For web background tasks; does not enable native message alerts.") + "\n" +
+                    t("原生收件箱提醒与网页后台任务共用 Android 通知权限，各自开关独立。", "Native inbox alerts and web background tasks share Android notification permission; their switches are independent.") + "\n" +
                         if (allowed) t("Android 已允许通知", "Android notifications are allowed")
                         else t("Android 未允许通知", "Android notifications are not allowed")) {
                     if (current()) notificationPermission()
+                })
+            }
+            s != null && category == SettingsGroup.NOTIFICATIONS -> {
+                p.addView(ui.note(a.notificationState(s)))
+                p.addView(ui.entry(t("本机系统通知与权限", "Device notifications and permission"),
+                    t("总开关优先于此服务器的设置；其他设备不受影响。", "The device switch takes precedence. Other devices are unaffected.")) {
+                    if (current()) a.navigate("settingsCategory", null, SettingsGroup.NOTIFICATIONS.key)
                 })
             }
             s != null && category == SettingsGroup.STORAGE -> {
@@ -655,7 +687,7 @@ internal class NativeSettings(
         }
         if (Build.VERSION.SDK_INT >= 33 && a.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             open(ui.dialogBuilder().setTitle(t("系统通知权限", "System notification permission"))
-                .setMessage(t("允许 Android 显示网页后台任务的系统通知，不会启用原生消息提醒。如果之前已拒绝，也可前往系统设置修改。", "Allow Android to show system notifications for web background tasks, not native message alerts. You can also change a previous denial in system settings."))
+                .setMessage(t("允许 Android 显示已开启的收件箱提醒与网页后台任务通知。权限本身不会开启任何提醒分类或授予消息后台资格；通知内直接同意需另行授权。如果之前已拒绝，可前往系统设置修改。", "Allow enabled inbox alerts and web background task notifications. Permission alone does not enable categories or background message execution; direct decisions require separate consent. You can change a previous denial in system settings."))
                 .setPositiveButton(t("请求权限", "Request permission")) { _, _ -> if (current()) a.notifications.requestPermission(a) }
                 .setNeutralButton(t("系统设置", "System settings")) { _, _ -> systemSettings() }
                 .setNegativeButton(t("取消", "Cancel"), null))
@@ -987,10 +1019,14 @@ internal class NativeSettings(
             if (key in setOf("messageBudgetMiB", "retentionDays", "offlineLeaseMinutes") &&
                 model.rows.optJSONObject("cacheMessages")?.opt("value") == false)
                 append("\n" + t("正文缓存已关闭；限额配置保留，修改不会自动开启缓存。", "Message caching is off. Limits are kept; editing them does not enable caching."))
+            if (key in NotificationPolicy.controls && !NotificationPolicy.enabled(model.rows, "systemNotifications"))
+                append("\n" + t("本机系统通知已关闭。先在本机设置中开启，当前覆盖仍保留。", "Device notifications are off. Enable the device switch first; this override is kept."))
+            if (key in NotificationPolicy.quickKeys)
+                append("\n" + t("开启后显示最小摘要；点击通知按钮将直接提交决定，不自动重试。", "Shows a minimal summary; a notification button submits a direct decision with no automatic retry."))
             val limits = reasons(row.optJSONArray("blockedReasons")) - shown
             if (limits.isNotEmpty()) append("\n" + limits.joinToString(t("；", "; ")))
         }
-        if (editable(model, row)) {
+        if (editable(model, row) && NotificationPolicy.editable(key, model.rows)) {
             if (instantRow(p, model, key, row, summary)) return
             p.addView(ui.entry(label(key), summary) { rowSnapshot(p, key)?.let { edit(it, key, it.rows.getJSONObject(key)) } }.also(controls::add))
         } else {

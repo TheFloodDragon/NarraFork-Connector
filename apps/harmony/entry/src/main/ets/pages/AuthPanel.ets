@@ -1,16 +1,16 @@
 import { util } from '@kit.ArkTS';
-import { Server, isPlainHttp } from '../host/Connector';
+import { Server, isPlainHttp, loginSnapshot } from '../host/Connector';
 import { host } from '../host/SessionHost';
 import { text } from '../host/Appearance';
 import { saveSession, restoreSession, forgetSession, cacheKey } from '../platform/SessionVault';
 
 @Component
 export struct AuthPanel {
-  @Prop serverId: string = '';
-  @Prop profile: string = '';
+  @Prop @Watch('rebind') serverId: string = '';
+  @Prop @Watch('rebind') profile: string = '';
   @Prop serverName: string = '';
   @Prop mount: string = '';
-  @Prop authEpoch: number = 0;
+  @Prop @Watch('rebind') authEpoch: number = 0;
   @StorageLink('nfPrivateVisible') @Watch('conceal') visible: boolean = false;
   @StorageLink('nfLocale') locale: string = 'system';
   changed: () => void = () => {};
@@ -36,13 +36,22 @@ export struct AuthPanel {
   aboutToAppear(): void { this.reset(); this.knownBinding(); }
   aboutToDisappear(): void { this.reset(); }
   private conceal(): void { if (!this.visible) this.reset(); else this.knownBinding(); }
+  private rebind(): void { this.reset(); if (this.visible) this.knownBinding(); }
   private async knownBinding(): Promise<void> {
-    const core = host.core, gen = this.generation; if (!core || !this.visible) return;
-    try { const row = (await core.list()).find((r:Server)=>r.id===this.serverId);
-      if (row && row.profile===this.profile && row.authEpoch===this.authEpoch && await core.verified(row) && gen===this.generation && this.visible) {
-        this.verified=true; this.status=this.t('当前账号已在线验证。','Account verified online.');
+    const core = host.core, gen = this.generation, id=this.serverId, profile=this.profile, epoch=this.authEpoch;
+    if (!core || !this.visible) return;
+    const live=():boolean=>host.core===core && gen===this.generation && this.visible && this.serverId===id && this.profile===profile && this.authEpoch===epoch;
+    try {
+      const row = (await core.list()).find((r:Server)=>r.id===id && r.profile===profile && r.authEpoch===epoch);
+      if (!row || !live()) return;
+      const snapshot=loginSnapshot(row);
+      if (snapshot.loginMode==='web') {
+        this.verified=false; this.status=this.t('已选择网页登录，状态待核验；请先退出本服账号再改用原生登录。此设备未开放合格的原页分区。','Web sign-in is selected and unverified. Sign out before switching to native sign-in; this device has no qualified site partition.'); return;
       }
-    } catch {}
+      if (snapshot.loginState==='verified' && await core.verified(row) && live()) {
+        this.verified=true; this.status=this.t('当前账号已在线验证。','Account verified online.');
+      } else if (live()) { this.verified=false; }
+    } catch { if (live()) this.verified=false; }
   }
   private async submit(action:string): Promise<void> {
     const core = host.core;
@@ -65,6 +74,9 @@ export struct AuthPanel {
         if (live()) { this.remember = false; this.status = this.t('已移除保存的会话，本次登录不受影响。','Saved session removed. Your current session is unchanged.'); }
         return;
       }
+      if (row.loginMode==='web') {
+        if (live()) this.status=this.t('本服已选择网页登录，请先显式退出再改用原生登录。','Web sign-in is selected for this server. Sign out explicitly before switching to native sign-in.'); return;
+      }
       let rc = -2;
       if (action === 'restore') {
         const token = await restoreSession(id,profile,epoch,current);
@@ -75,9 +87,12 @@ export struct AuthPanel {
       else if (action === 'sign') { rc = await core.signIn(row,user,pass,live); }
       if (!live()) return;
       this.needsMfa = rc === 1;
-      if (rc !== 0) { this.verified=false; this.status = this.explain(rc); return; }
+      if (rc !== 0) { this.verified=false; this.status = this.explain(rc); this.changed(); return; }
       const bound = await core.allocation(row);
       if (!live() || !bound || !bound.userId || !await core.bound(bound) || !live()) return;
+      if (!await core.verified(bound) || !live()) {
+        if (live()) { this.verified=false; this.status=this.t('当前账号尚未核验。','The current account is not yet verified.'); this.changed(); } return;
+      }
       this.verified = true; this.status = this.t('当前账号已在线验证。','Account verified online.');
       const proven = async (): Promise<boolean> => live() && await core.verified(bound) && live();
       if ((action !== 'cache' && this.remember) || action === 'restore' || action === 'save') {
@@ -105,9 +120,9 @@ export struct AuthPanel {
   build() {
     Column({space:12}) {
       Text(this.t('本服原生登录','Native sign-in')).fontSize(23).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-      Text(this.serverName).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-      Text(this.mount).fontSize(15).fontColor($r('app.color.muted')).copyOption(CopyOptions.InApp)
-      if (isPlainHttp(this.mount)) { Text(this.t('HTTP 明文连接：密码、验证码和会话凭据不会加密传输。','Plaintext HTTP connection: passwords, verification codes and session credentials are sent without encryption.')).fontSize(14).fontColor($r('app.color.caution')) }
+      Text(this.visible ? this.serverName : this.t('服务器','Server')).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+      if (this.visible) { Text(this.mount).fontSize(15).fontColor($r('app.color.muted')).copyOption(CopyOptions.InApp) }
+      if (this.visible && isPlainHttp(this.mount)) { Text(this.t('HTTP 明文连接：密码、验证码和会话凭据不会加密传输。','Plaintext HTTP connection: passwords, verification codes and session credentials are sent without encryption.')).fontSize(14).fontColor($r('app.color.caution')) }
       if (!this.visible) { Text(this.t('设备锁定或隐私窗口不可用。','The device is locked or the privacy window is unavailable.')).fontColor($r('app.color.muted')) }
       else if (!this.verified) {
         if (this.needsMfa) {

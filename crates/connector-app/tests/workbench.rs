@@ -276,7 +276,9 @@ fn proxy_settings_are_durable_but_do_not_change_the_running_route() {
     assert_eq!(saved["proxy"], proxy);
     assert_eq!(saved["activeProxy"], direct);
     assert_eq!(saved["restartRequired"], true);
-    assert_eq!(ok(&engine, json!({"op":"list"})), json!([server]));
+    let mut expected = server;
+    expected["loginState"] = json!("locked");
+    assert_eq!(ok(&engine, json!({"op":"list"})), json!([expected]));
     drop(engine);
     let restarted = Engine::open(dir.path()).unwrap();
     assert_eq!(
@@ -449,7 +451,8 @@ fn legacy_manual_proxy_migrates_without_credentials() {
     rusqlite::Connection::open(dir.path().join("servers.sqlite3"))
         .unwrap()
         .execute_batch(
-            "ALTER TABLE network_settings DROP COLUMN proxy_secret; PRAGMA user_version=3;",
+            "ALTER TABLE network_settings DROP COLUMN proxy_secret;
+             ALTER TABLE servers DROP COLUMN verified_at; PRAGMA user_version=3;",
         )
         .unwrap();
     let upgraded = Engine::open(dir.path()).unwrap();
@@ -513,15 +516,49 @@ fn existing_registry_migrates_with_direct_routing_and_preserves_profiles() {
     drop(engine);
     {
         let db = rusqlite::Connection::open(dir.path().join("servers.sqlite3")).unwrap();
-        db.execute_batch("DROP TABLE network_settings; PRAGMA user_version=2;")
+        db.execute_batch("DROP TABLE network_settings; ALTER TABLE servers DROP COLUMN verified_at; PRAGMA user_version=2;")
             .unwrap();
     }
     let upgraded = Engine::open(dir.path()).unwrap();
-    assert_eq!(ok(&upgraded, json!({"op":"list"})), json!([server]));
+    let mut expected = server;
+    expected["loginState"] = json!("locked");
+    assert_eq!(ok(&upgraded, json!({"op":"list"})), json!([expected]));
     assert_eq!(
         ok(&upgraded, json!({"op":"network.get"}))["activeProxy"],
         json!({"mode":"direct"})
     );
+}
+
+#[test]
+fn version_four_registry_adds_login_history_without_changing_existing_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path()).unwrap();
+    let server = add(&engine, "preserved-login");
+    let id = server["id"].as_str().unwrap();
+    drop(engine);
+    let db = rusqlite::Connection::open(dir.path().join("servers.sqlite3")).unwrap();
+    db.execute_batch("ALTER TABLE servers DROP COLUMN verified_at; PRAGMA user_version=4;")
+        .unwrap();
+    db.execute(
+        "UPDATE servers SET login_mode='web',user_id='old-subject' WHERE id=?1",
+        [id],
+    )
+    .unwrap();
+    let upgraded = Engine::open(dir.path()).unwrap();
+    let current = upgraded.server(id).unwrap();
+    assert_eq!(current.profile, server["profile"]);
+    assert_eq!(current.user_id.as_deref(), Some("old-subject"));
+    assert_eq!(current.login_mode.as_deref(), Some("web"));
+    assert_eq!(current.verified_at, None);
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        5
+    );
+    let listed = ok(&upgraded, json!({"op":"list"}));
+    assert_eq!(listed[0]["loginState"], "locked");
+    assert_eq!(listed[0]["userId"], Value::Null);
+    assert_eq!(listed[0]["verifiedAt"], Value::Null);
 }
 
 #[test]

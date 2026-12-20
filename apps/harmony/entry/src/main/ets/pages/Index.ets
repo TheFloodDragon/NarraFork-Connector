@@ -1,5 +1,7 @@
 import { common } from '@kit.AbilityKit';
-import { Connector, NoticeRoute, Server, isPlainHttp } from '../host/Connector';
+import { Connector, NoticeCategory, NoticeRoute, Server, isPlainHttp, loginSnapshot, notificationCategoryAllowed,
+  notificationPolicyReply, notificationSettingAvailable, notificationSwitch } from '../host/Connector';
+import { NotificationPermissionState, notificationPermission } from '../platform/NativePlatform';
 import { takeNoticeRoute, noticeRouteCurrent } from '../host/NoticeDelivery';
 import { AuthPanel } from './AuthPanel';
 import { applyAppearance, text } from '../host/Appearance';
@@ -27,6 +29,12 @@ struct Index {
   private pendingReaderIntent: NoticeRoute | null = null;
   @StorageLink('nfNoticeTick') @Watch('noticeArrived') noticeTick: number = 0;
   @State private online: Server | null = null;
+  @State private noticeMaster: boolean | null = null;
+  @State private noticePermission: NotificationPermissionState = 'unavailable';
+  @State private noticeSettings: Record<string, boolean> = {};
+  private statusSerial: number = 0;
+  private statusTimer: number = -1;
+  private attached: boolean = false;
   @StorageLink('nfPrivateVisible') @Watch('changeVisibility') reveal: boolean = false;
   @StorageLink('nfLocale') locale: string = 'system';
   private gen: number = 0;
@@ -35,8 +43,16 @@ struct Index {
   private t(zh: string,en: string): string { return text(this.locale,zh,en); }
   private current(): Server | undefined { return this.servers.find((s: Server) => s.id === this.serverId); }
   private ctx(): common.UIAbilityContext { return this.getUIContext().getHostContext() as common.UIAbilityContext; }
-  aboutToAppear(): void { this.initialize(); }
-  aboutToDisappear(): void { this.gen++; this.pendingReaderIntent = null; this.hideWeb(); this.setPresented(''); }
+  aboutToAppear(): void { this.attached = true; this.initialize(); }
+  aboutToDisappear(): void {
+    this.attached = false; this.gen++; this.statusSerial++; this.cancelStatus(); this.pendingReaderIntent = null; this.hideWeb(); this.setPresented('');
+  }
+  private cancelStatus(): void { if (this.statusTimer !== -1) clearTimeout(this.statusTimer); this.statusTimer = -1; }
+  private scheduleStatus(): void {
+    this.cancelStatus();
+    if (!this.attached || !this.reveal || this.phase !== 'ready') return;
+    this.statusTimer = setTimeout(() => { this.statusTimer = -1; this.refreshBinding(); },15000);
+  }
   onBackPress(): boolean { if (this.screen === 'home') return false; this.back(); return true; }
   private back(): void {
     if (this.widthVp < 720 && ['global','policy'].includes(this.screen) && this.settingsCategory) { this.settingsCategory=''; return; }
@@ -50,9 +66,17 @@ struct Index {
       if (gen !== this.gen) return;
       this.servers = list; this.phase = 'ready'; this.noticeArrived(); this.refreshDelivery();
       try { const p = await core.policy(); if (gen === this.gen) applyAppearance(p,this.ctx(),core); } catch {}
+      if (gen === this.gen && this.reveal) await this.refreshBinding();
+      this.scheduleStatus();
     } catch { if (gen === this.gen) this.phase = 'failed'; }
   }
-  private changeVisibility(): void { if (!this.reveal) { this.hideWeb(); this.narrator = ''; this.pendingReaderIntent = null; this.setPresented(''); } else { this.syncPresented(); this.noticeArrived(); } }
+  private changeVisibility(): void {
+    this.statusSerial++; this.cancelStatus();
+    if (!this.reveal) {
+      this.hideWeb(); this.narrator = ''; this.pendingReaderIntent = null; this.setPresented('');
+      this.noticeMaster = null; this.noticePermission = 'unavailable'; this.noticeSettings = {};
+    } else { this.syncPresented(); this.noticeArrived(); if (this.phase === 'ready') this.refreshBinding(); }
+  }
   private setPresented(id:string): void {
     if (id === this.presentedServer) return;
     const core = host.core, old = this.presentedServer; this.presentedServer = id;
@@ -64,10 +88,37 @@ struct Index {
     const row = this.current();
     this.setPresented(this.reveal && row?.selected && !row.cleanup && ['details','auth','read','inbox','web'].includes(this.screen) ? row.id : '');
   }
-  private refreshDelivery(): void { host.refreshNotices(this.servers.some((s:Server)=>s.selected && !s.cleanup && !!s.userId)); }
+  private refreshDelivery(): void { host.refreshNotices(this.servers.some((s:Server)=>s.selected && !s.cleanup && loginSnapshot(s).loginState === 'verified')); }
+  private async loadNoticeStatus(core: Connector, rows: Server[], gen: number, serial: number): Promise<void> {
+    const live=():boolean=>this.attached && this.reveal && gen===this.gen && serial===this.statusSerial && host.core===core;
+    if (!live()) return;
+    const global=await core.policy(), permission=await notificationPermission();
+    if (!live()) return;
+    const master=notificationPolicyReply(global) && notificationSettingAvailable('systemNotifications',global.settings['systemNotifications'],false) ?
+      notificationSwitch(global,'systemNotifications') : null;
+    const settings:Record<string,boolean> = {}, categories:NoticeCategory[] = ['outline','plan','waiting','chat','other'];
+    for (const row of rows) {
+      if (!live()) return;
+      try {
+        const policy=await core.policy(row.id);
+        if (!live()) return;
+        if (notificationPolicyReply(policy,row.id) && notificationSettingAvailable('notifyServer',policy.settings['notifyServer'],true)) {
+          settings[row.id]=categories.some(category=>notificationCategoryAllowed(policy,category));
+        }
+      } catch { /* An unavailable server setting is not treated as enabled. */ }
+    }
+    if (live()) { this.noticeMaster=master; this.noticePermission=permission; this.noticeSettings=settings; }
+  }
   private async refreshBinding(): Promise<void> {
-    const core = host.core, gen = this.gen; if (!core) return;
-    try { const rows = await core.list(); if (gen === this.gen) { this.servers = rows; this.syncPresented(); this.refreshDelivery(); } } catch {}
+    const core = host.core, gen = this.gen, serial=++this.statusSerial;
+    if (!core || !this.attached || !this.reveal) return;
+    try {
+      const rows = await core.list();
+      if (gen !== this.gen || serial !== this.statusSerial || !this.reveal || host.core !== core) return;
+      this.servers = rows; this.syncPresented(); this.refreshDelivery();
+      await this.loadNoticeStatus(core,rows,gen,serial);
+    } catch { if (serial === this.statusSerial && this.reveal) { this.noticeMaster=null; this.noticeSettings={}; } }
+    finally { if (serial === this.statusSerial) this.scheduleStatus(); }
   }
   private noticeArrived(): void { if (this.phase !== 'ready' || !this.reveal) return; const route = takeNoticeRoute(); if (route) this.openChecked(route,() => noticeRouteCurrent(route)); }
   private async openChecked(route:NoticeRoute, guard:()=>boolean = ()=>true): Promise<void> {
@@ -116,10 +167,10 @@ struct Index {
   private run(op: (core: Connector) => Promise<void>): void {
     const core = host.core, gen = this.gen;
     if (!core || this.busy) return;
-    this.busy = true; this.message = '';
+    this.busy = true; this.message = ''; this.statusSerial++; this.cancelStatus();
     op(core).catch((err: Error) => { if (gen === this.gen) this.message = this.error(err.message); }).finally(async () => {
       try { const list = await core.list(); if (gen === this.gen) { this.servers = list; this.syncPresented(); this.refreshDelivery(); } } catch { if (gen === this.gen) this.phase = 'failed'; }
-      if (gen === this.gen) this.busy = false;
+      if (gen === this.gen) { this.busy = false; if (this.reveal) this.refreshBinding(); }
     });
   }
   private openSite(): void {
@@ -138,12 +189,57 @@ struct Index {
   private wipe(kind: 'logout' | 'remove' | 'retry'): void {
     const id = this.serverId;
     this.run(async (core: Connector) => {
-      await core.cleanup(id,kind,() => { if (this.serverId === id) this.go('details',id); });
+      await core.cleanup(id,kind,() => {
+        // Durable intent has already disabled the identity. Hide it before waiting for OS/vault erasure.
+        this.servers=this.servers.map((row:Server):Server=>row.id===id?{id:row.id,name:row.name,url:row.url,profile:row.profile,
+          authEpoch:row.authEpoch,selected:false,userId:null,loginMode:row.loginMode,loginState:'cleanup',verifiedAt:null,
+          cleanup:kind==='remove'?'remove':'logout'}:row);
+        if (this.serverId === id) this.go('details',id);
+      });
       if (this.serverId === id) { this.go('home'); this.serverId = ''; }
     });
   }
   private state(row: Server): string {
-    return row.cleanup ? this.t('待清理','Cleanup pending') : (row.selected ? this.t('已选择','Selected') : this.t('未连接','Disconnected'));
+    if (!this.reveal) return this.t('已锁定','Locked');
+    return row.cleanup ? this.t('待清理','Cleanup pending') : (row.selected ? this.t('已选择连接','Selected for connection') : this.t('未连接','Disconnected'));
+  }
+  private loginLabel(row: Server): string {
+    if (!this.reveal) return this.t('登录状态已隐藏','Sign-in state hidden');
+    switch (loginSnapshot(row).loginState) {
+      case 'locked': return this.t('设备已锁定','Device locked');
+      case 'cleanup': return this.t('正在清理账号','Account cleanup pending');
+      case 'disconnected': return this.t('已断开，登录未核验','Disconnected; sign-in not checked');
+      case 'offline': return this.t('离线，当前登录未核验','Offline; current sign-in not checked');
+      case 'checking': return this.t('正在核验登录','Checking sign-in');
+      case 'verified': return this.t('当前账号已核验','Current account verified');
+      case 'webUnknown': return this.t('已选择网页登录 · 状态待核验','Web sign-in selected · state unverified');
+      case 'signedOut': return this.t('尚未登录','Signed out');
+      case 'mfa': return this.t('等待双重验证','Waiting for two-step verification');
+      case 'expired': return this.t('登录已过期','Sign-in expired');
+      case 'unavailable': return this.t('登录核验暂不可用','Sign-in verification unavailable');
+      case 'mismatch': return this.t('账号或登录方式不匹配','Account or sign-in mode mismatch');
+      default: return this.t('登录尚未核验','Sign-in not yet verified');
+    }
+  }
+  private identity(row: Server): string {
+    return this.reveal && loginSnapshot(row).loginState === 'verified' && row.userId ? row.userId + this.t(' 已登录',' signed in') : this.loginLabel(row);
+  }
+  private loginSource(row: Server): string {
+    const mode=loginSnapshot(row).loginMode;
+    return mode==='native'?this.t('原生登录','Native sign-in'):mode==='web'?this.t('网页登录','Web sign-in'):this.t('尚未选择登录方式','No sign-in mode selected');
+  }
+  private noticeLabel(row: Server): string {
+    if (!this.reveal) return this.t('提醒状态已隐藏','Notification state hidden');
+    if (this.noticeMaster===false) return this.t('本机通知总开关关闭','Device notifications off');
+    if (this.noticeSettings[row.id]===false) return this.t('本服通知关闭','Server notifications off');
+    if (this.noticeMaster===null || this.noticeSettings[row.id]===undefined) return this.t('通知设置尚未确认','Notification settings unconfirmed');
+    if (this.noticePermission==='disabled') return this.t('系统未授权通知','System notifications not authorized');
+    if (this.noticePermission!=='enabled') return this.t('系统授权不可读取','System permission unavailable');
+    return this.t('通知已开启 · 仅前台接收','Notifications on · foreground only');
+  }
+  private verifiedTime(row: Server): string {
+    const stamp=loginSnapshot(row).verifiedAt;
+    return stamp===null?this.t('尚无核验记录','No verification recorded'):new Date(stamp).toLocaleString();
   }
   @Builder
   action(label: string, click: () => void, strong: boolean = false, enabled: boolean = true) {
@@ -155,6 +251,7 @@ struct Index {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
         Text(this.t('服务器','Servers')).fontSize(24).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).layoutWeight(1)
+        this.action(this.t('刷新状态','Refresh status'), () => this.refreshBinding(),false,this.reveal)
         this.action(this.t('添加','Add'), () => this.go('add'),true)
       }.width('100%')
       if (!this.servers.length) {
@@ -164,29 +261,43 @@ struct Index {
       ForEach(this.servers,(row: Server) => {
         Column({ space: 4 }) {
           Row({ space: 10 }) {
-            Text(row.name).fontSize(18).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).layoutWeight(1)
+            Text(this.reveal ? row.name : this.t('服务器','Server')).fontSize(18).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).layoutWeight(1)
             Text(this.state(row)).fontSize(13).fontColor(row.cleanup ? $r('app.color.caution') : $r('app.color.signal'))
           }.width('100%')
-          Text(row.url).fontSize(14).fontColor($r('app.color.muted')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.identity(row)).fontSize(14).fontColor($r('app.color.muted'))
+          Text(this.noticeLabel(row)).fontSize(13).fontColor($r('app.color.muted'))
+          if (this.reveal) { Text(row.url).fontSize(14).fontColor($r('app.color.muted')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }) }
           Divider().color($r('app.color.rule')).margin({ top: 9 })
         }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: 7,bottom: 3,left: this.widthVp >= 720 && this.serverId === row.id ? 8 : 0 })
         .backgroundColor(this.widthVp >= 720 && this.serverId === row.id ? $r('app.color.tint') : $r('app.color.startup'))
-        .accessibilityGroup(true).accessibilityText(row.name + ', ' + this.state(row)).focusable(true).onClick(() => { if (!this.busy) this.go('details',row.id); })
+        .accessibilityGroup(true).accessibilityText((this.reveal ? row.name : this.t('服务器','Server')) + ', ' + this.state(row) + ', ' + this.identity(row) + ', ' + this.noticeLabel(row)).focusable(true).onClick(() => { if (!this.busy) this.go('details',row.id); })
       },(row: Server): string => row.id)
     }.alignItems(HorizontalAlign.Start).width('100%')
   }
   @Builder
   details(row: Server) {
     Column({ space: 15 }) {
-      Text(row.name).fontSize(25).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-      Text(row.url).fontSize(15).fontColor($r('app.color.muted')).copyOption(CopyOptions.InApp)
-      if (isPlainHttp(row.url)) { Text(this.t('HTTP 明文连接：登录信息和内容不会加密传输。','Plaintext HTTP connection: sign-in information and content are sent without encryption.')).fontSize(14).fontColor($r('app.color.caution')) }
+      Text(this.reveal ? row.name : this.t('服务器','Server')).fontSize(25).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+      if (this.reveal) {
+        Text(row.url).fontSize(15).fontColor($r('app.color.muted')).copyOption(CopyOptions.InApp)
+        if (isPlainHttp(row.url)) { Text(this.t('HTTP 明文连接：登录信息和内容不会加密传输。','Plaintext HTTP connection: sign-in information and content are sent without encryption.')).fontSize(14).fontColor($r('app.color.caution')) }
+      }
       Text(this.state(row)).fontColor(row.cleanup ? $r('app.color.caution') : $r('app.color.signal'))
-      if (row.cleanup) {
+      if (!this.reveal) {
+        Text(this.t('解锁后核对账号、通知和服务器详情。','Unlock to check the account, notifications and server details.')).fontColor($r('app.color.muted'))
+      } else if (row.cleanup) {
         Text(this.t('旧分区已停用。本机须确认该服清理成功后才能重新使用。','This profile is disabled until its cleanup is confirmed.')).fontColor($r('app.color.caution'))
         this.action(this.t('重试清理','Retry cleanup'),() => this.wipe('retry'),true)
       } else {
-        Text(this.reveal && row.userId ? this.t('当前绑定：','Current binding: ') + row.userId : this.t('尚无已验证的在线身份','No verified online identity')).fontSize(14).fontColor($r('app.color.muted'))
+        Text(this.identity(row)).fontSize(16).fontColor($r('app.color.ink'))
+        Text(this.t('身份来源：','Identity source: ') + this.loginSource(row)).fontSize(14).fontColor($r('app.color.muted'))
+        Text(this.t('最近核验：','Last verification: ') + this.verifiedTime(row)).fontSize(14).fontColor($r('app.color.muted'))
+        Text(this.noticeLabel(row)).fontSize(14).fontColor($r('app.color.muted'))
+        Text(this.t('后台可用性：仅前台接收，设备须解锁且账号已核验；休眠、受限后台和退出后不承诺送达。','Background availability: foreground reception only, with an unlocked device and verified account. Delivery is not promised during sleep, restricted background or process exit.')).fontSize(14).fontColor($r('app.color.muted'))
+        Flex({wrap:FlexWrap.Wrap}) {
+          this.action(this.t('刷新状态','Refresh status'),()=>this.refreshBinding())
+          this.action(this.t('本机提醒设置与授权','Device notifications and authorization'),()=>{this.go('policy',row.id);this.settingsCategory='notifications';})
+        }
         Flex({ wrap: FlexWrap.Wrap }) {
           this.action(row.selected ? this.t('断开此服','Disconnect') : this.t('选择连接','Select server'), () => this.toggle(row),!row.selected)
           this.action(this.t('打开在线原页','Open original site'), () => this.openSite(),row.selected,row.selected && this.reveal && (host.core?.supports(row) === true))
@@ -231,7 +342,7 @@ struct Index {
       Column({space:12}) {
         Text(this.t('收件箱','Inboxes')).fontSize(23).fontColor($r('app.color.ink'))
         ForEach(this.servers.filter((s:Server) => s.selected && !s.cleanup),(s:Server) => {
-          this.action(s.name,()=>this.go('inbox',s.id))
+          this.action(this.reveal ? s.name : this.t('服务器','Server'),()=>this.go('inbox',s.id),false,this.reveal)
         },(s:Server):string => s.id)
         if (!this.servers.some((s:Server) => s.selected && !s.cleanup)) { Text(this.t('没有已选择的服务器。','No selected servers.')).fontColor($r('app.color.muted')) }
       }.alignItems(HorizontalAlign.Start).width('100%')

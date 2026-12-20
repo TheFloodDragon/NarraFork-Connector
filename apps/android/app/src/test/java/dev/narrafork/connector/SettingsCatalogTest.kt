@@ -18,11 +18,12 @@ class SettingsCatalogTest {
     private val device = listOf(
         "restoreSelected", "pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving",
         "theme", "language", "reduceMotion", "restoreLayout", "maxPanes", "shortcutMode", "privateBudgetMiB",
-        "preloadWebPage", "backgroundWebRendering",
+        "preloadWebPage", "backgroundWebRendering", "systemNotifications",
     )
     private val shared = listOf(
         "background", "autoFollowActive", "status", "messages", "chat", "review", "notifyWaiting", "notifyChat", "sound", "cacheMessages",
         "messageBudgetMiB", "retentionDays", "offlineLeaseMinutes", "hotLimit", "activityLimit",
+        "notifyServer", "notifyOutline", "notifyPlan", "quickOutline", "quickPlan",
     )
     private val retired = listOf(
         "git", "tasks", "prefetch", "gitLimit", "gitIntervalSeconds", "taskIntervalSeconds", "publicBudgetMiB", "accelerate",
@@ -65,7 +66,7 @@ class SettingsCatalogTest {
 
     @Test fun allCatalogPoliciesHaveOneHomeInStableDisplayOrder() {
         val all = device + shared
-        assertEquals(29, all.size)
+        assertEquals(35, all.size)
         val forward = rows(all)
         val reverse = rows(all.reversed())
         val visible = visible(false, forward)
@@ -77,13 +78,17 @@ class SettingsCatalogTest {
         assertTrue(catalogMatches(SettingsGroup.CONNECTION, "SOCKS5", false, forward))
         assertTrue(catalogMatches(SettingsGroup.SYNC, "同步叙述者消息正文", true, forward))
         assertFalse(catalogMatches(SettingsGroup.SYNC, SettingsCatalog.label("pauseAll", true), true, forward))
-        assertEquals(all.size, visible.size)
-        assertEquals(all.size, visible.distinct().size)
-        assertEquals(all.sorted(), visible.sorted())
+        val defaultKeys = all - NotificationPolicy.quickKeys
+        assertEquals(defaultKeys.size, visible.size)
+        assertEquals(defaultKeys.size, visible.distinct().size)
+        assertEquals(defaultKeys.sorted(), visible.sorted())
         for (group in groups) assertEquals(catalogKeys(group, false, forward), catalogKeys(group, false, reverse))
 
         assertEquals(listOf("preloadWebPage", "backgroundWebRendering"), catalogKeys(SettingsGroup.WORKSPACE, false, forward).takeLast(2))
-        assertEquals(listOf("notifyWaiting", "notifyChat", "sound"), catalogKeys(SettingsGroup.NOTIFICATIONS, false, forward))
+        assertEquals(listOf("systemNotifications", "notifyServer", "notifyOutline", "notifyPlan", "notifyWaiting", "notifyChat", "sound"),
+            catalogKeys(SettingsGroup.NOTIFICATIONS, false, forward))
+        assertEquals(listOf("notifyServer", "notifyOutline", "notifyPlan", "notifyWaiting", "notifyChat", "quickOutline", "quickPlan", "sound"),
+            catalogKeys(SettingsGroup.NOTIFICATIONS, true, forward))
         assertTrue("offlineLeaseMinutes" in catalogKeys(SettingsGroup.STORAGE, false, forward))
     }
 
@@ -139,7 +144,7 @@ class SettingsCatalogTest {
         val rows = rows(all + hidden)
         assertEquals(14, retired.size)
         assertEquals((all + retired).size, (all + retired).distinct().size)
-        assertEquals(all.sorted(), visible(false, rows).sorted())
+        assertEquals((all - NotificationPolicy.quickKeys).sorted(), visible(false, rows).sorted())
         assertEquals(shared.sorted(), visible(true, rows).sorted())
         for (key in hidden) {
             assertEquals("未知设置", SettingsCatalog.label(key, true))
@@ -282,7 +287,7 @@ class SettingsCatalogTest {
                 assertEquals(selection.advanced.isNotEmpty(), selection.expanded)
                 assertTrue(catalogMatches(group, query, server, rows, capabilities))
             }
-            for (hidden in backgroundOnly + alertsOnly + "shortcutMode" + retired + "unknown") {
+            for (hidden in backgroundOnly + (if (server) emptyList() else NotificationPolicy.quickKeys.toList()) + "shortcutMode" + retired + "unknown") {
                 val selection = SettingsCatalog.detailSelection(group, hidden, false, server, rows, capabilities)
                 assertFalse(hidden in selection.basic + selection.advanced)
             }
@@ -459,9 +464,9 @@ class SettingsCatalogTest {
             check(bundled, wide, SettingsCapabilities.android(bundledBrowser = bundled, wideLayout = wide))
     }
 
-    @Test fun androidCapabilitiesNeverClaimNativeBackgroundAlertsOrShortcuts() = androidMatrix { bundled, wide, capabilities ->
+    @Test fun androidCapabilitiesAllowForegroundAlertsButNeverClaimBackgroundOrShortcuts() = androidMatrix { bundled, wide, capabilities ->
         assertFalse(capabilities.nativeMessageBackground)
-        assertFalse(capabilities.nativeMessageNotifications)
+        assertTrue(capabilities.nativeMessageNotifications)
         assertFalse(capabilities.keyboardShortcuts)
         assertEquals(!bundled, capabilities.restoreLayout)
         assertEquals(!bundled && wide, capabilities.parallelPanes)
@@ -473,12 +478,12 @@ class SettingsCatalogTest {
         // A policy value, inactive row or inconsistent server fact cannot grant a host capability.
         for (key in all) rows.getJSONObject(key).put("value", true).put("active", false).put("eligible", true)
         val layoutHidden = if (bundled) listOf("restoreLayout", "maxPanes") else if (!wide) listOf("maxPanes") else emptyList()
-        val hidden = backgroundOnly + alertsOnly + "shortcutMode" + layoutHidden
-        assertEquals((all - hidden.toSet()).sorted(), visible(false, rows, capabilities).sorted())
-        assertEquals(if (bundled) 18 else if (wide) 20 else 19, visible(false, rows, capabilities).size)
+        val hidden = backgroundOnly + "shortcutMode" + layoutHidden
+        assertEquals((all - hidden.toSet() - NotificationPolicy.quickKeys).sorted(), visible(false, rows, capabilities).sorted())
+        assertEquals(if (bundled) 25 else if (wide) 27 else 26, visible(false, rows, capabilities).size)
         assertEquals((shared - hidden.toSet()).sorted(), visible(true, rows, capabilities).sorted())
-        assertEquals(7, visible(true, rows, capabilities).size)
-        assertEquals(listOf(SettingsGroup.SYNC, SettingsGroup.STORAGE), catalogGroups(true, rows, capabilities))
+        assertEquals(15, visible(true, rows, capabilities).size)
+        assertEquals(listOf(SettingsGroup.SYNC, SettingsGroup.NOTIFICATIONS, SettingsGroup.STORAGE), catalogGroups(true, rows, capabilities))
         assertTrue(SettingsGroup.WORKSPACE in catalogGroups(false, rows, capabilities))
         assertEquals(listOf("preloadWebPage", "backgroundWebRendering"), catalogKeys(SettingsGroup.WORKSPACE, false, rows, capabilities).takeLast(2))
         assertTrue(catalogKeys(SettingsGroup.WORKSPACE, true, rows, capabilities).isEmpty())
@@ -521,7 +526,9 @@ class SettingsCatalogTest {
                 assertFalse(query, catalogMatches(SettingsGroup.SYNC, query, server, rows, capabilities))
             assertTrue(catalogMatches(SettingsGroup.SYNC, "status", server, rows, capabilities)) // Matches the real automatic status-tracking limit.
             for (key in alertsOnly) for (query in listOf(key, SettingsCatalog.label(key, true), SettingsCatalog.label(key, false)))
-                assertFalse(query, catalogMatches(SettingsGroup.NOTIFICATIONS, query, server, rows, capabilities))
+                assertTrue(query, catalogMatches(SettingsGroup.NOTIFICATIONS, query, server, rows, capabilities))
+            for (key in NotificationPolicy.quickKeys) assertEquals(server, catalogMatches(SettingsGroup.NOTIFICATIONS, key, server, rows, capabilities))
+            assertEquals(!server, catalogMatches(SettingsGroup.NOTIFICATIONS, "systemNotifications", server, rows, capabilities))
             for (query in listOf("shortcutMode", "键盘快捷键", "Keyboard shortcuts"))
                 assertFalse(query, groups.any { catalogMatches(it, query, server, rows, capabilities) })
             for (key in automaticTracking) assertTrue(catalogMatches(SettingsGroup.SYNC, key, server, rows, capabilities))
@@ -531,7 +538,7 @@ class SettingsCatalogTest {
         }
         assertTrue(catalogMatches(SettingsGroup.CONNECTION, "SOCKS5", false, rows, capabilities))
         assertTrue(catalogMatches(SettingsGroup.WORKSPACE, "backgroundWebRendering", false, rows, capabilities))
-        assertFalse(catalogMatches(SettingsGroup.NOTIFICATIONS, "", true, rows, capabilities))
+        assertTrue(catalogMatches(SettingsGroup.NOTIFICATIONS, "", true, rows, capabilities))
         assertTrue(catalogMatches(SettingsGroup.WORKSPACE, "", false, rows, capabilities))
         // Legacy keys map to the merged categories, without duplicate directory entries.
         assertEquals(listOf("appearance", "connection", "workspace", "sync", "notifications", "storage", "about"), groups.map { it.key })
@@ -546,7 +553,7 @@ class SettingsCatalogTest {
         assertEquals(retained, SettingsCatalog.blockedReasons(raw, capabilities))
         assertEquals(before, raw.toString())
         assertTrue(SettingsCatalog.blockedReasons(null, capabilities).isEmpty())
-        assertEquals(background + alerts + retained, SettingsCatalog.blockedReasons(raw, complete))
+        assertEquals(background + retained, SettingsCatalog.blockedReasons(raw, complete))
     }
 
     @Test fun androidResetSkipsHiddenHistoricalAndReadOnlyOverridesWithoutMutatingThem() = androidMatrix { _, _, capabilities ->

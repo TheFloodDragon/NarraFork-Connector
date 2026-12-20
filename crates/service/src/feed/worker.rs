@@ -158,7 +158,7 @@ fn prepare(b: &Arc<Binding>, s: &mut Schedule, now: Instant) -> Result<Vec<Job>>
     }
     let enabled = DOMAINS
         .iter()
-        .filter(|(_, d)| p.allowed(&b.server, d))
+        .filter(|(_, d)| p.feed_allowed(&b.server, d))
         .fold(0, |n, (bit, _)| n | bit);
     let signals = b.hints.swap(0, Ordering::AcqRel);
     let recovered = signals & RECOVER != 0;
@@ -363,7 +363,7 @@ fn commit(b: &Binding, p: &mut PolicyStore, j: &Job, s: &mut Schedule, ev: Evide
             )?;
             let mut l = b.local();
             l.classes.insert("status", st);
-            l.chat_proof = if p.allowed(&b.server, "chat") {
+            l.chat_proof = if p.feed_allowed(&b.server, "chat") {
                 Some((Instant::now(), recipients))
             } else {
                 None
@@ -398,7 +398,7 @@ fn commit(b: &Binding, p: &mut PolicyStore, j: &Job, s: &mut Schedule, ev: Evide
         }
         Evidence::Room(page) => {
             let room = j.target.as_deref().ok_or(NetError::Protocol)?;
-            let notices = if p.allowed(&b.server, "status") && page.has_incoming() {
+            let notices = if p.feed_allowed(&b.server, "status") && page.has_incoming() {
                 let l = b.local();
                 l.chat_proof
                     .as_ref()

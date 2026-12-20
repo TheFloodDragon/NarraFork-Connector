@@ -257,7 +257,7 @@ impl Engine {
                 self.services.native(req)
             }
             Some("service.actions") => self.services.native(req),
-            Some("service.notice") => {
+            Some("service.notice" | "service.decide") => {
                 let fields = req.as_object().ok_or("invalidRequest")?;
                 if fields
                     .keys()

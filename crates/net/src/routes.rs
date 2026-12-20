@@ -197,6 +197,20 @@ pub enum ReadRoute {
     KnowledgeReviewCount,
 }
 
+pub(crate) fn attention_decision_url(
+    endpoint: &Endpoint,
+    attention: &AttentionId,
+) -> Result<Url, NetError> {
+    let mut url = Url::parse(endpoint.canonical()).map_err(|_| NetError::InvalidInput)?;
+    path(
+        &mut url,
+        ["narrators", "human-attention", attention.as_str()],
+    )?;
+    url.path_segments_mut()
+        .map_err(|_| NetError::InvalidInput)?
+        .push("decide");
+    Ok(url)
+}
 impl ReadRoute {
     pub(crate) fn url(&self, endpoint: &Endpoint) -> Result<Url, NetError> {
         let mut url = Url::parse(endpoint.canonical()).map_err(|_| NetError::InvalidInput)?;

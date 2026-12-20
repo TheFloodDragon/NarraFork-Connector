@@ -106,15 +106,54 @@ impl Services {
             .ok_or("invalidEpoch")?;
         match op {
             "service.actions" => keys(r, &["op", "serverId", "authEpoch"])?,
-            "service.notice" => keys(r, &["op", "serverId", "authEpoch", "actionId"])?,
+            "service.notice" | "service.decide" => {
+                keys(r, &["op", "serverId", "authEpoch", "actionId"])?
+            }
             "service.streaming" => keys(r, &["op", "serverId", "authEpoch", "allow"])?,
             _ => return Err("unsupportedNativeOperation".into()),
         }
         let s = self.core.scope(id)?;
         let mut st = lock(&s.state);
         let f = self.core.facts(id)?;
+        if s.epoch != epoch {
+            return Err("notVerified".into());
+        }
+        if op == "service.actions" {
+            let Some(private) = &st.private else {
+                return Ok(json!({"actionIds":[],"notifications":[],"withdrawnActionIds":[]}));
+            };
+            let feed = &private.feed;
+            let notices = if self.core.policy_proof(&s, &st) && !f.locked && f.online {
+                feed.system_notifications()
+            } else {
+                feed.suppress_notifications();
+                vec![]
+            };
+            return Ok(
+                json!({"actionIds":notices.iter().map(|n| &n.action_id).collect::<Vec<_>>(),
+                "notifications":notices,"withdrawnActionIds":feed.withdrawn_actions()}),
+            );
+        }
         if s.epoch != epoch || !self.core.policy_proof(&s, &st) || f.locked || !f.online {
             return Err("notVerified".into());
+        }
+        if op == "service.decide" {
+            let aid = field(r, "actionId")?.to_owned();
+            if !valid_id(&aid) {
+                return Err("invalidActionId".into());
+            }
+            let feed = st.private.as_ref().ok_or("notVerified")?.feed.clone();
+            let generation = st.generation;
+            drop(st);
+            let response = self
+                .driver
+                .run(async move { feed.conditional_decide(&aid).await })
+                .unwrap_or_else(|_| json!({"status":"unknown"}));
+            let st = lock(&s.state);
+            if st.generation != generation || !self.core.policy_proof(&s, &st) {
+                return Ok(json!({"status":"unknown"}));
+            }
+            return Ok(response);
         }
         if op == "service.notice" {
             let fallback = || json!({"status":"unavailable","fallback":"inbox"});
@@ -141,6 +180,19 @@ impl Services {
                 return Ok(fallback());
             }
             if response["status"] == "open"
+                && response["targetKind"] == "outline"
+                && ["targetId", "spaceId", "pendingId"].iter().all(|key| {
+                    response[*key]
+                        .as_str()
+                        .is_some_and(|id| ResourceId::parse(id).is_ok())
+                })
+            {
+                return Ok(
+                    json!({"status":"open","targetKind":"outline","targetId":response["targetId"],
+                    "spaceId":response["spaceId"],"pendingId":response["pendingId"]}),
+                );
+            }
+            if response["status"] == "open"
                 && matches!(response["targetKind"].as_str(), Some("narrator" | "room"))
                 && response["targetId"]
                     .as_str()
@@ -151,14 +203,6 @@ impl Services {
                 );
             }
             return Ok(fallback());
-        }
-        if op == "service.actions" {
-            let feed = &st.private.as_ref().ok_or("notVerified")?.feed;
-            let notices = feed.system_notifications();
-            return Ok(
-                json!({"actionIds":notices.iter().map(|n|&n.action_id).collect::<Vec<_>>(),
-                "notifications":notices,"withdrawnActionIds":feed.withdrawn_actions()}),
-            );
         }
         let allow = r["allow"].as_bool().ok_or("invalidRequest")?;
         if allow && !f.interactive() {
@@ -373,6 +417,16 @@ impl Services {
         st.cache_mounted = true;
         0
     }
+    /// Read local authority only. Listing or viewing status never starts a /me request.
+    pub fn login_snapshot(&self, id: &str, epoch: u64) -> Result<LoginSnapshot> {
+        let s = self.core.scope(id)?;
+        if s.epoch != epoch {
+            return Err("staleIdentity".into());
+        }
+        let st = lock(&s.state);
+        let f = self.core.facts(id)?;
+        Ok(self.core.login_snapshot(&s, &st, f))
+    }
     pub fn is_verified(&self, id: &str, epoch: u64) -> bool {
         self.core
             .scope(id)
@@ -427,9 +481,10 @@ impl Services {
                 ProbePhase::Confirmed => ("confirmed", 0),
                 ProbePhase::Failed(c) => ("unavailable", c),
             };
-            let verified = self.core.policy_proof(&s, &st) && !f.locked && f.online;
+            let snapshot = self.core.login_snapshot(&s, &st, f);
+            let verified = snapshot.login_state == LoginState::Verified;
             return Ok(
-                json!({"probe":probe,"errorCode":code,"authEpoch":s.epoch,"verified":verified,"cacheKeyMounted":st.cache_mounted,"offlinePreview":"requiresOwnedOrdinaryEvidence","legacySocketConsent":st.ws_opt_in,"tracking":if verified {st.private.as_ref().map(|b|b.reader.tracking_status())} else {None},"feed":if verified{st.private.as_ref().map(|b|b.feed.status())}else{None}}),
+                json!({"probe":probe,"errorCode":code,"authEpoch":s.epoch,"loginState":snapshot.login_state,"verifiedAt":snapshot.verified_at,"verified":verified,"cacheKeyMounted":st.cache_mounted,"offlinePreview":"requiresOwnedOrdinaryEvidence","legacySocketConsent":st.ws_opt_in,"tracking":if verified {st.private.as_ref().map(|b|b.reader.tracking_status())} else {None},"feed":if verified{st.private.as_ref().map(|b|b.feed.status())}else{None}}),
             );
         }
         let handle = r

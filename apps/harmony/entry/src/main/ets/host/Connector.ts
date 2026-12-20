@@ -1,7 +1,28 @@
 // Trusted ArkUI model; never register any of these operations as a Web method.
+export type LoginMode = 'web' | 'native' | null;
+export type LoginState = 'locked' | 'cleanup' | 'disconnected' | 'offline' | 'checking' | 'verified' | 'unverified' |
+  'webUnknown' | 'signedOut' | 'mfa' | 'expired' | 'unavailable' | 'mismatch';
+export interface LoginSnapshot { loginMode: LoginMode; loginState: LoginState; verifiedAt: number | null; }
 export interface Server {
   id: string; name: string; url: string; profile: string; selected: boolean;
   authEpoch: number; userId: string | null; cleanup: 'logout' | 'remove' | null;
+  // list supplies the read-only snapshot; allocation replies from older cores may omit it.
+  loginMode?: LoginMode; loginState?: LoginState; verifiedAt?: number | null;
+}
+const LOGIN_STATES: LoginState[] = ['locked','cleanup','disconnected','offline','checking','verified','unverified',
+  'webUnknown','signedOut','mfa','expired','unavailable','mismatch'];
+function loginTime(value: number | null | undefined): boolean {
+  return value === null || value === undefined || (Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= 8640000000000000);
+}
+export function loginSnapshot(row: Server): LoginSnapshot {
+  const mode = row.loginMode === 'web' || row.loginMode === 'native' ? row.loginMode : null;
+  const supplied = LOGIN_STATES.includes(row.loginState as LoginState) ? row.loginState : undefined;
+  // A retained userId identifies a binding, not a successful online sign-in.
+  let state: LoginState = supplied === 'locked' ? 'locked' : row.cleanup ? 'cleanup' : !row.selected ? 'disconnected' :
+    supplied ?? (mode === 'web' ? 'webUnknown' : row.userId ? 'unverified' : 'signedOut');
+  if (state === 'verified' && (!row.userId || mode === null)) state = 'unverified';
+  const stamp = row.verifiedAt;
+  return { loginMode:mode, loginState:state, verifiedAt:loginTime(stamp) && typeof stamp === 'number' ? stamp : null };
 }
 export type Scalar = boolean | string | number;
 export interface Setting { value: Scalar; source: string; override: Scalar | null; parentValue?: Scalar; active?: boolean; blockedReasons?: string[];
@@ -13,13 +34,38 @@ export interface ProxyStatus extends ProxyConfig { hasCredentials?: boolean; }
 export interface ProxyCredentials { username: string; password: string; }
 export interface NetworkSettings { proxy: ProxyStatus; activeProxy: ProxyStatus; restartRequired: boolean; }
 export interface Assets { serverId: string; items: number; bytes: number; pins: number; coverage: string; }
-export interface InboxItem { actionId: string; kind: string; read: boolean; resolved: boolean; }
+export type NoticeCategory = 'outline' | 'plan' | 'waiting' | 'chat' | 'other';
+export const NOTIFICATION_KEYS: string[] = ['systemNotifications','notifyServer','notifyOutline','notifyPlan','notifyWaiting','notifyChat','sound'];
+export function notificationSettingAvailable(key: string, setting: Setting | undefined, server: boolean): boolean {
+  return NOTIFICATION_KEYS.includes(key) && !!setting && typeof setting.value === 'boolean' && setting.type === 'boolean' &&
+    setting.scope === (key === 'systemNotifications' ? 'globalOnly' : 'both') && (!server || key !== 'systemNotifications');
+}
+export function noticeCategory(kind: string | undefined, detail: string | undefined): NoticeCategory {
+  if (detail === 'outline' || detail === 'plan') return detail;
+  return kind === 'chat' ? 'chat' : kind === 'waiting' ? 'waiting' : 'other';
+}
+export function notificationPolicyReply(policy: Policy, serverId: string = ''): boolean {
+  return !!policy && policy.scope === (serverId ? 'server' : 'global') && policy.serverId === (serverId || null) &&
+    Number.isSafeInteger(policy.revision) && policy.revision >= 0 && !!policy.settings && typeof policy.settings === 'object' && !Array.isArray(policy.settings);
+}
+export function notificationSwitch(policy: Policy, key: string): boolean {
+  const setting = policy?.settings?.[key];
+  return notificationSettingAvailable(key,setting,policy?.scope === 'server') && setting?.value === true;
+}
+export function notificationCategoryAllowed(policy: Policy, category: NoticeCategory): boolean {
+  const key = category === 'outline' ? 'notifyOutline' : category === 'plan' ? 'notifyPlan' : category === 'chat' ? 'notifyChat' : 'notifyWaiting';
+  return notificationSwitch(policy,'notifyServer') && notificationSwitch(policy,key);
+}
+export interface InboxItem { actionId: string; kind: string; detail?: string; read: boolean; resolved: boolean; }
 export interface Inbox { locked: boolean; items: InboxItem[]; }
 export interface NoticeBinding { serverId: string; profile: string; authEpoch: number; actionId: string; }
 export interface NoticeRoute { serverId: string; profile: string; authEpoch: number; narratorId: string; }
 interface NoticeHint { status: string; serverId?: string; actionId?: string; authEpoch?: number; }
-interface CheckedNotice { status: string; targetKind?: string; targetId?: string; }
-interface NoticeBatch { actionIds: string[]; withdrawnActionIds: string[]; }
+interface CheckedNotice { status: string; targetKind?: string; targetId?: string; spaceId?: string; pendingId?: string; }
+export interface NoticeNotification { actionId: string; category: NoticeCategory; }
+export interface NoticeBatch { actionIds: string[]; withdrawnActionIds: string[]; notifications: NoticeNotification[]; }
+interface RawNoticeNotification { actionId: string; kind?: string; detail?: string; }
+interface RawNoticeBatch { actionIds: string[]; withdrawnActionIds: string[]; notifications?: RawNoticeNotification[]; }
 interface ServiceStatus { verified: boolean; authEpoch: number; legacySocketConsent?: boolean; }
 interface StreamingStatus { allowed: boolean; }
 export interface ReaderBlock { kind: string; text?: string; }
@@ -110,7 +156,9 @@ function checkedNetwork(value: NetworkSettings): NetworkSettings {
 function validServer(s: Server): boolean {
   return !!s && validId(s.id) && validId(s.profile) && typeof s.name === 'string' && typeof s.url === 'string' &&
     typeof s.selected === 'boolean' && Number.isSafeInteger(s.authEpoch) && s.authEpoch >= 0 &&
-    (s.userId === null || typeof s.userId === 'string') && (s.cleanup === null || s.cleanup === 'remove' || s.cleanup === 'logout');
+    (s.userId === null || typeof s.userId === 'string') && (s.cleanup === null || s.cleanup === 'remove' || s.cleanup === 'logout') &&
+    (s.loginMode === undefined || s.loginMode === null || s.loginMode === 'web' || s.loginMode === 'native') &&
+    (s.loginState === undefined || LOGIN_STATES.includes(s.loginState)) && loginTime(s.verifiedAt);
 }
 const MAX_READER_SECONDS = 32503680000;
 function validNarrator(narrator: string): boolean { return typeof narrator === 'string' && narrator.length > 0 && narrator.length <= 128 && !/[^A-Za-z0-9_-]/.test(narrator); }
@@ -145,6 +193,7 @@ export class Connector {
   private handle = '';
   private stopped = false;
   private appearanceRevision = -1;
+  private noticeRevisions: Map<string, number> = new Map();
   private tail: Promise<void> = Promise.resolve();
   constructor(private bridge: Bridge, private isolation: Isolation, private binary?: SecretBridge) {}
   private exclusive<T>(run: () => Promise<T>): Promise<T> {
@@ -179,6 +228,12 @@ export class Connector {
         !policy.settings || typeof policy.settings !== 'object' || Array.isArray(policy.settings)) return false;
     this.appearanceRevision = policy.revision;
     return true;
+  }
+  acceptNotificationPolicy(policy: Policy): boolean {
+    const id = policy?.scope === 'server' ? policy.serverId : '';
+    if (!this.handle || this.stopped || typeof id !== 'string' || (id !== '' && !validId(id)) ||
+        !notificationPolicyReply(policy,id) || policy.revision < (this.noticeRevisions.get(id) ?? -1)) return false;
+    this.noticeRevisions.set(id,policy.revision); return true;
   }
   async list(): Promise<Server[]> {
     const items = await this.ask<Server[]>({ op: 'list' });
@@ -347,17 +402,25 @@ export class Connector {
     const checked = await this.ask<CheckedNotice>({ op:'service.notice', serverId:row.id, authEpoch:row.authEpoch, actionId },true);
     const current = await this.row(row.id);
     if (!current.selected || current.cleanup || current.profile !== row.profile || current.userId !== row.userId || current.authEpoch !== row.authEpoch) return null;
-    // A room has no qualified native reader. Never derive a path or attach a WebView to resolve it.
+    // Rooms and outline blockId/spaceId/pendingId have no qualified native detail page here.
+    // Keep them in this server's inbox; never guess a narrator/URL or attach an unqualified WebView.
     if (checked?.status === 'open' && checked.targetKind === 'narrator' && typeof checked.targetId === 'string' &&
         checked.targetId.length > 0 && checked.targetId.length <= 128 && !/[^A-Za-z0-9_-]/.test(checked.targetId)) fallback.narratorId = checked.targetId;
     return fallback;
   }
   async notices(row: Server): Promise<NoticeBatch> {
-    if (!validServer(row) || !row.selected || row.cleanup || !row.userId) return { actionIds:[], withdrawnActionIds:[] };
-    const result = await this.ask<NoticeBatch>({ op:'service.actions', serverId:row.id, authEpoch:row.authEpoch },true);
+    if (!validServer(row) || !row.selected || row.cleanup || !row.userId) return { actionIds:[], withdrawnActionIds:[], notifications:[] };
+    const result = await this.ask<RawNoticeBatch>({ op:'service.actions', serverId:row.id, authEpoch:row.authEpoch },true);
     if (!result || !Array.isArray(result.actionIds) || !Array.isArray(result.withdrawnActionIds) ||
-        result.actionIds.length > 256 || result.withdrawnActionIds.length > 512) throw new Error('BAD_NOTICE_BATCH');
-    return { actionIds:result.actionIds.filter(validId), withdrawnActionIds:result.withdrawnActionIds.filter(validId) };
+        result.actionIds.length > 256 || result.withdrawnActionIds.length > 512 ||
+        (result.notifications !== undefined && (!Array.isArray(result.notifications) || result.notifications.length > 256))) throw new Error('BAD_NOTICE_BATCH');
+    const actionIds = result.actionIds.filter(validId), notifications: NoticeNotification[] = [];
+    for (const id of actionIds) {
+      const meta = result.notifications?.find(item => item && item.actionId === id);
+      // Only local enum-like classification is retained. quick handles, targets and private text are never OS payloads.
+      notifications.push({ actionId:id, category:noticeCategory(meta?.kind,meta?.detail) });
+    }
+    return { actionIds:actionIds, withdrawnActionIds:result.withdrawnActionIds.filter(validId), notifications:notifications };
   }
   async bound(row: Server): Promise<boolean> {
     const current = await this.row(row.id);

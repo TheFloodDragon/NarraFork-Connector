@@ -188,11 +188,11 @@ pub enum ToastSubmission {
     Suppressed,
 }
 
-fn content(id: &str) -> io::Result<String> {
+fn content(id: &str, projection: &crate::notices::ToastContent) -> io::Result<String> {
     tags(id)?;
-    Ok(format!(
-        r#"<toast activationType="foreground" launch="{id}"><visual><binding template="ToastGeneric"><text>NarraFork Connector</text><text>Open your inbox.</text></binding></visual><audio silent="true"/></toast>"#
-    ))
+    projection
+        .xml(id)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid local action"))
 }
 
 /// A successful Show does not mean that the OS allows an audible interruption.
@@ -227,7 +227,10 @@ pub fn play_notification_cue(cue: crate::notices::Cue) -> bool {
 }
 
 /// Submitted only means Show returned success. Windows can still defer or suppress display.
-pub fn present_notification(action_id: &str) -> io::Result<ToastSubmission> {
+pub fn present_notification(
+    action_id: &str,
+    projection: &crate::notices::ToastContent,
+) -> io::Result<ToastSubmission> {
     let (tag, group) = tags(action_id)?;
     if READY.load(Ordering::Acquire) != 2 || elevated() != Some(false) {
         return Ok(ToastSubmission::Suppressed);
@@ -238,17 +241,18 @@ pub fn present_notification(action_id: &str) -> io::Result<ToastSubmission> {
     }
     let notifier = notifier()?;
     if permission(&notifier) != Some(true)
-        || system_advice() != Some(true)
+        || (!projection.quiet && system_advice() != Some(true))
         || current_desktop() != DesktopState::Unlocked
     {
         return Ok(ToastSubmission::Suppressed);
     }
     let doc = XmlDocument::new().map_err(platform)?;
-    doc.LoadXml(&HSTRING::from(content(action_id)?))
+    doc.LoadXml(&HSTRING::from(content(action_id, projection)?))
         .map_err(platform)?;
     let toast = ToastNotification::CreateToastNotification(&doc).map_err(platform)?;
     toast.SetTag(&HSTRING::from(tag)).map_err(platform)?;
     toast.SetGroup(&HSTRING::from(group)).map_err(platform)?;
+    toast.SetSuppressPopup(projection.quiet).map_err(platform)?;
     notifier.Show(&toast).map_err(platform)?;
     Ok(ToastSubmission::Submitted)
 }
@@ -324,10 +328,16 @@ mod tests {
         assert_eq!(setting(NotificationSetting(20)), None);
         let id = "0123456789abcdef0123456789abcdef";
         assert_eq!(
-            present_notification(id).unwrap(),
+            present_notification(id, &crate::notices::ToastContent::default()).unwrap(),
             ToastSubmission::Suppressed
         );
-        assert!(present_notification("https://example.org").is_err());
+        assert!(
+            present_notification(
+                "https://example.org",
+                &crate::notices::ToastContent::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -337,7 +347,7 @@ mod tests {
         let (tag, group) = tags(id).unwrap();
         assert_eq!((tag.len(), group.len()), (16, 16));
         assert_eq!(format!("{tag}{group}"), id);
-        let xml = content(id).unwrap();
+        let xml = content(id, &crate::notices::ToastContent::default()).unwrap();
         let doc = XmlDocument::new().unwrap();
         doc.LoadXml(&HSTRING::from(&xml)).unwrap();
         let toast = ToastNotification::CreateToastNotification(&doc).unwrap();
@@ -355,7 +365,7 @@ mod tests {
             "<action/>",
             "0123456789abcdefedcba98765432100 extra",
         ] {
-            assert!(content(bad).is_err());
+            assert!(content(bad, &crate::notices::ToastContent::default()).is_err());
         }
         // Deliberately do not call Show here: creating a toast is not delivery evidence.
     }

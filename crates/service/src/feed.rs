@@ -1,5 +1,6 @@
 //! Invalidations carry no data or authority. Inbox facts come from typed, leased GETs.
 mod activation;
+mod conditional;
 mod projection;
 #[cfg(test)]
 mod tests;
@@ -28,6 +29,7 @@ type Result<T> = std::result::Result<T, NetError>;
 type Returned<'a> = Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
 type Callback = Arc<dyn Fn() + Send + Sync>;
 type Hint = Arc<dyn Fn(&'static str) + Send + Sync>;
+type Admission = Arc<dyn Fn() -> bool + Send + Sync>;
 const STATUS: u8 = 1;
 const CHAT: u8 = 2;
 const REVIEW: u8 = 4;
@@ -41,8 +43,57 @@ const PROOF_TTL: Duration = Duration::from_secs(30);
 trait Transport: Send + Sync {
     fn identity(&self, subject: &str) -> Result<()>;
     fn read(&self, route: ReadRoute) -> Returned<'_>;
+    fn read_explicit(&self, route: ReadRoute) -> Returned<'_> {
+        self.read(route)
+    }
+    fn supports_decisions(&self) -> bool {
+        false
+    }
+    fn verify_decision<'a>(&'a self, _subject: &'a str) -> Returned<'a> {
+        Box::pin(async { Err(NetError::PolicyDenied) })
+    }
+    fn conditional_send<'a>(
+        &'a self,
+        _quick: &'a projection::Quick,
+        _operation: &'a str,
+        _admission: Admission,
+    ) -> Returned<'a> {
+        Box::pin(async { Err(NetError::PolicyDenied) })
+    }
 }
 impl Transport for Server {
+    fn supports_decisions(&self) -> bool {
+        self.supports_attention_decisions()
+    }
+    fn verify_decision<'a>(&'a self, subject: &'a str) -> Returned<'a> {
+        Box::pin(async move {
+            self.check_decision_identity(subject).await?;
+            Ok(Value::Null)
+        })
+    }
+    fn read_explicit(&self, route: ReadRoute) -> Returned<'_> {
+        Box::pin(async move {
+            let reply = self.read_foreground(route).await?;
+            serde_json::from_slice(reply.body()).map_err(|_| NetError::Protocol)
+        })
+    }
+    fn conditional_send<'a>(
+        &'a self,
+        quick: &'a projection::Quick,
+        operation: &'a str,
+        admission: Admission,
+    ) -> Returned<'a> {
+        Box::pin(async move {
+            self.decide_attention(
+                &quick.attention_id,
+                quick.verb,
+                &quick.revision,
+                operation,
+                admission,
+            )
+            .await
+        })
+    }
     fn identity(&self, subject: &str) -> Result<()> {
         self.with_verified_token(subject, |_| ())
     }
@@ -60,10 +111,22 @@ pub(crate) struct SystemNotice {
     pub action_id: String,
     pub sound: bool,
     pub kind: &'static str,
+    pub detail: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quick: Option<QuickAction>,
+}
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QuickAction {
+    pub action_id: String,
+    pub verb: &'static str,
+    pub summary: String,
 }
 
+#[derive(Clone)]
 struct Known {
     domain: &'static str,
+    notice: projection::Notice,
     target: String,
     business: String,
 }
@@ -73,6 +136,8 @@ struct Local {
     classes: BTreeMap<&'static str, &'static str>,
     claims: VecDeque<(String, &'static str)>,
     known: BTreeMap<String, Known>,
+    actions: BTreeMap<String, conditional::Grant>,
+    presented: std::collections::BTreeSet<String>,
     withdrawn: VecDeque<String>,
     denied: std::collections::BTreeSet<String>,
     deny_all: bool,
@@ -80,6 +145,19 @@ struct Local {
     access_lost: bool,
     callback: Option<Callback>,
     delivered_callback: bool,
+}
+impl Local {
+    fn retire(&mut self, ids: &[String]) {
+        for id in ids {
+            self.presented.remove(id);
+            if !self.withdrawn.contains(id) && self.withdrawn.len() < MAX_TRACKED {
+                self.withdrawn.push_back(id.clone());
+            }
+        }
+        self.actions
+            .retain(|_, grant| !ids.contains(&grant.notice_id));
+        self.claims.retain(|(id, _)| !ids.contains(id));
+    }
 }
 struct Binding {
     server: String,
@@ -125,6 +203,9 @@ impl Binding {
             l.access_lost = true;
             l.claims.clear();
             l.known.clear();
+            let shown = l.presented.iter().cloned().collect::<Vec<_>>();
+            l.retire(&shown);
+            l.actions.clear();
             l.chat_proof = None;
             l.classes.clear();
             if l.delivered_callback {
@@ -161,6 +242,7 @@ impl Binding {
         let mut l = self.local();
         for id in ids {
             l.known.remove(id);
+            l.retire(std::slice::from_ref(id));
             if !l.withdrawn.contains(id) && l.withdrawn.len() < MAX_TRACKED {
                 l.withdrawn.push_back(id.clone());
             }
@@ -174,7 +256,7 @@ impl Binding {
         notice: &projection::Notice,
         ring: bool,
     ) {
-        if self.stopped() || !p.allowed(&self.server, domain) {
+        if self.stopped() || !p.feed_allowed(&self.server, domain) {
             return;
         }
         {
@@ -191,7 +273,9 @@ impl Binding {
                 return;
             }
         }
-        let visible = p.device_state().0 && p.visible_panes(&self.server) > 0;
+        // A visible server page does not prove this particular pending decision is on screen.
+        let visible =
+            notice.kind != "waiting" && p.device_state().0 && p.visible_panes(&self.server) > 0;
         let r = json!({"op":"inbox.ingest","kind":notice.kind,"detail":notice.detail,"source":notice.source,
             "businessId":notice.business,"targetId":notice.target,"watermark":notice.seq,"belongsToMe":true,"resolved":false,"visible":visible});
         let Ok(v) = self.native(p, r) else { return };
@@ -199,10 +283,17 @@ impl Binding {
             return;
         };
         let mut l = self.local();
+        if l.known
+            .get(aid)
+            .is_some_and(|old| old.notice.quick != notice.quick)
+        {
+            l.retire(&[aid.to_owned()]);
+        }
         if l.known.len() < MAX_TRACKED || l.known.contains_key(aid) {
             l.known.insert(
                 aid.into(),
                 Known {
+                    notice: notice.clone(),
                     domain,
                     target: notice.target.clone(),
                     business: notice.business.clone(),
@@ -333,6 +424,16 @@ impl Feed {
     pub(crate) fn withdrawn_actions(&self) -> Vec<String> {
         self.binding.local().withdrawn.drain(..).collect()
     }
+    pub(crate) async fn conditional_decide(&self, action_id: &str) -> Value {
+        conditional::execute(&self.binding, action_id).await
+    }
+    pub(crate) fn suppress_notifications(&self) {
+        let mut local = self.binding.local();
+        let ids = local.presented.iter().cloned().collect::<Vec<_>>();
+        local.retire(&ids);
+        local.claims.clear();
+        local.actions.clear();
+    }
     pub(crate) async fn activate(&self, action_id: &str) -> Value {
         match activation::open(&self.binding, action_id).await {
             Ok(v) => v,
@@ -344,21 +445,48 @@ impl Feed {
             }
         }
     }
-    /// No URL, credential, private title, text, target or server identifier reaches the OS.
-    /// The enum-like category is for local audio selection only, never the OS payload.
+    /// Native presentation receives only local handles and an explicitly opted-in, bounded
+    /// server-generated decision summary, never the request target, revision or bearer.
     pub(crate) fn system_notifications(&self) -> Vec<SystemNotice> {
         let b = &self.binding;
-        let Ok(mut p) = b.policy() else { return vec![] };
-        if b.live().is_err() {
-            b.local().claims.clear();
+        let Ok(mut p) = b.policy() else {
+            self.suppress_notifications();
             return vec![];
+        };
+        if p.dispatch_native(&json!({"op":"device.state"})).is_err() || b.live().is_err() {
+            self.suppress_notifications();
+            return vec![];
+        }
+        {
+            let mut local = b.local();
+            let obsolete = local
+                .presented
+                .iter()
+                .filter(|aid| {
+                    let allowed = local.known.get(*aid).is_some_and(|k| {
+                        p.notification_allowed(&b.server, k.notice.kind, k.notice.detail, &k.target)
+                    });
+                    !allowed
+                        || local.actions.values().any(|g| {
+                            g.notice_id == **aid
+                                && (g.expired() || g.policy_revision != p.policy_revision())
+                        })
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            local.retire(&obsolete);
         }
         let claims = std::mem::take(&mut b.local().claims);
         let mut out = Vec::new();
         for (aid, domain) in claims {
-            let visible = p.device_state().0 && p.visible_panes(&b.server) > 0;
-            if !p.allowed(&b.server, domain)
-                || (domain == "chat" && !p.allowed(&b.server, "status"))
+            let Some(known) = b.local().known.get(&aid).cloned() else {
+                continue;
+            };
+            let n = &known.notice;
+            let visible =
+                n.kind != "waiting" && p.device_state().0 && p.visible_panes(&b.server) > 0;
+            if !p.feed_allowed(&b.server, domain)
+                || (domain == "chat" && !p.feed_allowed(&b.server, "status"))
             {
                 continue;
             }
@@ -368,22 +496,19 @@ impl Feed {
             ) else {
                 continue;
             };
-            let kind = match v["kind"].as_str() {
-                Some("done") => "done",
-                Some("waiting") => "waiting",
-                Some("chat") => "chat",
-                Some("review") => "review",
-                _ => continue,
-            };
             if !visible
                 && v["presentable"] == true
-                && v["notification"]["actionId"].as_str() == Some(&aid)
+                && v["notification"]["actionId"] == aid
                 && b.live().is_ok()
             {
+                let quick = conditional::offer(b, &mut p, &aid, n);
+                b.local().presented.insert(aid.clone());
                 out.push(SystemNotice {
                     action_id: aid,
                     sound: v["sound"] == true,
-                    kind,
+                    kind: n.kind,
+                    detail: n.detail,
+                    quick,
                 });
             }
         }
@@ -409,7 +534,7 @@ impl Feed {
             let obs = obs.unwrap_or(Value::Null);
             let l = b.local();
             for (_, d) in DOMAINS {
-                let allowed = ok && p.allowed(&b.server, d);
+                let allowed = ok && p.feed_allowed(&b.server, d);
                 view[d] = json!(if !allowed {
                     "disabled"
                 } else {

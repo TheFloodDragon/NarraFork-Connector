@@ -36,7 +36,7 @@
   function surface(ctx) {
     if (!ctx.current()) return null;
     const root = ctx.root, doc = root.ownerDocument, source = ctx.server;
-    const keys = ["id", "authEpoch", "userId", "selected", "cleanup"];
+    const keys = ["id", "authEpoch", "userId", "selected", "cleanup", "loginMode", "loginState"];
     const scope = source ? Object.fromEntries(keys.map(k => [k, source[k]])) : null;
     const frame = node(doc, "section", "stack");
     const same = () => !scope ? !ctx.server : !!ctx.server &&
@@ -232,7 +232,7 @@
         if (handle(data?.authEpoch) && data.authEpoch !== scope.authEpoch) { v.dispose(); return; }
         if (data?.authEpoch !== scope.authEpoch || typeof data.verified !== "boolean" || typeof data.legacySocketConsent !== "boolean") throw fault();
         if (!data.verified || (allowed === true && !data.legacySocketConsent)) stopLiveLabel();
-        verified = data.verified;
+        verified = data.verified && data.loginMode === 'native' && data.loginState === 'verified';
         allowed = data.legacySocketConsent;
         summary.textContent = !verified ? t("只可为当前已核验的账号更改同意。", "Only a currently verified account can change consent.") :
           allowed ? t("已同意；只有获准且已追平的读页会实时跟踪。", "Allowed; only an authorized, caught-up reader can track messages live.") : t("未同意。仍可使用普通只读快照。", "Not allowed. Ordinary read-only snapshots are still available.");
@@ -277,8 +277,8 @@
       catch (e) { if (live()) { const error = ctx.error(e); ctx.notify(error, error); } }
       finally { if (live()) original.disabled = false; }
     });
-    if (!scope.userId || !whole(scope.authEpoch) || !scope.authEpoch) {
-      frame.append(node(doc, "p", "empty-state", t("当前身份未核验，不能读取历史。", "The current account is not verified. History is locked.")), original);
+    if (!scope.userId || !whole(scope.authEpoch) || !scope.authEpoch || scope.loginMode !== 'native' || !['verified','offline'].includes(scope.loginState)) {
+      frame.append(node(doc, "p", "empty-state", scope.loginMode === 'web' ? t("网页登录状态待核验，请在原页查看。", "Web sign-in is unverified. Check the original site.") : t("当前身份未核验，不能读取历史。", "The current account is not verified. History is locked.")), original);
       return;
     }
 

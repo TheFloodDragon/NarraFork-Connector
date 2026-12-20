@@ -23,7 +23,7 @@ class Element {
   }
 }
 const group = (r, test) => [r, ...r.children.flatMap(c => group(c, () => true))].filter(test);
-const a = { id:"a".repeat(32), name:"Office", userId:"owner", selected:true, authEpoch:1, cleanup:null, url:"https://nf.invalid/work/" };
+const a = { id:"a".repeat(32), name:"Office", userId:"owner", selected:true, authEpoch:1, cleanup:null, loginMode:'native', loginState:'verified', verifiedAt:1700000000000, url:"https://nf.invalid/work/" };
 const b = { ...a, id:"b".repeat(32), name:"Personal", userId:"reader", url:"https://nf.invalid/home/" };
 const left = { paneId:"1".repeat(32), serverId:a.id, authEpoch:a.authEpoch, slot:"left", detached:false, ready:true, failed:false };
 const right = { ...left, paneId:"2".repeat(32), serverId:b.id, slot:"right" };
@@ -140,6 +140,15 @@ test("save builds fresh home-only geometry with current focus and confirmed rati
   assert.equal(h.refreshes, 1); assert.equal(h.messages.length, 1);
 });
 
+test("historical bindings cannot identify or save panes without current native verification", async () => {
+  for(const loginState of ['unverified','checking','offline','expired','mfa','mismatch','locked','webUnknown']){
+    const server={...a,loginState,loginMode:loginState==='webUnknown'?'web':'native'};
+    const h=fixture({servers:[server],panes:[left]});renderMap(h.ctx);
+    assert.doesNotMatch(h.root.textContent,/owner/);assert.match(h.root.textContent,/Not verified/);
+    await renderLayout(h.ctx);
+    assert.equal(h.button('Save current layout').disabled,true);await click(h,'Save current layout');assert.deepEqual(ops(h),['layout.get']);
+  }
+});
 test("withheld, missing identities and malformed snapshots expose no layout data or mutating actions", async () => {
   for (const [data, servers, expected] of [
     [{ revision:1, withheld:true, get layout() { assert.fail("Do not read a withheld layout"); } }, [a], /withheld/],

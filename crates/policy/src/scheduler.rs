@@ -176,7 +176,7 @@ impl PolicyStore {
         if t.domain == "outline" {
             return self.foreground(&t.server);
         }
-        if !self.allowed(&t.server, t.domain) {
+        if !self.feed_allowed(&t.server, t.domain) {
             return false;
         }
         if t.domain == "git" {

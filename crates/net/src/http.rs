@@ -45,6 +45,7 @@ pub(super) enum Purpose {
     Mfa,
     Me,
     Read,
+    AttentionDecision,
 }
 pub(super) struct Call<'a> {
     pub url: Url,
@@ -52,6 +53,7 @@ pub(super) struct Call<'a> {
     pub token: Option<&'a str>,
     pub body: Option<Zeroizing<Vec<u8>>>,
     pub limit: usize,
+    pub admission: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 pub struct ReadReply {
@@ -247,9 +249,16 @@ pub(super) async fn send(
     {
         return Err(NetError::InvalidInput);
     }
-    let post = matches!(spec.purpose, Purpose::Login | Purpose::Mfa);
+    let post = matches!(
+        spec.purpose,
+        Purpose::Login | Purpose::Mfa | Purpose::AttentionDecision
+    );
     if spec.body.is_some() != post
-        || spec.token.is_some() != matches!(spec.purpose, Purpose::Read | Purpose::Me)
+        || spec.token.is_some()
+            != matches!(
+                spec.purpose,
+                Purpose::Read | Purpose::Me | Purpose::AttentionDecision
+            )
     {
         return Err(NetError::InvalidInput);
     }
@@ -292,7 +301,16 @@ pub(super) async fn send(
     let request = builder
         .body(Full::new(body))
         .map_err(|_| NetError::InvalidInput)?;
+    if spec.admission.as_ref().is_some_and(|allow| !allow()) {
+        return Err(NetError::PolicyDenied);
+    }
     let mut connection = pool.acquire(ep, dialer, &scope, server, reusable).await?;
+    // A slow DNS/TLS/proxy handshake must not outlive the native click or revoked consent.
+    scope.check()?;
+    server.check()?;
+    if spec.admission.as_ref().is_some_and(|allow| !allow()) {
+        return Err(NetError::PolicyDenied);
+    }
     let response = connection.tx.send_request(request).await.map_err(|e| {
         if e.is_parse() {
             NetError::Protocol

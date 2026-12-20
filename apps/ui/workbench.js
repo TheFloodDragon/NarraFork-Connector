@@ -64,7 +64,12 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
   function fillButton(b,label,img,fn,only=false) {b.replaceChildren(icon(img)); if (!only) b.append(document.createTextNode(label)); b.title=label;b.setAttribute('aria-label',label);b.onclick=fn;}
   function tag(text, cls='') {return el('span','tag '+cls,text);}
   function status(s) {return s.cleanup ? t('待清理','Cleanup pending') : s.selected ? t('已选连接','Selected') : t('未选连接','Not selected');}
-  const account = s=>s.userId || t('未登录','Not signed in');
+  const loginLabels={locked:['设备已锁定','Device locked'],cleanup:['正在清理账号','Clearing account'],disconnected:['已断开 · 待核验','Disconnected · unverified'],offline:['离线 · 待核验','Offline · unverified'],checking:['正在核验','Checking identity'],verified:['已登录 · 已核验','Signed in · verified'],unverified:['身份待核验','Identity unverified'],webUnknown:['已选择网页登录 · 状态待核验','Web sign-in selected · state unknown'],signedOut:['未登录','Not signed in'],mfa:['需完成额外验证','Complete additional verification'],expired:['核验已失效 · 请重新验证','Verification expired · verify again'],unavailable:['暂时无法核验','Verification unavailable'],mismatch:['身份冲突 · 请先清理旧账号','Identity mismatch · clear the old account']};
+  const loginStatus = s=>nameOf(loginLabels[s.loginState] || loginLabels.unverified);
+  const loginMode = s=>s.loginMode==='web'?t('原站网页登录','Original-site web sign-in'):s.loginMode==='native'?t('原生登录 · 同站 /me 核验','Native sign-in · same-site /me'):t('未选择登录方式','No sign-in method selected');
+  const account = s=>M.verifiedIdentity(s)?`${s.userId} · ${loginStatus(s)}`:loginStatus(s);
+  const boundAccount = s=>s.userId&&!['locked','cleanup','mismatch'].includes(s.loginState)?s.userId:t('无可展示的身份','No identity available');
+  function verifiedTime(s){return Number.isSafeInteger(s.verifiedAt)&&s.verifiedAt>0?new Intl.DateTimeFormat(language,{dateStyle:'medium',timeStyle:'short'}).format(s.verifiedAt):t('尚无成功核验','No successful verification');}
   function dispose() {saveShortcut=null;for (const f of state.disposers.splice(0)) { try { f(); } catch { /* disposed */ } } ++state.view;}
   function settingsScope(server) {
     return JSON.stringify(server?[server.id,server.profile??null,server.authEpoch??null,server.userId??null,server.selected??null,server.url??null]:[null]);
@@ -103,7 +108,7 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
   function context(root, server) {
     const ticket=state.view,settingsView=state.screen==='settings'?settingsViewFor(server):state.settingsView;
     const current=()=>ticket===state.view && !document.hidden && (!server || state.servers.some(s=>s.id===server.id &&
-      s.authEpoch===server.authEpoch && s.userId===server.userId && s.selected===server.selected && s.profile===server.profile && s.url===server.url && !s.cleanup));
+      s.authEpoch===server.authEpoch && s.userId===server.userId && s.selected===server.selected && s.profile===server.profile && s.url===server.url && s.loginMode===server.loginMode && s.loginState===server.loginState && !s.cleanup));
     if(state.screen==='settings') {
       const rememberFocus=()=>{if(current())rememberSettingsPresentation(root,settingsView);};
       root.addEventListener('focusin',rememberFocus);
@@ -187,6 +192,18 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
     try{
       const notice=await call('takeNotice');
       if(ticket!==state.view || load!==state.load || document.hidden || $('dialog').open)return;
+      if(notice?.status==='decision') {
+        const status=M.noticeDecision(notice,state.servers), labels={
+          success:['决定已提交成功。','Decision submitted successfully.'],
+          changed:['内容已变化，请重新查看；未自动重试。','Content changed. Review it again; no automatic retry.'],
+          denied:['当前不允许此决定；未自动重试。','This decision is not allowed; no automatic retry.'],
+          gone:['请求已失效或已处理。','The request is no longer available or was handled elsewhere.'],
+          unknown:['提交结果待核实，请查看原站；未自动重试。','Submission result is uncertain. Check the original site; no automatic retry.'],
+          unavailable:['当前无法处理，请查看详情。','This action is unavailable. Check the details.']
+        };
+        if(status)notify(...labels[status]);
+        return;
+      }
       const reader=M.noticeReader(notice,state.servers);
       if(reader){navigate('server',reader.serverId,'reader',reader.narratorId);return;}
       const id=M.noticeInbox(notice,state.servers);if(id)navigate('server',id,'inbox');
@@ -203,7 +220,7 @@ function railList(){
   const visible=state.servers.slice(0,6), active=selected();
   if(active && !visible.includes(active))visible[visible.length-1]=active;
   for(const s of visible){
-    const b=el('button','rail-server');b.type='button';b.title=`${s.name} · ${status(s)}`;
+    const b=el('button','rail-server');b.type='button';b.title=`${s.name} · ${status(s)} · ${account(s)}`;
     b.setAttribute('aria-label',b.title);if(s.id===state.selected)b.setAttribute('aria-current','true');
     const words=el('span','identity');words.append(el('strong',null,s.name));
     const dot=el('span',`connection-dot${s.cleanup?' pending':s.selected?' selected':''}`);dot.setAttribute('aria-hidden','true');
@@ -303,7 +320,7 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     const dir=section(t('已保存的服务器','Saved servers'));dir.classList.add('surface-card');
     const wrap=el('div','table-wrap'),table=el('table','server-table'),thead=table.createTHead().insertRow(),body=table.createTBody();
     table.setAttribute('aria-label',t('服务器清单','Server directory'));
-    for(const [label,cls] of [[t('实例','Instance'),''],[t('挂载地址','Mount address'),'mount-col'],[t('连接选择','Connection selection'),''],[t('绑定身份','Bound account'),'account-col'],[t('操作','Actions'),'']]){
+    for(const [label,cls] of [[t('实例','Instance'),''],[t('挂载地址','Mount address'),'mount-col'],[t('连接选择','Connection selection'),''],[t('登录状态','Sign-in state'),'account-col'],[t('操作','Actions'),'']]){
       const th=el('th',cls,label);th.scope='col';thead.append(th);
     }
     function rows(){
@@ -312,9 +329,9 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
         const r=body.insertRow(),ref=el('div','server-reference'),mark=el('span','server-symbol');mark.append(icon('server'));
         const words=el('div','server-reference-text'),name=button(s.name,null,()=>navigate('server',s.id),'table-name');
         name.setAttribute('aria-label',t(`查看服务器：${s.name}`,`View server: ${s.name}`));
-        words.append(name,el('span','compact-mount',s.url));ref.append(mark,words);r.insertCell().append(ref);
+        words.append(name,el('span','compact-mount',s.url),el('span','compact-mount',account(s)));ref.append(mark,words);r.insertCell().append(ref);
         const mount=r.insertCell();mount.className='mount-col';mount.textContent=s.url;
-        r.insertCell().append(stateTag(s));const identity=r.insertCell();identity.className='account-col';identity.textContent=account(s);
+        r.insertCell().append(stateTag(s));const identity=r.insertCell();identity.className='account-col';identity.append(el('div',null,account(s)),el('small','subtle',loginMode(s)));if(s.verifiedAt)identity.append(el('small','subtle',t('上次核验：','Last verified: ')+verifiedTime(s)));
         const action=r.insertCell();
         if(!s.cleanup){
           const settings=button(t('实例设置','Instance settings'),'chevron-right',()=>navigate('settings',s.id),'table-action');
@@ -375,8 +392,11 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     const grid=el('div','server-overview-grid');root.append(grid);
     const details=section(t('连接信息','Connection details'));details.classList.add('surface-card');
     details.firstChild.append(button(t('重命名','Rename'),'pencil',()=>serverDialog(s),'icon-btn',true));
-    details.append(facts([[t('挂载地址','Mount address'),s.url],[t('绑定身份','Bound account'),account(s)],[t('连接选择','Connection selection'),status(s)]]),
-      el('p','subtle',t('已选连接不代表服务器在线或账号已验证。','Selected for connection does not mean online or verified.')));
+    details.append(facts([[t('挂载地址','Mount address'),s.url],[t('连接选择','Connection selection'),status(s)],
+      [t('登录状态','Sign-in state'),account(s)],[t('身份来源','Identity source'),loginMode(s)],
+      [t('历史绑定（不是登录凭据）','Historical binding (not a sign-in grant)'),boundAccount(s)],
+      [t('最近成功核验','Last successful verification'),verifiedTime(s)]]),
+      el('p','subtle',t('已选连接、站点可达和历史绑定都不代表当前账号已验证。','Selection, site availability and a historical binding do not verify the current account.')));
     if(s.url.startsWith('http://'))details.append(note(t('HTTP 服务：未加密，仅用于可信网络。','HTTP service: unencrypted; use only on trusted networks.'),'warning'));
     grid.append(details);
     const web=section(t('原站工作区','Original site'));web.classList.add('surface-card');
@@ -391,7 +411,9 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     if(!s.selected)web.append(note(t('先选择连接，才可以打开原页。','Select this server for connection before opening its site.')));
     grid.append(web);
     const auth=section(t('账号与验证','Account and verification'));auth.classList.add('surface-card');
-    auth.append(el('p','subtle',t('密码和验证码仅在原生窗口或原站输入。','Enter passwords and verification codes only in the native dialog or on the original site.')));
+    auth.append(el('p','status-note',account(s)),el('p','subtle',t('密码和验证码仅在原生窗口或原站输入。','Enter passwords and verification codes only in the native dialog or on the original site.')));
+    if(s.loginMode==='web')auth.append(note(t('当前宿主无法可靠核验原页登录状态。请打开原页查看；不会读取或复制页面凭据。','This host cannot reliably verify the original page’s sign-in state. Check the original site; page credentials are not read or copied.')));
+    if(s.loginState==='expired')auth.append(note(t('本机核验或验证码挑战已失效，不代表服务端凭据自然到期。请由本人重新验证。','The local verification or MFA challenge has expired; this does not prove natural server-token expiry. Verify again explicitly.')));
     const accountActions=el('div','actions');
     for(const [op,img,label] of [['nativeLogin','key-round',t('登录','Sign in')],['nativeRestore','shield-check',t('验证已存会话','Verify saved session')]]){
       const b=button(label,img,()=>authAction(op,s));b.disabled=!s.selected;accountActions.append(b);

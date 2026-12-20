@@ -34,6 +34,10 @@ struct TestNet {
     stall: AtomicBool,
     started: tokio::sync::Notify,
     dropped: AtomicUsize,
+    writes: AtomicUsize,
+    verifies: AtomicUsize,
+    write_error: Mutex<Option<NetError>>,
+    bad_receipt: AtomicBool,
 }
 impl Default for TestNet {
     fn default() -> Self {
@@ -48,10 +52,47 @@ impl Default for TestNet {
             stall: AtomicBool::new(false),
             started: Default::default(),
             dropped: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+            verifies: AtomicUsize::new(0),
+            write_error: Mutex::new(None),
+            bad_receipt: AtomicBool::new(false),
         }
     }
 }
 impl Transport for TestNet {
+    fn supports_decisions(&self) -> bool {
+        true
+    }
+    fn verify_decision<'a>(&'a self, subject: &'a str) -> Returned<'a> {
+        Box::pin(async move {
+            self.verifies.fetch_add(1, Ordering::SeqCst);
+            self.identity(subject)?;
+            Ok(Value::Null)
+        })
+    }
+    fn conditional_send<'a>(
+        &'a self,
+        quick: &'a projection::Quick,
+        operation: &'a str,
+        admission: Admission,
+    ) -> Returned<'a> {
+        Box::pin(async move {
+            if !admission() {
+                return Err(NetError::PolicyDenied);
+            }
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = *self.write_error.lock().unwrap() {
+                return Err(error);
+            }
+            if self.bad_receipt.load(Ordering::SeqCst) {
+                return Ok(json!({"ok":true}));
+            }
+            Ok(
+                json!({"ok":true,"attentionId":quick.attention_id,"verb":quick.verb,
+                "revision":quick.revision,"operationId":operation}),
+            )
+        })
+    }
     fn identity(&self, subject: &str) -> Result<()> {
         if subject != "alice" {
             Err(NetError::AccountMismatch)
@@ -80,6 +121,18 @@ impl Transport for TestNet {
             }
             Ok(match route {
                 ReadRoute::HumanAttention { .. } => self.atts.lock().unwrap().clone(),
+                ReadRoute::HumanAttentionDetail { attention } => {
+                    let rows = self.atts.lock().unwrap();
+                    let Some(item) = rows["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|r| r["id"] == attention.as_str())
+                    else {
+                        return Err(NetError::NotFound);
+                    };
+                    json!({"item":item})
+                }
                 ReadRoute::Notifications { .. } => self.activity.lock().unwrap().clone(),
                 ReadRoute::NotificationCounts => {
                     json!({"unreadActivities":2,"activitiesLowerBound":false})
@@ -106,6 +159,7 @@ impl Env {
         p.dispatch_native(&json!({"op":"device.update","foreground":false,"locked":false,"eligible":true,"online":true,"powerSaving":false,"notificationPermission":true})).unwrap();
         p.dispatch_native(&json!({"op":"device.scope","serverId":"server","visiblePanes":0,"userId":"alice","authEpoch":1,"selected":true,"verified":true})).unwrap();
         p.dispatch(&json!({"op":"policy.set","scope":"server","serverId":"server","expectedRevision":0,"patch":{"background":background,"chat":true,"review":true,"git":true,"tasks":true}})).unwrap();
+        p.dispatch(&json!({"op":"policy.set","scope":"global","expectedRevision":1,"patch":{"systemNotifications":true}})).unwrap();
         let net = Arc::new(TestNet::default());
         let (stop, rx) = watch::channel(false);
         let f = Feed::start_inner(
@@ -263,7 +317,7 @@ async fn recipient_and_attention_must_match_and_only_live_new_events_ring() {
     assert_eq!(ids[0].kind, "waiting");
     assert_eq!(
         serde_json::to_value(&ids[0]).unwrap(),
-        json!({"actionId":ids[0].action_id,"sound":true,"kind":"waiting"})
+        json!({"actionId":ids[0].action_id,"sound":true,"kind":"waiting","detail":"permission"})
     );
     assert!(e.f.system_notifications().is_empty());
     assert_eq!(e.inbox().len(), 2);
@@ -593,3 +647,6 @@ async fn cold_chat_click_matches_one_room_and_original_message_without_touching_
         json!({"status":"unavailable","fallback":"inbox"})
     );
 }
+
+#[path = "decision_tests.rs"]
+mod decisions;

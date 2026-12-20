@@ -41,7 +41,7 @@ async fn read(b: &Binding, route: ReadRoute) -> Result<Value> {
         foreground(b, &mut p)?;
     }
     let mut stop = b.stop.clone();
-    let v = tokio::select! {biased; _=stop.wait_for(|v|*v)=>return Err(NetError::Cancelled),r=b.net.read(route)=>r?};
+    let v = tokio::select! {biased; _=stop.wait_for(|v|*v)=>return Err(NetError::Cancelled),r=b.net.read_explicit(route)=>r?};
     let mut p = b.policy()?;
     foreground(b, &mut p)?;
     Ok(v)
@@ -83,63 +83,76 @@ pub(super) async fn open(b: &Binding, aid: &str) -> Result<Value> {
         .as_str()
         .filter(|id| opaque(id))
         .ok_or(NetError::Protocol)?;
-    let acts = projection::activity_page(
-        &read(
+    let known = b.local().known.get(aid).cloned();
+    let n = if let Some(attention) = known
+        .as_ref()
+        .filter(|_| kind == "waiting")
+        .and_then(|k| k.notice.attention_id.as_deref())
+    {
+        // A live native mapping can revalidate its exact object, even beyond the first page.
+        let detail = read(
             b,
-            ReadRoute::Notifications {
-                filter: NotificationFilter::All,
-                cursor: None,
-                limit: LIMIT,
+            ReadRoute::HumanAttentionDetail {
+                attention: connector_net::AttentionId::parse(attention)?,
             },
         )
-        .await?,
-        false,
-    )?;
-    let n = if kind == "waiting" {
-        let a = projection::attention(
+        .await?;
+        if detail["tooLarge"] == true {
+            return Err(NetError::PolicyDenied);
+        }
+        Some(projection::single_attention(&detail["item"])?)
+    } else {
+        let acts = projection::activity_page(
             &read(
                 b,
-                ReadRoute::HumanAttention {
+                ReadRoute::Notifications {
+                    filter: NotificationFilter::All,
                     cursor: None,
                     limit: LIMIT,
                 },
             )
             .await?,
+            false,
         )?;
-        let candidates = a.targeted(&acts);
-        let mut p = b.policy()?;
-        foreground(b, &mut p)?;
-        candidates
-            .into_iter()
-            .find(|n| match_row(b, &mut p, aid, kind, &n.target, &n.business))
-    } else {
-        // Match the persistent keyed indexes before issuing a room read: never scan
-        // each room to resolve a single click, even after a cold start.
-        let mut picked = None;
-        {
+        if kind == "waiting" {
+            let a = projection::attention(
+                &read(
+                    b,
+                    ReadRoute::HumanAttention {
+                        cursor: None,
+                        limit: LIMIT,
+                    },
+                )
+                .await?,
+            )?;
             let mut p = b.policy()?;
             foreground(b, &mut p)?;
-            for (r, m) in acts.room_candidates() {
-                if match_row(b, &mut p, aid, kind, r, m) {
-                    picked = Some((r.to_owned(), m.to_owned()));
-                    break;
-                }
-            }
+            a.targeted(&acts)
+                .into_iter()
+                .find(|n| match_row(b, &mut p, aid, kind, &n.target, &n.business))
+        } else {
+            let picked = {
+                let mut p = b.policy()?;
+                foreground(b, &mut p)?;
+                acts.room_candidates()
+                    .find(|(r, m)| match_row(b, &mut p, aid, kind, r, m))
+                    .map(|(r, m)| (r.to_owned(), m.to_owned()))
+            };
+            let (room, msg) = picked.ok_or(NetError::PolicyDenied)?;
+            let v = read(
+                b,
+                ReadRoute::ChatMessages {
+                    room: ResourceId::parse(&room)?,
+                    before_seq: None,
+                    limit: LIMIT,
+                },
+            )
+            .await?;
+            projection::chat_page(&v, &room, None, &b.subject)?
+                .targeted(&room, &acts)
+                .into_iter()
+                .find(|n| n.business == msg)
         }
-        let (room, msg) = picked.ok_or(NetError::PolicyDenied)?;
-        let v = read(
-            b,
-            ReadRoute::ChatMessages {
-                room: ResourceId::parse(&room)?,
-                before_seq: None,
-                limit: LIMIT,
-            },
-        )
-        .await?;
-        projection::chat_page(&v, &room, None, &b.subject)?
-            .targeted(&room, &acts)
-            .into_iter()
-            .find(|n| n.business == msg)
     }
     .ok_or(NetError::PolicyDenied)?;
     let mut p = b.policy()?;
@@ -164,11 +177,18 @@ pub(super) async fn open(b: &Binding, aid: &str) -> Result<Value> {
                 aid.into(),
                 Known {
                     domain: if kind == "waiting" { "status" } else { "chat" },
+                    notice: n.clone(),
                     target: n.target.clone(),
                     business: n.business.clone(),
                 },
             );
         }
+    }
+    if let Some(outline) = &n.outline {
+        return Ok(
+            json!({"status":"open","targetKind":"outline","targetId":n.target,
+            "spaceId":outline.space,"pendingId":outline.pending}),
+        );
     }
     Ok(
         json!({"status":"open","targetKind":if kind=="waiting"{"narrator"}else{"room"},"targetId":n.target}),

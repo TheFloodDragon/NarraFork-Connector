@@ -333,6 +333,7 @@ fn settings_schema_reports_the_same_limits_as_the_scheduler() {
 fn one_scope_cannot_consume_another_scopes_notification_or_receipt() {
     let (_d, mut p) = rig();
     start(&mut p, true);
+    set(&mut p, "", json!({"systemNotifications":true}));
     scope(&mut p, B, U, 7, 1);
     let a = aid(&native(&mut p, "inbox.ingest", wait_event("scope-check"))).to_owned();
     assert_eq!(
@@ -764,6 +765,7 @@ fn chat_deduplicates_tuple_and_only_follows_server_cursor_three_pages() {
 fn three_delivery_sources_claim_once_scope_and_epoch_do_not_leak() {
     let (d, mut p) = rig();
     start(&mut p, true);
+    set(&mut p, "", json!({"systemNotifications":true}));
     scope(&mut p, B, U, 7, 1);
     let b = "private-business-7373";
     let first = native(&mut p, "inbox.ingest", wait_event(b));
@@ -827,6 +829,7 @@ fn three_delivery_sources_claim_once_scope_and_epoch_do_not_leak() {
 fn no_os_permission_muted_visible_and_nonhuman_work_still_block_with_legacy_quiet() {
     let (_d, mut p) = rig();
     start(&mut p, true);
+    set(&mut p, "", json!({"systemNotifications":true}));
     n(
         &mut p,
         json!({"op":"device.update","notificationPermission":false}),
@@ -1144,6 +1147,7 @@ fn legacy_quiet_values_survive_reopen_without_suppressing_alerts_or_sound() {
         "eligible":true,"notificationPermission":true}),
     );
     scope(&mut p, A, U, 7, 1);
+    set(&mut p, "", json!({"systemNotifications":true}));
     for (index, minute) in [None, Some(0), Some(420), Some(600), Some(1320), Some(1439)]
         .into_iter()
         .enumerate()

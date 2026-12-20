@@ -1,8 +1,10 @@
 use crate::{
     auth::{valid_subject, AuthGate, ChallengeState},
     http::{self, Call, Dialer, Purpose},
+    routes::{attention_decision_url, AttentionId},
     ws, Endpoint, NetError, Probe, ReadReply, ReadRoute, SessionToken,
 };
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     future::Future,
@@ -14,6 +16,7 @@ use std::{
 };
 use tokio::sync::{watch, OnceCell, Semaphore};
 use tokio::time::Instant;
+use zeroize::Zeroizing;
 
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -491,6 +494,7 @@ impl Server {
                     token: Some(token.wire()),
                     body: None,
                     limit: route.byte_limit(),
+                    admission: None,
                 },
                 &life,
             ))
@@ -499,6 +503,107 @@ impl Server {
             self.invalidate_current(&life);
         }
         r.map(|r| r.data)
+    }
+    pub fn supports_attention_decisions(&self) -> bool {
+        self.0.ep.canonical().starts_with("https://")
+    }
+    /// Verify the currently authorized bearer without rotating the live session or mounting data.
+    /// Used only for an explicit, one-shot native decision, never by background status polling.
+    pub async fn check_decision_identity(&self, subject: &str) -> Result<(), NetError> {
+        if !self.supports_attention_decisions() || !self.is_verified_subject(subject) {
+            return Err(NetError::PolicyDenied);
+        }
+        let (token, life) = self.access()?;
+        let mut url = url::Url::parse(self.0.ep.canonical()).map_err(|_| NetError::InvalidInput)?;
+        url.path_segments_mut()
+            .map_err(|_| NetError::InvalidInput)?
+            .pop_if_empty()
+            .extend(["api", "auth", "me"]);
+        let result = life
+            .run(self.call_with_life(
+                Call {
+                    url,
+                    purpose: Purpose::Me,
+                    token: Some(token.wire()),
+                    body: None,
+                    limit: 64 * 1024,
+                    admission: None,
+                },
+                &life,
+            ))
+            .await;
+        if matches!(result, Err(NetError::Unauthorized(_))) {
+            self.invalidate_current(&life);
+        }
+        let reply = result?;
+        #[derive(serde::Deserialize)]
+        struct Me {
+            id: String,
+        }
+        let me: Me = serde_json::from_slice(reply.data.body()).map_err(|_| NetError::Protocol)?;
+        life.check()?;
+        if me.id != subject {
+            self.disconnect();
+            return Err(NetError::AccountMismatch);
+        }
+        Ok(())
+    }
+    /// Submit one Connector conditional human-attention decision. The caller supplies only
+    /// opaque IDs and a server-issued revision; the server rechecks ownership and freshness.
+    pub async fn decide_attention(
+        &self,
+        attention: &str,
+        verb: &str,
+        revision: &str,
+        operation_id: &str,
+        admission: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Value, NetError> {
+        let attention = AttentionId::parse(attention)?;
+        if !self.supports_attention_decisions() {
+            return Err(NetError::PolicyDenied);
+        }
+        let target_matches = match verb {
+            "confirmOutline" => attention.as_str().starts_with("outline:p:"),
+            "approvePlan" | "executeDraft" => attention.as_str().starts_with("permission:"),
+            _ => false,
+        };
+        if !target_matches
+            || !revision
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || revision.len() != 64
+            || !operation_id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || operation_id.len() != 32
+        {
+            return Err(NetError::InvalidInput);
+        }
+        let (token, life) = self.access()?;
+        let body = serde_json::to_vec(&json!({
+            "verb": verb,
+            "revision": revision,
+            "operationId": operation_id,
+        }))
+        .map_err(|_| NetError::InvalidInput)?;
+        let result = life
+            .run(self.call_with_life(
+                Call {
+                    url: attention_decision_url(&self.0.ep, &attention)?,
+                    purpose: Purpose::AttentionDecision,
+                    token: Some(token.wire()),
+                    body: Some(Zeroizing::new(body)),
+                    limit: 64 * 1024,
+                    admission: Some(admission),
+                },
+                &life,
+            ))
+            .await;
+        if matches!(result, Err(NetError::Unauthorized(_))) {
+            self.invalidate_current(&life);
+        }
+        let reply = result?;
+        serde_json::from_slice(reply.data.body()).map_err(|_| NetError::Protocol)
     }
     fn reserve_socket(&self, life: &Lifetime) -> Result<SocketSlot, NetError> {
         life.check()?;

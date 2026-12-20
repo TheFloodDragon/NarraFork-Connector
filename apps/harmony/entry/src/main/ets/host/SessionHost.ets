@@ -6,10 +6,10 @@ import { deviceUnlocked } from '../platform/UnlockGate';
 import { proxySettingsKey } from '../platform/SessionVault';
 import { connection } from '@kit.NetworkKit';
 import nfHost from 'libnf_host.so';
-import { Bridge, Connector, DeviceFacts, Isolation, validId } from './Connector';
+import { Bridge, Connector, DeviceFacts, Isolation, Policy, validId } from './Connector';
 import { canOpenPersistentPartition, clearPersistentPartition } from '../web/PersistentPartition';
 import { clearServerAssets, clearServerNotifications, notificationPermission, setNotificationForeground } from '../platform/NativePlatform';
-import { clearPendingNoticeRoute, syncDeviceNotices } from './NoticeDelivery';
+import { clearPendingNoticeRoute, reconcileDeviceNoticeSettings, syncDeviceNotices } from './NoticeDelivery';
 
 class NativeBridge implements Bridge {
   async open(dir: string): Promise<string> {
@@ -58,15 +58,23 @@ class SessionHost {
   private context: common.UIAbilityContext | null = null;
   private noticeTimer: number = -1;
   private authorizedSource: boolean = false;
+  async notificationSettingsChanged(policy: Policy): Promise<void> {
+    const core = this.core; if (!core) return;
+    // Revocation is independent of whether the settings view is still mounted or foreground.
+    await reconcileDeviceNoticeSettings(core,policy);
+    if (this.core !== core) return;
+    await this.recheck(); this.refreshNotices(this.authorizedSource);
+  }
   refreshNotices(hasBoundSelection: boolean): void {
     this.authorizedSource = hasBoundSelection;
     if (this.noticeTimer !== -1) clearTimeout(this.noticeTimer);
     this.noticeTimer = -1;
     const core = this.core, ctx = this.context, cycle = this.cycle;
-    const live = (): boolean => this.foreground && this.shield && this.listening && this.authorizedSource && this.core === core && this.cycle === cycle && AppStorage.get<boolean>('nfPrivateVisible') === true;
+    const live = (): boolean => this.foreground && this.shield && this.listening && this.core === core && this.cycle === cycle && AppStorage.get<boolean>('nfPrivateVisible') === true;
     if (!core || !ctx || !live()) return;
+    // Scan once even with no verified selection, so disconnect/logout/off switches withdraw old cards.
     syncDeviceNotices(ctx,core,live).catch(()=>{}).finally(()=>{
-      if (live() && this.noticeTimer === -1) this.noticeTimer = setTimeout(()=>this.refreshNotices(true),10000);
+      if (live() && this.authorizedSource && this.noticeTimer === -1) this.noticeTimer = setTimeout(()=>this.refreshNotices(true),10000);
     });
   }
   private obscure(): void {

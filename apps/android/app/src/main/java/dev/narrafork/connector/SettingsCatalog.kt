@@ -15,7 +15,7 @@ internal data class SettingsCapabilities(
     companion object {
         fun android(bundledBrowser: Boolean, wideLayout: Boolean) = SettingsCapabilities(
             nativeMessageBackground = false,
-            nativeMessageNotifications = false,
+            nativeMessageNotifications = true, // Foreground delivery only; no background eligibility is implied.
             keyboardShortcuts = false,
             restoreLayout = !bundledBrowser,
             parallelPanes = !bundledBrowser && wideLayout,
@@ -34,7 +34,7 @@ internal enum class SettingsGroup(
     CONNECTION("connection", "连接与代理", "Connections and proxy", "直连、代理与启动时恢复", "Direct connection, proxy and startup"),
     WORKSPACE("workspace", "窗口与网页", "Windows and web pages", "预加载、后台渲染与可用的布局选项", "Preloading, background rendering and available layout options"),
     SYNC("sync", "同步与跟踪", "Sync and tracking", "前台自动跟踪、运行条件与会话上限", "Foreground automatic tracking, conditions and session limits"),
-    NOTIFICATIONS("notifications", "通知与声音", "Notifications and sound", "仅网页后台任务的系统通知权限", "Only system notification permission for web background execution"),
+    NOTIFICATIONS("notifications", "通知与声音", "Notifications and sound", "本机系统提醒、单服分类与通知内决定；仅前台接收", "Device alerts, per-server categories and notification decisions; foreground delivery only"),
     STORAGE("storage", "隐私与存储", "Privacy and storage", "消息缓存、保留时间与按服清理、忘记密码", "Cached messages, retention, per-server cleanup and saved passwords"),
     ABOUT("about", "关于与维护", "About and maintenance", "应用版本与引擎许可", "App version and engine licenses"),
     ;
@@ -88,8 +88,14 @@ internal object SettingsCatalog {
             shared("activityLimit", "自动跟踪状态的会话上限", "Maximum sessions with automatic status tracking", Display.SESSIONS),
         ),
         SettingsGroup.NOTIFICATIONS to listOf(
-            shared("notifyWaiting", "等待处理提醒", "Waiting for input alerts"),
+            device("systemNotifications", "本机系统通知", "Device system notifications"),
+            shared("notifyServer", "服务器提醒", "Server alerts"),
+            shared("notifyOutline", "大纲变更提醒", "Outline change alerts"),
+            shared("notifyPlan", "计划审批提醒", "Plan approval alerts"),
+            shared("notifyWaiting", "其他待处理提醒", "Other waiting for input alerts"),
             shared("notifyChat", "聊天提醒", "Chat alerts"),
+            shared("quickOutline", "允许在通知中同意大纲变更", "Allow outline decisions in notifications"),
+            shared("quickPlan", "允许在通知中同意计划或按草稿执行", "Allow plan approval or draft execution in notifications"),
             shared("sound", "通知声音", "Notification sounds"),
         ),
         SettingsGroup.STORAGE to listOf(
@@ -105,9 +111,10 @@ internal object SettingsCatalog {
 
     private fun supported(item: Item, server: Boolean, capabilities: SettingsCapabilities): Boolean {
         if (server && item.deviceOnly) return false
+        if (!server && item.key in setOf("quickOutline", "quickPlan")) return false
         return when (item.key) {
             "background", "status", "messages", "chat", "review" -> capabilities.nativeMessageBackground
-            "notifyWaiting", "notifyChat", "sound" -> capabilities.nativeMessageNotifications
+            "systemNotifications", "notifyServer", "notifyOutline", "notifyPlan", "notifyWaiting", "notifyChat", "quickOutline", "quickPlan", "sound" -> capabilities.nativeMessageNotifications
             "shortcutMode" -> capabilities.keyboardShortcuts
             "restoreLayout" -> capabilities.restoreLayout
             "maxPanes" -> capabilities.parallelPanes
@@ -233,8 +240,11 @@ internal object SettingsCatalog {
             !supported(item, server, capabilities) && listOf(item.key, item.zh, item.en).any { it.lowercase(Locale.ROOT) == term }
         }
         if (exactHidden && visibleKeys.none { matchesKey(it, term) }) return false
-        val actions = if (server && group == SettingsGroup.STORAGE)
-            listOf("查看缓存与清理", "Inspect and clear cache", "忘记此账号的密码", "Forget saved password") else emptyList()
+        val actions = when {
+            server && group == SettingsGroup.STORAGE -> listOf("查看缓存与清理", "Inspect and clear cache", "忘记此账号的密码", "Forget saved password")
+            !server && group == SettingsGroup.NOTIFICATIONS -> listOf("系统通知权限", "System notification permission")
+            else -> emptyList()
+        }
         val searchable = listOf(group.zh, group.en, group.hintZh, group.hintEn) + actions +
             keys(group, server, rows, capabilities).flatMap { key -> listOf(key, label(key, true), label(key, false)) }
         return searchable.any { term in it.lowercase(Locale.ROOT) }
@@ -246,7 +256,7 @@ internal object SettingsCatalog {
         val alertsOnly = setOf("notificationPermissionDenied", "quietHours")
         return (0 until (raw?.length() ?: 0)).mapNotNull { raw?.opt(it) as? String }.filterNot { code ->
             (!capabilities.nativeMessageBackground && code in backgroundOnly) ||
-                (!capabilities.nativeMessageNotifications && code in alertsOnly)
+                code in alertsOnly // Notification restrictions do not block foreground tracking or manual reading.
         }.distinct()
     }
 

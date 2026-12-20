@@ -3,7 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const script = require("node:fs").readFileSync(require.resolve("../reader.js"), "utf8");
-const A = {id:"a".repeat(32), name:"A", userId:"account-A", authEpoch:1, selected:true, cleanup:null};
+const A = {id:"a".repeat(32), name:"A", userId:"account-A", authEpoch:1, selected:true, cleanup:null, loginMode:'native', loginState:'verified', verifiedAt:1700000000000};
 const B = {...A, id:"b".repeat(32), userId:"account-B"};
 const SECOND = 1700000000;
 const row = (id, text, stream="abc") => ({id:String(id), seq:Number(id), stream, role:"user", time:SECOND*1000, blocks:[{kind:"text", text}]});
@@ -52,7 +52,7 @@ function fixture() {
   vm.runInNewContext(script,sandbox);
   function context(server=A,extra={}) {
     const responses=[], opens=[], recent=[], calls=[], notifications=[], confirmations=[], opened=[], cleanups=[];
-    const status={authEpoch:server?.authEpoch,verified:true,legacySocketConsent:false};
+    const status={authEpoch:server?.authEpoch,loginMode:'native',loginState:'verified',verifiedAt:SECOND*1000,verified:true,legacySocketConsent:false};
     const ctx={root,server:server && {...server},native:true,current:()=>true,t:(_,en)=>en,error:e=>"error:"+e.code,
       call:async(op,args)=>{calls.push([op,structuredClone(args)]);
         if(op==="reader.open") return opens.length ? opens.shift() : {paneHandle:++nextHandle,preview:hidden("firstSync")};
@@ -95,6 +95,26 @@ test("classic exports; a preview or invalid selection makes no reader call",asyn
   assert.doesNotMatch(text(f),/ticket=|session=/);
 });
 
+test("history rejects stale account authority and unsupported original-page sessions",async()=>{
+  for(const loginState of ['locked','mismatch','checking','mfa','expired','unavailable','unverified','signedOut','webUnknown']){
+    const f=fixture(),h=f.context({...A,loginState,loginMode:loginState==='webUnknown'?'web':'native'});
+    await f.api.renderReader(h.ctx);assert.equal(match(f,'input'),undefined);assert.deepEqual(h.calls,[]);
+    assert.doesNotMatch(text(f),/account-A/);
+    if(loginState==='webUnknown')assert.match(text(f),/Web sign-in is unverified/);
+  }
+});
+test("offline history still requires each native read-only authorization window",async()=>{
+  const f=fixture(),h=f.context({...A,loginState:'offline'});h.status.verified=false;h.status.loginState='offline';
+  await f.api.renderReader(h.ctx);await typeId(f,'abc');h.responses.push(page([row(1,'leased offline body')],{status:'offline'}));await latest(f);
+  assert.match(text(f),/leased offline body/);assert.match(text(f),/Cached · offline/);
+  assert.equal(match(f,'button','Allow legacy streaming').disabled,true);
+  f.tick(30001);assert.doesNotMatch(text(f),/leased offline body/);
+});
+test("a login-state change fences late private reader replies in the same epoch",async()=>{
+  const f=fixture(),h=f.context(),slow=deferred();await f.api.renderReader(h.ctx);await typeId(f,'abc');
+  h.responses.push(slow.promise);const pending=latest(f);h.ctx.server.loginState='mismatch';
+  slow.resolve(page([row(1,'late body')]));await pending;assert.doesNotMatch(text(f),/late body/);
+});
 test("only approved literal text, roles and timestamp reach DOM; ready and HTTP hints do not remove cache labels",async()=>{
   const f=fixture(),h=f.context();await f.api.renderReader(h.ctx);await typeId(f,"abc");
   const r={...row(1,"<b>plain</b>"), role:"__proto__"};

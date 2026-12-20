@@ -17,17 +17,18 @@ STANDARD_EDITION = ROOT / "apps/android/app/src/main/java/dev/narrafork/connecto
 BUNDLED_EDITION = ROOT / "apps/android/embedded/src/main/java/dev/narrafork/connector/BundledBrowserEdition.kt"
 CORE = ROOT / "crates/policy/src/lib.rs"
 BACKGROUND_ONLY = {"background", "status", "messages", "chat", "review"}
-ALERTS_ONLY = {"notifyWaiting", "notifyChat", "sound"}
+ALERTS_ONLY = {"systemNotifications", "notifyServer", "notifyOutline", "notifyPlan", "notifyWaiting", "notifyChat", "quickOutline", "quickPlan", "sound"}
 FOREGROUND_CONDITIONS = {"pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving"}
 AUTOMATIC_TRACKING = {"autoFollowActive", "hotLimit", "activityLimit"}
 AVAILABLE_DEVICE = {
     "restoreSelected", "pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving",
     "theme", "language", "reduceMotion", "restoreLayout", "maxPanes", "shortcutMode", "privateBudgetMiB",
-    "preloadWebPage", "backgroundWebRendering",
+    "preloadWebPage", "backgroundWebRendering", "systemNotifications",
 }
 AVAILABLE_SHARED = {
     "background", "autoFollowActive", "status", "messages", "chat", "review", "notifyWaiting", "notifyChat", "sound", "cacheMessages",
     "messageBudgetMiB", "retentionDays", "offlineLeaseMinutes", "hotLimit", "activityLimit",
+    "notifyServer", "notifyOutline", "notifyPlan", "quickOutline", "quickPlan",
 }
 # Shared across platforms, but retired from presentation only; Rust still reads historical overrides.
 RETIRED = {
@@ -69,7 +70,7 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         rows = re.findall(r'^\s*(device|shared)\s*\(\s*"(\w+)"', android, re.MULTILINE)
         scoped = {key: ("device" if kind == "global" else "shared") for kind, key in entries}
         android_keys = {key for _, key in rows}
-        self.assertEqual(len(android_keys), 29, "Retired quiet policies stay readable but have no presentation entry")
+        self.assertEqual(len(android_keys), 35, "Retired policies stay readable; quick decisions are presented only per server")
         rust_keys = set(scoped)
         self.assertEqual(rust_keys - android_keys, WINDOWS_ONLY | RETIRED, "Classify every hidden or retired policy explicitly")
         self.assertEqual(android_keys - rust_keys, set(), "Android references an undefined Rust policy")
@@ -85,14 +86,15 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         rust = RUST.read_text(encoding="utf-8")
         table = re.search(r"^const DEFS\b.*?=\s*&\[(.*?)^\];", rust, re.MULTILINE | re.DOTALL).group(1)
         keys = set(re.findall(r'\b(?:global|both|cap)\s*\(\s*"(\w+)"', table))
-        self.assertEqual(len(keys), 66)
+        self.assertEqual(len(keys), 72)
         harmony = (ROOT / 'apps/harmony/entry/src/main/ets/pages/PreferencePanel.ets').read_text(encoding="utf-8")
+        notification_available = {'systemNotifications', 'notifyServer', 'notifyOutline', 'notifyPlan', 'notifyWaiting', 'notifyChat', 'sound'}
         available = {'theme', 'language', 'restoreSelected', 'pauseAll', 'unmeteredOnly', 'privateBudgetMiB',
-                     'autoFollowActive', 'cacheMessages', 'messageBudgetMiB', 'retentionDays', 'offlineLeaseMinutes', 'hotLimit', 'activityLimit'}
+                     'autoFollowActive', 'cacheMessages', 'messageBudgetMiB', 'retentionDays', 'offlineLeaseMinutes', 'hotLimit', 'activityLimit'} | notification_available
         retired_audio = {'soundVolumeDone', 'soundToneDone', 'soundVolumeReview', 'soundToneReview'}
         retired = RETIRED | retired_audio
         compatibility = {'chargingOnly'}
-        unavailable = (WINDOWS_ONLY - retired_audio) | BACKGROUND_ONLY | ALERTS_ONLY | {
+        unavailable = (WINDOWS_ONLY - retired_audio) | BACKGROUND_ONLY | (ALERTS_ONLY - notification_available) | {
             'respectPowerSaving', 'reduceMotion', 'restoreLayout', 'preloadWebPage', 'backgroundWebRendering', 'maxPanes', 'shortcutMode'}
         classifications = (available, retired, compatibility, unavailable)
         self.assertEqual(set().union(*classifications), keys)
@@ -107,7 +109,7 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         self.assertIsNotNone(advanced_body)
         advanced = set(re.findall(r"'([^']+)'", advanced_body.group(1)))
         self.assertEqual(advanced, {'pauseAll', 'unmeteredOnly', 'hotLimit', 'activityLimit', 'privateBudgetMiB', 'messageBudgetMiB', 'retentionDays'})
-        self.assertEqual(available - advanced, {'theme', 'language', 'restoreSelected', 'autoFollowActive', 'cacheMessages', 'offlineLeaseMinutes'})
+        self.assertEqual(available - advanced, {'theme', 'language', 'restoreSelected', 'autoFollowActive', 'cacheMessages', 'offlineLeaseMinutes'} | notification_available)
         self.assertNotIn('policy.reset', harmony)
         self.assertNotIn('rebuild', harmony)
 
@@ -158,7 +160,9 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         native = NATIVE.read_text(encoding="utf-8")
         reset = kotlin_function(native, 'resetKeys')
         self.assertIn('if (!permitted(model.data)) return null', reset)
-        self.assertIn('SettingsCatalog.resetKeys(server != null, model.rows, model.data.optJSONArray("resetKeys"), capabilities) { editable(model, it) }', reset)
+        self.assertIn('SettingsCatalog.resetKeys(server != null, model.rows, model.data.optJSONArray("resetKeys"), capabilities) { row ->', reset)
+        self.assertIn('editable(model, row)', reset)
+        self.assertIn('NotificationPolicy.editable(it, model.rows)', reset)
         edit = kotlin_function(native, 'editable')
         for check in ('!permitted(model.data)', '!permitted(row)', '!row.has("override")', 'row.isNull("parentValue")',
                       'row.optString("scope") !in setOf("globalOnly", "both")',
@@ -178,7 +182,7 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         self.assertIn('snapshot === model && resetKeys(model) == keys', reset)
         self.assertIn('write(model, JSONObject().apply { keys.forEach { put(it, JSONObject.NULL) } })', reset)
         self.assertIn('isEnabled = !keys.isNullOrEmpty()', reset)
-        self.assertIn('private fun write(model: Snapshot, patch: JSONObject)', write)
+        self.assertIn('private fun write(model: Snapshot, patch: JSONObject, quickConsent: Boolean = false)', write)
         self.assertIn('cmd("policy.set", "scope" to scope', write)
         self.assertIn('"expectedRevision" to expected, "patch" to attempted', write)
         self.assertNotIn('policy.reset', native)
@@ -229,7 +233,7 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         activity = ACTIVITY.read_text(encoding="utf-8")
         factory = re.search(r'fun android\(.*?^        \)', android, re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(factory)
-        for fact in ('nativeMessageBackground = false', 'nativeMessageNotifications = false',
+        for fact in ('nativeMessageBackground = false', 'nativeMessageNotifications = true',
                      'keyboardShortcuts = false', 'restoreLayout = !bundledBrowser',
                      'parallelPanes = !bundledBrowser && wideLayout'):
             self.assertIn(fact, factory.group(0))
@@ -279,7 +283,8 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
                      'notificationPermissionDenied', 'quietHours'):
             self.assertIn(f'"{code}"', blocked)
         self.assertIn('!capabilities.nativeMessageBackground && code in backgroundOnly', blocked)
-        self.assertIn('!capabilities.nativeMessageNotifications && code in alertsOnly', blocked)
+        self.assertIn('code in alertsOnly', blocked)
+        self.assertNotIn('!capabilities.nativeMessageNotifications && code in alertsOnly', blocked)
         reasons = kotlin_function(native, 'reasons')
         self.assertIn('SettingsCatalog.blockedReasons(raw, capabilities)', reasons)
         for code in ('notSelected', 'pausedAll', 'locked', 'offline', 'metered', 'notCharging',
@@ -321,10 +326,10 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         self.assertIn('!server && group in setOf(SettingsGroup.CONNECTION, SettingsGroup.NOTIFICATIONS, SettingsGroup.ABOUT)', kotlin_function(android, 'groups'))
         actions = kotlin_function(native, 'categoryActions')
         self.assertIn('s == null && category == SettingsGroup.NOTIFICATIONS', actions)
-        self.assertIn('用于网页后台任务，不启用原生消息提醒。', actions)
-        self.assertIn('For web background tasks; does not enable native message alerts.', actions)
+        self.assertIn('原生收件箱提醒与网页后台任务共用 Android 通知权限，各自开关独立。', actions)
+        self.assertIn('Native inbox alerts and web background tasks share Android notification permission; their switches are independent.', actions)
         permission = kotlin_function(native, 'notificationPermission')
-        self.assertIn('允许 Android 显示网页后台任务的系统通知，不会启用原生消息提醒。', permission)
+        self.assertIn('权限本身不会开启任何提醒分类或授予消息后台资格', permission)
         self.assertIn('a.notifications.requestPermission(a)', permission)
         self.assertIn('Settings.ACTION_APP_NOTIFICATION_SETTINGS', permission)
         self.assertIn('if (category == SettingsGroup.SYNC && server != null) legacyStreaming(p, server)', native)
@@ -427,7 +432,7 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         setting = kotlin_function(native, 'renderSettingRow')
         self.assertIn('if (instantRow(p, model, key, row, summary)) return', setting)
         self.assertIn('rowSnapshot(p, key)?.let { edit(it, key, it.rows.getJSONObject(key)) }', setting)
-        self.assertIn('if (editable(model, row))', setting)
+        self.assertIn('if (editable(model, row) && NotificationPolicy.editable(key, model.rows))', setting)
         self.assertNotIn('network.set', instant)
         self.assertNotIn('service.streaming', instant)
 
@@ -449,7 +454,7 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         jvm = JVM_TEST.read_text(encoding="utf-8")
         self.assertIn('for (bundled in listOf(false, true)) for (wide in listOf(false, true))', jvm)
         self.assertIn('SettingsCapabilities.android(bundledBrowser = bundled, wideLayout = wide)', jvm)
-        for name in ('androidCapabilitiesNeverClaimNativeBackgroundAlertsOrShortcuts',
+        for name in ('androidCapabilitiesAllowForegroundAlertsButNeverClaimBackgroundOrShortcuts',
                      'androidEditionWidthAndScopeFilterOnlyUnsupportedPolicies',
                      'androidForegroundConditionsAndLimitsStayVisibleWithoutBackgroundEligibility',
                      'androidServerScopeAndEditingPermissionsRemainIndependentOfCapabilities',
@@ -460,8 +465,8 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
                      'androidResetStillRejectsMalformedReturnedHiddenRowsAndInventory'):
             self.assertIn(f'@Test fun {name}()', jvm)
         self.assertIn('for (server in listOf(false, true))', jvm)
-        self.assertIn('assertEquals(if (bundled) 18 else if (wide) 20 else 19', jvm)
-        self.assertIn('assertEquals(7, visible(true, rows, capabilities).size)', jvm)
+        self.assertIn('assertEquals(if (bundled) 25 else if (wide) 27 else 26', jvm)
+        self.assertIn('assertEquals(15, visible(true, rows, capabilities).size)', jvm)
 
 
 
@@ -498,7 +503,9 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         self.assertIn('saved.revision > expected && SettingsCatalog.patchMatches(saved.rows, attempted)', write)
         self.assertIn('core.request(cmd("policy.get", "scope" to scope, "serverId" to server?.id))', write)
         self.assertIn('latest == null || latest.revision < expected', write)
-        self.assertIn('if (next != null) a.policyChanged(enablePreload, pass)', write)
+        self.assertIn('if (next != null) {', write)
+        self.assertIn('a.notificationPolicyChanged(server, next.rows)', write)
+        self.assertIn('a.policyChanged(enablePreload, pass)', write)
         self.assertIn('viewState.listener?.invoke()', write)
         self.assertNotIn('a.render(', write)
         self.assertIn('rowViews.toMap()', kotlin_function(native, 'acceptState'))

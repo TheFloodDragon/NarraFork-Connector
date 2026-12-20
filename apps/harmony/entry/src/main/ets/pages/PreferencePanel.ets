@@ -1,9 +1,10 @@
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
-import { Assets, Connector, NetworkSettings, Policy, ProxyConfig, ProxyCredentials, ProxyStatus, Scalar, Server, Setting,
-  proxyCredentialInput, proxyInput } from '../host/Connector';
+import { Assets, Connector, NetworkSettings, NOTIFICATION_KEYS, Policy, ProxyConfig, ProxyCredentials, ProxyStatus, Scalar, Server, Setting,
+  notificationPolicyReply, notificationSettingAvailable, notificationSwitch, proxyCredentialInput, proxyInput } from '../host/Connector';
 import { host } from '../host/SessionHost';
 import { applyAppearance, text } from '../host/Appearance';
+import { NotificationPermissionState, notificationPermission, requestNotificationPermission } from '../platform/NativePlatform';
 
 class Option {
   key: string; zh: string; en: string; choices: string[];
@@ -12,9 +13,13 @@ class Option {
 const GENERAL: Option[] = [new Option('restoreSelected','启动时恢复所选服务器','Restore selected servers'),
   new Option('pauseAll','暂停所有服务器的自动跟踪','Pause automatic tracking for all servers'),
   new Option('unmeteredOnly','仅在非计量网络自动跟踪','Automatically track only on unmetered networks'),
+  new Option('systemNotifications','本机系统通知总开关','Device system notifications'),
   new Option('privateBudgetMiB','本机私有缓存总上限（MiB）','Device private cache limit (MiB)'),
   new Option('language','界面语言','Interface language',['system','zh-CN','en']),new Option('theme','界面主题','Theme',['system','light','dark'])];
-const SERVICE: Option[] = [new Option('autoFollowActive','自动跟踪活跃叙述者','Auto-follow active narrators'),
+const SERVICE: Option[] = [new Option('notifyServer','允许服务器系统通知','Allow server system notifications'),
+  new Option('notifyOutline','大纲变更','Outline changes'),new Option('notifyPlan','计划审批','Plan approvals'),
+  new Option('notifyWaiting','其他待处理','Other pending requests'),new Option('notifyChat','聊天提醒','Chat notifications'),
+  new Option('sound','通知声音偏好','Notification sound preference'),new Option('autoFollowActive','自动跟踪活跃叙述者','Auto-follow active narrators'),
   new Option('cacheMessages','允许缓存正文','Cache message text'),new Option('messageBudgetMiB','正文限额（MiB）','Messages cap (MiB)'),
   new Option('retentionDays','正文保留天数','Retention (days)'),new Option('offlineLeaseMinutes','离线阅读时限（分钟）','Offline reading limit (minutes)'),
   new Option('hotLimit','正文跟踪预算','Message tracking budget'),new Option('activityLimit','总跟踪预算','Total tracking budget')];
@@ -46,6 +51,7 @@ const CATEGORIES: PreferenceCategory[] = [
   new PreferenceCategory('appearance','外观','Appearance','主题与语言','Theme and language',['theme','language'],true),
   new PreferenceCategory('connection','连接与代理','Connections and proxy','代理与启动时恢复','Proxy and startup',['restoreSelected'],true),
   new PreferenceCategory('sync','同步与跟踪','Sync and tracking','前台自动发现、条件与跟踪预算','Foreground automatic discovery, conditions and tracking budgets',['autoFollowActive','pauseAll','unmeteredOnly','hotLimit','activityLimit']),
+  new PreferenceCategory('notifications','通知','Notifications','本机授权、总开关、按服分类与前台限制','Device authorization, master switch, server categories and foreground limits',['systemNotifications','notifyServer','notifyOutline','notifyPlan','notifyWaiting','notifyChat','sound']),
   new PreferenceCategory('storage','隐私与存储','Privacy and storage','缓存正文、离线时限、配额与清理','Cached messages, offline time limits, quotas and cleanup',['cacheMessages','privateBudgetMiB','messageBudgetMiB','retentionDays','offlineLeaseMinutes']),
   new PreferenceCategory('about','关于与维护','About and maintenance','开源组件和第三方许可','Open-source components and third-party notices',[],true)
 ];
@@ -105,6 +111,10 @@ export struct PreferencePanel {
   @State private proxyPassword: string = '';
   @State private removeProxyCredentials: boolean = false;
   @State private networkMessage: string = '';
+  @State private noticePermission: NotificationPermissionState = 'unavailable';
+  @State private permissionBusy: boolean = false;
+  @State private permissionMessage: string = '';
+  private permissionSerial: number = 0;
   @State private legacy: boolean | null = null;
   @State private confirmLegacy: boolean = false;
   private legacyOwner: Server | null = null;
@@ -113,12 +123,14 @@ export struct PreferencePanel {
   aboutToAppear(): void { this.navigationVisible=true; this.reload(); }
   aboutToDisappear(): void {
     this.navigationVisible=false; this.generation++; this.clearProxyCredentialsDraft(); this.clearCharging(); this.query=''; this.policyDrafts={}; this.policyStatus='';
+    this.permissionSerial++; this.permissionBusy=false; this.permissionMessage=''; this.noticePermission='unavailable';
     this.clearNavigation();
   }
   private conceal(): void {
     this.confirmLegacy = false; this.legacy = null; this.legacyOwner = null; this.clearCharging();
     if (!this.reveal) {
       this.generation++; this.busy=false; this.values=null; this.assets=null; this.editKey=''; this.input=''; this.confirm=''; this.clearResetDraft();
+      this.permissionSerial++; this.permissionBusy=false; this.permissionMessage=''; this.noticePermission='unavailable';
       this.clearProxyCredentialsDraft(); this.query=''; this.advancedOpen=false; this.policyDrafts={}; this.policyStatus=''; this.clearNavigation();
     } else this.reload();
   }
@@ -128,6 +140,7 @@ export struct PreferencePanel {
   private reload(): void {
     const generation = ++this.generation;
     this.values = null; this.assets = null; this.editKey = ''; this.confirm = ''; this.license = ''; this.message = ''; this.busy = false;
+    this.permissionSerial++; this.permissionBusy=false; this.permissionMessage=''; this.noticePermission='unavailable';
     this.query=''; this.advancedOpen=false; this.clearCharging(); this.clearResetDraft(); this.policyDrafts={}; this.policyStatus=''; this.clearNavigation();
     this.confirmLegacy = false; this.legacy = null; this.legacyOwner = null;
     this.network = null; this.proxyMode = 'direct'; this.proxyHost = ''; this.proxyPort = ''; this.networkMessage = '';
@@ -139,6 +152,8 @@ export struct PreferencePanel {
     const policy = await core.policy(this.serverId);
     if (gen !== this.generation || host.core !== core || !this.policyReply(policy,this.serverId)) return;
     this.values = policy;
+    await this.loadNoticePermission(gen);
+    if (gen !== this.generation || host.core !== core) return;
     if (!this.serverId) applyAppearance(policy,this.ctx(),core);
     if (this.serverId) {
       try { const usage = await core.usage(this.serverId); if (gen === this.generation) this.assets = usage; } catch {}
@@ -151,6 +166,49 @@ export struct PreferencePanel {
       }
       if (gen !== this.generation) return;
     }
+  }
+  private async loadNoticePermission(gen: number): Promise<void> {
+    const core=host.core;
+    if (!core || !this.reveal || this.permissionBusy) return;
+    const serial=++this.permissionSerial, state=await notificationPermission();
+    if (this.reveal && gen===this.generation && serial===this.permissionSerial && host.core===core) this.noticePermission=state;
+  }
+  private async refreshNoticePermission(): Promise<void> {
+    const core=host.core, gen=this.generation;
+    if (!core || !this.reveal || this.permissionBusy) return;
+    await this.loadNoticePermission(gen);
+    if (this.reveal && gen===this.generation && host.core===core) await host.recheck();
+  }
+  private async requestNoticePermission(): Promise<void> {
+    const core=host.core, gen=this.generation, id=this.serverId;
+    if (!core || !this.reveal || this.permissionBusy || this.busy) return;
+    const serial=++this.permissionSerial; this.permissionBusy=true; this.permissionMessage='';
+    const live=():boolean=>this.reveal && gen===this.generation && id===this.serverId && serial===this.permissionSerial && host.core===core;
+    try {
+      const global=await core.policy();
+      if (!live()) return;
+      if (!notificationPolicyReply(global) || !notificationSwitch(global,'systemNotifications')) {
+        this.permissionMessage=this.t('请先开启本机系统通知总开关；各服开关不能绕过它。','Enable the device system-notification switch first; server switches cannot bypass it.'); return;
+      }
+      // Only this explicit click requests permission. Neither loading settings nor changing a policy does so.
+      const state=await requestNotificationPermission(this.ctx());
+      if (!live()) return;
+      this.noticePermission=state;
+      this.permissionMessage=state==='enabled'?this.t('系统已允许本机提醒；单服设置与账号核验仍独立生效。','System notifications are allowed. Server settings and account verification still apply.'):
+        state==='disabled'?this.t('系统尚未允许提醒。请在系统通知设置中检查本应用后刷新授权状态。','System notifications are not allowed. Check this app in system notification settings, then refresh permission.'):
+        this.t('无法读取系统授权，未视为已授权。','System permission could not be read; no grant is assumed.');
+      await host.recheck();
+    } catch { if (live()) this.permissionMessage=this.t('系统授权暂不可用，未视为已授权。','System authorization is unavailable; no grant is assumed.'); }
+    finally { if (live()) this.permissionBusy=false; }
+  }
+  private syncNoticeSettings(core: Connector, policy: Policy, patch: Record<string,Scalar|null>): void {
+    if (host.core!==core || !Object.keys(patch).some((key:string)=>NOTIFICATION_KEYS.includes(key))) return;
+    const gen=this.generation, id=this.serverId;
+    host.notificationSettingsChanged(policy).catch(()=>{
+      if (this.reveal && gen===this.generation && id===this.serverId && host.core===core) {
+        this.permissionMessage=this.t('设置已保存，但尚未确认撤回系统卡片；请刷新授权状态后重试。','Settings were saved, but system-card withdrawal is unconfirmed. Refresh permission and retry.');
+      }
+    });
   }
   private legacyCurrent(gen: number, row?: Server): boolean {
     return gen === this.generation && !!this.serverId && this.selected && this.reveal && AppStorage.get<boolean>('nfPrivateVisible') === true &&
@@ -286,6 +344,7 @@ export struct PreferencePanel {
         const reply=await core.saveSettings(id,revision,patch);
         if(!this.policyReply(reply,id)||reply.revision<=revision||!this.policyMatches(reply,patch))throw new Error('UNCONFIRMED_POLICY_WRITE');
         if(!id&&context&&host.core===core)applyAppearance(reply,context,core);
+        this.syncNoticeSettings(core,reply,patch);
         if(!live())return;
         this.values=reply;this.clearPolicy(patch);this.policyStatus='saved';this.message='';
         if(this.editKey&&Object.prototype.hasOwnProperty.call(patch,this.editKey)){this.editKey='';this.input='';}
@@ -297,6 +356,7 @@ export struct PreferencePanel {
           if(!this.policyReply(reply,id)||reply.revision<revision)throw new Error('UNCONFIRMED_POLICY_READ');
           this.values=reply;
           if(!id&&context&&host.core===core)applyAppearance(reply,context,core);
+          this.syncNoticeSettings(core,reply,patch);
           if((error as Error).message==='revisionConflict')this.policyStatus='conflict';
           else if(reply.revision>revision&&this.policyMatches(reply,patch)){this.clearPolicy(patch);this.policyStatus='uncertain';}
           else this.policyStatus='failed';
@@ -385,6 +445,7 @@ export struct PreferencePanel {
     const result: PreferenceTarget[]=[];
     if (!this.serverId && group.id==='connection') result.push(this.target(group.id,'proxy','连接代理','Connection proxy'));
     if (!this.serverId && group.id==='about') result.push(this.target(group.id,'notices','第三方许可','Third-party notices'));
+    if (group.id==='notifications') result.push(this.target(group.id,'permission','本机系统通知授权','Device system-notification permission'));
     if (group.id==='sync' && this.legacyCharging()!==null) result.push(this.target(group.id,'charging','历史充电限制 chargingOnly','Historical charging restriction chargingOnly'));
     if (group.id==='sync' && this.serverId && this.reveal && this.legacy!==null) result.push(this.target(group.id,'legacy','旧版原生实时连接','Legacy native live connection'));
     if (group.id==='storage' && this.serverId && this.values && this.scopeMatches(this.values)) result.push(this.target(group.id,'assets','公共资源仓与私有消息清理','Public resources and private message cleanup'));
@@ -502,12 +563,12 @@ export struct PreferencePanel {
       if (this.serverId && group.device) return false;
       if (!this.values) return true;
       if (!this.scopeMatches(this.values)) return !this.serverId && (group.id==='connection'||group.id==='about');
-      return group.id==='connection'||group.id==='about'||this.options(group).length>0||(!this.serverId&&group.id==='sync'&&this.legacyCharging()!==null);
+      return group.id==='connection'||group.id==='about'||(!this.serverId&&group.id==='notifications')||this.options(group).length>0||(!this.serverId&&group.id==='sync'&&this.legacyCharging()!==null);
     });
   }
   private activeGroup(): PreferenceCategory | undefined {
     const groups = this.groups();
-    const requested=this.category==='account'?'storage':this.category==='notifications'||this.category==='webLoading'?'about':this.category;
+    const requested=this.category==='account'?'storage':this.category==='webLoading'?'about':this.category;
     return groups.find((group: PreferenceCategory) => group.id === requested) || (this.wide ? groups[0] : undefined);
   }
   private scopeMatches(values: Policy): boolean {
@@ -519,6 +580,7 @@ export struct PreferencePanel {
   }
   private editable(opt: Option, setting: Setting, values: Policy | null = this.values): boolean {
     if (!values || !this.scopeMatches(values) || !this.policyEditable(values)) return false;
+    if (NOTIFICATION_KEYS.includes(opt.key) && !notificationSettingAvailable(opt.key,setting,!!this.serverId)) return false;
     if ((setting.editable !== undefined && setting.editable !== true) ||
       (setting.readOnly !== undefined && setting.readOnly !== false) || (this.serverId && setting.scope === 'globalOnly')) return false;
     if (setting.scope !== undefined && setting.scope !== 'both' && setting.scope !== 'globalOnly') return false;
@@ -532,6 +594,7 @@ export struct PreferencePanel {
     if (values && !this.scopeMatches(values)) return result;
     for (const key of group.keys) {
       const option = known.find((entry: Option) => entry.key === key), setting = values?.settings[key];
+      if (option && NOTIFICATION_KEYS.includes(key) && !notificationSettingAvailable(key,setting,!!this.serverId)) continue;
       if (option && (!values || (setting && (!this.serverId || setting.scope !== 'globalOnly')))) result.push(option);
     }
     return result;
@@ -756,8 +819,11 @@ export struct PreferencePanel {
           if (opt.key==='privateBudgetMiB'||opt.key==='messageBudgetMiB') {
             Text(this.t('配额是上限，不会预分配空间；单服缓存也受本机私有缓存总上限约束。','Quotas are ceilings, not preallocated space. Per-server caches also obey the device private-cache limit.')).fontSize(12).fontColor($r('app.color.muted'))
           }
-          if (opt.key === 'background') {
-            Text(this.t('允许不等于已经在同步。','Permission does not mean syncing has started.')).fontSize(12).fontColor($r('app.color.muted'))
+          if (opt.key === 'systemNotifications') {
+            Text(this.t('关闭会撤回本机已有卡片，各服不能绕过；不会清空收件箱或修改另一台设备。','Turning this off withdraws this device’s cards. Server settings cannot bypass it; the inbox and other devices are unchanged.')).fontSize(12).fontColor($r('app.color.muted'))
+          }
+          if (opt.key === 'sound') {
+            Text(this.t('保存声音偏好；此商业鸿蒙版本只投递静默摘要，不提供单项声音或快捷同意。','The sound preference is saved. This commercial HarmonyOS edition delivers quiet summaries only, without individual sounds or quick approval.')).fontSize(12).fontColor($r('app.color.muted'))
           }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         if (!this.editable(opt,setting)) {
@@ -867,13 +933,33 @@ export struct PreferencePanel {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
   @Builder
+  notificationControls() {
+    Column({space:8}) {
+      this.locationTitle(this.target('notifications','permission','系统通知授权','System notification permission'),17,true)
+      Text(this.noticePermission==='enabled'?this.t('系统授权：已允许','System permission: allowed'):
+        this.noticePermission==='disabled'?this.t('系统授权：未允许','System permission: not allowed'):
+        this.t('系统授权：不可读取，未视为已允许','System permission: unavailable; no grant assumed')).fontSize(14).fontColor($r('app.color.muted'))
+      Text(this.t('只在本机应用前台、设备解锁且账号已核验时接收。后台受限、休眠或进程退出后不承诺送达；不会开启虚假后台资格。','Receive only while this device’s app is foreground, unlocked and the account is verified. Delivery is not promised during restricted background, sleep or process exit; no background entitlement is assumed.')).fontSize(14).fontColor($r('app.color.muted'))
+      Text(this.t('本机总开关优先于各服；继承、开启和关闭只影响此设备。关闭提醒不清空收件箱、不标记已读、不处理请求。','The device master switch overrides server choices. Inherit, on and off affect this device only. Disabling notifications does not empty the inbox, mark read or decide requests.')).fontSize(13).fontColor($r('app.color.muted'))
+      Flex({wrap:FlexWrap.Wrap}) {
+        Button(this.permissionBusy?this.t('正在读取授权…','Checking permission…'):this.t('授权本机提醒','Authorize device notifications'),{type:ButtonType.Normal}).height(40).fontSize(14)
+          .enabled(this.reveal&&!this.busy&&!this.permissionBusy&&this.noticePermission!=='enabled').onClick(()=>this.requestNoticePermission())
+        Button(this.t('刷新授权状态','Refresh permission'),{type:ButtonType.Normal}).height(40).fontSize(14)
+          .enabled(this.reveal&&!this.busy&&!this.permissionBusy).onClick(()=>this.refreshNoticePermission())
+      }
+      if (this.permissionMessage) { Text(this.permissionMessage).fontSize(13).fontColor($r('app.color.caution')) }
+      Text(this.t('此端仅有静默摘要和查看收件箱，点击正文只核对查看；不提供未经真机验证的同意按钮。大纲与计划暂无原生精确详情时，请在已支持的客户端或原站处理。','This host offers quiet summaries and inbox viewing only. A tap revalidates viewing; no unverified approval buttons are offered. When native exact outline or plan details are unavailable, use a supported client or the original site.')).fontSize(13).fontColor($r('app.color.muted'))
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+  @Builder
   categoryDetail(group: PreferenceCategory) {
     Column({space:11}) {
       this.locationTitle(this.target(group.id,'',group.zh,group.en),21,true)
       Text(this.t(group.hintZh,group.hintEn)).fontSize(13).fontColor($r('app.color.muted')).width('100%')
       if (group.id === 'connection' && !this.serverId) { this.networkOptions() }
+      if (group.id === 'notifications') { this.notificationControls() }
       if (group.id === 'sync') {
-        Text(this.t('此版本只在前台自动发现与跟踪，不运行原生消息后台同步或提醒。运行条件不阻断手动阅读，网页和旧版连接许可保持独立。','This edition discovers and tracks in the foreground only; native message background sync and alerts are unavailable. Run conditions do not block manual reading. Web and legacy connection consent remain separate.')).fontSize(14).fontColor($r('app.color.muted'))
+        Text(this.t('此版本只在前台自动发现与跟踪，不运行原生消息后台同步；已授权的系统提醒也只在前台接收。运行条件不阻断手动阅读，网页和旧版连接许可保持独立。','This edition discovers and tracks in the foreground only, without native background message sync. Authorized system alerts are also received only in the foreground. Run conditions do not block manual reading. Web and legacy connection consent remain separate.')).fontSize(14).fontColor($r('app.color.muted'))
         if (this.foregroundReasons().length>0) {
           Text(this.foregroundReasons().map((v: string)=>this.reason(v)).join(' / ')).fontSize(13).fontColor($r('app.color.muted'))
         }

@@ -399,6 +399,11 @@ internal class NativePages(private val a: MainActivity) {
                 val id = item.optString("actionId")
                 if (!opaqueId.matches(id)) continue
                 val name = when (item.optString("kind")) {
+                    "server" -> when (item.optString("detail")) {
+                        "outline" -> t("大纲变更提醒", "Outline change alert")
+                        "plan" -> t("计划审批提醒", "Plan approval alert")
+                        else -> t("服务器提醒", "Server alert")
+                    }
                     "done" -> t("任务完成提醒", "Task completion alert")
                     "waiting" -> t("等待处理提醒", "Waiting for input")
                     "chat" -> t("聊天提醒", "Chat alert")
@@ -450,11 +455,12 @@ internal class NativePages(private val a: MainActivity) {
                 )
                     a.openReader(s, target)
                 else {
+                    // Outline targetId is a blockId, with spaceId/pendingId. Neither is a narrator
+                    // route or a web URL; no verified native outline reader exists in this edition.
                     a.navigate("inbox", s.id)
-                    a.notice(
-                        "无法打开已复核的会话阅读页。已返回此服务器的收件箱。",
-                        "No verified reader is available for this target. Showing the server inbox.",
-                    )
+                    if (resolved?.optString("status") == "open" && resolved.optString("targetKind") == "outline")
+                        a.notice("大纲提醒已复核。请在此服务器的收件箱查看，或手动打开原页处理。", "Outline alert revalidated. View the server inbox or manually open the site to review it.")
+                    else a.notice("无法打开已复核的会话阅读页。已返回此服务器的收件箱。", "No verified reader is available for this target. Showing the server inbox.")
                 }
             }
         }

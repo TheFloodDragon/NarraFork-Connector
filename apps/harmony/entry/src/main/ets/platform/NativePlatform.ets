@@ -7,6 +7,7 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { i18n } from '@kit.LocalizationKit';
 import { AlertPort, AssetPort, incomingReceipt, NativeInboxNotice, NativeRememberConsent, NOTICE_TTL_MS, PendingNoticeRoutes, receiptAction, ScopedAssets, ScopedNotices } from './PlatformBoundary';
+import { NoticeCategory, Policy, notificationCategoryAllowed, notificationPolicyReply, notificationSwitch } from '../host/Connector';
 
 const BUNDLE: string = 'org.narrafork.connector';
 const NOTIFICATION_ID: number = 1; // OS identity is (id,label); label is derived from a random local partition, not a user or URL.
@@ -49,7 +50,7 @@ export async function notificationPermission(): Promise<NotificationPermissionSt
 }
 export async function requestNotificationPermission(ctx: common.UIAbilityContext): Promise<NotificationPermissionState> {
   try { await notificationManager.requestEnableNotification(ctx); }
-  catch (err) { if ((err as BusinessError).code === 1600004) return 'disabled'; return 'unavailable'; }
+  catch { /* Request completion or an error is not the actual OS grant. */ }
   return notificationPermission();
 }
 class OsAlerts implements AlertPort<common.UIAbilityContext> {
@@ -98,6 +99,21 @@ export function suppressUnverifiedNotifications(serverId: string, profile: strin
 export function reconcileNotificationScopes(allowed: (id: string, profile: string, epoch: number) => boolean): Promise<void> {
   noticeHandoff.reconcile(allowed);
   return notices.reconcile(event => allowed(event.serverId,event.profileId,event.authEpoch ?? -1));
+}
+export function reconcileNotificationPreferences(policy: Policy): Promise<void> {
+  const id = policy?.scope === 'server' ? policy.serverId : '';
+  if (typeof id !== 'string' || !notificationPolicyReply(policy,id)) return Promise.resolve();
+  if (!id) {
+    if (notificationSwitch(policy,'systemNotifications')) return Promise.resolve();
+    noticeHandoff.clear();
+    return notices.reconcile(() => false);
+  }
+  const allowed = (category: NoticeCategory): boolean => notificationCategoryAllowed(policy,category);
+  noticeHandoff.reconcilePreferences(id,allowed);
+  return notices.reconcile(event => event.serverId !== id || allowed(event.category ?? 'other'));
+}
+export function suppressUnknownServerNotifications(serverId: string, profile: string): Promise<void> {
+  return notices.clearIfUntracked(serverId,profile);
 }
 export function publishVerifiedInboxNotification(ctx: common.UIAbilityContext, event: NativeInboxNotice): Promise<boolean> { return notices.publish(ctx,event); }
 export function setNotificationForeground(value: boolean): void {

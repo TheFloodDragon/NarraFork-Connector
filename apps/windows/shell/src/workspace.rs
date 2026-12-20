@@ -1385,6 +1385,9 @@ mod tests {
             auth_epoch: 3,
             user_id: Some("account".into()),
             cleanup: None,
+            login_mode: None,
+            login_state: None,
+            verified_at: None,
         };
         let binding = server.web_binding().unwrap();
         assert!(binding_matches(&server, &binding));

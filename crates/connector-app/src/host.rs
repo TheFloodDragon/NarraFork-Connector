@@ -72,12 +72,112 @@ impl Engine {
     }
 }
 
-use crate::{lock, number, text, Engine, ProxySetting, Result, Server};
+use crate::{lock, number, text, Engine, LoginState, ProxySetting, Result, Server};
 use connector_assets::AssetStore;
 use connector_layout::{LayoutError, LayoutRequest, LayoutStore, VerifiedServer};
 use serde_json::{json, Value};
 
 impl Engine {
+    fn project_login(
+        &self,
+        s: &Server,
+        snapshot: Option<connector_service::LoginSnapshot>,
+        locked: bool,
+        online: bool,
+    ) -> (LoginState, Option<u64>) {
+        let current = snapshot.filter(|v| v.auth_epoch == s.auth_epoch);
+        let state = if locked {
+            LoginState::Locked
+        } else if s.cleanup.is_some() {
+            LoginState::Cleanup
+        } else if !s.selected {
+            LoginState::Disconnected
+        } else if current.is_some_and(|v| v.login_state == LoginState::Mismatch) {
+            LoginState::Mismatch
+        } else if !online {
+            LoginState::Offline
+        } else if s.login_mode.as_deref() == Some("web") {
+            // There is no trusted original-page /me event on legacy hosts. Never inspect its credentials.
+            LoginState::WebUnknown
+        } else if s.login_mode.as_deref() == Some("native") {
+            match current.map(|v| v.login_state) {
+                Some(LoginState::Verified) if s.user_id.is_none() => LoginState::Unverified,
+                Some(state) => state,
+                None => LoginState::Unavailable,
+            }
+        } else {
+            match current.map(|v| v.login_state) {
+                Some(state @ (LoginState::Checking | LoginState::Unavailable)) => state,
+                _ => LoginState::SignedOut,
+            }
+        };
+        let verified_at = if matches!(
+            state,
+            LoginState::Locked | LoginState::Cleanup | LoginState::Mismatch
+        ) {
+            None
+        } else {
+            current.and_then(|v| v.verified_at).or(s.verified_at)
+        };
+        (state, verified_at)
+    }
+    pub(crate) fn list_servers(&self) -> Result<Value> {
+        let _gate = lock(&self.mutations)?;
+        let rows = lock(&self.registry)?.list()?;
+        let (_, locked, online) = lock(&self.policy)?.device_state();
+        let mut result = Vec::with_capacity(rows.len());
+        for row in rows {
+            // Never hold the registry across the service lock: /me binds in the reverse direction.
+            let snapshot = self.services.login_snapshot(&row.id, row.auth_epoch).ok();
+            let current = lock(&self.registry)?.get(&row.id)?;
+            let (state, verified_at) = self.project_login(&current, snapshot, locked, online);
+            let mut data = json!(current);
+            data["loginState"] = json!(state);
+            data["verifiedAt"] = json!(verified_at);
+            if matches!(
+                state,
+                LoginState::Locked | LoginState::Cleanup | LoginState::Mismatch
+            ) {
+                data["userId"] = Value::Null;
+            }
+            result.push(data);
+        }
+        Ok(json!(result))
+    }
+    pub(crate) fn login_status(&self, request: &Value) -> Result<Value> {
+        if !request
+            .as_object()
+            .is_some_and(|r| r.len() == 2 && r.contains_key("serverId"))
+        {
+            return Err("invalidRequestFields".into());
+        }
+        let _gate = lock(&self.mutations)?;
+        let id = text(request, "serverId")?;
+        let before = lock(&self.registry)?.get(id)?;
+        let mut data = match self.services.request(request) {
+            Ok(value) => value,
+            Err(e) if e == "notSelected" => {
+                json!({"authEpoch":before.auth_epoch,"probe":"deferred","errorCode":0,
+                "verified":false,"cacheKeyMounted":false,"legacySocketConsent":false,"tracking":null,"feed":null})
+            }
+            Err(e) => return Err(e),
+        };
+        let snapshot =
+            serde_json::from_value::<connector_service::LoginSnapshot>(data.clone()).ok();
+        let current = lock(&self.registry)?.get(id)?;
+        let (_, locked, online) = lock(&self.policy)?.device_state();
+        let (state, verified_at) = self.project_login(&current, snapshot, locked, online);
+        data["authEpoch"] = json!(current.auth_epoch);
+        data["loginMode"] = json!(current.login_mode);
+        data["loginState"] = json!(state);
+        data["verifiedAt"] = json!(verified_at);
+        data["verified"] = json!(state == LoginState::Verified);
+        if state != LoginState::Verified {
+            data["tracking"] = Value::Null;
+            data["feed"] = Value::Null;
+        }
+        Ok(data)
+    }
     pub(crate) fn reserve_native_login(&self, id: &str, epoch: u64) -> Result<()> {
         let _gate = lock(&self.mutations)?;
         lock(&self.registry)?

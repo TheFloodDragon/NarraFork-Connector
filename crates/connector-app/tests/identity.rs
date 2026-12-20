@@ -168,6 +168,112 @@ fn unsupported_registry_does_not_overwrite_future_data_or_disclose_errors() {
 }
 
 #[test]
+fn login_snapshot_is_read_only_and_historical_binding_is_never_current_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open(dir.path()).unwrap();
+    let s = add(&e, "https://fixture.invalid/mount/");
+    let id = s["id"].as_str().unwrap();
+    let row = |e: &Engine| call(e, json!({"op":"list"}))["data"][0].clone();
+    assert_eq!(row(&e)["loginState"], "locked");
+    assert_eq!(row(&e)["loginMode"], Value::Null);
+    let update = |locked, online| {
+        let r = native(
+            &e,
+            json!({"op":"device.update","locked":locked,"online":online,"foreground":false,"powerSaving":false}),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    update(false, true);
+    assert_eq!(row(&e)["loginState"], "disconnected");
+    let db = rusqlite::Connection::open(dir.path().join("servers.sqlite3")).unwrap();
+    db.execute("UPDATE servers SET login_mode='native',user_id='historical-account',verified_at=1700000000000 WHERE id=?1", [id]).unwrap();
+    assert_eq!(call(&e, json!({"op":"connect","serverId":id}))["ok"], true);
+    let current = row(&e);
+    assert_eq!(current["loginMode"], "native");
+    assert_eq!(current["loginState"], "unverified");
+    assert_eq!(current["userId"], "historical-account");
+    assert_eq!(current["verifiedAt"], 1700000000000u64);
+    let status = call(&e, json!({"op":"service.status","serverId":id}))["data"].clone();
+    for key in ["loginMode", "loginState", "verifiedAt"] {
+        assert_eq!(status[key], current[key]);
+    }
+    assert_eq!(status["verified"], false);
+    assert_eq!(status["probe"], "deferred");
+    assert_eq!(row(&e), current);
+    update(false, false);
+    assert_eq!(row(&e)["loginState"], "offline");
+    assert_eq!(row(&e)["verifiedAt"], current["verifiedAt"]);
+    update(true, true);
+    assert_eq!(row(&e)["loginState"], "locked");
+    assert_eq!(row(&e)["userId"], Value::Null);
+    assert_eq!(row(&e)["verifiedAt"], Value::Null);
+    update(false, true);
+    assert_eq!(
+        call(&e, json!({"op":"disconnect","serverId":id}))["ok"],
+        true
+    );
+    assert_eq!(row(&e)["loginState"], "disconnected");
+    assert_eq!(row(&e)["verifiedAt"], current["verifiedAt"]);
+    let stale = call(
+        &e,
+        json!({"op":"service.status","serverId":id,"verified":true}),
+    );
+    assert_eq!(stale["error"], "invalidRequestFields");
+    drop(e);
+    let reopened = Engine::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened.server(id).unwrap().verified_at,
+        Some(1700000000000)
+    );
+    assert_eq!(row(&reopened)["loginState"], "locked");
+}
+
+#[test]
+fn original_page_mode_remains_unknown_and_cleanup_clears_its_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open(dir.path()).unwrap();
+    let s = add(&e, "https://fixture.invalid/subpath/");
+    let id = s["id"].as_str().unwrap();
+    assert_eq!(
+        native(
+            &e,
+            json!({"op":"device.update","locked":false,"online":true,"foreground":false,"powerSaving":false})
+        )["ok"],
+        true
+    );
+    assert_eq!(call(&e, json!({"op":"connect","serverId":id}))["ok"], true);
+    assert_eq!(
+        call(&e, json!({"op":"list"}))["data"][0]["loginState"],
+        "signedOut"
+    );
+    assert_eq!(call(&e, json!({"op":"open","serverId":id}))["ok"], true);
+    let before = call(&e, json!({"op":"list"}))["data"][0].clone();
+    assert_eq!(before["loginMode"], "web");
+    assert_eq!(before["loginState"], "webUnknown");
+    let status = call(&e, json!({"op":"service.status","serverId":id}))["data"].clone();
+    assert_eq!(status["loginMode"], "web");
+    assert_eq!(status["loginState"], "webUnknown");
+    assert_eq!(status["verified"], false);
+    assert_eq!(status["probe"], "deferred");
+    let pending = call(&e, json!({"op":"logout","serverId":id}))["data"].clone();
+    let cleared = call(&e, json!({"op":"list"}))["data"][0].clone();
+    assert_eq!(cleared["loginState"], "cleanup");
+    assert_eq!(cleared["userId"], Value::Null);
+    assert_eq!(cleared["verifiedAt"], Value::Null);
+    assert_eq!(
+        native(
+            &e,
+            json!({"op":"cleaned","serverId":id,"authEpoch":pending["authEpoch"],"profile":pending["profile"]})
+        )["ok"],
+        true
+    );
+    let after = call(&e, json!({"op":"list"}))["data"][0].clone();
+    assert_eq!(after["loginMode"], Value::Null);
+    assert_eq!(after["loginState"], "disconnected");
+    assert_ne!(after["profile"], before["profile"]);
+}
+
+#[test]
 fn no_management_command_can_supply_an_identity_and_errors_never_echo_the_request() {
     let d = tempfile::tempdir().unwrap();
     let e = Engine::open(d.path()).unwrap();

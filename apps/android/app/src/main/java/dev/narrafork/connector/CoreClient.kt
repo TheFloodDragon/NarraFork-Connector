@@ -195,9 +195,10 @@ internal class CoreClient(context: Context) : Closeable {
     }
 
     fun request(json: JSONObject, callback: (JSONObject) -> Unit) = jsonCall(json, false, callback)
-    fun nativeRequest(json: JSONObject, callback: (JSONObject) -> Unit = {}) = jsonCall(json, true, callback)
+    fun nativeRequest(json: JSONObject, maySubmit: (() -> Boolean)? = null, callback: (JSONObject) -> Unit = {}) =
+        jsonCall(json, true, callback, maySubmit)
 
-    private fun jsonCall(json: JSONObject, trusted: Boolean, callback: (JSONObject) -> Unit) {
+    private fun jsonCall(json: JSONObject, trusted: Boolean, callback: (JSONObject) -> Unit, maySubmit: (() -> Boolean)? = null) {
         // Snapshot the mutable object before giving control back to the caller.
         val snapshot = json.toString()
         val op = json.optString("op"); val id = json.optString("serverId")
@@ -209,6 +210,7 @@ internal class CoreClient(context: Context) : Closeable {
             !trusted && op == "reader.release" -> wireInteger(json.opt("paneHandle"))?.let { queue.revoke(id, it) }
         } }
         fun invoke(h: Long): JSONObject {
+            if (maySubmit != null && !maySubmit()) return failure("decisionCancelled")
             val bytes = CoreUtf8.encode(snapshot)
             try {
                 val result = if (trusted) CoreBindings.nativeRequest(h, bytes) else CoreBindings.request(h, bytes)
@@ -224,10 +226,11 @@ internal class CoreClient(context: Context) : Closeable {
             is RejectedExecutionException -> "coreBusy"
             else -> "coreUnavailable"
         })
-        if (!trusted && (op == "reader.view" || op == "reader.page")) {
-            // Revocation still discards the private result, but the reader must release its busy slot.
+        if ((!trusted && (op == "reader.view" || op == "reader.page")) || (trusted && op == "service.decide")) {
+            // Decisions do not block ordered device revocation while the network is slow. A lease
+            // has no retry; the final admission guard prevents delayed submission after a gesture.
             queue.lease(id, wireInteger(json.opt("paneHandle")), ::opened, ::invoke, ::error, callback,
-                onCancelled = { callback(failure("readerCancelled")) })
+                onCancelled = { callback(failure(if (op == "service.decide") "decisionCancelled" else "readerCancelled")) })
         } else {
             queue.submit({ try { invoke(opened()) } catch (e: LinkageError) { error(e) }
                 catch (e: Exception) { error(e) } }, callback, skipIfClosed = !trusted && op != "reader.release",

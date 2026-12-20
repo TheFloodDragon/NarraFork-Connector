@@ -7,7 +7,7 @@ use crate::{
     preload::{Binding, RenderMode, Reservation, Reservations},
     workspace::{self, Slot},
 };
-use connector_app::Engine;
+use connector_app::{Engine, LoginState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -39,6 +39,12 @@ pub struct Server {
     pub auth_epoch: u64,
     pub user_id: Option<String>,
     pub cleanup: Option<String>,
+    #[serde(default)]
+    pub login_mode: Option<String>,
+    #[serde(default)]
+    pub login_state: Option<LoginState>,
+    #[serde(default)]
+    pub verified_at: Option<u64>,
 }
 impl Server {
     pub(crate) fn web_binding(&self) -> Option<Binding> {
@@ -139,6 +145,42 @@ pub fn core(e: &Engine, q: Value, native: bool) -> Reply {
     } else {
         Err(v["error"].as_str().unwrap_or("invalidCoreReply").to_owned())
     }
+}
+fn login_status_projection(server: &Server, data: &Value) -> Reply {
+    if data["authEpoch"].as_u64() != Some(server.auth_epoch) {
+        return Err("notVerified".into());
+    }
+    let verified = data["verified"].as_bool().ok_or("invalidCoreReply")?;
+    let allowed = data["legacySocketConsent"]
+        .as_bool()
+        .ok_or("invalidCoreReply")?;
+    let login_mode: Option<String> =
+        serde_json::from_value(data["loginMode"].clone()).map_err(|_| "invalidCoreReply")?;
+    let login_state: LoginState =
+        serde_json::from_value(data["loginState"].clone()).map_err(|_| "invalidCoreReply")?;
+    let verified_at: Option<u64> =
+        serde_json::from_value(data["verifiedAt"].clone()).map_err(|_| "invalidCoreReply")?;
+    if login_mode
+        .as_deref()
+        .is_some_and(|v| !matches!(v, "web" | "native"))
+        || verified_at.is_some_and(|v| v == 0 || v > 253402300799999)
+    {
+        return Err("invalidCoreReply".into());
+    }
+    if login_mode != server.login_mode {
+        return Err("notVerified".into());
+    }
+    let hidden = matches!(
+        login_state,
+        LoginState::Locked | LoginState::Cleanup | LoginState::Mismatch
+    );
+    Ok(
+        json!({"authEpoch":server.auth_epoch,"loginMode":login_mode,"loginState":login_state,
+        "verifiedAt":if hidden {None} else {verified_at},
+        "verified":verified && login_state == LoginState::Verified && login_mode.as_deref() == Some("native")
+            && server.selected && server.cleanup.is_none() && server.user_id.is_some(),
+        "legacySocketConsent":allowed}),
+    )
 }
 fn servers(e: &Engine) -> Result<Vec<Server>, String> {
     serde_json::from_value(core(e, json!({"op":"list"}), false)?)
@@ -682,17 +724,7 @@ impl Worker {
             json!({"op":"service.status","serverId":server.id}),
             false,
         )?;
-        let verified = data["verified"].as_bool().ok_or("invalidCoreReply")?;
-        let allowed = data["legacySocketConsent"]
-            .as_bool()
-            .ok_or("invalidCoreReply")?;
-        if data["authEpoch"].as_u64() != Some(server.auth_epoch) {
-            return Err("notVerified".into());
-        }
-        Ok(
-            json!({"authEpoch":server.auth_epoch,"verified":verified && server.user_id.is_some(),
-            "legacySocketConsent":allowed}),
-        )
+        login_status_projection(server, &data)
     }
     fn reader_streaming(&self, server: Server, allow: bool, generation: u64) -> Reply {
         if self.reader_status(&server)?["verified"] != true {
@@ -1825,7 +1857,11 @@ fn prove_manager(
     // Own the allocation even when the COM call fails after setting its out pointer.
     let allocation = webview2_com::CoTaskMemPWSTR::from(p);
     result.map_err(|error| {
-        StartupFailure::capture(StartupStage::ManagerUserData, StartupReason::Unverified, &error)
+        StartupFailure::capture(
+            StartupStage::ManagerUserData,
+            StartupReason::Unverified,
+            &error,
+        )
     })?;
     if p.is_null() {
         return Err(StartupFailure::new(
@@ -1834,7 +1870,11 @@ fn prove_manager(
         ));
     }
     let got = unsafe { windows::core::PCWSTR(p.0).to_string() }.map_err(|error| {
-        StartupFailure::capture(StartupStage::ManagerUserData, StartupReason::Unverified, &error)
+        StartupFailure::capture(
+            StartupStage::ManagerUserData,
+            StartupReason::Unverified,
+            &error,
+        )
     })?;
     drop(allocation);
     verify_manager_directory(Path::new(&got), expected)?;
@@ -1844,19 +1884,39 @@ fn prove_manager(
     let settings = unsafe { controller.CoreWebView2() }
         .and_then(|view| unsafe { view.Settings() })
         .map_err(|error| {
-            StartupFailure::capture(StartupStage::ManagerSettings, StartupReason::Unavailable, &error)
+            StartupFailure::capture(
+                StartupStage::ManagerSettings,
+                StartupReason::Unavailable,
+                &error,
+            )
         })?;
     unsafe { settings.SetIsZoomControlEnabled(false) }.map_err(|error| {
-        StartupFailure::capture(StartupStage::ManagerSettings, StartupReason::Unavailable, &error)
+        StartupFailure::capture(
+            StartupStage::ManagerSettings,
+            StartupReason::Unavailable,
+            &error,
+        )
     })?;
     let settings = settings.cast::<ICoreWebView2Settings3>().map_err(|error| {
-        StartupFailure::capture(StartupStage::ManagerSettings, StartupReason::Unsupported, &error)
+        StartupFailure::capture(
+            StartupStage::ManagerSettings,
+            StartupReason::Unsupported,
+            &error,
+        )
     })?;
     unsafe { settings.SetAreBrowserAcceleratorKeysEnabled(false) }.map_err(|error| {
-        StartupFailure::capture(StartupStage::ManagerSettings, StartupReason::Unavailable, &error)
+        StartupFailure::capture(
+            StartupStage::ManagerSettings,
+            StartupReason::Unavailable,
+            &error,
+        )
     })?;
     unsafe { controller.SetZoomFactor(1.0) }.map_err(|error| {
-        StartupFailure::capture(StartupStage::ManagerZoom, StartupReason::Unavailable, &error)
+        StartupFailure::capture(
+            StartupStage::ManagerZoom,
+            StartupReason::Unavailable,
+            &error,
+        )
     })?;
     Ok(())
 }
@@ -1888,12 +1948,13 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
     if !native::runtime_allowed() {
         return Err("unsafeWebViewConfiguration".into());
     }
-    let root = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|error| {
-            StartupFailure::capture(StartupStage::ProfileRoot, StartupReason::Unavailable, &error)
-        })?;
+    let root = app.path().app_local_data_dir().map_err(|error| {
+        StartupFailure::capture(
+            StartupStage::ProfileRoot,
+            StartupReason::Unavailable,
+            &error,
+        )
+    })?;
     let parts = match Partitions::open(&root) {
         Ok(parts) => parts,
         Err(error)
@@ -1921,12 +1982,14 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
     })?;
     let engine = {
         let key = os::proxy_settings_key().ok();
-        Arc::new(Engine::open_with_proxy_key(
-            &root.join("core"),
-            key.as_ref()
-                .and_then(|bytes| bytes.as_slice().try_into().ok()),
+        Arc::new(
+            Engine::open_with_proxy_key(
+                &root.join("core"),
+                key.as_ref()
+                    .and_then(|bytes| bytes.as_slice().try_into().ok()),
+            )
+            .map_err(|code| StartupFailure::local(StartupStage::Core, &code))?,
         )
-        .map_err(|code| StartupFailure::local(StartupStage::Core, &code))?)
     };
     // WebView2 caches environment options per user-data folder. Capture active routing before
     // creating even the manager environment; network.set only changes the next app start.
@@ -2009,17 +2072,29 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
         })
         .build()
         .map_err(|error| {
-            StartupFailure::capture(StartupStage::ManagerCreate, StartupReason::Unavailable, &error)
+            StartupFailure::capture(
+                StartupStage::ManagerCreate,
+                StartupReason::Unavailable,
+                &error,
+            )
         })?;
     let (ok, checked) = mpsc::sync_channel(1);
     win.with_webview(move |v| {
         let _ = ok.send(prove_manager(v, &dir));
     })
     .map_err(|error| {
-        StartupFailure::capture(StartupStage::ManagerVerify, StartupReason::Unverified, &error)
+        StartupFailure::capture(
+            StartupStage::ManagerVerify,
+            StartupReason::Unverified,
+            &error,
+        )
     })?;
     checked.recv().map_err(|error| {
-        StartupFailure::capture(StartupStage::ManagerVerify, StartupReason::Unavailable, &error)
+        StartupFailure::capture(
+            StartupStage::ManagerVerify,
+            StartupReason::Unavailable,
+            &error,
+        )
     })??;
     host.manager_ready.store(true, Ordering::Release);
     win.navigate(
@@ -2034,7 +2109,11 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
             })?,
     )
     .map_err(|error| {
-        StartupFailure::capture(StartupStage::ManagerNavigate, StartupReason::Unavailable, &error)
+        StartupFailure::capture(
+            StartupStage::ManagerNavigate,
+            StartupReason::Unavailable,
+            &error,
+        )
     })?;
     if host.unlocked.load(Ordering::SeqCst) {
         let manager = win.clone();
@@ -2199,8 +2278,16 @@ mod tests {
                 StartupReason::DirectoryMismatch,
             ),
         );
-        assert!(!failure.to_string().contains(&expected.path().display().to_string()));
-        assert!(!failure.to_string().contains(&other.path().display().to_string()));
+        assert!(
+            !failure
+                .to_string()
+                .contains(&expected.path().display().to_string())
+        );
+        assert!(
+            !failure
+                .to_string()
+                .contains(&other.path().display().to_string())
+        );
     }
 
     #[test]
@@ -2209,8 +2296,16 @@ mod tests {
         let absent = root.path().join("not-created");
         let expected = verify_manager_directory(root.path(), &absent).unwrap_err();
         let reported = verify_manager_directory(&absent, root.path()).unwrap_err();
-        assert!(expected.to_string().starts_with("MANAGER_EXPECTED_DIRECTORY:UNAVAILABLE"));
-        assert!(reported.to_string().starts_with("MANAGER_REPORTED_DIRECTORY:UNAVAILABLE"));
+        assert!(
+            expected
+                .to_string()
+                .starts_with("MANAGER_EXPECTED_DIRECTORY:UNAVAILABLE")
+        );
+        assert!(
+            reported
+                .to_string()
+                .starts_with("MANAGER_REPORTED_DIRECTORY:UNAVAILABLE")
+        );
         assert!(!expected.to_string().contains("not-created"));
         assert!(!reported.to_string().contains("not-created"));
     }
@@ -2261,6 +2356,87 @@ mod tests {
         ] {
             assert!(validate(&q).is_err());
         }
+    }
+    fn login_fixture() -> (Server, Value) {
+        let server: Server = serde_json::from_value(json!({"id":"a".repeat(32),"profile":"b".repeat(32),
+            "name":"Fixture","url":"https://fixture.invalid/mount/","selected":true,"authEpoch":7,
+            "userId":"old-subject","cleanup":null,"loginMode":"native","loginState":"unverified","verifiedAt":1700000000000u64})).unwrap();
+        let data = json!({"authEpoch":7,"loginMode":"native","loginState":"unverified","verifiedAt":1700000000000u64,
+            "verified":false,"legacySocketConsent":false});
+        (server, data)
+    }
+    #[test]
+    fn login_list_preserves_the_snapshot_but_never_uses_user_id_as_current_proof() {
+        let (server, data) = login_fixture();
+        assert_eq!(server.login_state, Some(LoginState::Unverified));
+        assert_eq!(server.verified_at, Some(1700000000000));
+        let status = login_status_projection(&server, &data).unwrap();
+        assert_eq!(status["loginState"], "unverified");
+        assert_eq!(status["verified"], false);
+        assert_eq!(status["verifiedAt"], data["verifiedAt"]);
+        let mut verified = data;
+        verified["loginState"] = json!("verified");
+        verified["verified"] = json!(true);
+        assert_eq!(
+            login_status_projection(&server, &verified).unwrap()["verified"],
+            true
+        );
+        let mut missing = server;
+        missing.user_id = None;
+        assert_eq!(
+            login_status_projection(&missing, &verified).unwrap()["verified"],
+            false
+        );
+    }
+    #[test]
+    fn login_status_hides_private_history_and_requires_the_current_mode_and_epoch() {
+        let (server, original) = login_fixture();
+        for state in ["locked", "cleanup", "mismatch"] {
+            let mut data = original.clone();
+            data["loginState"] = json!(state);
+            data["verified"] = json!(true);
+            let projected = login_status_projection(&server, &data).unwrap();
+            assert_eq!(projected["verifiedAt"], Value::Null);
+            assert_eq!(projected["verified"], false);
+        }
+        let mut data = original.clone();
+        data["authEpoch"] = json!(8);
+        assert_eq!(
+            login_status_projection(&server, &data).unwrap_err(),
+            "notVerified"
+        );
+        data = original.clone();
+        data["loginMode"] = json!("web");
+        assert_eq!(
+            login_status_projection(&server, &data).unwrap_err(),
+            "notVerified"
+        );
+        for patch in [
+            json!({"loginMode":true}),
+            json!({"loginState":"signedIn"}),
+            json!({"verifiedAt":-1}),
+            json!({"verifiedAt":0}),
+            json!({"verifiedAt":253402300800000u64}),
+        ] {
+            let mut data = original.clone();
+            for (key, value) in patch.as_object().unwrap() {
+                data[key] = value.clone();
+            }
+            assert_eq!(
+                login_status_projection(&server, &data).unwrap_err(),
+                "invalidCoreReply"
+            );
+        }
+        let mut web = server;
+        web.login_mode = Some("web".into());
+        let mut data = original;
+        data["loginMode"] = json!("web");
+        data["loginState"] = json!("webUnknown");
+        data["verified"] = json!(true);
+        assert_eq!(
+            login_status_projection(&web, &data).unwrap()["verified"],
+            false
+        );
     }
     #[test]
     fn manager_reader_commands_keep_scope_and_consent_narrow() {
