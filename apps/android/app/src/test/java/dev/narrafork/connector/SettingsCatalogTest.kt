@@ -21,13 +21,14 @@ class SettingsCatalogTest {
         "preloadWebPage", "backgroundWebRendering", "systemNotifications",
     )
     private val shared = listOf(
-        "background", "autoFollowActive", "status", "messages", "chat", "review", "notifyWaiting", "notifyChat", "sound", "cacheMessages",
+        "background", "autoFollowActive", "autoFollowUnread", "status", "messages", "chat", "review",
+        "notifyDone", "notifyWaiting", "notifyChat", "sound", "allowApprove", "cacheMessages",
         "messageBudgetMiB", "retentionDays", "offlineLeaseMinutes", "hotLimit", "activityLimit",
         "notifyServer", "notifyOutline", "notifyPlan", "quickOutline", "quickPlan",
     )
     private val retired = listOf(
         "git", "tasks", "prefetch", "gitLimit", "gitIntervalSeconds", "taskIntervalSeconds", "publicBudgetMiB", "accelerate",
-        "notifyDone", "notifyReview", "allowApprove", "quietEnabled", "quietStart", "quietEnd",
+        "notifyReview", "quietEnabled", "quietStart", "quietEnd",
     )
 
     private fun rows(keys: List<String>) = JSONObject().apply {
@@ -38,9 +39,9 @@ class SettingsCatalogTest {
     // Real Android editions are always tested with the explicit android factory below.
     private val complete = SettingsCapabilities(true, true, true, true, true)
     private val backgroundOnly = listOf("background", "status", "messages", "chat", "review")
-    private val alertsOnly = listOf("notifyWaiting", "notifyChat", "sound")
+    private val alertsOnly = listOf("notifyDone", "notifyWaiting", "notifyChat", "sound", "allowApprove")
     private val foregroundConditions = listOf("pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving")
-    private val automaticTracking = listOf("autoFollowActive", "hotLimit", "activityLimit")
+    private val automaticTracking = listOf("autoFollowActive", "autoFollowUnread", "hotLimit", "activityLimit")
 
     private fun catalogKeys(group: SettingsGroup, server: Boolean, rows: JSONObject, capabilities: SettingsCapabilities = complete) =
         SettingsCatalog.keys(group, server, rows, capabilities)
@@ -66,7 +67,7 @@ class SettingsCatalogTest {
 
     @Test fun allCatalogPoliciesHaveOneHomeInStableDisplayOrder() {
         val all = device + shared
-        assertEquals(35, all.size)
+assertEquals(38, all.size)
         val forward = rows(all)
         val reverse = rows(all.reversed())
         val visible = visible(false, forward)
@@ -85,10 +86,8 @@ class SettingsCatalogTest {
         for (group in groups) assertEquals(catalogKeys(group, false, forward), catalogKeys(group, false, reverse))
 
         assertEquals(listOf("preloadWebPage", "backgroundWebRendering"), catalogKeys(SettingsGroup.WORKSPACE, false, forward).takeLast(2))
-        assertEquals(listOf("systemNotifications", "notifyServer", "notifyOutline", "notifyPlan", "notifyWaiting", "notifyChat", "sound"),
-            catalogKeys(SettingsGroup.NOTIFICATIONS, false, forward))
-        assertEquals(listOf("notifyServer", "notifyOutline", "notifyPlan", "notifyWaiting", "notifyChat", "quickOutline", "quickPlan", "sound"),
-            catalogKeys(SettingsGroup.NOTIFICATIONS, true, forward))
+assertEquals(listOf("systemNotifications","notifyServer","notifyOutline","notifyPlan","notifyDone","notifyWaiting","notifyChat","sound","allowApprove"), catalogKeys(SettingsGroup.NOTIFICATIONS,false,forward))
+assertEquals(listOf("notifyServer","notifyOutline","notifyPlan","notifyDone","notifyWaiting","notifyChat","quickOutline","quickPlan","sound","allowApprove"), catalogKeys(SettingsGroup.NOTIFICATIONS,true,forward))
         assertTrue("offlineLeaseMinutes" in catalogKeys(SettingsGroup.STORAGE, false, forward))
     }
 
@@ -142,7 +141,7 @@ class SettingsCatalogTest {
         val all = device + shared
         val hidden = retired + "unrecognisedFutureKey"
         val rows = rows(all + hidden)
-        assertEquals(14, retired.size)
+        assertEquals(12, retired.size)
         assertEquals((all + retired).size, (all + retired).distinct().size)
         assertEquals((all - NotificationPolicy.quickKeys).sorted(), visible(false, rows).sorted())
         assertEquals(shared.sorted(), visible(true, rows).sorted())
@@ -287,7 +286,7 @@ class SettingsCatalogTest {
                 assertEquals(selection.advanced.isNotEmpty(), selection.expanded)
                 assertTrue(catalogMatches(group, query, server, rows, capabilities))
             }
-            for (hidden in backgroundOnly + (if (server) emptyList() else NotificationPolicy.quickKeys.toList()) + "shortcutMode" + retired + "unknown") {
+for (hidden in (if(server)emptyList()else NotificationPolicy.quickKeys.toList()) + "shortcutMode" + retired + "unknown") {
                 val selection = SettingsCatalog.detailSelection(group, hidden, false, server, rows, capabilities)
                 assertFalse(hidden in selection.basic + selection.advanced)
             }
@@ -364,6 +363,23 @@ class SettingsCatalogTest {
         }
     }
 
+    @Test fun modifiedFilterKeepsExplicitFalseAndZeroButNotInheritedOrUnsupportedRows() = androidMatrix { _, _, capabilities ->
+        val rows = JSONObject().put("notifyDone", overrideRow(false))
+            .put("notifyWaiting", overrideRow(null).put("value", true))
+            .put("allowApprove", overrideRow(false).put("supported", false))
+            .put("messageBudgetMiB", overrideRow(0).put("type", "integer"))
+            .put("autoFollowUnread", JSONObject().put("scope", "both"))
+            .put("shortcutMode", overrideRow(false))
+        val original = rows.toString()
+        val index = SettingsCatalog.searchRows("", true, rows, capabilities)
+        assertEquals(listOf("notifyDone", "messageBudgetMiB"), SettingsCatalog.modifiedRows(index, rows).map { it.key })
+        val query = SettingsCatalog.searchRows("完成通知", true, rows, capabilities)
+        assertEquals(listOf("notifyDone"), SettingsCatalog.modifiedRows(query, rows).map { it.key })
+        assertEquals(original, rows.toString())
+        rows.getJSONObject("notifyDone").put("override", JSONObject.NULL)
+        assertTrue(SettingsCatalog.modifiedRows(query, rows).isEmpty())
+    }
+
     @Test fun directoryAndCategoryRoundTripRetainsIndependentPresentationContext() {
         val state = NativeSettings.ViewState()
         val directory = state.page(null).apply {
@@ -421,7 +437,7 @@ class SettingsCatalogTest {
         val state = NativeSettings.ViewState()
         val pages = (listOf<SettingsGroup?>(null) + groups).map { group ->
             state.page(group).apply {
-                query = "old-scope"; advanced = true; focusTarget = "row:hotLimit"; focusControl = 1; scrollY = 400
+                query = "old-scope"; modifiedOnly = true; advanced = true; focusTarget = "row:hotLimit"; focusControl = 1; scrollY = 400
                 selectionStart = 1; selectionEnd = 4; locateKey = "hotLimit"
             }
         }
@@ -431,7 +447,7 @@ class SettingsCatalogTest {
         assertFalse(state.pending); assertEquals("", state.status); assertNull(state.focusKey)
         assertNull(state.latest); assertEquals(0, state.drafts.length()); assertNull(state.listener); assertEquals(0L, state.savedSequence)
         for (page in pages) {
-            assertEquals("", page.query); assertFalse(page.advanced); assertNull(page.focusTarget); assertEquals(-1, page.focusControl)
+            assertEquals("", page.query); assertFalse(page.modifiedOnly); assertFalse(page.advanced); assertNull(page.focusTarget); assertEquals(-1, page.focusControl)
             assertEquals(0, page.scrollY); assertEquals(0, page.selectionStart); assertEquals(0, page.selectionEnd); assertNull(page.locateKey)
         }
         assertNotSame(pages.first(), state.page(null))
@@ -464,8 +480,8 @@ class SettingsCatalogTest {
             check(bundled, wide, SettingsCapabilities.android(bundledBrowser = bundled, wideLayout = wide))
     }
 
-    @Test fun androidCapabilitiesAllowForegroundAlertsButNeverClaimBackgroundOrShortcuts() = androidMatrix { bundled, wide, capabilities ->
-        assertFalse(capabilities.nativeMessageBackground)
+    @Test fun androidCapabilitiesExposeNativeSyncAndAlertsButNeverKeyboardShortcuts() = androidMatrix { bundled, wide, capabilities ->
+        assertTrue(capabilities.nativeMessageBackground)
         assertTrue(capabilities.nativeMessageNotifications)
         assertFalse(capabilities.keyboardShortcuts)
         assertEquals(!bundled, capabilities.restoreLayout)
@@ -478,12 +494,12 @@ class SettingsCatalogTest {
         // A policy value, inactive row or inconsistent server fact cannot grant a host capability.
         for (key in all) rows.getJSONObject(key).put("value", true).put("active", false).put("eligible", true)
         val layoutHidden = if (bundled) listOf("restoreLayout", "maxPanes") else if (!wide) listOf("maxPanes") else emptyList()
-        val hidden = backgroundOnly + "shortcutMode" + layoutHidden
-        assertEquals((all - hidden.toSet() - NotificationPolicy.quickKeys).sorted(), visible(false, rows, capabilities).sorted())
-        assertEquals(if (bundled) 25 else if (wide) 27 else 26, visible(false, rows, capabilities).size)
-        assertEquals((shared - hidden.toSet()).sorted(), visible(true, rows, capabilities).sorted())
-        assertEquals(15, visible(true, rows, capabilities).size)
-        assertEquals(listOf(SettingsGroup.SYNC, SettingsGroup.NOTIFICATIONS, SettingsGroup.STORAGE), catalogGroups(true, rows, capabilities))
+val hidden = listOf("shortcutMode") + layoutHidden
+assertEquals((all-hidden.toSet()-NotificationPolicy.quickKeys).sorted(),visible(false,rows,capabilities).sorted())
+assertEquals(if(bundled)33 else if(wide)35 else 34,visible(false,rows,capabilities).size)
+assertEquals(shared.sorted(),visible(true,rows,capabilities).sorted())
+assertEquals(23,visible(true,rows,capabilities).size)
+assertEquals(serverGroups,catalogGroups(true,rows,capabilities))
         assertTrue(SettingsGroup.WORKSPACE in catalogGroups(false, rows, capabilities))
         assertEquals(listOf("preloadWebPage", "backgroundWebRendering"), catalogKeys(SettingsGroup.WORKSPACE, false, rows, capabilities).takeLast(2))
         assertTrue(catalogKeys(SettingsGroup.WORKSPACE, true, rows, capabilities).isEmpty())
@@ -492,9 +508,15 @@ class SettingsCatalogTest {
 
     @Test fun androidForegroundConditionsAndLimitsStayVisibleWithoutBackgroundEligibility() = androidMatrix { _, _, capabilities ->
         val rows = rows(device + shared)
-        assertEquals(listOf("autoFollowActive") + foregroundConditions + listOf("hotLimit", "activityLimit"),
+        for (key in backgroundOnly + alertsOnly + automaticTracking) {
+            rows.getJSONObject(key).put("eligible", false).put("active", false)
+                .put("blockedReasons", JSONArray(listOf("ineligible", "notificationPermissionDenied")))
+        }
+        val serviceKeys = listOf("background", "autoFollowActive", "autoFollowUnread", "status", "messages", "chat", "review")
+        assertEquals(serviceKeys + foregroundConditions + listOf("hotLimit", "activityLimit"),
             catalogKeys(SettingsGroup.SYNC, false, rows, capabilities))
-        assertEquals(automaticTracking, catalogKeys(SettingsGroup.SYNC, true, rows, capabilities))
+        assertEquals(serviceKeys + listOf("hotLimit", "activityLimit"), catalogKeys(SettingsGroup.SYNC, true, rows, capabilities))
+        assertEquals(listOf("notifyServer","notifyOutline","notifyPlan","notifyDone","notifyWaiting","notifyChat","quickOutline","quickPlan","sound","allowApprove"), catalogKeys(SettingsGroup.NOTIFICATIONS, true, rows, capabilities))
         for (key in foregroundConditions) {
             assertTrue(key, SettingsCatalog.label(key, true).contains("自动跟踪"))
             assertTrue(key, SettingsCatalog.label(key, false).contains("track"))
@@ -512,7 +534,7 @@ class SettingsCatalogTest {
             .put("retentionDays", JSONObject().put("scope", "both"))
             .put("unrecognisedFutureKey", JSONObject().put("scope", "both").put("editable", true))
         assertEquals(listOf("retentionDays"), visible(true, rows, capabilities))
-        assertEquals(automaticTracking + listOf("cacheMessages", "retentionDays"), visible(false, rows, capabilities))
+        assertEquals((automaticTracking - "autoFollowUnread") + listOf("cacheMessages", "retentionDays"), visible(false, rows, capabilities))
         assertFalse(catalogMatches(SettingsGroup.SYNC, "autoFollowActive", true, rows, capabilities))
         assertTrue(catalogMatches(SettingsGroup.SYNC, "autoFollowActive", false, rows, capabilities))
         assertEquals(listOf(SettingsGroup.STORAGE), catalogGroups(true, rows, capabilities))
@@ -522,9 +544,8 @@ class SettingsCatalogTest {
     @Test fun androidSearchCannotRevealHiddenPoliciesOrEmptyCategories() = androidMatrix { bundled, wide, capabilities ->
         val rows = rows(device + shared + retired)
         for (server in listOf(false, true)) {
-            for (key in backgroundOnly) for (query in (listOf(key).filterNot { it == "status" } + listOf(SettingsCatalog.label(key, true), SettingsCatalog.label(key, false))))
-                assertFalse(query, catalogMatches(SettingsGroup.SYNC, query, server, rows, capabilities))
-            assertTrue(catalogMatches(SettingsGroup.SYNC, "status", server, rows, capabilities)) // Matches the real automatic status-tracking limit.
+            for (key in backgroundOnly) for (query in listOf(key, SettingsCatalog.label(key, true), SettingsCatalog.label(key, false)))
+                assertTrue(query, catalogMatches(SettingsGroup.SYNC, query, server, rows, capabilities))
             for (key in alertsOnly) for (query in listOf(key, SettingsCatalog.label(key, true), SettingsCatalog.label(key, false)))
                 assertTrue(query, catalogMatches(SettingsGroup.NOTIFICATIONS, query, server, rows, capabilities))
             for (key in NotificationPolicy.quickKeys) assertEquals(server, catalogMatches(SettingsGroup.NOTIFICATIONS, key, server, rows, capabilities))
@@ -539,6 +560,10 @@ class SettingsCatalogTest {
         assertTrue(catalogMatches(SettingsGroup.CONNECTION, "SOCKS5", false, rows, capabilities))
         assertTrue(catalogMatches(SettingsGroup.WORKSPACE, "backgroundWebRendering", false, rows, capabilities))
         assertTrue(catalogMatches(SettingsGroup.NOTIFICATIONS, "", true, rows, capabilities))
+        val missing = capabilities.copy(nativeMessageBackground = false, nativeMessageNotifications = false)
+        assertFalse(catalogMatches(SettingsGroup.NOTIFICATIONS, "", true, rows, missing))
+        assertFalse(catalogMatches(SettingsGroup.NOTIFICATIONS, "", false, rows, missing))
+        assertTrue(SettingsCatalog.searchRows("", false, rows, missing).none { it.key in backgroundOnly + alertsOnly })
         assertTrue(catalogMatches(SettingsGroup.WORKSPACE, "", false, rows, capabilities))
         // Legacy keys map to the merged categories, without duplicate directory entries.
         assertEquals(listOf("appearance", "connection", "workspace", "sync", "notifications", "storage", "about"), groups.map { it.key })
@@ -550,7 +575,9 @@ class SettingsCatalogTest {
         val retained = listOf("notSelected", "pausedAll", "locked", "offline", "metered", "notCharging", "powerSaving", "identityUnverified", "globalCeiling", "futureRestriction")
         val raw = JSONArray(background + alerts + retained).put(false).put(JSONObject.NULL).put("powerSaving")
         val before = raw.toString()
-        assertEquals(retained, SettingsCatalog.blockedReasons(raw, capabilities))
+        assertEquals(background + retained, SettingsCatalog.blockedReasons(raw, capabilities))
+        val unsupported = capabilities.copy(nativeMessageBackground = false, nativeMessageNotifications = false)
+        assertEquals(retained, SettingsCatalog.blockedReasons(raw, unsupported))
         assertEquals(before, raw.toString())
         assertTrue(SettingsCatalog.blockedReasons(null, capabilities).isEmpty())
         assertEquals(background + retained, SettingsCatalog.blockedReasons(raw, complete))
@@ -606,6 +633,103 @@ class SettingsCatalogTest {
             val rows = JSONObject().put("autoFollowActive", overrideRow(false).put(flag, value))
             assertEquals(emptyList<String>(), reset(true, rows, JSONArray(listOf("autoFollowActive")), capabilities))
         }
+    }
+
+    @Test fun rustMetadataCanRestrictButNeverExpandLocalCapabilities() = androidMatrix { _, _, capabilities ->
+        val data = JSONObject()
+            .put("autoFollowActive", overrideRow(false).put("category", "sync").put("supported", true))
+            .put("autoFollowUnread", overrideRow(true).put("category", "sync").put("supported", false))
+            .put("notifyDone", overrideRow(true).put("category", "legacy").put("supported", true))
+            .put("allowApprove", overrideRow(true).put("category", "notifications").put("supported", "true"))
+            .put("sound", overrideRow(false).put("advanced", 1))
+            .put("notifyWaiting", overrideRow(true).put("category", JSONObject.NULL))
+            .put("shortcutMode", overrideRow(true).put("category", "workspace").put("supported", true))
+        val keys = JSONArray(data.keys().asSequence().toList())
+        for (server in listOf(false, true)) {
+            assertEquals(listOf("autoFollowActive"), visible(server, data, capabilities))
+            assertEquals(listOf("autoFollowActive"), reset(server, data, keys, capabilities))
+            assertTrue(SettingsCatalog.searchRows("未读", server, data, capabilities).isEmpty())
+            assertTrue(SettingsCatalog.detailSelection(SettingsGroup.NOTIFICATIONS, "", true, server, data, capabilities).basic.isEmpty())
+        }
+        for (invalid in listOf<Any>(JSONObject.NULL, "false", 1, 0, JSONObject(), JSONArray())) {
+            data.getJSONObject("allowApprove").put("supported", invalid)
+            assertFalse("allowApprove" in visible(false, data, capabilities))
+        }
+    }
+
+    @Test fun rustCategoriesAndAdvancedFlagsDriveSearchDetailsAndReset() = androidMatrix { _, _, capabilities ->
+        val data = JSONObject()
+            .put("restoreSelected", overrideRow(true, false).put("category", "network"))
+            .put("autoFollowUnread", overrideRow(true).put("category", "sync").put("advanced", true))
+            .put("hotLimit", overrideRow(4).put("advanced", false))
+            .put("notifyDone", overrideRow(false).put("category", "sync"))
+        assertEquals(listOf("restoreSelected"), catalogKeys(SettingsGroup.CONNECTION, false, data, capabilities))
+        assertEquals(listOf("autoFollowUnread", "hotLimit", "notifyDone"), catalogKeys(SettingsGroup.SYNC, true, data, capabilities))
+        assertTrue(catalogKeys(SettingsGroup.NOTIFICATIONS, false, data, capabilities).isEmpty())
+        val hits = SettingsCatalog.searchRows("ADVANCED", true, data, capabilities)
+        assertEquals(listOf(SettingsCatalog.SearchRow(SettingsGroup.SYNC, "autoFollowUnread", true)), hits)
+        val result = SettingsCatalog.detailSelection(SettingsGroup.SYNC, "未读同步", false, true, data, capabilities)
+        assertEquals(listOf("autoFollowUnread"), result.advanced)
+        assertTrue(result.expanded)
+        assertEquals(listOf("hotLimit", "notifyDone"), SettingsCatalog.detailSelection(SettingsGroup.SYNC, "", false, true, data, capabilities).basic)
+        assertEquals(listOf("autoFollowUnread", "hotLimit", "notifyDone"), reset(true, data,
+            JSONArray(listOf("restoreSelected", "autoFollowUnread", "hotLimit", "notifyDone")), capabilities))
+    }
+
+    @Test fun independentNotificationAndUnreadPreferencesRemainDiscoverableWithPermissionDenied() = androidMatrix { _, _, capabilities ->
+        val data = JSONObject()
+            .put("autoFollowActive", overrideRow(false))
+            .put("autoFollowUnread", overrideRow(null).put("value", true).put("parentValue", true))
+        for (key in alertsOnly) data.put(key, overrideRow(false).put("category", "notifications")
+            .put("supported", true).put("active", false).put("blockedReasons", JSONArray(listOf("notificationPermissionDenied"))))
+        val original = data.toString()
+        for ((term, key) in listOf("已完成未读" to "autoFollowUnread", "问题" to "notifyWaiting", "审批" to "allowApprove",
+            "静音" to "sound", "完成通知" to "notifyDone", "聊天通知" to "notifyChat")) {
+            val hits = SettingsCatalog.searchRows(term, true, data, capabilities)
+            assertEquals(listOf(key), hits.map { it.key })
+            assertTrue(catalogMatches(hits.single().group, term, true, data, capabilities))
+        }
+        assertFalse(SettingsCatalog.patchMatches(data, JSONObject().put("autoFollowUnread", false)))
+        assertTrue(SettingsCatalog.patchMatches(data, JSONObject().put("autoFollowUnread", JSONObject.NULL)))
+        assertEquals(alertsOnly, catalogKeys(SettingsGroup.NOTIFICATIONS, true, data, capabilities))
+        assertEquals(original, data.toString())
+    }
+
+    @Test fun inboxWaitingLabelsAcceptOnlyExactKnownTypesAndDoNotEchoRemoteText() {
+        val item = JSONObject().put("kind", "waiting").put("title", "private title").put("preview", "private preview")
+        val labels = mapOf("permission" to "权限请求", "question" to "有问题等待回答", "plan" to "计划等待审阅", "outline" to "大纲等待审阅")
+        val english = mutableSetOf<String>()
+        for ((detail, label) in labels) {
+            item.put("detail", detail)
+            assertEquals(label, inboxLabel(item) { zh, _ -> zh })
+            english.add(inboxLabel(item) { _, en -> en })
+        }
+        assertEquals(labels.size, english.size)
+        for (bad in listOf<Any?>(null, JSONObject.NULL, "permission ", "QUESTION", "waiting", "server secret", false)) {
+            item.put("detail", bad)
+            assertEquals("Waiting for input", inboxLabel(item) { _, en -> en })
+        }
+        item.put("kind", "unknown").put("detail", "permission")
+        assertEquals("Alert", inboxLabel(item) { _, en -> en })
+        item.put("kind", "chat")
+        assertEquals("聊天提醒", inboxLabel(item) { zh, _ -> zh })
+    }
+
+    @Test fun preparedUnreadIsBoundedValidatedDeduplicatedAndIndependentOfRecentViews() {
+        val recent = JSONObject().put("narratorId", "manual").put("lastViewedAt", 100)
+        val data = JSONObject().put("items", JSONArray().put(recent)).put("preparedUnread", JSONArray(listOf("id-1", "id_2", "id-1")))
+        val original = data.toString()
+        assertEquals(listOf("id-1", "id_2"), preparedUnread(data))
+        assertEquals(listOf("manual"), RecentNarrator.parse(data).map { it.id })
+        assertEquals(original, data.toString())
+        assertTrue(preparedUnread(null).isEmpty())
+        assertTrue(preparedUnread(JSONObject()).isEmpty())
+        assertTrue(preparedUnread(data.put("preparedUnread", "id-1")).isEmpty())
+        for (bad in listOf<Any>(false, 3, "", " x", "a/b", "id.1", "a".repeat(129), JSONObject.NULL)) {
+            assertTrue(preparedUnread(data.put("preparedUnread", JSONArray().put("good").put(bad))).isEmpty())
+        }
+        assertEquals(50, preparedUnread(data.put("preparedUnread", JSONArray(List(50) { "n$it" }))).size)
+        assertTrue(preparedUnread(data.put("preparedUnread", JSONArray(List(51) { "same" }))).isEmpty())
     }
 
     @Test fun labelsHintsAndAllCoreChoicesAreLocalized() {

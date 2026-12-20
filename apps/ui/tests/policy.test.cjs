@@ -130,10 +130,10 @@ test('the desktop catalogue explicitly separates available and retired native po
   const rust=readFileSync(path.resolve(__dirname,'../../../crates/policy/src/settings.rs'),'utf8');
   const defs=rust.match(/const DEFS: &\[Def\] = &\[([\s\S]+?)\];/)[1];
   const keys=[...defs.matchAll(/\b(global|both|cap)\(\s*"([A-Za-z]+)"/g)];
-  assert.equal(keys.length,72,'Every shared policy stays classified when the catalogue changes');
+assert.equal(keys.length,73,'Every shared policy stays classified when the catalogue changes');
   const retired=new Set(['git','tasks','prefetch','gitLimit','gitIntervalSeconds','taskIntervalSeconds',
-    'accelerate','publicBudgetMiB','notifyDone','notifyReview','allowApprove',
-    'soundVolumeDone','soundToneDone','soundVolumeReview','soundToneReview','restoreLayout','quietEnabled','quietStart','quietEnd']);
+    'accelerate','publicBudgetMiB','notifyReview',
+    'soundVolumeReview','soundToneReview','restoreLayout','quietEnabled','quietStart','quietEnd']);
   const rows=Object.fromEntries(keys.map(([,scope,key])=>[key,row(false,{scope:scope==='global'?'globalOnly':'both'})]));
   assert.ok([...retired].every(key=>Object.hasOwn(rows,key)), 'Retired keys stay readable on the native wire');
   const h=fixture([model(null,1,rows)],{server:null});
@@ -155,6 +155,16 @@ test('the desktop catalogue explicitly separates available and retired native po
   assert.ok(placed.every(key=>!retired.has(key)));
 });
 
+test('the core selects supported settings and advanced placement independently of live permissions', async () => {
+  const rows={autoFollowUnread:row(true,{supported:true,category:'sync',advanced:true}),
+    background:row(false,{supported:true,category:'sync',advanced:false,active:false,blockedReasons:['ineligible']}),
+    messages:row(true,{supported:false,override:true,source:'server'}),
+    status:row(true,{supported:'yes',override:true,source:'server'})};
+  const h=fixture([model(a,1,rows)],{settingsView:{group:'sync'}});await renderSettings(h.ctx);
+  assert.ok(isAdvanced(settingNode(h,'autoFollowUnread')));
+  assert.ok(settingNode(h,'background'));assert.ok(!settingNode(h,'messages'));assert.ok(!settingNode(h,'status'));
+  assert.equal(element(h.root,'BUTTON','Reset available server overrides').disabled,true);
+});
 const closeRows=(ask,keep,explicit=true,rest={})=>({
   askOnClose:deviceRow(ask,{parentValue:true,override:explicit?ask:null,source:explicit?'global':'builtin',...rest.ask}),
   keepRunningOnClose:deviceRow(keep,{parentValue:false,override:explicit?keep:null,source:explicit?'global':'builtin',...rest.keep})
@@ -393,6 +403,26 @@ test('search stays in the selected scope and proxy is read only on entering its 
     assert.ok(!btns(single.root).some(n=>n.getAttribute('data-setting-category')));
     assert.equal(reads.length,1);
   } finally { globalThis.NFNetwork=previous; }
+});
+
+test('standalone uses one global policy and skips the unused restore-selection preference even on reset', async () => {
+  const restoreSelected=deviceRow(true,{parentValue:false,override:true,source:'global'});
+  const saved=deviceRow(true,{parentValue:false,override:true,source:'global'});
+  const snapshot=(revision,reduceMotion)=>model(null,revision,{restoreSelected,reduceMotion});
+  const h=fixture([snapshot(1,deviceRow(false)),snapshot(2,saved),snapshot(3,deviceRow(false))],{standalone:true,servers:[a]});
+  await renderSettings(h.ctx);
+  assert.ok(!all(h.root).some(n=>['settings-device-scope','settings-instance-scope'].includes(n.id)));
+  await option(h,'Reduce motion','true');
+  await categoryButton(h,'network').fire('click');
+  assert.match(h.root.textContent,/direct local connection/);
+  assert.ok(!all(h.root).some(n=>n.getAttribute('data-setting-key')==='restoreSelected'));
+  await element(h.root,'BUTTON','Restore available settings to defaults').fire('click');
+  assert.deepEqual(h.calls,[['policy.get',globalScope],['policy.set',{...globalScope,expectedRevision:1,patch:{reduceMotion:true}}],
+    ['policy.set',{...globalScope,expectedRevision:2,patch:{reduceMotion:null}}]]);
+  assert.equal(element(h.root,'BUTTON','Restore available settings to defaults').disabled,true);
+  const regular=fixture([snapshot(1,deviceRow(false))],{server:null});
+  await renderSettings(regular.ctx);await categoryButton(regular,'network').fire('click');
+  assert.equal(instant(regular,'Restore selected servers on startup').checked,true);
 });
 
 test("an explicit false differs from inheritance even when the effective value is already false", async () => {
@@ -680,12 +710,12 @@ test("retired and read-only overrides remain untouched by a single available-set
     chat: row(true, { override: true, source: "server" }),
     status: row(true, { override: true, source: "server", readOnly: true }),
     git: row(true, { override: true, source: "server" }),
-    allowApprove: row(true, { override: true, source: "server" })
+    notifyReview: row(true, { override: true, source: "server" })
   };
   const h = fixture([model(a, 8, rows), model(a, 9, { ...rows, messages: row(false), chat: row(true) })]);
   await renderSettings(h.ctx);
   assert.equal(instant(h, 'Status and alerts').disabled, true);
-  assert.ok(!all(h.root).some(n=>['git','allowApprove'].includes(n.getAttribute('data-setting-key'))));
+  assert.ok(!all(h.root).some(n=>['git','notifyReview'].includes(n.getAttribute('data-setting-key'))));
   await element(h.root, "BUTTON", "Reset available server overrides").fire("click");
   assert.deepEqual(h.calls[1], ["policy.set", { ...sid(a), expectedRevision: 8, patch: { messages: null, chat: null } }]);
   assert.doesNotMatch(h.confirmations[0][1], /Git summaries|approval|Status and alerts/);
@@ -798,6 +828,15 @@ test("a locked or malformed inbox never renders rows or an empty-success message
   assert.match(empty.root.textContent, /No confirmed alerts/);
 });
 
+test('the inbox distinguishes local waiting categories without exposing arbitrary payloads or sending decisions',async()=>{
+  for(const [detail,label] of [['permission','Permission request'],['question','Question waiting for input'],['plan','Plan awaiting approval'],['outline','Outline awaiting review'],['__proto__','Waiting alert']]) {
+    const h=fixture([list({...entry,detail,canDecide:true,requestLabel:'private-server-text'})]);
+    await renderInbox(h.ctx);
+    assert.ok(element(h.root,'BUTTON','View '+label));
+    assert.doesNotMatch(h.root.textContent,/private-server-text|__proto__/);
+    assert.deepEqual(h.calls,[['inbox.list',{serverId:a.id}]]);
+  }
+});
 test("view requests only a local action ID; it cannot mark read, approve, claim delivery or open a target", async () => {
   const summary = { ...list({ ...entry, detail:'outline', presentationClaimed: true, writeState: "uncertain", secret: "private-body" },
     { ...entry, kind: "chat", detail:'plan', actionId: other, read: false, resolved: true, writeState:'success' },
@@ -813,7 +852,7 @@ test("view requests only a local action ID; it cannot mark read, approve, claim 
   assert.match(h.root.textContent, /Outline|Plan|Other type/);
   assert.match(h.root.textContent, /version-checked decisions/);
   assert.doesNotMatch(h.root.textContent, /private-body|delivered|future-private-marker|1{32}/i);
-  await element(h.root, "BUTTON", "View Waiting alert").fire("click");
+  await element(h.root, "BUTTON", "View Outline awaiting review").fire("click");
   assert.deepEqual(h.opens, []);
   assert.match(h.root.textContent, /still needs an online check/);
   assert.doesNotMatch(h.root.textContent, /challenge-do-not-display|credential-do-not-send|wrong.invalid|Approve|Mark read|Denied/);
@@ -827,7 +866,7 @@ test("disabled, unexpected, mismatched and stale actions all fail closed without
   for (const response of [{ status: "disabled", refresh: true }, { ...verified, status: "open" }, { ...verified, actionId: undefined }, { ...verified, kind: undefined }, { ...verified, authEpoch: a.authEpoch + 1 }, { ...verified, serverId: b.id }, { ...verified, kind: "chat" }, { ...verified, actionId: other }]) {
     const h = fixture([list(entry), response]);
     await renderInbox(h.ctx);
-    await element(h.root, "BUTTON", "View Waiting alert").fire("click");
+await element(h.root, "BUTTON", "View Waiting alert").fire("click");
     assert.doesNotMatch(h.root.textContent, /Open original site|Waiting alert/);
     assert.deepEqual(h.opens, []);
     assert.equal(h.calls.length, 2);
@@ -1176,4 +1215,28 @@ test('pending volume confirmation keeps the previous effective value and cannot 
   const wait=pending(),before={soundMasterVolume:integer(80,0,100)},after={soundMasterVolume:integer(40,0,100,{override:40,source:'global'})},h=fixture([model(null,1,before),wait.promise],{server:null,settingsView:{group:'notifications'}});await renderSettings(h.ctx);const slider=instant(h,'Master volume');slider.value='40';await slider.fire('input');const saving=slider.fire('change');await Promise.resolve();
   assert.equal(slider.disabled,true);assert.match(settingNode(h,'soundMasterVolume').textContent,/Effective value: 80%/);await slider.fire('change');await slider.fire('pointerup');await slider.fire('keydown',{key:'ArrowRight'});await slider.fire('keyup',{key:'ArrowRight'});assert.equal(h.calls.length,2);
   wait.resolve(model(null,2,after));await saving;assert.equal(instant(h,'Master volume').value,'40');assert.equal(h.calls.length,2);
+});
+
+test('Standalone keeps account-bound plan consent in its one settings surface without a global approval default',async()=>{
+  const server={...a,loginMode:'native',loginState:'verified',verifiedAt:1700000000000,selected:true,cleanup:null};
+  const scoped={quickOutline:row(false),quickPlan:row(false)};
+  const saved={...scoped,quickPlan:row(true,{parentValue:false,override:true,source:'server'})};
+  const h=fixture([model(null,1,{systemNotifications:deviceRow(true)}),model(server,1,scoped),model(server,2,saved)],
+    {server:null,standalone:true,approvalServer:server,currentApprovalServer:()=>server,settingsView:{group:'notifications'}});
+  await renderSettings(h.ctx);await new Promise(setImmediate);
+  assert.match(h.root.textContent,/Notification approvals for this account/);
+  await element(h.root,'BUTTON','Allow plan notification approval · Off').fire('click');
+  assert.deepEqual(h.calls,[['policy.get',{scope:'global'}],['policy.get',sid(server)],['policy.set',{...sid(server),expectedRevision:1,patch:{quickPlan:true}}]]);
+  assert.match(h.confirmations[0][1],/Approve submits directly/);
+  assert.match(h.root.textContent,/Account approval consent saved/);
+});
+
+test('Standalone approval enablement cannot cross an account change during consent',async()=>{
+  const server={...a,loginMode:'native',loginState:'verified',verifiedAt:1700000000000,selected:true,cleanup:null};let current=server;
+  const h=fixture([model(null,1,{systemNotifications:deviceRow(true)}),model(server,1,{quickOutline:row(false)})],
+    {server:null,standalone:true,approvalServer:server,currentApprovalServer:()=>current,settingsView:{group:'notifications'}});
+  h.ctx.confirm=async()=>{current={...server,authEpoch:5,userId:'other'};return true;};
+  await renderSettings(h.ctx);await new Promise(setImmediate);
+  await element(h.root,'BUTTON','Allow outline notification approval · Off').fire('click');
+  assert.equal(h.calls.filter(([op])=>op==='policy.set').length,0);
 });

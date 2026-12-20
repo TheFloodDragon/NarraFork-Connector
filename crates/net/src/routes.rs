@@ -126,6 +126,7 @@ redacted_debug!(AttentionId);
 pub enum NarratorStatus {
     Running,
     Waiting,
+    Idle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +227,7 @@ impl ReadRoute {
                 let status = match status {
                     NarratorStatus::Running => "working",
                     NarratorStatus::Waiting => "waiting",
+                    NarratorStatus::Idle => "idle",
                 };
                 url.query_pairs_mut()
                     .append_pair("standalone", "all")
@@ -763,6 +765,15 @@ mod tests {
                 },
                 "api/narrators",
                 Some("standalone=all&status=waiting&limit=1"),
+            ),
+            (
+                ReadRoute::Narrators {
+                    status: NarratorStatus::Idle,
+                    cursor: cursor(),
+                    limit: 40,
+                },
+                "api/narrators",
+                Some("standalone=all&status=idle&limit=40&cursor=eyJ2IjoxLCJpZCI6Ik4xIn0"),
             ),
             (
                 ReadRoute::RecentTabs {

@@ -16,9 +16,12 @@ use windows::{
 
 pub(super) type Result<T> = std::result::Result<T, &'static str>;
 
-pub(super) fn set_warm_mute(core: &ICoreWebView2, mute: bool) -> Result<()> {
+pub(super) fn set_renderer_mute(core: &ICoreWebView2, mute: bool) -> Result<()> {
     let audio: ICoreWebView2_8 = core.cast().map_err(|_| "RUNTIME_WARM_MUTE_UNSUPPORTED")?;
     let mut actual = windows::core::BOOL::default();
+    if unsafe { audio.IsMuted(&mut actual) }.is_ok() && actual.as_bool() == mute {
+        return Ok(());
+    }
     unsafe {
         audio
             .SetIsMuted(mute)

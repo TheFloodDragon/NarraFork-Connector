@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { Connector, NoticeCategory, NoticeRoute, Server, isPlainHttp, loginSnapshot, notificationCategoryAllowed,
+import { Connector, NoticeCategory, NoticeRoute, Server, showHttpWarning, loginSnapshot, notificationCategoryAllowed,
   notificationPolicyReply, notificationSettingAvailable, notificationSwitch } from '../host/Connector';
 import { NotificationPermissionState, notificationPermission } from '../platform/NativePlatform';
 import { takeNoticeRoute, noticeRouteCurrent } from '../host/NoticeDelivery';
@@ -22,6 +22,8 @@ struct Index {
   @State private busy: boolean = false;
   @State private message: string = '';
   @State private url: string = '';
+  @State private draftWarning: boolean = false;
+  private inspectTimer: number = -1;
   @State private name: string = '';
   @State private confirmation: string = '';
   @State private narrator: string = '';
@@ -144,6 +146,17 @@ struct Index {
     this.pendingReaderIntent = null; // Never consume the same click again after a redraw or a reattachment.
     return true;
   }
+  private editAddress(draft: string): void {
+    this.url = draft; this.draftWarning = false;
+    clearTimeout(this.inspectTimer);
+    if (!showHttpWarning(draft)) return;
+    const view = this.viewEpoch;
+    this.inspectTimer = setTimeout(async () => {
+      if (view !== this.viewEpoch || this.screen !== 'add') return;
+      const warn = await host.core?.inspectHttp(draft);
+      if (view === this.viewEpoch && draft === this.url) this.draftWarning = warn !== false;
+    }, 150);
+  }
   private hideWeb(): void {
     this.viewEpoch++;
     this.online = null;
@@ -152,7 +165,7 @@ struct Index {
   private go(screen: string,id: string = ''): void {
     this.hideWeb(); this.confirmation = ''; this.narrator = ''; this.pendingReaderIntent = null; this.message = ''; this.settingsCategory = ''; this.screen = screen;
     if (id) this.serverId = id;
-    if (screen === 'add') { this.url = ''; this.name = ''; }
+    if (screen === 'add') { this.editAddress(''); this.name = ''; }
     if (screen === 'details' && this.current()) this.name = this.current()!.name;
     this.syncPresented();
   }
@@ -243,7 +256,7 @@ struct Index {
   }
   @Builder
   action(label: string, click: () => void, strong: boolean = false, enabled: boolean = true) {
-    Button(label,{ type: ButtonType.Normal }).borderRadius(4).fontSize(15).height(44).padding({ left: 13,right: 13 })
+    Button(label,{ type: ButtonType.Normal }).borderRadius(7).fontSize(15).height(44).padding({ left: 13,right: 13 })
       .backgroundColor(strong ? $r('app.color.signal') : $r('app.color.tint')).fontColor(strong ? $r('app.color.on_signal') : $r('app.color.signal')).enabled(enabled && !this.busy).onClick(click)
   }
   @Builder
@@ -264,13 +277,13 @@ struct Index {
             Text(this.reveal ? row.name : this.t('服务器','Server')).fontSize(18).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).layoutWeight(1)
             Text(this.state(row)).fontSize(13).fontColor(row.cleanup ? $r('app.color.caution') : $r('app.color.signal'))
           }.width('100%')
-          Text(this.identity(row)).fontSize(14).fontColor($r('app.color.muted'))
-          Text(this.noticeLabel(row)).fontSize(13).fontColor($r('app.color.muted'))
-          if (this.reveal) { Text(row.url).fontSize(14).fontColor($r('app.color.muted')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }) }
-          Divider().color($r('app.color.rule')).margin({ top: 9 })
-        }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: 7,bottom: 3,left: this.widthVp >= 720 && this.serverId === row.id ? 8 : 0 })
-        .backgroundColor(this.widthVp >= 720 && this.serverId === row.id ? $r('app.color.tint') : $r('app.color.startup'))
-        .accessibilityGroup(true).accessibilityText((this.reveal ? row.name : this.t('服务器','Server')) + ', ' + this.state(row) + ', ' + this.identity(row) + ', ' + this.noticeLabel(row)).focusable(true).onClick(() => { if (!this.busy) this.go('details',row.id); })
+Text(this.identity(row)).fontSize(14).fontColor($r('app.color.muted'))
+Text(this.noticeLabel(row)).fontSize(13).fontColor($r('app.color.muted'))
+if (this.reveal) { Text(row.url).fontSize(14).fontColor($r('app.color.muted')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }) }
+}.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+.border({ width: 1, color: this.widthVp >= 720 && this.serverId === row.id ? $r('app.color.signal') : $r('app.color.rule'), radius: 8 })
+.backgroundColor(this.widthVp >= 720 && this.serverId === row.id ? $r('app.color.tint') : $r('app.color.surface'))
+.accessibilityGroup(true).accessibilityText((this.reveal ? row.name : this.t('服务器','Server')) + ', ' + this.state(row) + ', ' + this.identity(row) + ', ' + this.noticeLabel(row)).focusable(true).onClick(() => { if (!this.busy) this.go('details',row.id); })
       },(row: Server): string => row.id)
     }.alignItems(HorizontalAlign.Start).width('100%')
   }
@@ -280,7 +293,7 @@ struct Index {
       Text(this.reveal ? row.name : this.t('服务器','Server')).fontSize(25).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
       if (this.reveal) {
         Text(row.url).fontSize(15).fontColor($r('app.color.muted')).copyOption(CopyOptions.InApp)
-        if (isPlainHttp(row.url)) { Text(this.t('HTTP 明文连接：登录信息和内容不会加密传输。','Plaintext HTTP connection: sign-in information and content are sent without encryption.')).fontSize(14).fontColor($r('app.color.caution')) }
+        if (showHttpWarning(row.url,row.warnHttp)) { Text(this.t('HTTP 明文连接：登录信息和内容不会加密传输。','Plaintext HTTP connection: sign-in information and content are sent without encryption.')).fontSize(14).fontColor($r('app.color.caution')) }
       }
       Text(this.state(row)).fontColor(row.cleanup ? $r('app.color.caution') : $r('app.color.signal'))
       if (!this.reveal) {
@@ -332,9 +345,9 @@ struct Index {
     if (this.screen === 'add') {
       Column({ space: 12 }) {
         Text(this.t('添加服务器','Add server')).fontSize(24).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-        TextInput({ text:this.url, placeholder:'https://nf.example/team/' }).accessibilityText(this.t('服务地址','Service address')).maxLength(2048).onChange((v:string) => { this.url = v; })
+        TextInput({ text:this.url, placeholder:'https://nf.example/team/' }).accessibilityText(this.t('服务地址','Service address')).maxLength(2048).onChange((v:string) => { this.editAddress(v); })
         Text(this.t('支持 HTTP / HTTPS 服务地址。','HTTP / HTTPS service addresses are supported.')).fontSize(14).fontColor($r('app.color.muted'))
-        if (isPlainHttp(this.url)) { Text(this.t('HTTP 明文连接：登录信息和内容不会加密传输。','Plaintext HTTP connection: sign-in information and content are sent without encryption.')).fontSize(14).fontColor($r('app.color.caution')) }
+        if (this.draftWarning) { Text(this.t('HTTP 明文连接：登录信息和内容不会加密传输。','Plaintext HTTP connection: sign-in information and content are sent without encryption.')).fontSize(14).fontColor($r('app.color.caution')) }
         TextInput({ text:this.name, placeholder:this.t('显示名（可选）','Display name (optional)') }).maxLength(128).onChange((v:string) => { this.name = v; })
         this.action(this.t('保存地址','Save address'), () => this.run(async (core:Connector) => { const s = await core.add(this.url,this.name); this.go('details',s.id); this.name = s.name; }),true,!!this.url.trim())
       }.alignItems(HorizontalAlign.Start).width('100%')
@@ -346,7 +359,7 @@ struct Index {
         },(s:Server):string => s.id)
         if (!this.servers.some((s:Server) => s.selected && !s.cleanup)) { Text(this.t('没有已选择的服务器。','No selected servers.')).fontColor($r('app.color.muted')) }
       }.alignItems(HorizontalAlign.Start).width('100%')
-    } else if (this.screen === 'auth' && this.current()) { AuthPanel({serverId:this.serverId,serverName:this.current()!.name,mount:this.current()!.url,profile:this.current()!.profile,authEpoch:this.current()!.authEpoch,changed:()=>this.refreshBinding(),reader:()=>this.go('read',this.serverId)}) }
+    } else if (this.screen === 'auth' && this.current()) { AuthPanel({serverId:this.serverId,serverName:this.current()!.name,mount:this.current()!.url,warnHttp:this.current()!.warnHttp !== false,profile:this.current()!.profile,authEpoch:this.current()!.authEpoch,changed:()=>this.refreshBinding(),reader:()=>this.go('read',this.serverId)}) }
     else if (this.screen === 'global') { PreferencePanel({ serverId:'', wide:this.widthVp >= 720, category:this.$settingsCategory }) }
     else if (this.screen === 'policy' && this.current()) {
       PreferencePanel({ serverId:this.serverId, serverName:this.current()!.name, profile:this.current()!.profile,

@@ -45,17 +45,17 @@ async fn three_decisions_use_only_their_own_button_and_revalidate_before_one_wri
         let (e, view, button) = offered(row).await;
         assert_eq!(e.inbox()[0]["detail"], expected);
         assert_eq!(e.f.conditional_decide(&view).await["status"], "unavailable");
-        assert_eq!(e.net.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(e.net.conditional_writes.load(Ordering::SeqCst), 0);
         assert_eq!(e.f.conditional_decide(&button).await["status"], "success");
         assert_eq!(e.net.verifies.load(Ordering::SeqCst), 1);
-        assert_eq!(e.net.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(e.net.conditional_writes.load(Ordering::SeqCst), 1);
         assert_eq!(e.inbox()[0]["writeState"], "success");
         assert_eq!(e.inbox()[0]["resolved"], true);
         assert_eq!(
             e.f.conditional_decide(&button).await["status"],
             "unavailable"
         );
-        assert_eq!(e.net.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(e.net.conditional_writes.load(Ordering::SeqCst), 1);
     }
 }
 #[tokio::test]
@@ -70,12 +70,12 @@ async fn changed_details_or_removed_items_never_submit() {
             e.net.atts.lock().unwrap()["items"][0]["quickDecision"][key] = value.clone();
         }
         assert_eq!(e.f.conditional_decide(&button).await["status"], expected);
-        assert_eq!(e.net.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(e.net.conditional_writes.load(Ordering::SeqCst), 0);
     }
     let (e, _, button) = offered(outline()).await;
     *e.net.atts.lock().unwrap() = page(vec![]);
     assert_eq!(e.f.conditional_decide(&button).await["status"], "gone");
-    assert_eq!(e.net.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(e.net.conditional_writes.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
 async fn closing_preferences_revokes_display_without_deleting_the_inbox() {
@@ -88,7 +88,7 @@ async fn closing_preferences_revokes_display_without_deleting_the_inbox() {
         e.f.conditional_decide(&button).await["status"],
         "unavailable"
     );
-    assert_eq!(e.net.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(e.net.conditional_writes.load(Ordering::SeqCst), 0);
     e.set(json!({"notifyPlan":true}));
     assert!(e.f.system_notifications().is_empty());
 }
@@ -100,7 +100,7 @@ async fn lock_offline_changed_epoch_and_stale_policy_cannot_decide() {
         update["op"] = json!("device.update");
         e.policy().dispatch_native(&update).unwrap();
         assert_ne!(e.f.conditional_decide(&button).await["status"], "success");
-        assert_eq!(e.net.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(e.net.conditional_writes.load(Ordering::SeqCst), 0);
     }
     let (e, _, button) = offered(outline()).await;
     e.policy()
@@ -110,12 +110,12 @@ async fn lock_offline_changed_epoch_and_stale_policy_cannot_decide() {
         )
         .unwrap();
     assert_ne!(e.f.conditional_decide(&button).await["status"], "success");
-    assert_eq!(e.net.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(e.net.conditional_writes.load(Ordering::SeqCst), 0);
     let (e, _, button) = offered(plan("approvePlan")).await;
     e.set(json!({"quickPlan":false}));
     e.set(json!({"quickPlan":true}));
     assert_eq!(e.f.conditional_decide(&button).await["status"], "denied");
-    assert_eq!(e.net.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(e.net.conditional_writes.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
 async fn lost_response_and_bad_receipt_are_durable_uncertainty_not_retryable_success() {
@@ -133,7 +133,7 @@ async fn lost_response_and_bad_receipt_are_durable_uncertainty_not_retryable_suc
             e.f.conditional_decide(&button).await["status"],
             "unavailable"
         );
-        assert_eq!(e.net.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(e.net.conditional_writes.load(Ordering::SeqCst), 1);
     }
 }
 #[tokio::test]
@@ -143,7 +143,7 @@ async fn server_conflict_keeps_the_inbox_for_review_and_never_retries() {
     assert_eq!(e.f.conditional_decide(&button).await["status"], "changed");
     assert_eq!(e.inbox()[0]["writeState"], "changed");
     assert_eq!(e.inbox()[0]["resolved"], false);
-    assert_eq!(e.net.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(e.net.conditional_writes.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
 async fn policy_change_during_revalidation_prevents_the_post() {
@@ -159,7 +159,7 @@ async fn policy_change_during_revalidation_prevents_the_post() {
         .unwrap()
         .unwrap();
     assert_ne!(result["status"], "success");
-    assert_eq!(e.net.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(e.net.conditional_writes.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
 async fn outline_view_is_a_block_and_never_a_permission_or_narrator() {
@@ -169,7 +169,7 @@ async fn outline_view_is_a_block_and_never_a_permission_or_narrator() {
         value,
         json!({"status":"open","targetKind":"outline","targetId":"root","spaceId":"space","pendingId":"proposal"})
     );
-    assert_eq!(e.net.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(e.net.conditional_writes.load(Ordering::SeqCst), 0);
 }
 #[test]
 fn malformed_or_inappropriate_quick_metadata_never_grants_a_button() {

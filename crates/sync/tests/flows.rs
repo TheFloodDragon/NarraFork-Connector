@@ -573,6 +573,40 @@ fn tightened_limit_cancels_pending_and_never_replays_volatile_data() {
     assert!(s.view(&p, PageKey::Tail, 4, false).unwrap().rows.is_empty());
 }
 #[test]
+fn prepared_tail_needs_current_nonempty_authorized_rest_and_expected_version() {
+    let mut s = Session::memory(identity());
+    let p = s.open("n1", AccessClass::OnlineOnly, 1).unwrap();
+    assert!(!s.online_tail_ready(&p, 1, None));
+    read(
+        &mut s,
+        &p,
+        PageKey::Tail,
+        &tree("n1", 5, "ready"),
+        Some("no-store"),
+        2,
+    )
+    .unwrap();
+    assert!(s.online_tail_ready(&p, 2, Some(10)));
+    assert!(!s.online_tail_ready(&p, 2, Some(11)));
+    assert!(s.online_tail_ready(&p, 901, None));
+    assert!(!s.online_tail_ready(&p, 902, None));
+    read(
+        &mut s,
+        &p,
+        PageKey::Tail,
+        &tree("n1", 5, "renewed"),
+        None,
+        903,
+    )
+    .unwrap();
+    assert!(s.online_tail_ready(&p, 903, None));
+    s.deny("n1", 904).unwrap();
+    assert!(!s.online_tail_ready(&p, 904, None));
+    s.close(&p);
+    assert!(!s.online_tail_ready(&p, 905, None));
+}
+
+#[test]
 fn offline_lease_and_online_rest_proof_have_independent_cutoffs() {
     for lease_secs in [0, 300, 900] {
         let tmp = tempfile::tempdir().unwrap();

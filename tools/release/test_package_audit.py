@@ -452,6 +452,14 @@ class AuditTests(unittest.TestCase):
         a.bounded_tool([za, '-f', '-P', '16', '4', str(src), str(out)], self.root, 4096)
         self.cli('android-arm64', out, '--zipalign', za)
 
+    def test_other_product_stops_setup_before_webview2_or_file_copy(self):
+        hooks = Path(__file__).resolve().parents[2]/'apps/windows/shell/installer/hooks.nsh'
+        preinstall = hooks.read_text(encoding='utf-8').split('!macro NSIS_HOOK_PREINSTALL', 1)[1].split('!macroend', 1)[0]
+        before_engine = preinstall.split('!insertmacro NF_CheckEngine', 1)[0]
+        guard = before_engine.split(r'${If} ${FileExists} "$INSTDIR\${NF_OTHER_APP}"', 1)[1].split('${EndIf}', 1)[0]
+        self.assertNotIn('File "', before_engine)
+        self.assertRegex(guard, r'IfSilent \+2 0\s+MessageBox [^\n]+\s+SetErrorLevel 1603\s+Abort')
+
     @unittest.skipUnless(shutil.which('makensis') and (shutil.which('7z') or shutil.which('7zz')),
                          'makensis and a full NSIS-capable 7z not installed')
     def test_real_compiled_nsis_with_7z_stdout(self):
@@ -476,17 +484,28 @@ class AuditTests(unittest.TestCase):
         for arch in ('x64', 'arm64'):
             (inputs/a.LOADER).write_bytes(pe(arch, 8))
             rt = 'MicrosoftEdgeWebView2RuntimeInstaller'+arch.upper()+'.exe'
-            for tier, hook, payload, absent in [('baseline', 'baseline.nsh', rt, a.BOOT), ('standard', 'hooks.nsh', a.BOOT, rt)]:
+            for tier, hook, payload, absent in [('baseline', 'baseline.nsh', rt, a.BOOT),
+                                                ('standard', 'hooks.nsh', a.BOOT, rt),
+                                                ('standalone-baseline', 'standalone-baseline.nsh', rt, a.BOOT),
+                                                ('standalone', 'standalone.nsh', a.BOOT, rt)]:
                 with self.subTest(arch=arch, tier=tier):
                     (inputs/absent).unlink(missing_ok=True)
-                    (inputs/payload).write_bytes(pe('x86', 3 if tier == 'standard' else 4))
+                    (inputs/payload).write_bytes(pe('x86', 4 if payload == rt else 3))
                     exe = tier+'-'+arch+'.exe'
+                    standalone = tier.startswith('standalone')
+                    binary, other = (a.STANDALONE_APP, a.APP) if standalone else (a.APP, a.STANDALONE_APP)
+                    self.write(binary, pe(arch, 2))
                     body = '\n'.join(['Unicode true', 'Name "Hook fixture"', f'OutFile "{exe}"', 'RequestExecutionLevel user',
                         '!include LogicLib.nsh', '!include x64.nsh', '!include WordFunc.nsh',
-                        f'!include "installer/{hook}"', f'!define ARCH "{arch}"', '!define PRODUCTNAME "Fixture"',
-                        '!define MAINBINARYNAME "connector-windows"', '!define INSTALLWEBVIEW2MODE ""',
+                        f'!include "installer/{hook}"', f'!define ARCH "{arch}"',
+                        '!define PRODUCTNAME "NarraFork Connector Standalone"' if standalone else '!define PRODUCTNAME "NarraFork Connector"',
+                        '!define BUNDLEID "app.narrafork.connector.standalone"' if standalone else '!define BUNDLEID "app.narrafork.connector"',
+                        f'!define MAINBINARYNAME "{Path(binary).stem}"', '!define INSTALLWEBVIEW2MODE ""',
                         '!define MINIMUMWEBVIEW2VERSION ""', 'Var AppStartMenuFolder', 'Section',
-                        '!insertmacro NSIS_HOOK_PREINSTALL', '!insertmacro NSIS_HOOK_POSTINSTALL', 'SectionEnd', ''])
+                        '!insertmacro NSIS_HOOK_PREINSTALL', f'!if "${{NF_OTHER_APP}}" != "{other}"',
+                        '!error "Wrong conflicting application"', '!endif', 'File "${MAINBINARYNAME}.exe"',
+                        '!insertmacro NSIS_HOOK_POSTINSTALL', r'WriteUninstaller "$INSTDIR\uninstall.exe"',
+                        'SectionEnd', 'Section "Uninstall"', '!insertmacro NSIS_HOOK_PREUNINSTALL', 'SectionEnd', ''])
                     script.write_text(body, encoding='utf-8')
                     a.bounded_tool([shutil.which('makensis'), str(script)], self.root, a.MIB)
                     opts = ['-tNsis', '-sccUTF-8', '-bd', '-bsp0', '-spd', '--', str(self.root/exe)]
@@ -494,8 +513,9 @@ class AuditTests(unittest.TestCase):
                     names = {r['Path'].replace('\\', '/') for r in listing}
                     member = '$PLUGINSDIR/'+payload
                     self.assertIn(member, names)
-                    self.assertFalse(any(n.split('/')[-1] == absent for n in names))
-                    self.assertTrue(names.intersection({a.LOADER, '$INSTDIR/'+a.LOADER}))
+                    self.assertFalse(any(n.split('/')[-1] in (absent, other) for n in names))
+                    for name in (binary, a.LOADER, a.NOTICE):
+                        self.assertTrue(names.intersection({name, '$INSTDIR/'+name}), name)
                     raw = next(r['Path'] for r in listing if r['Path'].replace('\\', '/') == member)
                     self.assertEqual(a.bounded_tool([seven, 'x', '-so', *opts, raw], self.root, a.MIB), (inputs/payload).read_bytes())
 

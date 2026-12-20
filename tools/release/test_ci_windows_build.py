@@ -40,6 +40,14 @@ class WindowsCIBuildTests(unittest.TestCase):
                 "webviewInstallMode": {"type": "skip"}, "nsis": {
                     "installMode": "currentUser", "installerHooks": "installer/hooks.nsh"}}},
         })
+        for variant in ci.STANDALONE_VARIANTS:
+            self.write_json(self.shell / f"tauri.{variant}.conf.json", {
+                "$schema": "https://schema.tauri.app/config/2", "identifier": ci.STANDALONE_ID,
+                "productName": ci.STANDALONE_NAME, "mainBinaryName": ci.audit.STANDALONE_APP.removesuffix(".exe"),
+                "bundle": {"windows": {"nsis": {"installerHooks": f"installer/{variant}.nsh"}}},
+            })
+        self.compiled_id = None
+        self.compiled_name = None
         (self.shell / "Cargo.toml").write_text(f'[package]\nname = "connector-windows"\nversion = "{self.app_version}"\n')
         (self.repo / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.2.3"\n')
         approved = self.temp / "approved"
@@ -99,6 +107,10 @@ class WindowsCIBuildTests(unittest.TestCase):
             return "tauri-cli 2.13.0"
         if args[0] == sys.executable and args[1] == "-B" and args[2].name == "inventory.py":
             self.assertEqual(args[args.index("--version") + 1], self.app_version)
+            self.inventory_variant = args[args.index("--windows-variant") + 1]
+            self.assertEqual("--features" in args, self.inventory_variant in ci.STANDALONE_VARIANTS)
+            if "--features" in args:
+                self.assertEqual(args[args.index("--features") + 1], "standalone")
             (args[args.index("--out") + 1] / ci.audit.NOTICE).write_bytes(NOTICE)
             return ""
         if args[:3] == ("cargo", "tauri", "build"):
@@ -106,26 +118,38 @@ class WindowsCIBuildTests(unittest.TestCase):
             builder_env = kwargs["env"]
             self.assertNotIn("TAURI_CONFIG", builder_env)
             self.assertNotIn("TAURI_SIGNING_PRIVATE_KEY", builder_env)
-            self.variant = "baseline" if "--config" in args else "standard"
-            if self.variant == "baseline":
+            self.variant = "standard"
+            if "--config" in args:
                 overlay = args[args.index("--config") + 1]
-                self.assertEqual(json.loads(overlay.read_text()), {
-                    "bundle": {"windows": {"nsis": {"installerHooks": str(self.shell / "installer/baseline.nsh")}}}})
-            self.payload_name = self.runtime_name if self.variant == "baseline" else ci.audit.BOOT
+                self.variant = "baseline" if overlay.name == "baseline.json" else overlay.name.removeprefix("tauri.").removesuffix(".conf.json")
+                if self.variant == "baseline":
+                    self.assertEqual(json.loads(overlay.read_text()), {
+                        "bundle": {"windows": {"nsis": {"installerHooks": str(self.shell / "installer/baseline.nsh")}}}})
+                else:
+                    self.assertEqual(overlay, self.shell / f"tauri.{self.variant}.conf.json")
+            standalone = self.variant in ci.STANDALONE_VARIANTS
+            self.assertEqual("--features" in args, standalone)
+            if standalone:
+                self.assertEqual(args[args.index("--features") + 1], "standalone")
+            identifier = self.compiled_id or (ci.STANDALONE_ID if standalone else ci.APPLICATION_ID)
+            self.built_app = self.app.replace(ci.APPLICATION_ID.encode(), identifier.encode())
+            self.app_name = ci.audit.STANDALONE_APP if standalone else ci.audit.APP
+            self.payload_name = self.runtime_name if self.variant in ci.BASELINE_VARIANTS else ci.audit.BOOT
             self.assertEqual({x.name for x in self.inputs.iterdir()}, {self.payload_name, ci.audit.LOADER, ci.audit.NOTICE})
             release = Path(builder_env["CARGO_TARGET_DIR"]) / self.triple / "release"
             bundle = release / "bundle/nsis"
             bundle.mkdir(parents=True)
-            (release / ci.audit.APP).write_bytes(self.app)
+            (release / self.app_name).write_bytes(self.built_app)
             (bundle / "fixture-setup.exe").write_bytes(self.installer)
             return ""
         if args[0] == "mock-powershell":
-            return json.dumps({"name": self.product, "version": self.pe_version})
+            product = self.compiled_name or (ci.STANDALONE_NAME if self.variant in ci.STANDALONE_VARIANTS else self.product)
+            return json.dumps({"name": product, "version": self.pe_version})
         raise AssertionError(f"unexpected external command: {args}")
 
     def mock_7z(self, args, work, limit, timeout=60, sink=None):
         payload = self.packaged_payload or (self.root / self.payload_name).read_bytes()
-        members = {ci.audit.APP: self.app, ci.audit.LOADER: (self.root / ci.audit.LOADER).read_bytes(),
+        members = {self.app_name: self.built_app, ci.audit.LOADER: (self.root / ci.audit.LOADER).read_bytes(),
                    "$PLUGINSDIR/" + self.payload_name: payload, ci.audit.NOTICE: NOTICE}
         if self.extra_member:
             members[self.extra_member] = b"unexpected payload"
@@ -138,11 +162,16 @@ class WindowsCIBuildTests(unittest.TestCase):
             return b""
         return data
 
-    def test_standard_and_baseline_publish_measured_application_identity(self):
-        for variant, payload in (("standard", "bootstrapper"), ("baseline", "runtime")):
+    def test_all_installer_variants_publish_measured_application_identity(self):
+        for variant, payload in (("standard", "bootstrapper"), ("baseline", "runtime"),
+                                 ("standalone", "bootstrapper"), ("standalone-baseline", "runtime")):
             with self.subTest(variant=variant):
                 output = self.repo / variant
+                self.verify_microsoft.reset_mock()
                 ci.build(variant, self.target, output)
+                self.assertEqual(self.variant, variant)
+                self.assertEqual(self.inventory_variant, variant)
+                self.assertEqual(self.verify_microsoft.call_count, 3)
                 name = ci.artifact_name(self.app_version, "windows", variant, self.arch, "installer", "unsigned")
                 manifest_name = ci.artifact_manifest_name(self.app_version, "windows", variant, self.arch, "installer", "unsigned")
                 manifest = json.loads((output / manifest_name).read_text())
@@ -151,37 +180,63 @@ class WindowsCIBuildTests(unittest.TestCase):
                 self.assertEqual(manifest["flavour"], "unsigned")
                 self.assertEqual(manifest["artifact"], name)
                 self.assertEqual(manifest["architecture"], self.arch)
-                self.assertEqual(manifest["applicationId"], ci.APPLICATION_ID)
+                standalone = variant in ci.STANDALONE_VARIANTS
+                self.assertEqual(manifest["applicationId"], ci.STANDALONE_ID if standalone else ci.APPLICATION_ID)
+                self.assertEqual(manifest["applicationName"], ci.STANDALONE_NAME if standalone else self.product)
+                self.assertEqual(manifest["applicationExecutable"], ci.audit.STANDALONE_APP if standalone else ci.audit.APP)
+                self.assertEqual(manifest["cargoFeatures"], ["standalone"] if standalone else [])
+                self.assertEqual(manifest["signing"], "unsigned-ci")
+                self.assertEqual(manifest["packageType"], "nsis-installer")
+                self.assertEqual(manifest["acceptance"], "not-accepted")
+                self.assertFalse(manifest["bundledServer"])
                 self.assertEqual(manifest["version"], self.app_version)
-                self.assertEqual(manifest["applicationSha256"], hashlib.sha256(self.app).hexdigest())
+                self.assertEqual(manifest["applicationSha256"], hashlib.sha256(self.built_app).hexdigest())
                 self.assertEqual(manifest["sha256"], ci.digest(output / name))
                 self.assertEqual(manifest["bytes"], len(self.installer))
                 self.assertEqual(manifest["runtime"], self.runtime_version if payload == "runtime" else "WebView2 bootstrapper")
                 self.assertEqual(set(manifest["approvedInputs"]), {payload, "loader"})
                 self.assertFalse(self.inputs.exists())
-        self.assertEqual(self.verify_microsoft.call_count, 6)
+
+    def test_standalone_installer_rejects_hosted_application_identity(self):
+        for variant in ("standalone", "standalone-baseline"):
+            for app_id, product, error in ((ci.APPLICATION_ID, ci.STANDALONE_NAME, "missing Tauri application ID"),
+                                           (ci.STANDALONE_ID, self.product, "PE product identity")):
+                with self.subTest(variant=variant, app_id=app_id, product=product):
+                    self.compiled_id, self.compiled_name = app_id, product
+                    with self.assertRaisesRegex(ValueError, error):
+                        ci.build(variant, self.target, self.dist)
+                    self.assertFalse(self.dist.exists())
+                    self.assertFalse(self.inputs.exists())
 
     def test_hosted_shell_has_a_separate_name_and_no_packaging_inputs(self):
         release = self.shell / "target" / self.triple / "release"
         release.mkdir(parents=True)
-        (release / ci.audit.APP).write_bytes(self.app)
-        with patch.object(ci.sys, "platform", "win32"), patch.dict(os.environ, {"RUNNER_ENVIRONMENT": "github-hosted"}):
-            ci.stage_shell(self.target, "standard", self.dist)
-        name = ci.artifact_name(self.app_version, "windows", "standard", self.arch, "shell", "unsigned")
-        manifest_name = ci.artifact_manifest_name(self.app_version, "windows", "standard", self.arch, "shell", "unsigned")
-        record = json.loads((self.dist / manifest_name).read_text())
-        self.assertEqual({p.name for p in self.dist.iterdir()}, {name, manifest_name})
-        self.assertEqual(record["artifact"], name)
-        self.assertEqual(record["role"], "shell")
-        self.assertIs(record["installer"], False)
-        self.assertEqual(record["sha256"], ci.digest(self.dist / name))
-        self.assertIn("Requires installed", record["runtime"])
+        for variant, app_id, product, binary in (("standard", ci.APPLICATION_ID, self.product, ci.audit.APP),
+                                                 ("standalone", ci.STANDALONE_ID, ci.STANDALONE_NAME, ci.audit.STANDALONE_APP)):
+            with self.subTest(variant=variant), patch.object(ci.sys, "platform", "win32"), \
+                    patch.dict(os.environ, {"RUNNER_ENVIRONMENT": "github-hosted"}):
+                output = self.repo / variant
+                self.compiled_name = product
+                (release / ci.audit.APP).write_bytes(pe(self.arch, 7) + app_id.encode())
+                ci.stage_shell(self.target, variant, output)
+                name = ci.artifact_name(self.app_version, "windows", variant, self.arch, "shell", "unsigned")
+                manifest_name = ci.artifact_manifest_name(self.app_version, "windows", variant, self.arch, "shell", "unsigned")
+                record = json.loads((output / manifest_name).read_text())
+                self.assertEqual({p.name for p in output.iterdir()}, {name, manifest_name})
+                self.assertEqual(record["artifact"], name)
+                self.assertEqual(record["role"], "shell")
+                self.assertEqual(record["applicationId"], app_id)
+                self.assertEqual(record["applicationExecutable"], binary)
+                self.assertIs(record["installer"], False)
+                self.assertEqual(record["sha256"], ci.digest(output / name))
+                self.assertIn("Requires installed", record["runtime"])
         self.assertFalse(self.inputs.exists())
         self.verify_microsoft.assert_not_called()
 
     def test_shell_cannot_bypass_installer_admission_or_use_wrong_runner(self):
-        with self.assertRaisesRegex(ValueError, "only standard"):
-            ci.stage_shell(self.target, "baseline", self.dist)
+        for variant in ("baseline", "standalone-baseline"):
+            with self.subTest(variant=variant), self.assertRaisesRegex(ValueError, "only standard"):
+                ci.stage_shell(self.target, variant, self.dist)
         with patch.object(ci.sys, "platform", "win32"), self.assertRaisesRegex(ValueError, "hosted CI"):
             ci.stage_shell(self.target, "standard", self.dist)
         self.assertFalse(self.dist.exists())

@@ -620,7 +620,9 @@ def harmony_components(inv, catalog, input_dir, repo, roles, locks):
 
 def record_locks(repo, platform, catalog, locks):
     paths = {'windows': ['apps/windows/shell/tauri.conf.json', 'apps/windows/shell/installer/hooks.nsh',
-        'apps/windows/shell/installer/baseline.nsh', 'apps/windows/shell/installer/notification.nsh'], 'android': ['apps/android/prepare-verifier.py',
+        'apps/windows/shell/installer/baseline.nsh', 'apps/windows/shell/installer/notification.nsh',
+        'apps/windows/shell/tauri.standalone.conf.json', 'apps/windows/shell/tauri.standalone-baseline.conf.json',
+        'apps/windows/shell/installer/standalone.nsh', 'apps/windows/shell/installer/standalone-baseline.nsh'], 'android': ['apps/android/prepare-verifier.py',
         'apps/android/app/build.gradle.kts', 'apps/android/settings.gradle.kts', 'apps/android/gradle/wrapper/gradle-wrapper.properties'],
         'harmony': ['apps/harmony/hvigorfile.ts', 'apps/harmony/entry/hvigorfile.ts']}[platform]
     if platform == 'android':
@@ -657,7 +659,10 @@ def verify_windows(inv, catalog, root, platform_target, roles):
             check(c.version == pinned['version'], 'standalone runtime version differs from the redistribution review')
     declared = unique([r for r in catalog['components'] if r.get('role') in ('nsis-plugin', 'webview2-loader')],
                       lambda r: string(r.get('member'), 'installer DLL member name'), 'installer DLL members')
-    for tier, key in [('standard', 'nsis_components'), ('baseline', 'baseline_nsis_components')]:
+    variants = ([('standalone', 'standalone_nsis_components'), ('standalone-baseline', 'standalone_baseline_nsis_components')]
+                if inv.facts.get('windowsVariant') in ('standalone', 'standalone-baseline')
+                else [('standard', 'nsis_components'), ('baseline', 'baseline_nsis_components')])
+    for tier, key in variants:
         aux = policy[key]; aux_file = file_at(root, aux['file']); measured(aux_file, aux['sha256'], 'NSIS component policy')
         spec = jread(aux_file); check(spec.get('kind') == target + '-' + tier and spec.get('schema_version') == 1, 'wrong NSIS member policy')
         dlls = {k: hexsha(v, k) for k, v in obj(spec.get('members'), 'NSIS packaging members').items() if k.lower().endswith('.dll')}
@@ -781,6 +786,15 @@ def build(args, repo=ROOT):
     locks = {}; facts = {'platform': platform, 'sourceId': args.source_id, 'buildId': args.build_id, 'version': args.version,
                          'rustTargets': args.target, 'cargoFeatures': args.features, 'cargoDefaultFeatures': not args.no_default_features,
                          'locksSha256': locks, 'tools': {}, 'review': {'by': by, 'reference': reference, 'catalogSha256': digest(manifest)}}
+    windows_variant = getattr(args, 'windows_variant', None)
+    if platform == 'windows':
+        features = {feature for spec in args.features for feature in spec.split(',')}
+        standalone = 'standalone' in features
+        windows_variant = windows_variant or ('standalone' if standalone else 'standard')
+        check(standalone == windows_variant.startswith('standalone'), 'Windows variant and Cargo standalone feature differ')
+        facts['windowsVariant'] = windows_variant
+    else:
+        check(windows_variant is None, '--windows-variant is Windows only')
     inv = Inventory(facts); roles = static_components(inv, catalog, input_dir, platform)
     facts['tools']['reviewedMaterials'] = {r: sorted(set(v for _, v in entries)) for r, entries in roles.items()}
     rust_ver = collect_rust(inv, catalog, input_dir, repo, platform, args, locks); role_version(roles, 'rust-stdlib', rust_ver)
@@ -808,6 +822,8 @@ def main(argv=None):
     p.add_argument('--manifest', '--cargo-manifest', dest='manifest', help='repository-relative Cargo.toml used by the build')
     p.add_argument('--package', help='production Cargo package name'); p.add_argument('--target', action='append', metavar='TRIPLE')
     p.add_argument('--features', action='append', default=[]); p.add_argument('--no-default-features', action='store_true')
+    p.add_argument('--windows-variant', choices=('standard', 'baseline', 'standalone', 'standalone-baseline'),
+                   help='match the Cargo product feature and its independently reviewed Windows NSIS policies')
     p.add_argument('--gradle-report', help='releaseRuntimeClasspath report from inventory.gradle (Android only)')
     args = p.parse_args(argv)
     try:

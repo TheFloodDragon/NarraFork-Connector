@@ -38,7 +38,7 @@ fn message(server: &str, instruction: &str) -> io::Result<Vec<u16>> {
     {
         return Err(bad_target());
     }
-    let transport = if url.scheme() == "http" {
+    let transport = if connector_app::warn_http(server) {
         "\n\nHTTP: unencrypted. Use only on trusted networks."
     } else {
         ""
@@ -188,6 +188,10 @@ mod tests {
         assert!(!String::from_utf16_lossy(&secure).contains("unencrypted"));
         let plaintext = message("http://example.org/nf/", "test").unwrap();
         assert!(String::from_utf16_lossy(&plaintext).contains("HTTP: unencrypted"));
+        for server in ["http://10.0.0.1:8080/nf/", "http://[fd00::1]/"] {
+            let local = message(server, "test").unwrap();
+            assert!(!String::from_utf16_lossy(&local).contains("unencrypted"));
+        }
         for input in [
             "ftp://example.org/",
             "http://user@example.org/",

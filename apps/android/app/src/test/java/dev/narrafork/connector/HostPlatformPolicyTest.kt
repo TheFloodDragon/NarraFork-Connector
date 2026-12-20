@@ -14,14 +14,34 @@ class HostPlatformPolicyTest {
     private val serverA = "0".repeat(32)
     private val serverB = "1".repeat(32)
 
-    @Test fun missingOrOldSystemHttpModuleIsUnavailableBeforePicking() {
-        assertFalse(FileRules.hasPublicTransport(26, 0))
-        assertFalse(FileRules.hasPublicTransport(33, 7))
-        assertFalse(FileRules.hasPublicTransport(34, 6))
-        assertTrue(FileRules.hasPublicTransport(34, 7))
-        assertTrue(FileRules.hasPublicTransport(36, 16))
+    @Test fun ticketAndPublicFileContractsDoNotOverlap() {
+        val token = "x".repeat(16)
+        for (route in listOf("api/fs/download", "api/storage/export/download")) {
+            val link = "$mount$route?ticket=$token"
+            assertNotNull(FileRules.ticket(mount, link))
+            assertNull(FileRules.target(mount, link))
+            assertTrue(FileRules.ticketPath(mount, "$link&extra=1"))
+            for (invalid in listOf("$link&extra=1", "$link#fragment", "$link%2B", link.dropLast(1),
+                link.replace("api/", "%61pi/"), link.replace("nf-a/", "nf-b/"), link.replace("https:", "http:")))
+                assertNull(invalid, FileRules.ticket(mount, invalid))
+        }
+        assertNull(FileRules.ticket(mount, "${mount}files/test.pdf?ticket=$token"))
     }
 
+    @Test fun markdownLinksAcceptCommonServerMimeTypes() {
+        val link = "${mount}files/notes.MD"
+        assertEquals(link, FileRules.target(mount, link)?.toString())
+        val mime = FileRules.mime("notes.MD")
+        assertEquals("text/markdown", mime)
+        for (response in listOf("text/markdown", "text/plain; charset=UTF-8", "application/octet-stream")) {
+            assertEquals(12L, FileRules.verifyHeaders(200, response, null, "12", mime))
+        }
+        assertThrows(IllegalArgumentException::class.java) { FileRules.verifyHeaders(200, "text/html", null, null, mime) }
+        assertThrows(IllegalArgumentException::class.java) { FileRules.verifyHeaders(200, "text/plain", null, null, "application/pdf") }
+        val direct = HostProxy.parse(org.json.JSONObject().put("mode", "direct"))
+        assertTrue(FileRules.permitsNativeDownload(direct, false))
+        assertFalse(FileRules.permitsNativeDownload(direct, true))
+    }
     @Test fun onlyCanonicalPublicStaticTargetsInThatMountAreAccepted() {
         assertNotNull(FileRules.target(mount, "https://LOCAL.invalid:7443/nf-a/files/report.pdf"))
         listOf("http://local.invalid:7443/nf-a/file.pdf", "https://elsewhere.invalid:7443/nf-a/file.pdf",
@@ -109,6 +129,33 @@ class HostPlatformPolicyTest {
         val changed = Base64.getDecoder().decode(blob).also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
         assertThrows(java.security.GeneralSecurityException::class.java) { SecretScope.open(key, slot, Base64.getEncoder().encodeToString(changed), plain.size) }
         assertThrows(IllegalArgumentException::class.java) { SecretScope.open(key, slot, blob, 3) }
+    }
+
+    @Test fun onlyAnExplicitlyIdentifiedOrdinaryPermissionCanExposeButtons() {
+        val id = "09abcdef".repeat(4)
+        val item = org.json.JSONObject().put("actionId", id).put("kind", "waiting").put("detail", "permission")
+            .put("canDecide", true).put("requestLabel", "Read #09abcdef")
+        assertEquals("Read #09abcdef", HostNotice.parse(item)?.label)
+        for (label in listOf("Read #12345678", "Read #09ABCDEF", "Read #09abcdef\nspoof", "Unknown #09abcdef", ""))
+            assertNull(HostNotice.parse(item.put("requestLabel", label))?.label)
+        item.put("requestLabel", "Read #09abcdef")
+        for (detail in listOf("plan", "outline", "question", "waiting"))
+            assertNull(HostNotice.parse(item.put("detail", detail))?.label)
+        assertNull(HostNotice.parse(item.put("detail", "permission").put("canDecide", "true"))?.label)
+        assertNull(HostNotice.parse(item.put("kind", "chat")))
+        val server = Server(serverA, "test", mount, serverB, true, 7, "subject", null)
+        val owner = NoticeId.binding(SecretScope.serverHash(serverA), 7)
+        val choice = NoticeOpen(server, id, owner, "approve", "Read #09abcdef", 100, false)
+        assertFalse(choice.canDecide(server.copy(user = "different"), 99))
+        assertFalse(choice.canDecide(server.copy(profile = serverA), 99))
+        assertFalse(choice.canDecide(server.copy(url = "https://new.invalid/"), 99))
+        assertTrue(choice.canDecide(server.copy(name = "rename"), 99))
+        assertTrue(choice.canDecide(server, 99))
+        assertFalse(choice.canDecide(server, 100))
+        assertFalse(choice.canDecide(server.copy(epoch = 8), 99))
+        assertFalse(choice.canDecide(server.copy(url = "http://example.invalid/"), 99))
+        assertFalse(choice.copy(expiredButton = true).canDecide(server, 10))
+        assertFalse(choice.copy(verb = "always").canDecide(server, 10))
     }
 
     @Test fun notificationUsesOnlyOpaqueCoreIdAndExactEpochOwnership() {

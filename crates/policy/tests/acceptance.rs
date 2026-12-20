@@ -84,6 +84,27 @@ fn narrator_follow_defaults_on_without_granting_background_execution() {
     assert!(p.foreground_narrator_work(A));
     let defaults = get(&mut p, A);
     assert_eq!(defaults["settings"]["autoFollowActive"]["value"], true);
+    let unread = &defaults["settings"]["autoFollowUnread"];
+    assert_eq!(unread["value"], true);
+    assert_eq!(unread["supported"], true);
+    assert_eq!(unread["category"], "sync");
+    assert_eq!(unread["advanced"], false);
+    set(&mut p, "", json!({"autoFollowUnread": false}));
+    set(&mut p, A, json!({"autoFollowUnread": true}));
+    assert_eq!(
+        get(&mut p, A)["settings"]["autoFollowUnread"]["value"],
+        true
+    );
+    assert_eq!(
+        get(&mut p, B)["settings"]["autoFollowUnread"]["value"],
+        false
+    );
+    set(&mut p, A, json!({"autoFollowUnread": null}));
+    assert_eq!(
+        get(&mut p, A)["settings"]["autoFollowUnread"]["source"],
+        "global"
+    );
+    assert!(!p.allowed(A, "messages"));
     set(&mut p, A, json!({"autoFollowActive":false}));
     assert_eq!(
         get(&mut p, A)["settings"]["autoFollowActive"]["value"],
@@ -335,6 +356,7 @@ fn one_scope_cannot_consume_another_scopes_notification_or_receipt() {
     start(&mut p, true);
     set(&mut p, "", json!({"systemNotifications":true}));
     scope(&mut p, B, U, 7, 1);
+    set(&mut p, A, json!({"allowApprove":true}));
     let a = aid(&native(&mut p, "inbox.ingest", wait_event("scope-check"))).to_owned();
     assert_eq!(
         n(
@@ -908,6 +930,11 @@ fn action_requires_fresh_target_native_confirmation_and_no_write_replay() {
     assert_eq!(ch["status"], "confirm");
     set(&mut p, A, json!({"allowApprove":false}));
     assert_eq!(confirm(&mut p, &ch, "approve-a")["status"], "disabled");
+    assert_eq!(
+        detail(&mut p, &a, "approve-a", "deny")["status"],
+        "disabled"
+    );
+    set(&mut p, A, json!({"allowApprove":true}));
     let ch = detail(&mut p, &a, "approve-a", "deny");
     let sent = confirm(&mut p, &ch, "approve-a");
     assert_eq!(sent["status"], "sendOnce");

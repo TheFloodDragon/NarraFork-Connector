@@ -1,5 +1,5 @@
 //! A clicked action ID is not a capability. No target is recovered from disk, no
-//! notification payload is trusted, and the only permitted local verb is `view`.
+//! notification payload is trusted. This path only views; decisions have a distinct gate.
 use super::*;
 use connector_net::{NotificationFilter, ResourceId};
 const LIMIT: u16 = projection::PAGE as u16;
@@ -27,7 +27,7 @@ fn match_row(
     let denied = l.deny_all || l.denied.contains(target);
     drop(l);
     !denied
-        && ResourceId::parse(target).is_ok()
+        && (ResourceId::parse(target).is_ok() || connector_net::AttentionId::parse(target).is_ok())
         && b.native(
             p,
             json!({"op":"inbox.match","actionId":aid,
@@ -77,19 +77,42 @@ pub(super) async fn open(b: &Binding, aid: &str) -> Result<Value> {
     };
     let kind = challenge["kind"]
         .as_str()
-        .filter(|s| matches!(*s, "waiting" | "chat"))
+        .filter(|s| matches!(*s, "waiting" | "chat" | "done"))
         .ok_or(NetError::PolicyDenied)?;
     let ticket = challenge["challengeId"]
         .as_str()
         .filter(|id| opaque(id))
         .ok_or(NetError::Protocol)?;
     let known = b.local().known.get(aid).cloned();
-    let n = if let Some(attention) = known
+    let n = if kind == "done" {
+        let known = known
+            .filter(|k| k.detail == "done")
+            .ok_or(NetError::PolicyDenied)?;
+        {
+            let mut p = b.policy()?;
+            if !match_row(b, &mut p, aid, kind, &known.target, &known.business) {
+                return Err(NetError::PolicyDenied);
+            }
+        }
+        let doc = read(
+            b,
+            ReadRoute::Document {
+                narrator: ResourceId::parse(&known.target)?,
+                window: connector_net::Window::Tail,
+                limit: 1,
+            },
+        )
+        .await?;
+        (doc.get("narratorId").is_none_or(|id| id == &known.target)
+            && doc["messages"].as_array().is_some_and(|rows| {
+                !rows.is_empty() && rows.iter().all(|m| m["narratorId"] == known.target)
+            }))
+        .then(|| projection::Notice::done(&known.target, &known.business))
+    } else if let Some(attention) = known
         .as_ref()
         .filter(|_| kind == "waiting")
         .and_then(|k| k.notice.attention_id.as_deref())
     {
-        // A live native mapping can revalidate its exact object, even beyond the first page.
         let detail = read(
             b,
             ReadRoute::HumanAttentionDetail {
@@ -103,31 +126,15 @@ pub(super) async fn open(b: &Binding, aid: &str) -> Result<Value> {
         Some(projection::single_attention(&detail["item"])?)
     } else {
         let acts = projection::activity_page(
-            &read(
-                b,
-                ReadRoute::Notifications {
-                    filter: NotificationFilter::All,
-                    cursor: None,
-                    limit: LIMIT,
-                },
-            )
-            .await?,
+            &projection::pages(|r| read(b, r), Some(NotificationFilter::All)).await?,
             false,
         )?;
         if kind == "waiting" {
-            let a = projection::attention(
-                &read(
-                    b,
-                    ReadRoute::HumanAttention {
-                        cursor: None,
-                        limit: LIMIT,
-                    },
-                )
-                .await?,
-            )?;
+            let a = projection::attention(&projection::pages(|r| read(b, r), None).await?)?;
+            let candidates = a.targeted(&acts, |target| b.owns(target));
             let mut p = b.policy()?;
             foreground(b, &mut p)?;
-            a.targeted(&acts)
+            candidates
                 .into_iter()
                 .find(|n| match_row(b, &mut p, aid, kind, &n.target, &n.business))
         } else {
@@ -160,8 +167,8 @@ pub(super) async fn open(b: &Binding, aid: &str) -> Result<Value> {
     if !match_row(b, &mut p, aid, kind, &n.target, &n.business) {
         return Err(NetError::PolicyDenied);
     }
-    let v=b.native(&mut p,json!({"op":"inbox.revalidate","actionId":aid,"challengeId":ticket,"kind":kind,"businessId":n.business,
-        "targetId":n.target,"detail":n.detail,"belongsToMe":true,"accessible":true,"pending":true,"canAct":false,"verb":"view","watermark":n.seq}))?;
+    let v = b.native(&mut p,json!({"op":"inbox.revalidate","actionId":aid,"challengeId":ticket,"kind":kind,"businessId":n.business,
+    "targetId":n.target,"detail":n.detail,"belongsToMe":true,"accessible":true,"pending":true,"canAct":false,"verb":"view","watermark":n.seq}))?;
     if v["status"] != "open"
         || v["targetId"] != n.target
         || v["serverId"] != b.server
@@ -172,25 +179,22 @@ pub(super) async fn open(b: &Binding, aid: &str) -> Result<Value> {
     }
     {
         let mut l = b.local();
-        if l.known.len() < MAX_TRACKED || l.known.contains_key(aid) {
+        if l.known.len() < MAX_TRACKED {
             l.known.insert(
-                aid.into(),
-                Known {
-                    domain: if kind == "waiting" { "status" } else { "chat" },
-                    notice: n.clone(),
-                    target: n.target.clone(),
-                    business: n.business.clone(),
-                },
+                aid.to_owned(),
+                Known::new(if kind == "chat" { "chat" } else { "status" }, &n),
             );
         }
     }
     if let Some(outline) = &n.outline {
         return Ok(
-            json!({"status":"open","targetKind":"outline","targetId":n.target,
-            "spaceId":outline.space,"pendingId":outline.pending}),
+            json!({"status":"open","targetKind":"outline","targetId":outline.block,"spaceId":outline.space,"pendingId":outline.pending}),
         );
     }
+    if n.detail == "outline" {
+        return Err(NetError::PolicyDenied);
+    }
     Ok(
-        json!({"status":"open","targetKind":if kind=="waiting"{"narrator"}else{"room"},"targetId":n.target}),
+        json!({"status":"open","targetKind":if kind=="chat"{"room"}else{"narrator"},"targetId":n.target}),
     )
 }

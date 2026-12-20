@@ -112,7 +112,9 @@ class HostNotificationsSandbox {
         val button = note().actions.single().actionIntent
         assertTrue(host.recordOpen(NoticeId.OPEN + noticeA))
         assertNull(host.takePendingDecision())
-        assertEquals(noticeA, host.takePendingAction())
+        val view = requireNotNull(host.takePendingAction())
+        assertEquals(noticeA, view.id)
+        assertNull(view.verb)
         assertNull(host.takePendingAction()); assertNull(note())
         assertTrue(shadowOf(button).isCanceled)
         assertFalse(host.recordDecision(NoticeId.DECIDE + quickA))

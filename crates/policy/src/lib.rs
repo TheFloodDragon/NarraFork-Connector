@@ -131,6 +131,12 @@ const SCHEMA:&str="CREATE TABLE config_meta(singleton INTEGER PRIMARY KEY CHECK(
  CREATE TABLE pacing(server TEXT NOT NULL,subject BLOB NOT NULL,domain TEXT NOT NULL,target BLOB NOT NULL,last INTEGER NOT NULL,due INTEGER NOT NULL,PRIMARY KEY(server,subject,domain,target)) WITHOUT ROWID;
  CREATE TABLE read_watermarks(server TEXT NOT NULL,subject BLOB NOT NULL,target BLOB NOT NULL,watermark INTEGER NOT NULL,PRIMARY KEY(server,subject,target)) WITHOUT ROWID;
  PRAGMA user_version=1;";
+// A checkpoint says only that an initial authorized scan completed. Persist no
+// active IDs, notification previews, payloads, decision proof, or send queue.
+const NOTICE_CHECKPOINTS: &str = "CREATE TABLE notice_baselines(
+ server TEXT NOT NULL,subject BLOB NOT NULL,epoch INTEGER NOT NULL,domain TEXT NOT NULL,
+ revision INTEGER NOT NULL,PRIMARY KEY(server,subject,domain)) WITHOUT ROWID;
+ PRAGMA user_version=2;";
 impl PolicyStore {
     pub fn open(dir: &Path) -> PResult<Self> {
         std::fs::create_dir_all(dir).map_err(|_| bad("policyStorageUnavailable"))?;
@@ -157,17 +163,17 @@ impl PolicyStore {
                     }
                     tx.execute_batch(SCHEMA).map_err(db_err)?;
                 }
-                1 => {
-                    // Only the desktop host previously exposed native alert preferences.
-                    if cfg!(windows) {
-                        tx.execute("INSERT OR IGNORE INTO settings(scope,key,value) VALUES('','systemNotifications','true')", []).map_err(db_err)?;
-                    }
-                }
-                2 => {}
+                1 | 2 | 3 => {}
                 _ => return Err(bad("unsupportedPolicySchema")),
-            };
+            }
             if version < 2 {
-                tx.pragma_update(None, "user_version", 2).map_err(db_err)?;
+                tx.execute_batch(NOTICE_CHECKPOINTS).map_err(db_err)?;
+            }
+            if version < 3 {
+                if version > 0 && (cfg!(windows) || (version == 2 && cfg!(target_os = "android"))) {
+                    tx.execute("INSERT OR IGNORE INTO settings(scope,key,value) VALUES('','systemNotifications','true')", []).map_err(db_err)?;
+                }
+                tx.pragma_update(None, "user_version", 3).map_err(db_err)?;
             }
             tx.commit().map_err(db_err)?;
         }
@@ -299,6 +305,19 @@ impl PolicyStore {
             && (!self.cfg.b("", "unmeteredOnly") || !d.metered)
             && (!self.cfg.b("", "chargingOnly") || d.charging)
             && (!self.cfg.b("", "respectPowerSaving") || !d.power_saving_known || !d.power_saving)
+    }
+    /// Permission to *revalidate* a previously bound OS session, never to read
+    /// content without a fresh identity check. No initial sign-in in background.
+    pub fn may_restore_background(&self, id: &str, epoch: u64, subject: &str) -> bool {
+        !self.device.foreground
+            && self.retained_scope_binding(id, epoch, subject)
+            && self
+                .blockers(id)
+                .iter()
+                .all(|reason| reason == "identityUnverified")
+            && ["status", "messages", "chat", "review"]
+                .iter()
+                .any(|domain| self.cfg.b(id, domain) && self.domain_limits(id, domain).is_empty())
     }
     /// Background eligibility only. Foreground user-opened original Web is separately owned by the host.
     pub fn allowed(&self, s: &str, domain: &str) -> bool {
@@ -488,8 +507,16 @@ impl PolicyStore {
             }
             "work.poll" | "work.event" | "work.finish" | "work.chatPage" | "work.summary"
             | "work.inspect" => self.work_op(r),
-            "inbox.ingest" | "inbox.match" | "inbox.presentable" | "inbox.revalidate"
-            | "inbox.confirm" | "inbox.receipt" | "inbox.invalidate" => self.inbox_op(r),
+            "inbox.baseline"
+            | "inbox.reconcile"
+            | "inbox.ingest"
+            | "inbox.match"
+            | "inbox.presentable"
+            | "inbox.revalidate"
+            | "inbox.confirm"
+            | "inbox.receipt"
+            | "inbox.decisionState"
+            | "inbox.invalidate" => self.inbox_op(r),
             _ => Err(bad("unsupportedNativeOperation")),
         }
     }
@@ -817,6 +844,7 @@ fn purge_private(tx: &Connection, s: &str) -> PResult<()> {
     forget_quick(tx, s)?;
     for sql in [
         "DELETE FROM notices WHERE server=?",
+        "DELETE FROM notice_baselines WHERE server=?",
         "DELETE FROM interests WHERE server=?",
         "DELETE FROM pacing WHERE server=?",
         "DELETE FROM read_watermarks WHERE server=?",
@@ -828,5 +856,14 @@ fn purge_private(tx: &Connection, s: &str) -> PResult<()> {
 impl Drop for PolicyStore {
     fn drop(&mut self) {
         self.work.cancel_all();
+    }
+}
+
+impl PolicyStore {
+    /// Native-only single-service initialization. Does not create a new settings implementation.
+    pub fn collapse_to_global(&mut self, server: Option<&str>) -> PResult<()> {
+        self.cfg = Config::collapse_single(&mut self.db, server)?;
+        self.work.cancel_all();
+        Ok(())
     }
 }

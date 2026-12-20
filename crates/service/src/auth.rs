@@ -105,9 +105,11 @@ impl Services {
     }
     fn activate(&self, s: &Arc<Scope>, st: &mut State, net: &Server, subject: &str) -> Code<()> {
         let identity = Identity::new(&s.id, subject, s.epoch).map_err(|_| -7)?;
+        let mut previous_feed = None;
         let resumed = if let Some(old) = st.private.take() {
             old.stop.send_replace(true);
             if old.reader.resume(net, &identity).is_ok() {
+                previous_feed = Some(old.feed);
                 Some(old.reader)
             } else {
                 old.reader.cancel();
@@ -134,8 +136,17 @@ impl Services {
             subject.to_owned(),
             net.clone(),
             watch,
+            previous_feed.as_deref(),
         ));
         reader.set_hint(feed.hint_handle());
+        let viewing = Arc::downgrade(&reader);
+        feed.set_viewing(Arc::new(move |target| {
+            viewing
+                .upgrade()
+                .is_some_and(|reader| reader.is_viewing(target))
+        }));
+        reader.set_completed(feed.completed_handle());
+        feed.set_owner_check(reader.owner_check());
         let weak = Arc::downgrade(&self.core);
         let scope = Arc::downgrade(s);
         let generation = st.generation;
@@ -263,6 +274,22 @@ impl Services {
             )
         })())
     }
+    // The foreground gate also protects password/MFA and session export.
+    // Only a vault restoration can enter an OS-granted background window.
+    fn can_restore(&self, s: &Scope, st: &State, background: bool) -> bool {
+        if background {
+            st.bound.as_deref().is_some_and(|user| {
+                self.core
+                    .policy
+                    .lock()
+                    .is_ok_and(|policy| policy.may_restore_background(&s.id, s.epoch, user))
+            })
+        } else {
+            self.core
+                .facts(&s.id)
+                .is_ok_and(|facts| facts.interactive())
+        }
+    }
     fn authorize(
         &self,
         id: &str,
@@ -274,9 +301,13 @@ impl Services {
             return Err(-1);
         }
         let s = self.core.scope(id).map_err(|_| -2)?;
+        let background = !self.core.facts(id).map_err(|_| -3)?.foreground;
+        if background && !matches!(proof, Proof::Restore(_)) {
+            return Err(-2);
+        }
         let (net, challenge, generation) = {
             let mut st = lock(&s.state);
-            if s.epoch != epoch || st.dead || !self.core.facts(id).map_err(|_| -3)?.interactive() {
+            if s.epoch != epoch || st.dead || !self.can_restore(&s, &st, background) {
                 return Err(-2);
             }
             if st.auth_busy {
@@ -333,7 +364,7 @@ impl Services {
             return Err(-2);
         }
         st.auth_busy = false;
-        if !self.core.facts(id).map_err(|_| -3)?.interactive() {
+        if !self.can_restore(&s, &st, background) {
             self.core.stop(&s, &mut st, false, true);
             return Err(-2);
         }

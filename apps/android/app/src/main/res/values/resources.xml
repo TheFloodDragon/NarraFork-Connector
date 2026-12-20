@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">NarraFork Connector</string>
+    <string name="app_name" translatable="false">NarraFork Connector</string>
     <style name="ConnectorTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans-serif</item>
         <item name="android:colorAccent">#176966</item>

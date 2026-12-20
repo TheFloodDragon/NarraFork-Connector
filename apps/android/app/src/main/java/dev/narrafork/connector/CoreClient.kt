@@ -30,6 +30,8 @@ internal object CoreBindings {
     external fun cacheKey(h: Long, id: ByteArray, epoch: Long, key: ByteArray, consent: Boolean): Int
     external fun copySession(h: Long, id: ByteArray, epoch: Long, consent: Boolean): ByteArray?
     external fun copyProxyCredentials(h: Long): ByteArray?
+    external fun receiveAttachment(h: Long, id: ByteArray, epoch: Long, profile: ByteArray, target: ByteArray,
+                                   ticket: Boolean, fd: Int, live: java.util.concurrent.atomic.AtomicBoolean): ByteArray?
 }
 
 internal object CoreUtf8 {
@@ -79,18 +81,19 @@ internal class CoreQueue(private val serial: Executor, private val main: Executo
 
     fun <T> submit(work: () -> T, callback: (T) -> Unit, discardInput: () -> Unit = {},
                    discardResult: (T) -> Unit = {}, skipIfClosed: Boolean = true, scope: String? = null,
-                   invalidate: () -> Unit = {}) {
+                   invalidate: () -> Unit = {}, onCancelled: () -> Unit = {}) {
         synchronized(gate) {
             if (closed) { discardInput(); return }
             invalidate() // Same admission gate as leases: nobody can enter between revoke and enqueue.
             val ticket = scope?.let { Ticket(it, null).also(tickets::add) }
             serial.execute {
                 if ((skipIfClosed && closed) || ticket?.cancelled == true) {
-                    if (ticket != null) synchronized(gate) { tickets.remove(ticket) }
-                    discardInput(); return@execute
+                    discardInput()
+                    if (ticket != null) deliver(Unit, {}, {}, ticket, onCancelled)
+                    return@execute
                 }
                 val result = try { work() } finally { discardInput() }
-                deliver(result, callback, discardResult, ticket)
+                deliver(result, callback, discardResult, ticket, onCancelled)
             }
         }
     }
@@ -150,6 +153,8 @@ internal class CoreClient(context: Context) : Closeable {
     private val app = context.applicationContext
     private val queue = CoreQueue(worker, main, io)
     @Volatile private var handle = 0L // Writes are serialized by the core worker.
+    private val restoring = mutableMapOf<Pair<String, Long>, MutableList<(Int) -> Unit>>() // main Looper
+    private var inForeground = false
 
     private companion object {
         val worker: Executor = Executors.newSingleThreadExecutor { r -> Thread(r, "connector-core").apply { isDaemon = true } }
@@ -203,8 +208,13 @@ internal class CoreClient(context: Context) : Closeable {
         val snapshot = json.toString()
         val op = json.optString("op"); val id = json.optString("serverId")
         fun revokeAffected() { when {
-            trusted && op == "device.update" && (json.optBoolean("locked") || !json.optBoolean("online", true)
-                || !json.optBoolean("foreground", true)) -> queue.revoke()
+            trusted && op == "device.update" -> {
+                val next = json.optBoolean("foreground", inForeground)
+                // Do not revoke an authorized restoration on every background clock/battery tick.
+                if (json.optBoolean("locked") || !json.optBoolean("online", true) || inForeground && !next ||
+                    !next && !json.optBoolean("eligible", true)) queue.revoke()
+                inForeground = next
+            }
             trusted && (op == "device.revoke" || op == "device.scope" && !json.optBoolean("selected", true)) -> queue.revoke(id)
             !trusted && op in setOf("disconnect", "logout", "remove") -> queue.revoke(id)
             !trusted && op == "reader.release" -> wireInteger(json.opt("paneHandle"))?.let { queue.revoke(id, it) }
@@ -226,12 +236,14 @@ internal class CoreClient(context: Context) : Closeable {
             is RejectedExecutionException -> "coreBusy"
             else -> "coreUnavailable"
         })
-        if ((!trusted && (op == "reader.view" || op == "reader.page")) || (trusted && op == "service.decide")) {
-            // Decisions do not block ordered device revocation while the network is slow. A lease
-            // has no retry; the final admission guard prevents delayed submission after a gesture.
-            queue.lease(id, wireInteger(json.opt("paneHandle")), ::opened, ::invoke, ::error, callback,
-                onCancelled = { callback(failure(if (op == "service.decide") "decisionCancelled" else "readerCancelled")) })
-        } else {
+if (trusted && op in setOf("service.notice", "service.decision", "service.decide")) {
+    // Network decisions cannot block ordered lock, selection or credential revocation.
+    queue.lease(id, null, ::opened, ::invoke, ::error, callback,
+        onCancelled = { callback(failure("noticeCancelled")) })
+} else if (!trusted && (op == "reader.view" || op == "reader.page")) {
+    queue.lease(id, wireInteger(json.opt("paneHandle")), ::opened, ::invoke, ::error, callback,
+        onCancelled = { callback(failure("readerCancelled")) })
+} else {
             queue.submit({ try { invoke(opened()) } catch (e: LinkageError) { error(e) }
                 catch (e: Exception) { error(e) } }, callback, skipIfClosed = !trusted && op != "reader.release",
                 invalidate = ::revokeAffected)
@@ -240,7 +252,8 @@ internal class CoreClient(context: Context) : Closeable {
 
     // Take ownership immediately. Clear originals and all worker copies, including on cancellation.
     private fun credentials(id: String, epoch: Long, consent: Boolean, vararg input: ByteArray, remote: Boolean = true,
-                            callback: (Int) -> Unit, work: (Long, ByteArray, Array<ByteArray>) -> Int) {
+                            callback: (Int) -> Unit, cancelled: () -> Unit = {},
+                            work: (Long, ByteArray, Array<ByteArray>) -> Int) {
         val owned = Array(input.size) { ByteArray(0) }
         try { for (i in input.indices) owned[i] = input[i].copyOf() }
         catch (e: Throwable) { owned.forEach { it.fill(0) }; throw e }
@@ -250,8 +263,9 @@ internal class CoreClient(context: Context) : Closeable {
             wipe(); queue.submit({ if (consent) FAILED else -4 }, callback); return
         }
         val invoke = { h: Long -> work(h, CoreUtf8.encode(id), owned) }
-        if (remote) queue.lease(id, null, ::opened, invoke, { if (it is RejectedExecutionException) -6 else -3 }, callback, wipe)
-        else queue.submit({ try { invoke(opened()) } catch (_: LinkageError) { -3 } catch (_: Exception) { -3 } }, callback, discardInput = wipe, scope = id)
+        if (remote) queue.lease(id, null, ::opened, invoke, { if (it is RejectedExecutionException) -6 else -3 }, callback, wipe, cancelled)
+        else queue.submit({ try { invoke(opened()) } catch (_: LinkageError) { -3 } catch (_: Exception) { -3 } },
+            callback, discardInput = wipe, scope = id, onCancelled = cancelled)
     }
 
     fun authenticate(id: String, epoch: Long, user: ByteArray, password: ByteArray, consent: Boolean,
@@ -264,14 +278,56 @@ internal class CoreClient(context: Context) : Closeable {
         if (method !in 0..255 || !tlsInitialized) FAILED else CoreBindings.mfa(h, s, epoch, method, v[0], consent)
     }
 
-    fun restore(id: String, epoch: Long, token: ByteArray, consent: Boolean,
-                callback: (Int) -> Unit) = credentials(id, epoch, consent, token, callback = callback) { h, s, v ->
-        if (!tlsInitialized) FAILED else CoreBindings.restore(h, s, epoch, v[0], consent)
+    fun restore(id: String, epoch: Long, token: ByteArray, consent: Boolean, callback: (Int) -> Unit) {
+        if (!consent) { token.fill(0); callback(-4); return }
+        // A notification and a visible reader can request the same revalidation concurrently.
+        // A second Rust restore would tear down the feed and any freshly opened reader.
+        val key = id to epoch
+        restoring[key]?.let { token.fill(0); it += callback; return }
+        val listeners = mutableListOf(callback)
+        restoring[key] = listeners
+        fun finish(rc: Int) {
+            if (restoring[key] !== listeners) return
+            restoring.remove(key)
+            listeners.forEach { it(rc) }
+        }
+        credentials(id, epoch, true, token, callback = ::finish, cancelled = { finish(FAILED) }) { h, s, v ->
+            if (!tlsInitialized) FAILED else {
+                // A reader or a notification visit may have finished revalidation while the
+                // vault was open. Never replace a freshly established, same-binding feed.
+                val query = cmd("service.status", "serverId" to id)
+                val state = JSONObject(CoreUtf8.decode(CoreBindings.request(h, CoreUtf8.encode(query.toString()))))
+                val data = state.optJSONObject("data")
+                when {
+                    state.opt("ok") != true || data == null || wireInteger(data.opt("authEpoch")) != epoch -> FAILED
+                    data.opt("verified") == true -> 0
+                    data.opt("verified") == false -> CoreBindings.restore(h, s, epoch, v[0], true)
+                    else -> FAILED
+                }
+            }
+        }
     }
 
     fun cacheKey(id: String, epoch: Long, key: ByteArray, consent: Boolean,
-                 callback: (Int) -> Unit) = credentials(id, epoch, consent, key, remote = false, callback = callback) { h, s, v ->
+                 callback: (Int) -> Unit) = credentials(id, epoch, consent, key, remote = false, callback = callback,
+        cancelled = { callback(FAILED) }) { h, s, v ->
         CoreBindings.cacheKey(h, s, epoch, v[0], consent)
+    }
+
+    /** HostFiles worker only: use the existing engine's immutable route and an unlinked output
+     * descriptor. A closed handle is not reopened. Rust checks the binding and pins the engine
+     * while reading; navigation or shutdown flips live, never exposing the handle to a document. */
+    internal fun saveAttachment(scope: FileScope, target: String, ticket: Boolean, fd: Int,
+                                live: java.util.concurrent.atomic.AtomicBoolean): String {
+        val current = handle
+        check(current != 0L && live.get() && tlsInitialized)
+        val bytes = CoreUtf8.encode(target)
+        return try {
+            val name = requireNotNull(CoreBindings.receiveAttachment(current, CoreUtf8.encode(scope.serverId),
+                scope.authEpoch, CoreUtf8.encode(scope.profileName), bytes, ticket, fd, live))
+            check(current == handle && live.get())
+            CoreUtf8.decode(name)
+        } finally { bytes.fill(0) }
     }
 
     /** Token is valid only during the callback; recipients must wipe any retained copy. */

@@ -74,6 +74,8 @@ pub struct Host {
     pending_close: Arc<Mutex<std::collections::BTreeSet<String>>>,
     visibility_queued: Arc<AtomicBool>,
     device_write: Arc<Mutex<()>>,
+    pub(crate) auth_gate: Arc<Mutex<()>>,
+    pub(crate) auth_busy: Arc<AtomicBool>,
     inflight: Arc<AtomicUsize>,
     preloads: Arc<Mutex<Reservations>>,
 }
@@ -126,6 +128,18 @@ pub enum Job {
     Pending,
     StopServices,
     Quit(i32),
+    #[cfg(feature = "standalone")]
+    Hosted(crate::hosted::Event),
+}
+impl Job {
+    fn during_exit(&self) -> bool {
+        match self {
+            Self::StopServices | Self::Quit(_) => true,
+            #[cfg(feature = "standalone")]
+            Self::Hosted(_) | Self::Tray(os::tray::Action::Exit, _) => true,
+            _ => false,
+        }
+    }
 }
 fn envelope(r: Reply) -> Value {
     match r {
@@ -241,11 +255,15 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
     let obj = q.as_object().ok_or("invalidRequest")?;
     let op = q["op"].as_str().ok_or("invalidRequest")?;
     let fields: &[&str] = match op {
-        "list" | "panes" | "paneGeometry" | "notificationFacts" | "takeNotice" | "layout.get"
-        | "diagnostics.export" | "network.get" | "focusManager" | "downloads.list"
-        | "downloads.clear" => &[],
+        "edition" | "hosted.status" | "hosted.cancel" | "hosted.start" | "hosted.stop"
+        | "hosted.restart" | "list" | "panes" | "paneGeometry" | "notificationFacts"
+        | "takeNotice" | "layout.get" | "diagnostics.export" | "network.get" | "focusManager"
+        | "downloads.list" | "downloads.clear" => &[],
+        "hosted.install" => &["source"],
+        "hosted.configure" => &["host", "port"],
         "downloads.cancel" | "downloads.reveal" => &["id"],
         "sound.preview" => &["kind", "serverId"],
+        "network.inspect" if q["url"].as_str().is_some_and(|url| url.len() <= 2048) => &["url"],
         "network.set" => &["proxy", "credentials"],
         "layout.reset" | "restoreLayout" => &["revision"],
         "layout.save" => &["revision", "layout"],
@@ -342,6 +360,19 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
     if op == "network.set" {
         connector_app::validate_proxy_request(q).map_err(|_| "invalidProxy")?;
     }
+    if op == "hosted.install" && !matches!(q["source"].as_str(), Some("github" | "official")) {
+        return Err("bootstrapInvalidSource");
+    }
+    if op == "hosted.configure"
+        && (!q["host"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= 64)
+            || !q["port"]
+                .as_u64()
+                .is_some_and(|p| (1024..=65535).contains(&p)))
+    {
+        return Err("invalidHostedConfiguration");
+    }
     if q.to_string().len() > 32 * 1024 {
         return Err("requestTooLarge");
     }
@@ -422,6 +453,37 @@ fn conceal_manager_reader(app: &AppHandle) {
     }
 }
 pub(crate) fn show_manager(app: &AppHandle, host: &Host, downloads: bool) -> bool {
+    reveal_manager(app, host, downloads, false)
+}
+/// A toast must reveal the trusted manager, not a remote tab left selected on tray hide.
+pub(crate) fn show_notice_manager(app: &AppHandle, host: &Host) -> bool {
+    if !reveal_manager(app, host, false, true) {
+        return false;
+    }
+    // Ask the lifecycle worker to remeasure the real windows. Focus and unminimize
+    // can complete asynchronously; no synthetic foreground state is published.
+    host.visibility();
+    true
+}
+pub(crate) fn notice_manager_focused(app: &AppHandle) -> bool {
+    app.get_webview_window("manager").is_some_and(|w| {
+        w.url().is_ok_and(|url| trusted(&url))
+            && w.is_visible().unwrap_or(false)
+            && !w.is_minimized().unwrap_or(true)
+            && w.is_focused().unwrap_or(false)
+    })
+}
+pub(crate) fn notice_ready(app: &AppHandle) {
+    if let Some(w) = app
+        .get_webview_window("manager")
+        .filter(|w| w.url().is_ok_and(|u| trusted(&u)))
+    {
+        // Focus may have arrived before the online verification finished. Never
+        // inject an ID, target, decision result or any other data into the page.
+        let _ = w.eval("window.dispatchEvent(new Event('connector:notice-ready'))");
+    }
+}
+fn reveal_manager(app: &AppHandle, host: &Host, downloads: bool, notice: bool) -> bool {
     let generation = host.generation.load(Ordering::SeqCst);
     if !host.manager_ready.load(Ordering::Acquire) || !host.active(generation) {
         return false;
@@ -434,7 +496,7 @@ pub(crate) fn show_manager(app: &AppHandle, host: &Host, downloads: bool) -> boo
     };
     // Returning from the tray is a reveal, not a request to deselect the open page.
     let returning = host.resident.load(Ordering::Acquire);
-    if ((downloads || !returning) && workspace::focus_manager().is_err())
+    if ((downloads || notice || !returning) && workspace::focus_manager().is_err())
         || !host.active(generation)
     {
         return false;
@@ -471,7 +533,7 @@ fn begin_exit(app: &AppHandle, host: &Host) {
     let app = app.clone();
     let tx = host.tx.clone();
     native::save::after_cleanup(move |clean| {
-        os::tray::remove();
+        // Keep the recovery icon while a hosted service is completing its shutdown.
         if tx.send(Job::Quit(i32::from(!clean))).is_err() {
             app.exit(1);
         }
@@ -487,12 +549,18 @@ struct Worker {
     notices: Option<crate::notices::NoticePump>,
     auth_gate: Arc<Mutex<()>>,
     auth_busy: Arc<AtomicBool>,
+    #[cfg(feature = "standalone")]
+    hosted: Option<crate::hosted::Hosted>,
+    #[cfg(feature = "standalone")]
+    auto_open_pid: Mutex<Option<u32>>,
 }
 fn preload_setting(policy: &Value) -> Option<bool> {
     policy["settings"]["preloadWebPage"]["value"].as_bool()
 }
 impl Worker {
     fn authorize_preload(&self, binding: &Binding) -> Option<Server> {
+        // A retained standalone record is not permission to preload a stopped or replaced service.
+        self.require_hosted_ready(&binding.server_id).ok()?;
         let data = core(
             &self.engine,
             json!({"op":"openExistingWeb", "serverId":binding.server_id, "authEpoch":binding.auth_epoch}),
@@ -661,6 +729,232 @@ impl Worker {
         let mode =
             RenderMode::parse(settings["settings"]["backgroundWebRendering"]["value"].as_str());
         let _ = ui(&self.app, move || workspace::set_render_mode(mode));
+    }
+    fn hosted_status(&self) -> Reply {
+        #[cfg(feature = "standalone")]
+        {
+            self.hosted
+                .as_ref()
+                .ok_or("hostedControllerUnavailable")?
+                .status()
+        }
+        #[cfg(not(feature = "standalone"))]
+        {
+            Err("operationNotAllowed".into())
+        }
+    }
+    fn require_hosted_ready(&self, id: &str) -> Result<(), String> {
+        #[cfg(feature = "standalone")]
+        {
+            let status = self.hosted_status()?;
+            let server = self.engine.server(id)?;
+            if status["phase"] != "running"
+                || status["url"].as_str() != Some(server.url.as_str())
+                || !server.selected
+                || server.cleanup.is_some()
+            {
+                return Err("hostedNotReady".into());
+            }
+        }
+        #[cfg(not(feature = "standalone"))]
+        let _ = id;
+        Ok(())
+    }
+    fn hosted_request(&self, request: Value) -> Reply {
+        #[cfg(feature = "standalone")]
+        {
+            let stopping = matches!(
+                request["op"].as_str(),
+                Some("hosted.stop" | "hosted.restart")
+            );
+            if stopping && !ui(&self.app, workspace::list)?.is_empty() {
+                self.confirm("close", None)?;
+            }
+            let reply = self
+                .hosted
+                .as_ref()
+                .ok_or("hostedControllerUnavailable")?
+                .request(request)?;
+            if stopping {
+                ui(&self.app, || {
+                    native::save::forget_all();
+                    workspace::drop_where(|_| true);
+                })?;
+                self.disconnect_hosted();
+                *self
+                    .auto_open_pid
+                    .lock()
+                    .map_err(|_| "hostedControllerUnavailable")? = None;
+            }
+            Ok(reply)
+        }
+        #[cfg(not(feature = "standalone"))]
+        {
+            let _ = request;
+            Err("operationNotAllowed".into())
+        }
+    }
+    #[cfg(feature = "standalone")]
+    fn disconnect_hosted(&self) {
+        // Silent preload is also a service client; retire it before graceful shutdown completes.
+        self.host.clear_preloads();
+        let _ = ui(&self.app, || workspace::drop_warm(None));
+        if let Ok(records) = servers(&self.engine) {
+            for record in records.into_iter().filter(|s| s.selected) {
+                let _ = core(
+                    &self.engine,
+                    json!({"op":"disconnect","serverId":record.id}),
+                    false,
+                );
+                self.scope(&record.id);
+            }
+        }
+    }
+    #[cfg(feature = "standalone")]
+    fn hosted_ready(&self, pid: u32, url: String, version: String) {
+        let Ok(status) = self.hosted_status() else {
+            return;
+        };
+        if self.host.exiting.load(Ordering::Acquire)
+            || status["phase"] != "running"
+            || status["pid"].as_u64() != Some(pid as u64)
+            || status["url"].as_str() != Some(url.as_str())
+            || status["version"].as_str() != Some(version.as_str())
+        {
+            return;
+        }
+        let Ok(_auth) = self.auth_gate.lock() else {
+            return;
+        };
+        if let Ok(records) = servers(&self.engine) {
+            if let Some(old) = records.first().filter(|s| s.url != url) {
+                // A live rebind may keep its PID while retiring every window at the old URL.
+                if let Ok(mut opened) = self.auto_open_pid.lock() {
+                    *opened = None;
+                }
+                self.cancel_preload_for_open(&old.id);
+                let id = old.id.clone();
+                let _ = ui(&self.app, move || {
+                    native::save::forget_server(&id);
+                    workspace::drop_where(|p| p.server_id == id);
+                });
+            }
+        }
+        if let Ok(server) = self.engine.ensure_managed_endpoint(&url) {
+            self.scope(&server.id);
+            drop(_auth);
+            self.maybe_open_hosted();
+        }
+    }
+    #[cfg(feature = "standalone")]
+    fn maybe_open_hosted(&self) {
+        if !self.host.manager_wanted.load(Ordering::Acquire)
+            || !self.host.manager_ready.load(Ordering::Acquire)
+            || !self
+                .host
+                .active(self.host.generation.load(Ordering::Acquire))
+        {
+            return;
+        }
+        let Ok(status) = self.hosted_status() else {
+            return;
+        };
+        let Some(pid) = status["pid"]
+            .as_u64()
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|_| status["phase"] == "running")
+        else {
+            return;
+        };
+        // Explicit logout cleanup may finish after the service's Ready event. Re-select only
+        // under the still-current native ownership proof; never reconnect an old arbitrary URL.
+        if let Ok(records) = servers(&self.engine) {
+            if records.len() == 1
+                && !records[0].selected
+                && records[0].cleanup.is_none()
+                && status["url"].as_str() == Some(records[0].url.as_str())
+            {
+                if let Some(url) = status["url"].as_str() {
+                    if let Ok(server) = self.engine.ensure_managed_endpoint(url) {
+                        self.scope(&server.id);
+                    }
+                }
+            }
+        }
+        let Ok(mut opened) = self.auto_open_pid.lock() else {
+            return;
+        };
+        if *opened == Some(pid) {
+            return;
+        }
+        if !ui(&self.app, workspace::list)
+            .unwrap_or_default()
+            .is_empty()
+        {
+            *opened = Some(pid);
+            return;
+        }
+        let Ok(records) = servers(&self.engine) else {
+            return;
+        };
+        let Some(server) = records.into_iter().find(|s| {
+            s.selected && s.cleanup.is_none() && status["url"].as_str() == Some(s.url.as_str())
+        }) else {
+            return;
+        };
+        if self
+            .dispatch(
+                json!({"op":"open","serverId":server.id,"mode":"tab"}),
+                self.host.generation.load(Ordering::Acquire),
+            )
+            .is_ok()
+        {
+            *opened = Some(pid);
+        }
+    }
+    #[cfg(feature = "standalone")]
+    fn confirm_forced_hosted_exit(
+        &self,
+        activity: crate::managed_process::Activity,
+        stop_token: u64,
+    ) {
+        if self.hosted.as_ref().and_then(|h| h.stop_token()) != Some(stop_token)
+            || !os::desktop_unlocked()
+        {
+            return;
+        }
+        let app = self.app.clone();
+        let confirmed = ui(&self.app, move || {
+            if !os::desktop_unlocked() {
+                return false;
+            }
+            let window = app
+                .get_webview_window("manager")
+                .filter(|w| w.url().is_ok_and(|u| trusted(&u)));
+            let owner = if let Some(window) = window {
+                let _ = window.set_title("NarraFork Connector Standalone · 正在关闭服务");
+                let _ = window.show();
+                let _ = window.unminimize();
+                window.hwnd().map_or(std::ptr::null_mut(), |h| h.0)
+            } else {
+                std::ptr::null_mut()
+            };
+            let confirmed =
+                os::tray::confirm_forced_service_exit(owner, activity) && os::desktop_unlocked();
+            confirmed
+        })
+        .unwrap_or(false);
+        if confirmed && let Some(hosted) = &self.hosted {
+            if hosted.force_stop(stop_token).is_ok() {
+                let app = self.app.clone();
+                let host = self.host.clone();
+                let _ = ui(&self.app, move || {
+                    if !host.exiting.load(Ordering::Acquire) {
+                        begin_exit(&app, &host);
+                    }
+                });
+            }
+        }
     }
     fn server_policy(&self, id: &str) -> Reply {
         core(
@@ -832,7 +1126,21 @@ impl Worker {
         let op = validate(&q)?;
         let id = q["serverId"].as_str().unwrap_or("");
         let pane = q["paneId"].as_str().unwrap_or("").to_owned();
+        if cfg!(feature = "standalone")
+            && matches!(op, "add" | "rename" | "remove" | "disconnect" | "connect")
+        {
+            return Err("managedServerOnly".into());
+        }
+        if cfg!(feature = "standalone")
+            && matches!(op, "open" | "nativeLogin" | "nativeRestore" | "nativeMfa")
+        {
+            self.require_hosted_ready(id)?;
+        }
         match op {
+            "edition" => Ok(json!({"standalone":cfg!(feature = "standalone")})),
+            "hosted.status" => self.hosted_status(),
+            "hosted.install" | "hosted.cancel" | "hosted.configure" | "hosted.start"
+            | "hosted.stop" | "hosted.restart" => self.hosted_request(q),
             "panes" => Ok(json!(ui(&self.app, workspace::list)?)),
             "downloads.list" | "downloads.clear" | "downloads.cancel" | "downloads.reveal" => {
                 let host = self.host.clone();
@@ -1090,7 +1398,7 @@ impl Worker {
                 {
                     self.confirm(action, Some(srv))?;
                 }
-                let _guard = self.auth_gate.lock().map_err(|_| "hostUnavailable")?;
+                let _guard = self.host.auth_gate.lock().map_err(|_| "hostUnavailable")?;
                 // Revoke before mutating the binding, including if core fails after deselecting.
                 if let Ok(mut p) = self.host.preloads.lock() {
                     p.cancel(id);
@@ -1137,6 +1445,10 @@ impl Worker {
                     None
                 };
                 let saved = core(&self.engine, q.clone(), false);
+                if let Some(notices) = &self.notices {
+                    // Revocation must not wait for another outbox poll or device event.
+                    notices.refresh();
+                }
                 if global {
                     // Core can report a reconcile error after persisting settings; only a successful
                     // enable arms work, but an already-persisted disable must still revoke work.
@@ -1441,6 +1753,15 @@ impl Worker {
     fn tray(&self, action: os::tray::Action, generation: u64) {
         use os::tray::Action;
         if self.host.exiting.load(Ordering::Acquire) {
+            #[cfg(feature = "standalone")]
+            if action == Action::Exit {
+                if let Some(token) = self.hosted.as_ref().and_then(|h| h.stop_token()) {
+                    self.confirm_forced_hosted_exit(
+                        crate::managed_process::Activity::Unknown,
+                        token,
+                    );
+                }
+            }
             return;
         }
         let host = self.host.clone();
@@ -1644,10 +1965,13 @@ impl Worker {
                 }
             }
             NativeEvent::Failed(why) => {
+                let host = self.host.clone();
                 let _ = ui(&self.app, move || {
-                    let owner = workspace::list()
-                        .into_iter()
-                        .find(|p| p.pane_id == id && p.error.is_none());
+                    let owner = workspace::list().into_iter().find(|p| {
+                        p.pane_id == id
+                            && p.error.is_none()
+                            && workspace::source_visible(&host, &id)
+                    });
                     workspace::fail(&id, why);
                     owner
                 })
@@ -1663,9 +1987,12 @@ impl Worker {
                 self.lifecycle();
             }
             NativeEvent::DownloadFailed(why) => {
+                let host = self.host.clone();
                 let owner = ui(&self.app, move || {
                     workspace::download_failed(&id, why);
-                    workspace::list().into_iter().find(|p| p.pane_id == id)
+                    workspace::list()
+                        .into_iter()
+                        .find(|p| p.pane_id == id && workspace::source_visible(&host, &id))
                 })
                 .ok()
                 .flatten();
@@ -1674,9 +2001,12 @@ impl Worker {
                 }
             }
             NativeEvent::DownloadCompleted => {
+                let host = self.host.clone();
                 let owner = ui(&self.app, move || {
                     workspace::download_completed(&id);
-                    workspace::list().into_iter().find(|p| p.pane_id == id)
+                    workspace::list()
+                        .into_iter()
+                        .find(|p| p.pane_id == id && workspace::source_visible(&host, &id))
                 })
                 .ok()
                 .flatten();
@@ -1730,10 +2060,10 @@ impl Worker {
         self.reserve_selected_preloads(startup_generation);
         self.update_render_mode();
         self.maintain_preload();
+        #[cfg(feature = "standalone")]
+        let mut pending_exit: Option<i32> = None;
         for job in rx {
-            if self.host.exiting.load(Ordering::Acquire)
-                && !matches!(job, Job::Quit(_) | Job::StopServices)
-            {
+            if self.host.exiting.load(Ordering::Acquire) && !job.during_exit() {
                 if let Job::Call(_, _, reply) = job {
                     let _ = reply.send(envelope(Err("hostUnavailable".into())));
                 }
@@ -1752,13 +2082,20 @@ impl Worker {
                         q["op"].as_str(),
                         Some("nativeLogin" | "nativeRestore" | "nativeMfa")
                     ) {
+                        if cfg!(feature = "standalone") {
+                            if let Err(error) =
+                                self.require_hosted_ready(q["serverId"].as_str().unwrap_or(""))
+                            {
+                                let _ = reply.send(envelope(Err(error)));
+                                continue;
+                            }
+                        }
                         auth::start(
                             self.app.clone(),
                             self.host.clone(),
                             self.engine.clone(),
-                            self.auth_gate.clone(),
-                            self.auth_busy.clone(),
                             q,
+                            None,
                             move |r| {
                                 let _ = reply.send(envelope(r));
                             },
@@ -1805,7 +2142,11 @@ impl Worker {
                         self.maintain_preload();
                     }
                 }
-                Job::Device => self.lifecycle(),
+                Job::Device => {
+                    self.lifecycle();
+                    #[cfg(feature = "standalone")]
+                    self.maybe_open_hosted();
+                }
                 Job::Visibility => {
                     self.host.visibility_queued.store(false, Ordering::Release);
                     self.lifecycle();
@@ -1824,12 +2165,63 @@ impl Worker {
                         .remove(&label);
                 }
                 Job::Tray(action, generation) => self.tray(action, generation),
-                Job::Pending => self.pending(),
-                Job::StopServices => self.engine.shutdown(),
+                Job::Pending => {
+                    self.pending();
+                    #[cfg(feature = "standalone")]
+                    self.maybe_open_hosted();
+                }
+                Job::StopServices => {
+                    self.engine.shutdown();
+                    #[cfg(feature = "standalone")]
+                    if let Some(hosted) = &self.hosted {
+                        let _ = hosted.shutdown();
+                    }
+                }
                 Job::Quit(code) => {
                     self.engine.shutdown();
+                    #[cfg(feature = "standalone")]
+                    {
+                        if let Some(hosted) = &self.hosted {
+                            if let Some(clean) = hosted.settled_exit() {
+                                return code.max(i32::from(!clean));
+                            }
+                            pending_exit = Some(code);
+                            if hosted.shutdown().is_err() {
+                                return 1;
+                            }
+                            continue;
+                        }
+                        return code;
+                    }
+                    #[cfg(not(feature = "standalone"))]
                     return code;
                 }
+                #[cfg(feature = "standalone")]
+                Job::Hosted(event) => match event {
+                    crate::hosted::Event::Ready { pid, url, version } => {
+                        self.hosted_ready(pid, url, version);
+                    }
+                    crate::hosted::Event::Unavailable => {
+                        if !self.hosted_status().is_ok_and(|s| s["phase"] == "running") {
+                            self.disconnect_hosted();
+                        }
+                    }
+                    crate::hosted::Event::Stopped { clean } => {
+                        let _ = clean;
+                        self.disconnect_hosted();
+                        if let Some(code) = pending_exit {
+                            if let Some(current_clean) =
+                                self.hosted.as_ref().and_then(|h| h.settled_exit())
+                            {
+                                return code.max(i32::from(!current_clean));
+                            }
+                        }
+                    }
+                    crate::hosted::Event::StopDelayed {
+                        activity,
+                        stop_token,
+                    } => self.confirm_forced_hosted_exit(activity, stop_token),
+                },
             }
         }
         1
@@ -1948,19 +2340,39 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
     if !native::runtime_allowed() {
         return Err("unsafeWebViewConfiguration".into());
     }
-    let root = app.path().app_local_data_dir().map_err(|error| {
-        StartupFailure::capture(
-            StartupStage::ProfileRoot,
-            StartupReason::Unavailable,
-            &error,
-        )
-    })?;
-    let parts = match Partitions::open(&root) {
+    let mode = crate::profile::ProductMode::current();
+    if mode.is_standalone() != (app.config().identifier == "app.narrafork.connector.standalone") {
+        return Err("productProfileMismatch".into());
+    }
+    // Shell known-folder lookup belongs on the initialized UI apartment, not this worker.
+    // Resolve only this product's root; Standalone must not depend on LocalAppData first.
+    let path_app = app.clone();
+    let raw_product_root = ui(&app, move || mode.data_root(&path_app))??;
+    let product_root = crate::profile::resolve_product_root(&raw_product_root)?;
+    #[cfg(feature = "standalone")]
+    let Some(standalone_paths) = crate::profile::location::open(&product_root, || {
+        let default = product_root.clone();
+        ui(&app, move || crate::profile::location::choose(&default))?
+    })?
+    else {
+        app.exit(0);
+        return Ok(());
+    };
+    #[cfg(feature = "standalone")]
+    let client_root = standalone_paths.client.clone();
+    #[cfg(not(feature = "standalone"))]
+    let client_root = product_root;
+    let manager_dir = if mode.is_standalone() {
+        "webview"
+    } else {
+        "manager"
+    };
+    let parts = match Partitions::open_with_manager_dir(&client_root, manager_dir) {
         Ok(parts) => parts,
         Err(error)
             if error.is_already_running()
                 && std::env::args_os().len() == 1
-                && os::tray::reopen_existing(&root) =>
+                && os::tray::reopen_existing(&client_root) =>
         {
             app.exit(0);
             return Ok(());
@@ -1972,7 +2384,7 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
     ui(&app, native::check_startup_runtime)??;
     // Only the lock owner registers the COM factory and the activation window.
     let early = crate::notices::early();
-    let tray_root = root.clone();
+    let tray_root = client_root.clone();
     let tray_host = host.clone();
     let tray_ready = ui(&app, move || {
         os::tray::install(&tray_root, move |action| {
@@ -1982,12 +2394,24 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
     })?;
     let engine = {
         let key = os::proxy_settings_key().ok();
-        Arc::new(
-            Engine::open_with_proxy_key(
-                &root.join("core"),
-                key.as_ref()
-                    .and_then(|bytes| bytes.as_slice().try_into().ok()),
-            )
+        let key = key
+            .as_ref()
+            .and_then(|bytes| bytes.as_slice().try_into().ok());
+        let engine = if mode.is_standalone() {
+            Engine::open_single_server(&client_root.join("core"), key)
+        } else {
+            Engine::open_with_proxy_key(&client_root.join("core"), key)
+        }
+        .map_err(|code| StartupFailure::local(StartupStage::Core, &code))?;
+        Arc::new(engine)
+    };
+    #[cfg(feature = "standalone")]
+    let hosted = {
+        let hosted_host = host.clone();
+        Some(
+            crate::hosted::Hosted::open(standalone_paths, move |event| {
+                let _ = hosted_host.tx.send(Job::Hosted(event));
+            })
             .map_err(|code| StartupFailure::local(StartupStage::Core, &code))?,
         )
     };
@@ -2049,7 +2473,11 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
     let visible = host.clone();
     let dir = parts.manager();
     let win = WebviewWindowBuilder::new(&app, "manager", WebviewUrl::App("index.html".into()))
-        .title("NarraFork Connector")
+        .title(if cfg!(feature = "standalone") {
+            "NarraFork Connector Standalone"
+        } else {
+            "NarraFork Connector"
+        })
         .inner_size(1120., 760.)
         .min_inner_size(480., 360.)
         .visible(false)
@@ -2142,10 +2570,15 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
         notices,
         auth_gate: Arc::new(Mutex::new(())),
         auth_busy: Arc::new(AtomicBool::new(false)),
+        #[cfg(feature = "standalone")]
+        hosted,
+        #[cfg(feature = "standalone")]
+        auto_open_pid: Mutex::new(None),
     };
     let code = worker.pump(rx, startup_generation);
     drop(worker);
     drop(monitor);
+    let _ = ui(&exit, os::tray::remove);
     exit.exit(code);
     Ok(())
 }
@@ -2162,6 +2595,8 @@ pub fn run() -> Result<(), StartupFailure> {
         pending_close: Default::default(),
         visibility_queued: Default::default(),
         device_write: Default::default(),
+        auth_gate: Default::default(),
+        auth_busy: Default::default(),
         inflight: Arc::new(AtomicUsize::new(0)),
         preloads: Default::default(),
     };
@@ -2326,8 +2761,35 @@ mod tests {
         }
     }
     #[test]
+    fn standalone_data_location_is_not_a_renderer_option() {
+        assert_eq!(
+            validate(&json!({"op":"hosted.install", "source":"github"})),
+            Ok("hosted.install")
+        );
+        for q in [
+            json!({"op":"hosted.install","source":"official","path":"C:\\other"}),
+            json!({"op":"hosted.configure","host":"127.0.0.1","port":7778,"dataRoot":"other"}),
+            json!({"op":"hosted.start","home":"other"}),
+            json!({"op":"edition","directory":"other"}),
+        ] {
+            assert_eq!(validate(&q), Err("invalidArguments"));
+        }
+    }
+    #[test]
     fn manager_network_commands_accept_only_shared_proxy_configuration() {
         assert_eq!(validate(&json!({"op":"network.get"})), Ok("network.get"));
+        assert_eq!(
+            validate(&json!({"op":"network.inspect","url":"http://[::1]/nf/"})),
+            Ok("network.inspect")
+        );
+        for q in [
+            json!({"op":"network.inspect"}),
+            json!({"op":"network.inspect","url":true}),
+            json!({"op":"network.inspect","url":"x".repeat(2049)}),
+            json!({"op":"network.inspect","url":"http://public.example/","warnHttp":false}),
+        ] {
+            assert!(validate(&q).is_err());
+        }
         assert_eq!(
             validate(&json!({"op":"network.set","proxy":{"mode":"direct"}})),
             Ok("network.set")
@@ -2516,6 +2978,11 @@ mod tests {
         for q in [
             json!({"op":"cleaned"}),
             json!({"op":"device.update"}),
+            json!({"op":"service.actions","serverId":"a".repeat(32),"authEpoch":1}),
+            json!({"op":"service.notice","serverId":"a".repeat(32),"authEpoch":1,"actionId":"b".repeat(32)}),
+            json!({"op":"service.decision","serverId":"a".repeat(32),"authEpoch":1,"actionId":"b".repeat(32),"verb":"approve"}),
+            json!({"op":"takeNotice","verb":"deny"}),
+            json!({"op":"inbox.view","actionId":"a".repeat(32),"verb":"approve"}),
             json!({"op":"openExistingWeb","serverId":"0123456789abcdef0123456789abcdef","authEpoch":1}),
             json!({"op":"open","profile":"a"}),
             json!({"op":"nativeLogin","password":"example"}),

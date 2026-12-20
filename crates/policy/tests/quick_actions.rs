@@ -563,3 +563,31 @@ fn notification_allowed_and_revision_are_read_only_current_projections() {
     native(&mut p, json!({"op":"device.update","locked":true}));
     assert!(!p.notification_allowed(SERVER, "waiting", "plan", TARGET));
 }
+
+#[test]
+fn standalone_collapses_preferences_without_promoting_account_consent_to_device_defaults() {
+    let (_dir, mut p) = fixture();
+    p.collapse_to_global(Some(SERVER)).unwrap();
+    let global = p
+        .dispatch(&json!({"op":"policy.get","scope":"global"}))
+        .unwrap();
+    assert!(global["settings"].get("quickOutline").is_none());
+    assert!(global["settings"].get("quickPlan").is_none());
+    let scoped = p
+        .dispatch(&json!({"op":"policy.get","scope":"server","serverId":SERVER}))
+        .unwrap();
+    assert_eq!(scoped["settings"]["quickPlan"]["override"], true);
+    assert_eq!(scoped["settings"]["quickOutline"]["source"], "server");
+    assert_eq!(scoped["settings"]["notifyServer"]["source"], "global");
+    let revision = p.policy_revision();
+    p.collapse_to_global(Some(SERVER)).unwrap();
+    assert_eq!(p.policy_revision(), revision);
+    native(
+        &mut p,
+        json!({"op":"device.revoke","serverId":SERVER,"authEpoch":EPOCH}),
+    );
+    let after = p
+        .dispatch(&json!({"op":"policy.get","scope":"server","serverId":SERVER}))
+        .unwrap();
+    assert_eq!(after["settings"]["quickPlan"]["value"], false);
+}

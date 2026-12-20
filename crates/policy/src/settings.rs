@@ -103,6 +103,7 @@ const DEFS: &[Def] = &[
     global("publicBudgetMiB", Int(1024, 0, 1024)),
     global("privateBudgetMiB", Int(500, 0, 500)),
     both("autoFollowActive", Bool(true)),
+    both("autoFollowUnread", Bool(true)),
     both("background", Bool(false)),
     both("status", Bool(true)),
     both("messages", Bool(false)),
@@ -145,6 +146,99 @@ fn def(k: &str) -> PResult<&'static Def> {
     DEFS.iter()
         .find(|d| d.key == k)
         .ok_or_else(|| bad("unknownSetting"))
+}
+// Presentation is independent of the stored preference, system permissions and
+// current runtime eligibility. A missing adapter must not erase a saved override.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Host {
+    Desktop,
+    Android,
+    Harmony,
+}
+const HOST: Host = if cfg!(target_os = "android") {
+    Host::Android
+} else if cfg!(target_env = "ohos") {
+    Host::Harmony
+} else {
+    Host::Desktop
+};
+
+fn presentation(key: &str, host: Host) -> (&'static str, bool, bool) {
+    let desktop = host == Host::Desktop;
+    let android = host == Host::Android;
+    let web = desktop || android;
+    // Category, advanced, supported. Unknown keys are never silently enabled.
+    match key {
+        "theme" | "language" => ("appearance", false, true),
+        "reduceMotion" => ("appearance", false, web),
+        "restoreSelected" => ("network", false, true),
+        "keepRunningOnClose" | "askOnClose" | "openMode" | "shortcutMode" => {
+            ("workspace", false, desktop)
+        }
+        "keySave" | "keySearch" | "keyNextTab" | "keyPrevTab" | "keyCloseTab" | "keyDownloads" => {
+            ("workspace", true, desktop)
+        }
+        "preloadWebPage" | "backgroundWebRendering" => ("workspace", false, web),
+        "restoreLayout" => ("workspace", false, android),
+        "maxPanes" => ("workspace", true, web),
+        "autoFollowActive" | "autoFollowUnread" => ("sync", false, true),
+        "background" | "status" | "messages" | "chat" | "review" => ("sync", false, web),
+        "pauseAll" | "unmeteredOnly" | "hotLimit" | "activityLimit" => ("sync", true, true),
+        "chargingOnly" | "respectPowerSaving" => ("sync", true, web),
+        "systemNotifications"
+        | "notifyServer"
+        | "notifyOutline"
+        | "notifyPlan"
+        | "notifyWaiting"
+        | "notifyChat"
+        | "sound" => ("notifications", false, true),
+        "notifyDone" | "allowApprove" | "quickOutline" | "quickPlan" => {
+            ("notifications", false, web)
+        }
+        "soundMasterMuted" | "soundMasterVolume" => ("notifications", false, desktop),
+        "soundVolumeDone"
+        | "soundVolumeWaiting"
+        | "soundVolumeChat"
+        | "soundVolumeError"
+        | "soundVolumeDownload"
+        | "soundToneDone"
+        | "soundToneWaiting"
+        | "soundToneChat"
+        | "soundToneError"
+        | "soundToneDownload" => ("notifications", true, desktop),
+        "cacheMessages" | "offlineLeaseMinutes" => ("storage", false, true),
+        "privateBudgetMiB" | "messageBudgetMiB" | "retentionDays" => ("storage", true, true),
+        "quietEnabled"
+        | "quietStart"
+        | "quietEnd"
+        | "git"
+        | "tasks"
+        | "prefetch"
+        | "gitLimit"
+        | "gitIntervalSeconds"
+        | "taskIntervalSeconds"
+        | "accelerate"
+        | "publicBudgetMiB"
+        | "notifyReview"
+        | "soundToneReview"
+        | "soundVolumeReview" => ("legacy", false, false),
+        _ => ("unknown", false, false),
+    }
+}
+
+#[test]
+fn every_policy_has_an_explicit_adapter_contract() {
+    for def in DEFS {
+        let (category, advanced, _) = presentation(def.key, HOST);
+        assert_ne!(category, "unknown", "unclassified policy: {}", def.key);
+        let mut any = false;
+        for host in [Host::Desktop, Host::Android, Host::Harmony] {
+            let (c, a, supported) = presentation(def.key, host);
+            assert_eq!((c, a), (category, advanced));
+            any |= supported;
+        }
+        assert_eq!(any, category != "legacy", "{}", def.key);
+    }
 }
 impl Def {
     fn default_value(&self) -> Value {
@@ -298,7 +392,13 @@ impl Config {
             } else {
                 effective.as_bool().unwrap_or(true)
             };
-            let mut row = json!({"value":effective,"source":source,"override":local,"parentValue":parent,"scope":if d.global_only{"globalOnly"}else{"both"},"active":active,"blockedReasons":reasons});
+            let (category, advanced, supported) = presentation(k, HOST);
+            let mut row = json!({
+                "value":effective, "source":source, "override":local, "parentValue":parent,
+                "scope":if d.global_only {"globalOnly"} else {"both"},
+                "active":active, "blockedReasons":reasons,
+                "category":category, "advanced":advanced, "supported":supported
+            });
             match d.typ {
                 Bool(_) => row["type"] = json!("boolean"),
                 Shortcut(_) => row["type"] = json!("shortcut"),
@@ -421,5 +521,56 @@ impl Config {
         }
         tx.commit().map_err(db_err)?;
         Ok((scope, updated))
+    }
+}
+
+impl Config {
+    /// Single-service hosts reuse the normal resolver, then collapse its one exception scope.
+    pub(crate) fn collapse_single(db: &mut Connection, server: Option<&str>) -> PResult<Self> {
+        if let Some(server) = server {
+            id(server)?;
+        }
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let current = Self::from_conn(&tx)?;
+        if current
+            .rows
+            .keys()
+            .any(|scope| !scope.is_empty() && Some(scope.as_str()) != server)
+        {
+            return Err(bad("managedPolicyConflict"));
+        }
+        if let Some(local) = server.and_then(|s| current.rows.get(s)) {
+            // Account-bound approval consent must never become a device-wide default.
+            let keys: Vec<_> = local.keys().filter(|key| !quick_setting(key)).collect();
+            if !keys.is_empty() {
+                for key in keys {
+                    let value = current.val(server.unwrap_or_default(), key);
+                    tx.execute("INSERT INTO settings(scope,key,value) VALUES('',?1,?2) ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value",params![key,value.to_string()]).map_err(db_err)?;
+                }
+                tx.execute("DELETE FROM settings WHERE scope=? AND key NOT IN ('quickOutline','quickPlan')",[server.unwrap_or_default()]).map_err(db_err)?;
+                if current.revision >= 9_007_199_254_740_991 {
+                    return Err(bad("revisionExhausted"));
+                }
+                tx.execute(
+                    "UPDATE config_meta SET revision=revision+1 WHERE singleton=1",
+                    [],
+                )
+                .map_err(db_err)?;
+            }
+        }
+        let updated = Self::from_conn(&tx)?;
+        let mut bindings = std::collections::BTreeSet::new();
+        if !KEY_BINDINGS.iter().all(|key| {
+            updated
+                .val("", key)
+                .as_str()
+                .is_some_and(|s| s.is_empty() || bindings.insert(s.to_owned()))
+        }) {
+            return Err(bad("shortcutConflict"));
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(updated)
     }
 }

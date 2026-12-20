@@ -38,18 +38,19 @@ pub(super) trait Dialer: Send + Sync {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Purpose {
+#[derive(Clone, Copy)]
+pub(super) enum Purpose<'a> {
     Public,
     Login,
     Mfa,
     Me,
     Read,
     AttentionDecision,
+    PermissionDecision(&'a (dyn Fn() -> bool + Sync)),
 }
 pub(super) struct Call<'a> {
     pub url: Url,
-    pub purpose: Purpose,
+    pub purpose: Purpose<'a>,
     pub token: Option<&'a str>,
     pub body: Option<Zeroizing<Vec<u8>>>,
     pub limit: usize,
@@ -217,7 +218,7 @@ fn cache_control(h: &HeaderMap) -> Result<Option<String>, NetError> {
 struct Code<'a> {
     code: &'a str,
 }
-fn unauthorized(purpose: Purpose, body: &[u8]) -> AuthFailure {
+fn unauthorized(purpose: Purpose<'_>, body: &[u8]) -> AuthFailure {
     let code = serde_json::from_slice::<Code>(body).ok().map(|v| v.code);
     match (purpose, code) {
         (Purpose::Me, Some("TOKEN_EXPIRED")) => AuthFailure::AmbiguousSessionExpiry,
@@ -251,13 +252,16 @@ pub(super) async fn send(
     }
     let post = matches!(
         spec.purpose,
-        Purpose::Login | Purpose::Mfa | Purpose::AttentionDecision
+        Purpose::Login | Purpose::Mfa | Purpose::AttentionDecision | Purpose::PermissionDecision(_)
     );
     if spec.body.is_some() != post
         || spec.token.is_some()
             != matches!(
                 spec.purpose,
-                Purpose::Read | Purpose::Me | Purpose::AttentionDecision
+                Purpose::Read
+                    | Purpose::Me
+                    | Purpose::AttentionDecision
+                    | Purpose::PermissionDecision(_)
             )
     {
         return Err(NetError::InvalidInput);
@@ -305,11 +309,16 @@ pub(super) async fn send(
         return Err(NetError::PolicyDenied);
     }
     let mut connection = pool.acquire(ep, dialer, &scope, server, reusable).await?;
-    // A slow DNS/TLS/proxy handshake must not outlive the native click or revoked consent.
+    // Recheck both independent native paths after a potentially slow handshake.
     scope.check()?;
     server.check()?;
     if spec.admission.as_ref().is_some_and(|allow| !allow()) {
         return Err(NetError::PolicyDenied);
+    }
+    if let Purpose::PermissionDecision(allowed) = spec.purpose {
+        if !allowed() {
+            return Err(NetError::PolicyDenied);
+        }
     }
     let response = connection.tx.send_request(request).await.map_err(|e| {
         if e.is_parse() {
@@ -353,7 +362,7 @@ pub(super) async fn send(
                     .max(1),
             })
         }
-        503 if spec.purpose == Purpose::Read
+        503 if matches!(spec.purpose, Purpose::Read)
             && json_mime(h).is_ok()
             && declared(h, ERROR_LIMIT).is_ok() =>
         {
@@ -376,14 +385,14 @@ pub(super) async fn send(
     declared(h, spec.limit)?;
     let cache = cache_control(h)?;
     let candidate = one(h, HeaderName::from_static(SESSION_HEADER))?;
-    let renewal = if spec.purpose == Purpose::Me {
+    let renewal = if matches!(spec.purpose, Purpose::Me) {
         candidate
             .map(|c| crate::SessionToken::new(c.to_owned()))
             .transpose()?
     } else {
         None
     };
-    let renewal_suggested = spec.purpose == Purpose::Read && candidate.is_some();
+    let renewal_suggested = matches!(spec.purpose, Purpose::Read) && candidate.is_some();
     let body = bounded(body, spec.limit).await?;
     // Validate the bounded wire object without constructing a serde_json::Value containing secrets.
     if !matches!(

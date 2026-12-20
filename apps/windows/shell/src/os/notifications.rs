@@ -27,12 +27,32 @@ use windows_sys::Win32::UI::Shell::*;
 mod activation;
 #[path = "notifications/audio_permission.rs"]
 mod audio_permission;
+#[path = "notifications/card.rs"]
+mod card;
 #[path = "notifications/identity.rs"]
 mod identity;
 pub use activation::NotificationRuntime;
+pub(crate) use card::{
+    Activation as ToastActivation, Buttons as ToastButtons, Card as ToastCard,
+    Category as ToastCategory,
+};
+// Must match the Tauri overlays and installer/notification.nsh for each product.
+#[cfg(not(feature = "standalone"))]
 const AUMID: &str = "app.narrafork.connector";
+#[cfg(feature = "standalone")]
+const AUMID: &str = "app.narrafork.connector.standalone";
+#[cfg(not(feature = "standalone"))]
 const CLASS_TEXT: &str = "{6DAFD726-F00D-4025-8A44-C4D8C5FD7449}";
+#[cfg(feature = "standalone")]
+const CLASS_TEXT: &str = "{F8026E70-84F0-48C7-B5B8-01AE5E6F0C05}";
+#[cfg(not(feature = "standalone"))]
 const CLSID: GUID = GUID::from_u128(0x6dafd726_f00d_4025_8a44_c4d8c5fd7449);
+#[cfg(feature = "standalone")]
+const CLSID: GUID = GUID::from_u128(0xf8026e70_84f0_48c7_b5b8_01ae5e6f0c05);
+#[cfg(not(feature = "standalone"))]
+const PRODUCT_NAME: &str = "NarraFork Connector";
+#[cfg(feature = "standalone")]
+const PRODUCT_NAME: &str = "NarraFork Connector Standalone";
 static READY: AtomicU8 = AtomicU8::new(0); // absent -> registering -> class registered
 
 fn denied() -> io::Error {
@@ -70,13 +90,8 @@ impl Drop for RtApartment {
     }
 }
 
-fn valid_action(v: &str) -> bool {
-    v.len() == 32
-        && v.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
 fn tags(v: &str) -> io::Result<(&str, &str)> {
-    if !valid_action(v) {
+    if !card::valid_action(v) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid local action",
@@ -194,6 +209,24 @@ fn content(id: &str, projection: &crate::notices::ToastContent) -> io::Result<St
         .xml(id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid local action"))
 }
+pub(crate) fn notification_unlocked() -> bool {
+    current_desktop() == DesktopState::Unlocked
+}
+
+pub(crate) fn notification_language(preference: Option<&str>) -> bool {
+    match preference {
+        Some("zh-CN") => true,
+        Some("en") => false,
+        _ => {
+            // The low ten bits are the primary language ID (LANG_CHINESE = 4).
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetUserDefaultUILanguage() -> u16;
+            }
+            unsafe { GetUserDefaultUILanguage() & 0x03ff == 4 }
+        }
+    }
+}
 
 /// A successful Show does not mean that the OS allows an audible interruption.
 /// On systems without a readable DND mode, visual toasts still work; audio fails closed.
@@ -227,11 +260,29 @@ pub fn play_notification_cue(cue: crate::notices::Cue) -> bool {
 }
 
 /// Submitted only means Show returned success. Windows can still defer or suppress display.
-pub fn present_notification(
-    action_id: &str,
+pub(crate) fn present_notification(card: &ToastCard<'_>) -> io::Result<ToastSubmission> {
+    submit_notification(card.action, &card.xml(), false)
+}
+pub(crate) fn present_conditional_notification(
+    action: &str,
     projection: &crate::notices::ToastContent,
+    view: Option<&str>,
 ) -> io::Result<ToastSubmission> {
-    let (tag, group) = tags(action_id)?;
+    let mut xml = content(action, projection)?;
+    if let Some(view) = view {
+        if !card::valid_action(view) || view == action {
+            return Err(denied());
+        }
+        xml = xml.replacen(
+            &format!("launch=\"{action}\""),
+            &format!("launch=\"{action}:{view}\""),
+            1,
+        );
+    }
+    submit_notification(action, &xml, projection.quiet)
+}
+fn submit_notification(action: &str, xml: &str, quiet: bool) -> io::Result<ToastSubmission> {
+    let (tag, group) = tags(action)?;
     if READY.load(Ordering::Acquire) != 2 || elevated() != Some(false) {
         return Ok(ToastSubmission::Suppressed);
     }
@@ -241,18 +292,17 @@ pub fn present_notification(
     }
     let notifier = notifier()?;
     if permission(&notifier) != Some(true)
-        || (!projection.quiet && system_advice() != Some(true))
+        || (!quiet && system_advice() != Some(true))
         || current_desktop() != DesktopState::Unlocked
     {
         return Ok(ToastSubmission::Suppressed);
     }
     let doc = XmlDocument::new().map_err(platform)?;
-    doc.LoadXml(&HSTRING::from(content(action_id, projection)?))
-        .map_err(platform)?;
+    doc.LoadXml(&HSTRING::from(xml)).map_err(platform)?;
     let toast = ToastNotification::CreateToastNotification(&doc).map_err(platform)?;
     toast.SetTag(&HSTRING::from(tag)).map_err(platform)?;
     toast.SetGroup(&HSTRING::from(group)).map_err(platform)?;
-    toast.SetSuppressPopup(projection.quiet).map_err(platform)?;
+    toast.SetSuppressPopup(quiet).map_err(platform)?;
     notifier.Show(&toast).map_err(platform)?;
     Ok(ToastSubmission::Submitted)
 }
@@ -300,6 +350,7 @@ pub fn notification_installer_mode() -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::os::notifications::card::valid_action;
     #[test]
     fn shell_and_token_facts_do_not_enable_delivery() {
         assert_eq!(shell_advice(0, QUNS_ACCEPTS_NOTIFICATIONS), Some(true));
@@ -328,16 +379,39 @@ mod tests {
         assert_eq!(setting(NotificationSetting(20)), None);
         let id = "0123456789abcdef0123456789abcdef";
         assert_eq!(
-            present_notification(id, &crate::notices::ToastContent::default()).unwrap(),
+            present_notification(
+                &ToastCard::new(id, ToastCategory::Done, false, "b".repeat(32)).unwrap()
+            )
+            .unwrap(),
             ToastSubmission::Suppressed
         );
         assert!(
-            present_notification(
+            ToastCard::new(
                 "https://example.org",
-                &crate::notices::ToastContent::default()
+                ToastCategory::Done,
+                false,
+                "b".repeat(32)
             )
-            .is_err()
+            .is_none()
         );
+    }
+
+    #[test]
+    fn local_actions_require_exactly_32_lowercase_hex_bytes() {
+        let id = "0123456789abcdefedcba98765432100";
+        assert!(valid_action(id));
+        let (tag, group) = tags(id).unwrap();
+        assert_eq!((tag.len(), group.len()), (16, 16));
+        for bad in [
+            id[..31].to_owned(),
+            format!("{id}0"),
+            id.to_ascii_uppercase(),
+            "g".repeat(32),
+            "é".repeat(16),
+        ] {
+            assert!(!valid_action(&bad));
+            assert!(tags(&bad).is_err());
+        }
     }
 
     #[test]
@@ -367,6 +441,14 @@ mod tests {
         ] {
             assert!(content(bad, &crate::notices::ToastContent::default()).is_err());
         }
+        let mut card = ToastCard::new(id, ToastCategory::Permission, true, "c".repeat(32)).unwrap();
+        card.enable_buttons("Read #01234567", std::time::Instant::now(), || {
+            uuid::Uuid::new_v4().simple().to_string()
+        });
+        let xml = card.xml();
+        assert_eq!(xml.matches("<action ").count(), 2);
+        doc.LoadXml(&HSTRING::from(xml)).unwrap();
+        ToastNotification::CreateToastNotification(&doc).unwrap();
         // Deliberately do not call Show here: creating a toast is not delivery evidence.
     }
 }

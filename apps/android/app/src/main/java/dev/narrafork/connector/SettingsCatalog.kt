@@ -14,8 +14,10 @@ internal data class SettingsCapabilities(
 ) {
     companion object {
         fun android(bundledBrowser: Boolean, wideLayout: Boolean) = SettingsCapabilities(
-            nativeMessageBackground = false,
-            nativeMessageNotifications = true, // Foreground delivery only; no background eligibility is implied.
+            // Both editions use the same native scheduler and inbox. Runtime permission and
+            // job eligibility are device facts, not reasons to remove a preference.
+            nativeMessageBackground = true,
+            nativeMessageNotifications = true,
             keyboardShortcuts = false,
             restoreLayout = !bundledBrowser,
             parallelPanes = !bundledBrowser && wideLayout,
@@ -33,10 +35,10 @@ internal enum class SettingsGroup(
     APPEARANCE("appearance", "外观", "Appearance", "主题、语言、减少动效", "Theme, language and reduced motion"),
     CONNECTION("connection", "连接与代理", "Connections and proxy", "直连、代理与启动时恢复", "Direct connection, proxy and startup"),
     WORKSPACE("workspace", "窗口与网页", "Windows and web pages", "预加载、后台渲染与可用的布局选项", "Preloading, background rendering and available layout options"),
-    SYNC("sync", "同步与跟踪", "Sync and tracking", "前台自动跟踪、运行条件与会话上限", "Foreground automatic tracking, conditions and session limits"),
-    NOTIFICATIONS("notifications", "通知与声音", "Notifications and sound", "本机系统提醒、单服分类与通知内决定；仅前台接收", "Device alerts, per-server categories and notification decisions; foreground delivery only"),
+    SYNC("sync", "同步与跟踪", "Sync and tracking", "自动发现、同步内容与运行条件", "Automatic discovery, synced content and run conditions"),
+    NOTIFICATIONS("notifications", "通知与声音", "Notifications and sound", "事件提醒、通知声音与快捷操作", "Event alerts, notification sounds and quick actions"),
     STORAGE("storage", "隐私与存储", "Privacy and storage", "消息缓存、保留时间与按服清理、忘记密码", "Cached messages, retention, per-server cleanup and saved passwords"),
-    ABOUT("about", "关于与维护", "About and maintenance", "应用版本与引擎许可", "App version and engine licenses"),
+    ABOUT("about", "关于与维护", "About and maintenance", "应用版本、引擎与平台支持", "App version, engine and platform support"),
     ;
 
     companion object {
@@ -76,14 +78,15 @@ internal object SettingsCatalog {
         SettingsGroup.SYNC to listOf(
             shared("background", "允许后台同步", "Allow background sync"),
             shared("autoFollowActive", "自动跟踪活跃叙述者", "Auto-follow active narrators"),
-            device("pauseAll", "暂停所有服务器的自动跟踪", "Pause automatic tracking for all servers"),
-            device("unmeteredOnly", "仅在非计量网络自动跟踪", "Automatically track only on unmetered networks"),
-            device("chargingOnly", "仅在充电时自动跟踪", "Automatically track only while charging"),
-            device("respectPowerSaving", "省电模式下暂停自动跟踪", "Pause automatic tracking in power saving mode"),
+            shared("autoFollowUnread", "自动跟踪已完成未读的叙述者", "Auto-follow completed narrators with unread messages"),
             shared("status", "同步状态与提醒", "Sync status and alerts"),
             shared("messages", "同步叙述者消息正文", "Sync narrator messages"),
             shared("chat", "同步聊天室", "Sync chat rooms"),
-            shared("review", "同步知识审核", "Sync knowledge reviews"),
+            shared("review", "同步知识审核摘要", "Sync knowledge review summaries"),
+            device("pauseAll", "暂停所有服务器的自动跟踪与后台同步", "Pause automatic tracking and background sync for all servers"),
+            device("unmeteredOnly", "仅在非计量网络自动跟踪与后台同步", "Automatically track and sync only on unmetered networks"),
+            device("chargingOnly", "仅在充电时自动跟踪与后台同步", "Automatically track and sync only while charging"),
+            device("respectPowerSaving", "省电模式下暂停自动跟踪与后台同步", "Pause automatic tracking and background sync in power saving mode"),
             shared("hotLimit", "自动跟踪正文的会话上限", "Maximum sessions with automatic message tracking", Display.SESSIONS),
             shared("activityLimit", "自动跟踪状态的会话上限", "Maximum sessions with automatic status tracking", Display.SESSIONS),
         ),
@@ -92,11 +95,13 @@ internal object SettingsCatalog {
             shared("notifyServer", "服务器提醒", "Server alerts"),
             shared("notifyOutline", "大纲变更提醒", "Outline change alerts"),
             shared("notifyPlan", "计划审批提醒", "Plan approval alerts"),
+            shared("notifyDone", "任务完成提醒", "Task completion alerts"),
             shared("notifyWaiting", "其他待处理提醒", "Other waiting for input alerts"),
             shared("notifyChat", "聊天提醒", "Chat alerts"),
             shared("quickOutline", "允许在通知中同意大纲变更", "Allow outline decisions in notifications"),
             shared("quickPlan", "允许在通知中同意计划或按草稿执行", "Allow plan approval or draft execution in notifications"),
             shared("sound", "通知声音", "Notification sounds"),
+            shared("allowApprove", "普通权限快捷同意/拒绝", "Quick approve or deny for standard permissions"),
         ),
         SettingsGroup.STORAGE to listOf(
             shared("cacheMessages", "缓存消息正文", "Cache message bodies"),
@@ -114,7 +119,7 @@ internal object SettingsCatalog {
         if (!server && item.key in setOf("quickOutline", "quickPlan")) return false
         return when (item.key) {
             "background", "status", "messages", "chat", "review" -> capabilities.nativeMessageBackground
-            "systemNotifications", "notifyServer", "notifyOutline", "notifyPlan", "notifyWaiting", "notifyChat", "quickOutline", "quickPlan", "sound" -> capabilities.nativeMessageNotifications
+            "systemNotifications", "notifyServer", "notifyOutline", "notifyPlan", "notifyDone", "notifyWaiting", "notifyChat", "quickOutline", "quickPlan", "sound", "allowApprove" -> capabilities.nativeMessageNotifications
             "shortcutMode" -> capabilities.keyboardShortcuts
             "restoreLayout" -> capabilities.restoreLayout
             "maxPanes" -> capabilities.parallelPanes
@@ -123,9 +128,11 @@ internal object SettingsCatalog {
     }
 
     fun keys(group: SettingsGroup, server: Boolean, rows: JSONObject, capabilities: SettingsCapabilities): List<String> =
-        sections.getValue(group).mapNotNull { item ->
+        byKey.values.mapNotNull { item ->
             if (!supported(item, server, capabilities)) return@mapNotNull null
             val row = rows.optJSONObject(item.key) ?: return@mapNotNull null
+            if (row.has("supported") && row.opt("supported") != true) return@mapNotNull null
+            if (groupFor(item.key, row) != group || (row.has("advanced") && row.opt("advanced") !is Boolean)) return@mapNotNull null
             // Never offer device keys on a server, even with an incomplete or inconsistent reply.
             if (server && (row.optString("scope", "both") != "both" || row.optBoolean("globalOnly") ||
                     !row.optBoolean("editable", true))) null else item.key
@@ -135,6 +142,20 @@ internal object SettingsCatalog {
         "restoreLayout", "maxPanes", "pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving",
         "hotLimit", "activityLimit", "privateBudgetMiB", "messageBudgetMiB", "retentionDays",
     )
+
+    private val groupByKey = sections.flatMap { (group, items) -> items.map { it.key to group } }.toMap()
+
+    /** Only absent metadata implies the older core. Unknown or retired categories are not editable. */
+    private fun groupFor(key: String, row: JSONObject): SettingsGroup? =
+        if (!row.has("category")) groupByKey[key] else when (row.opt("category")) {
+            "appearance" -> SettingsGroup.APPEARANCE
+            "network" -> SettingsGroup.CONNECTION
+            "workspace" -> SettingsGroup.WORKSPACE
+            "sync" -> SettingsGroup.SYNC
+            "notifications" -> SettingsGroup.NOTIFICATIONS
+            "storage" -> SettingsGroup.STORAGE
+            else -> null
+        }
 
     /** Only explicit interactions or a newly confirmed save can request presentation motion. */
     fun motionAllowed(userAction: Boolean, confirmedSaved: Boolean, reducedMotion: Boolean, systemAnimations: Boolean): Boolean =
@@ -147,9 +168,22 @@ internal object SettingsCatalog {
 
     fun isAdvanced(key: String): Boolean = key in advancedKeys
 
+    private fun isAdvanced(key: String, row: JSONObject): Boolean =
+        row.opt("advanced") as? Boolean ?: isAdvanced(key) // Malformed metadata was excluded by keys().
+
+    private val aliases = mapOf(
+        "autoFollowUnread" to "未读同步 已完成未读 unread completed",
+        "autoFollowActive" to "活跃同步 运行中 active running",
+        "notifyDone" to "叙述者完成 完成通知 done finished",
+        "notifyWaiting" to "问题 提问 等待通知 question input",
+        "notifyChat" to "聊天通知 chat",
+        "allowApprove" to "审批 批准 拒绝 权限请求 同意 快捷操作 approval permission deny",
+        "sound" to "静音 铃声 音效 mute tone",
+    )
+
     fun matchesKey(key: String, query: String): Boolean {
         val term = query.trim().lowercase(Locale.ROOT)
-        return listOf(key, label(key, true), label(key, false)).any { term in it.lowercase(Locale.ROOT) }
+        return listOf(key, label(key, true), label(key, false), aliases[key].orEmpty()).any { term in it.lowercase(Locale.ROOT) }
     }
 
     internal data class SearchRow(val group: SettingsGroup, val key: String, val advanced: Boolean)
@@ -160,21 +194,32 @@ internal object SettingsCatalog {
         return groups(server, rows, capabilities).flatMap { group ->
             val categoryMatch = listOf(group.key, group.zh, group.en, group.hintZh, group.hintEn)
                 .any { term in it.lowercase(Locale.ROOT) }
-            keys(group, server, rows, capabilities).filter { key ->
-                categoryMatch || matchesKey(key, term) ||
-                    (isAdvanced(key) && listOf("高级", "advanced").any { term in it })
-            }.map { key -> SearchRow(group, key, isAdvanced(key)) }
+            keys(group, server, rows, capabilities).mapNotNull { key ->
+                val row = rows.optJSONObject(key) ?: return@mapNotNull null
+                val advanced = isAdvanced(key, row)
+                if (categoryMatch || matchesKey(key, term) ||
+                    (advanced && listOf("高级", "advanced").any { term in it }))
+                    SearchRow(group, key, advanced) else null
+            }
         }
+    }
+
+    /** Filter the already capability-checked index, never the reset inventory or effective values. */
+    fun modifiedRows(index: List<SearchRow>, rows: JSONObject): List<SearchRow> = index.filter { hit ->
+        val row = rows.optJSONObject(hit.key) ?: return@filter false
+        row.has("override") && !row.isNull("override")
     }
 
     internal data class DetailSelection(val basic: List<String>, val advanced: List<String>, val expanded: Boolean)
 
     fun detailSelection(group: SettingsGroup, query: String, expanded: Boolean, server: Boolean,
                         rows: JSONObject, capabilities: SettingsCapabilities): DetailSelection {
-        val matching = keys(group, server, rows, capabilities).filter { matchesKey(it, query) }
-        val advanced = matching.filter(::isAdvanced)
-        return DetailSelection(matching.filterNot(::isAdvanced), advanced,
-            expanded || (query.isNotBlank() && advanced.isNotEmpty()))
+        val term = query.trim().lowercase(Locale.ROOT)
+        val matching = keys(group, server, rows, capabilities).filter { key ->
+            matchesKey(key, term) || (term in setOf("高级", "advanced") && isAdvanced(key, rows.getJSONObject(key)))
+        }
+        val (advanced, basic) = matching.partition { key -> isAdvanced(key, rows.getJSONObject(key)) }
+        return DetailSelection(basic, advanced, expanded || (query.isNotBlank() && advanced.isNotEmpty()))
     }
 
     /** Compare persisted overrides, not effective/capped values, after a scoped write or readback. */
@@ -225,7 +270,8 @@ internal object SettingsCatalog {
     fun groups(server: Boolean, rows: JSONObject, capabilities: SettingsCapabilities): List<SettingsGroup> = SettingsGroup.values().filter { group ->
         // Host actions stay reachable even if the policy read fails.
         (server && group == SettingsGroup.STORAGE) ||
-            (!server && group in setOf(SettingsGroup.CONNECTION, SettingsGroup.NOTIFICATIONS, SettingsGroup.ABOUT)) ||
+            (!server && group in setOf(SettingsGroup.CONNECTION, SettingsGroup.ABOUT)) ||
+            (!server && group == SettingsGroup.NOTIFICATIONS && capabilities.nativeMessageNotifications) ||
             keys(group, server, rows, capabilities).isNotEmpty()
     }
 
@@ -237,17 +283,17 @@ internal object SettingsCatalog {
         // Category names must not masquerade as an unsupported setting (for example, sound).
         val visibleKeys = keys(group, server, rows, capabilities)
         val exactHidden = sections.getValue(group).any { item ->
-            !supported(item, server, capabilities) && listOf(item.key, item.zh, item.en).any { it.lowercase(Locale.ROOT) == term }
+            item.key !in visibleKeys && listOf(item.key, item.zh, item.en).any { it.lowercase(Locale.ROOT) == term }
         }
         if (exactHidden && visibleKeys.none { matchesKey(it, term) }) return false
         val actions = when {
             server && group == SettingsGroup.STORAGE -> listOf("查看缓存与清理", "Inspect and clear cache", "忘记此账号的密码", "Forget saved password")
-            !server && group == SettingsGroup.NOTIFICATIONS -> listOf("系统通知权限", "System notification permission")
+            !server && group == SettingsGroup.NOTIFICATIONS && capabilities.nativeMessageNotifications ->
+                listOf("系统通知权限", "System notification permission", "Android 通知授权")
             else -> emptyList()
         }
-        val searchable = listOf(group.zh, group.en, group.hintZh, group.hintEn) + actions +
-            keys(group, server, rows, capabilities).flatMap { key -> listOf(key, label(key, true), label(key, false)) }
-        return searchable.any { term in it.lowercase(Locale.ROOT) }
+        val searchable = listOf(group.key, group.zh, group.en, group.hintZh, group.hintEn) + actions
+        return searchable.any { term in it.lowercase(Locale.ROOT) } || visibleKeys.any { matchesKey(it, term) }
     }
 
     /** Background-only diagnostics must not look like restrictions on foreground automatic work. */

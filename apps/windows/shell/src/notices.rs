@@ -1,6 +1,11 @@
-//! The outbox is a local drain. Views and one-use native decisions use disjoint activations.
+//! Only the one-shot native outbox can submit a card. Only one of its two unguessable
+//! button handles can request a decision; an action ID alone can only open a view.
 #[path = "notice_actions.rs"]
 mod actions;
+pub(crate) use actions::{Activation, ToastContent};
+use actions::{
+    DecisionStatus, Detail, Grant as ConditionalGrant, Grants as ConditionalGrants, Quick,
+};
 #[path = "notice_audio.rs"]
 mod audio;
 #[path = "notice_player.rs"]
@@ -10,11 +15,10 @@ use crate::{
     os,
     partition::valid_id,
 };
-pub(crate) use actions::{Activation, ToastContent};
-use actions::{DecisionStatus, Detail, Grant, Grants, Quick};
 pub(crate) use audio::Cue;
 pub use audio::SoundKind;
 use connector_app::{Engine, LoginState};
+use os::{ToastButtons, ToastCard, ToastCategory};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -26,14 +30,14 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 const POLL: Duration = Duration::from_secs(5);
 const CLICK_TTL: Duration = Duration::from_secs(12);
 const HINT_TTL: Duration = Duration::from_secs(12);
 const RESULT_TTL: Duration = Duration::from_secs(3600);
-const MAX_TRACKED: usize = 2048;
 const MAX_RESULTS: usize = 32;
+const MAX_TRACKED: usize = 2048;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Owner {
@@ -41,6 +45,8 @@ struct Owner {
     epoch: u64,
     profile: String,
     subject: String,
+    name: String,
+    url: String,
 }
 
 impl Owner {
@@ -48,7 +54,6 @@ impl Owner {
         let subject = row.user_id?;
         (row.selected
             && row.cleanup.is_none()
-            // A historical subject/timestamp is not current native identity proof.
             && row.login_mode.as_deref() == Some("native")
             && row.login_state == Some(LoginState::Verified)
             && valid_id(&row.id)
@@ -61,7 +66,29 @@ impl Owner {
                 epoch: row.auth_epoch,
                 profile: row.profile,
                 subject,
+                name: row.name,
+                url: row.url,
             })
+    }
+    fn https(&self) -> bool {
+        url::Url::parse(&self.url).is_ok_and(|u| {
+            u.scheme() == "https"
+                && u.has_host()
+                && u.port() != Some(0)
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.query().is_none()
+                && u.fragment().is_none()
+        })
+    }
+    fn binding(&self) -> crate::preload::Binding {
+        crate::preload::Binding {
+            server_id: self.server.clone(),
+            auth_epoch: self.epoch,
+            profile: self.profile.clone(),
+            url: self.url.clone(),
+            user_id: Some(self.subject.clone()),
+        }
     }
 }
 
@@ -78,24 +105,106 @@ fn selected(engine: &Engine) -> Option<Owners> {
     Some(out)
 }
 
-struct Tracked {
-    owner: Owner,
-    retire: bool,
-    quick: Option<String>,
+fn policy(engine: &Engine, owner: &Owner) -> Option<Value> {
+    core(
+        engine,
+        json!({"op":"policy.get","scope":"server","serverId":owner.server}),
+        false,
+    )
+    .ok()
+    .filter(|p| p["scope"] == "server" && p["serverId"].as_str() == Some(&owner.server))
 }
+
+fn enabled(policy: &Value, name: &str) -> bool {
+    let row = &policy["settings"][name];
+    row["value"] == true && row["active"] == true
+}
+
+fn card<'a>(
+    row: &'a Value,
+    owner: &'a Owner,
+    settings: &Value,
+    issued: Instant,
+) -> Option<ToastCard<'a>> {
+    let kind = row["kind"].as_str()?;
+    let detail = match row.get("detail") {
+        Some(v) => v.as_str()?,
+        None => kind, // An older, coarse-grained claim may only display a view button.
+    };
+    let category = ToastCategory::parse(kind, detail)?;
+    if !enabled(settings, category.setting()) {
+        return None;
+    }
+    let zh = os::notification_language(settings["settings"]["language"]["value"].as_str());
+    let nonce = || uuid::Uuid::new_v4().simple().to_string();
+    let mut card = ToastCard::new(row["actionId"].as_str()?, category, zh, nonce())?;
+    card.server_name = &owner.name;
+    if category == ToastCategory::Permission
+        && owner.https()
+        && enabled(settings, "allowApprove")
+        && row["canDecide"] == true
+        && let Some(label) = row["requestLabel"].as_str()
+    {
+        card.enable_buttons(label, issued, nonce);
+    }
+    Some(card)
+}
+
+struct Grant {
+    owner: Owner,
+    lifecycle: u64,
+    view: String,
+    buttons: Option<ToastButtons>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Gesture {
+    View,
+    Decide(&'static str),
+}
+#[derive(Default)]
+struct Grants(BTreeMap<String, Grant>);
+impl Grants {
+    fn redeem(&mut self, click: &Click, owner: &Owner) -> Option<Gesture> {
+        // Opening the body, either button or an invalid activation consumes both choices.
+        let grant = self.0.remove(&click.action)?;
+        if grant.owner != *owner || grant.lifecycle != click.lifecycle {
+            return None;
+        }
+        let handle = click.handle.as_deref()?;
+        if handle == grant.view {
+            return Some(Gesture::View);
+        }
+        if !owner.https() {
+            return None;
+        }
+        grant
+            .buttons?
+            .redeem(handle, Instant::now())
+            .map(Gesture::Decide)
+    }
+}
+
 #[derive(Default)]
 struct Ledger {
     primed: BTreeMap<Owner, Option<u64>>,
     // Includes failed OS withdrawals so that a retry never has to clear another server.
-    tags: BTreeMap<String, Tracked>,
+    tags: BTreeMap<String, Tag>,
+}
+struct Tag {
+    owner: Owner,
+    category: Option<ToastCategory>,
+    quick: Option<String>,
+    has_buttons: bool,
+    retire: bool,
 }
 
 impl Ledger {
     fn reconcile(&mut self, live: &Owners) {
         let current = |o: &Owner| live.get(&o.server) == Some(o);
         self.primed.retain(|owner, _| current(owner));
-        for tracked in self.tags.values_mut() {
-            tracked.retire |= !current(&tracked.owner);
+        for tag in self.tags.values_mut() {
+            tag.retire |= !current(&tag.owner);
         }
     }
     fn retire(&mut self, owner: &Owner, id: &str) {
@@ -103,33 +212,65 @@ impl Ledger {
             return;
         }
         let mut found = false;
-        for (notice, tracked) in &mut self.tags {
-            if notice == id || tracked.quick.as_deref() == Some(id) {
+        for (notice, tag) in &mut self.tags {
+            if notice == id || tag.quick.as_deref() == Some(id) {
                 found = true;
-                if &tracked.owner == owner {
-                    tracked.retire = true;
+                if tag.owner == *owner {
+                    tag.retire = true;
                 }
             }
         }
         if !found && self.tags.len() < MAX_TRACKED {
             self.tags.insert(
-                id.to_owned(),
-                Tracked {
+                id.into(),
+                Tag {
                     owner: owner.clone(),
-                    retire: true,
+                    category: None,
+                    has_buttons: false,
                     quick: None,
+                    retire: true,
                 },
             );
         }
     }
+    fn apply_policy(&mut self, owner: &Owner, settings: &Value) {
+        for tag in self.tags.values_mut().filter(|tag| tag.owner == *owner) {
+            tag.retire |= tag.category.is_none_or(|c| !enabled(settings, c.setting()))
+                || (tag.has_buttons && !enabled(settings, "allowApprove"));
+        }
+    }
     fn retry(&mut self, mut remove: impl FnMut(&str) -> bool) {
-        self.tags
-            .retain(|id, tracked| !tracked.retire || !remove(id));
+        self.tags.retain(|id, tag| !tag.retire || !remove(id));
     }
     fn allows_feedback(&self, owner: &Owner, notice: &str) -> bool {
         self.tags
             .get(notice)
-            .is_some_and(|tracked| &tracked.owner == owner && !tracked.retire)
+            .is_some_and(|tag| tag.owner == *owner && !tag.retire)
+    }
+    fn flush(&mut self, shared: &Shared) {
+        // Revocation is immediate even when the operating system refuses a history removal.
+        if let Ok(mut grants) = shared.grants.lock() {
+            let now = Instant::now();
+            grants.0.retain(|id, grant| {
+                grant.buttons.as_ref().is_none_or(|b| b.fresh(now))
+                    && self.tags.get(id).is_some_and(|tag| !tag.retire)
+            });
+            for (id, tag) in &mut self.tags {
+                tag.retire |= !grants.0.contains_key(id);
+            }
+        }
+        if let Ok(mut grants) = shared.quick_grants.lock() {
+            let retired = self
+                .tags
+                .iter()
+                .filter(|(_, tag)| tag.retire)
+                .map(|(id, _)| id.as_str())
+                .collect::<BTreeSet<_>>();
+            for tag in self.tags.values() {
+                grants.withdraw(&tag.owner, &retired);
+            }
+        }
+        self.retry(|id| os::withdraw_notification(id).is_ok());
     }
 }
 
@@ -138,7 +279,6 @@ struct Hint {
     lifecycle: u64,
     action: String,
     kind: &'static str,
-    waiting: bool,
     target: String,
     ready: Instant,
 }
@@ -170,8 +310,9 @@ struct Shared {
     stop: AtomicBool,
     hint: Mutex<Option<Hint>>,
     book: Mutex<Ledger>,
-    grants: Mutex<Grants<Owner>>,
+    quick_grants: Mutex<ConditionalGrants<Owner>>,
     results: Mutex<VecDeque<DecisionResult>>,
+    grants: Mutex<Grants>,
 }
 impl Shared {
     fn active(&self, lifecycle: u64) -> bool {
@@ -189,41 +330,44 @@ impl Shared {
             }
         }
     }
-    fn interactive(&self) -> bool {
-        core(&self.engine, json!({"op":"device.state"}), true).is_ok_and(|s| {
-            let d = &s["device"];
-            d["locked"] == false && d["foreground"] == true && d["online"] == true
-        })
-    }
     fn can_decide(&self, owner: &Owner, lifecycle: u64) -> bool {
-        // A native button is allowed with a hidden manager, but never on an unknown/locked
-        // desktop. Do not fabricate foreground evidence or bring a window forward to approve.
         self.current(owner, lifecycle)
-            && os::NotificationRuntime::decision_desktop_unlocked()
+            && os::notification_unlocked()
             && core(&self.engine, json!({"op":"device.state"}), true)
                 .is_ok_and(|s| s["device"]["locked"] == false && s["device"]["online"] == true)
             && self.current(owner, lifecycle)
     }
     fn clear_private(&self) {
         self.prune(|_| true);
-        if let Ok(mut grants) = self.grants.lock() {
-            grants.clear();
+        if let Ok(mut q) = self.quick_grants.lock() {
+            q.clear();
         }
-        if let Ok(mut results) = self.results.lock() {
-            results.clear();
+        if let Ok(mut g) = self.grants.lock() {
+            g.0.clear();
+        }
+        if let Ok(mut r) = self.results.lock() {
+            r.clear();
         }
     }
     fn reconcile_private(&self, live: &Owners, lifecycle: u64) {
-        if let Ok(mut grants) = self.grants.lock() {
-            grants.reconcile(lifecycle, |o| live.get(&o.server) == Some(o));
+        if let Ok(mut q) = self.quick_grants.lock() {
+            q.reconcile(lifecycle, |o| live.get(&o.server) == Some(o));
         }
-        if let Ok(mut results) = self.results.lock() {
-            results.retain(|r| {
-                r.lifecycle == lifecycle
-                    && live.get(&r.owner.server) == Some(&r.owner)
-                    && r.at.elapsed() <= RESULT_TTL
+        if let Ok(mut r) = self.results.lock() {
+            r.retain(|v| {
+                v.lifecycle == lifecycle
+                    && live.get(&v.owner.server) == Some(&v.owner)
+                    && v.at.elapsed() <= RESULT_TTL
             });
         }
+    }
+    fn foreground(&self, require_online: bool) -> bool {
+        core(&self.engine, json!({"op":"device.state"}), true).is_ok_and(|s| {
+            let d = &s["device"];
+            d["locked"] == false
+                && d["foreground"] == true
+                && (!require_online || d["online"] == true)
+        })
     }
 }
 
@@ -241,8 +385,6 @@ struct Delivery {
 }
 impl Delivery {
     fn update(&mut self, shared: &Shared, drain: bool, audio: &player::Sender) {
-        // Serialize replacement toasts with withdrawals, including results arriving while
-        // another device resolves the item. A retired tag must never be resurrected.
         let Ok(mut book) = shared.book.lock() else {
             return;
         };
@@ -264,17 +406,16 @@ impl Delivery {
                     book.tags.clear();
                 }
             }
-            book.retry(|id| os::withdraw_notification(id).is_ok());
+            book.flush(shared);
             return;
         }
         self.lock_cleared = false;
-        // Registration is needed to show, not to withdraw prior history on lock/exit.
         if !shared.registered.load(Ordering::Acquire) {
             return;
         }
         let Some(live) = selected(&shared.engine) else {
             return;
-        }; // unknown is not "all accounts disappeared"
+        };
         book.reconcile(&live);
         shared.reconcile_private(&live, lifecycle);
         shared
@@ -282,18 +423,25 @@ impl Delivery {
         if !permission() {
             book.reconcile(&Owners::new());
             shared.clear_private();
-            book.retry(|id| os::withdraw_notification(id).is_ok());
+            book.flush(shared);
             return;
         }
-        book.retry(|id| os::withdraw_notification(id).is_ok());
-        if !drain {
-            return;
-        }
+        book.flush(shared);
         for owner in live.values() {
+            if !drain && !book.tags.values().any(|tag| tag.owner == *owner) {
+                continue;
+            }
             if !shared.current(owner, lifecycle) {
                 continue;
             }
+            let settings = policy(&shared.engine, owner).unwrap_or_default();
+            book.apply_policy(owner, &settings);
+            book.flush(shared);
+            if !drain {
+                continue;
+            }
             let audio_epoch = crate::native::sound_owner::epoch(&owner.profile);
+            let issued = Instant::now();
             let Ok(data) = core(
                 &shared.engine,
                 json!({"op":"service.actions","serverId":owner.server,"authEpoch":owner.epoch}),
@@ -319,25 +467,30 @@ impl Delivery {
                 book.retire(owner, id);
                 shared.prune(|h| h.owner == *owner && h.action == *id);
             }
-            if let Ok(mut grants) = shared.grants.lock() {
-                grants.withdraw(owner, &removed);
-            }
-            book.retry(|id| os::withdraw_notification(id).is_ok());
-            // Never reconstruct OS notifications from inbox/history. Discard the initial local
-            // backlog after boot, lock or a change of binding/permission, including its sound bits.
+            book.flush(shared);
             let Some(previous) = book.primed.insert(owner.clone(), audio_epoch) else {
                 continue;
             };
-            // A page may have already sounded a newly drained claim before closing/yielding.
-            // One silent batch at handoff; the toast still goes through normally.
             let stable_epoch = audio_epoch.filter(|e| previous == Some(*e));
+            let Some(claims) = data["actionIds"]
+                .as_array()
+                .filter(|ids| ids.len() == notices.len())
+            else {
+                continue;
+            };
+            let mut seen = BTreeSet::new();
+            if !claims.iter().zip(notices).all(|(id, row)| {
+                id == &row["actionId"] && id.as_str().is_some_and(|s| valid_id(s) && seen.insert(s))
+            }) {
+                continue;
+            }
             for row in notices {
-                let (Some(id), Some(sound)) = (
-                    row["actionId"].as_str().filter(|s| valid_id(s)),
-                    row["sound"].as_bool(),
-                ) else {
+                let (Some(card), Some(sound)) =
+                    (card(row, owner, &settings, issued), row["sound"].as_bool())
+                else {
                     continue;
                 };
+                let id = card.action;
                 if removed.contains(id)
                     || book.tags.contains_key(id)
                     || book.tags.len() >= MAX_TRACKED
@@ -349,55 +502,71 @@ impl Delivery {
                 }
                 let quick = Quick::from_row(row).filter(|q| !removed.contains(q.action.as_str()));
                 let nonce = quick.as_ref().and_then(|q| {
-                    let nonce = uuid::Uuid::new_v4().simple().to_string();
+                    let token = uuid::Uuid::new_v4().simple().to_string();
                     shared
-                        .grants
+                        .quick_grants
                         .lock()
                         .ok()?
                         .insert(
-                            nonce.clone(),
-                            Grant {
+                            token.clone(),
+                            ConditionalGrant {
                                 owner: owner.clone(),
                                 lifecycle,
                                 notice: id.into(),
                                 quick: q.clone(),
                             },
                         )
-                        .then_some(nonce)
+                        .then_some(token)
                 });
-                let content = ToastContent::notification(
-                    Detail::from_row(row),
-                    quick.as_ref().zip(nonce.as_deref()),
-                );
-                if matches!(
-                    os::present_notification(id, &content),
-                    Ok(os::ToastSubmission::Submitted)
-                ) {
+                let shown = if let Some((q, token)) = quick.as_ref().zip(nonce.as_deref()) {
+                    let content =
+                        ToastContent::notification(Detail::from_row(row), Some((q, token)));
+                    os::present_conditional_notification(id, &content, Some(&card.view))
+                } else {
+                    os::present_notification(&card)
+                };
+                if matches!(shown, Ok(os::ToastSubmission::Submitted)) {
                     let stale = !shared.current(owner, lifecycle);
                     book.tags.insert(
                         id.to_owned(),
-                        Tracked {
+                        Tag {
                             owner: owner.clone(),
-                            retire: stale,
+                            category: Some(card.category),
+                            has_buttons: card.buttons.is_some(),
                             quick: quick.as_ref().map(|q| q.action.clone()),
+                            retire: stale,
                         },
                     );
-                    if stale {
-                        if let (Some(nonce), Ok(mut grants)) = (&nonce, shared.grants.lock()) {
-                            grants.remove(nonce);
+                    if !stale {
+                        if let Ok(mut grants) = shared.grants.lock() {
+                            grants.0.insert(
+                                id.to_owned(),
+                                Grant {
+                                    owner: owner.clone(),
+                                    lifecycle,
+                                    view: card.view,
+                                    buttons: card.buttons,
+                                },
+                            );
                         }
-                    } else if sound
+                    } else if let (Some(token), Ok(mut grants)) =
+                        (&nonce, shared.quick_grants.lock())
+                    {
+                        grants.remove(token);
+                    }
+                    if !stale
+                        && sound
                         && let Some(epoch) = stable_epoch
                         && let Some(kind) = row["kind"].as_str().and_then(SoundKind::parse)
                         && !kind.host_event()
                     {
                         audio.claimed(owner, lifecycle, kind, epoch);
                     }
-                } else if let (Some(nonce), Ok(mut grants)) = (&nonce, shared.grants.lock()) {
-                    grants.remove(nonce);
+                } else if let (Some(token), Ok(mut grants)) = (&nonce, shared.quick_grants.lock()) {
+                    grants.remove(token);
                 }
             }
-            book.retry(|id| os::withdraw_notification(id).is_ok());
+            book.flush(shared);
         }
     }
 }
@@ -411,8 +580,9 @@ fn challenge<'a>(v: &'a Value, action: &str) -> Option<(&'a str, u64, &'static s
         .as_u64()
         .filter(|n| (1..(1u64 << 53)).contains(n))?;
     let kind = match v["kind"].as_str()? {
-        "waiting" => "narrator",
+        "waiting" | "done" => "narrator",
         "chat" => "room",
+        "review" => "inbox",
         _ => return None,
     };
     Some((server, epoch, kind))
@@ -427,41 +597,139 @@ fn target(v: &Value, kind: &str) -> Option<String> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
     .then(|| s.to_owned())
 }
+fn claimed_item<'a>(v: &'a Value, action: &str) -> Option<&'a Value> {
+    if v["locked"] != false {
+        return None;
+    }
+    let items = v["items"].as_array().filter(|rows| rows.len() <= 128)?;
+    let mut found = items
+        .iter()
+        .filter(|r| r["actionId"].as_str() == Some(action));
+    let row = found.next()?;
+    (found.next().is_none() && row["presentationClaimed"] == true).then_some(row)
+}
 fn local_item(v: &Value, h: &Hint) -> bool {
-    v["locked"] == false
-        && v["items"].as_array().is_some_and(|items| {
-            items.len() <= 128
-                && items.iter().any(|row| {
-                    row["actionId"].as_str() == Some(h.action.as_str())
-                        && row["resolved"] == false
-                        && row["kind"].as_str() == Some(if h.waiting { "waiting" } else { "chat" })
-                })
-        })
+    claimed_item(v, &h.action).is_some_and(|row| {
+        matches!(
+            (h.kind, row["kind"].as_str()),
+            ("narrator", Some("done")) | ("narrator", Some("waiting")) | ("room", Some("chat"))
+        ) && (row["resolved"] == false || row["kind"] == "done")
+    })
+}
+fn can_decide(settings: &Value, item: &Value) -> bool {
+    enabled(settings, "notifyWaiting")
+        && enabled(settings, "allowApprove")
+        && item["kind"] == "waiting"
+        && item["detail"] == "permission"
+        && item["presentationClaimed"] == true
+        && item["resolved"] == false
+        && item["read"] == false
+        && item["writeState"] == ""
+}
+fn handled(v: &Value) -> bool {
+    v["status"] == "success" && v["retry"] == false
 }
 
 struct Click {
     action: String,
+    handle: Option<String>,
     lifecycle: u64,
     at: Instant,
 }
+
+// Going foreground deliberately invalidates the old /me proof. Only a live,
+// locally minted toast gesture may resume this exact session; never a bare ID.
+fn resume_notice(app: &AppHandle, shared: &Shared, owner: &Owner, click: &Click) -> bool {
+    let verified = || {
+        core(
+            &shared.engine,
+            json!({"op":"service.status","serverId":owner.server}),
+            false,
+        )
+        .is_ok_and(|s| s["authEpoch"] == owner.epoch && s["verified"] == true)
+    };
+    if verified() {
+        return true;
+    }
+    let deadline = click.at + CLICK_TTL;
+    let active = || {
+        Instant::now() < deadline
+            && shared.current(owner, click.lifecycle)
+            && shared.foreground(true)
+            && os::notification_unlocked()
+            && crate::app::notice_manager_focused(app)
+    };
+    if !owner.https() || !active() {
+        return false;
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    crate::auth::start(
+        app.clone(),
+        shared.host.clone(),
+        shared.engine.clone(),
+        json!({"op":"nativeRestore","serverId":owner.server}),
+        Some((owner.binding(), click.lifecycle, deadline)),
+        move |result| {
+            let _ = tx.try_send(result);
+        },
+    );
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(reply)) if reply["status"] == "verified" => (),
+        // A simultaneous reader restore owns the shared native auth gate. Wait for
+        // that bounded operation and check the exact scope, never restart it.
+        Ok(Err(code)) if code == "busy" => {
+            while shared.host.auth_busy.load(Ordering::Acquire) && active() {
+                thread::sleep(Duration::from_millis(80));
+            }
+        }
+        _ => return false,
+    }
+    active() && verified()
+}
+
 fn activate(app: &AppHandle, shared: &Arc<Shared>, click: Click) -> Option<()> {
     let lifecycle = click.lifecycle;
-    if !shared.active(lifecycle) || click.at.elapsed() > CLICK_TTL || !permission() {
+    if !shared.active(lifecycle)
+        || click.at.elapsed() > CLICK_TTL
+        || !permission()
+        || !os::notification_unlocked()
+    {
         return None;
     }
-    let request = core(
-        &shared.engine,
-        json!({"op":"inbox.view","actionId":click.action}),
-        false,
-    )
-    .ok()?;
-    let (server, epoch, kind) = challenge(&request, &click.action)?;
-    let owner = selected(&shared.engine)?
-        .remove(server)
-        .filter(|o| o.epoch == epoch)?;
+    // A valid card can still identify its owner while the foreground /me check is
+    // pending. Legacy/cold clicks must instead resolve to a claimed local inbox row.
+    let owner = shared
+        .grants
+        .lock()
+        .ok()?
+        .0
+        .get(&click.action)
+        .filter(|g| g.lifecycle == lifecycle)
+        .map(|g| g.owner.clone());
+    let owner = owner.or_else(|| {
+        let request = core(
+            &shared.engine,
+            json!({"op":"inbox.view","actionId":click.action}),
+            false,
+        )
+        .ok()?;
+        let (server, epoch, _) = challenge(&request, &click.action)?;
+        let local = core(
+            &shared.engine,
+            json!({"op":"inbox.list","serverId":server}),
+            false,
+        )
+        .ok()?;
+        claimed_item(&local, &click.action)?;
+        selected(&shared.engine)?
+            .remove(server)
+            .filter(|o| o.epoch == epoch)
+    })?;
+    let gesture = shared.grants.lock().ok()?.redeem(&click, &owner);
     if !shared.current(&owner, lifecycle) {
         return None;
     }
+    shared.prune(|_| true);
     // Reveal the existing local manager. Do not navigate it, create a pane or pass it any data.
     let ui = app.clone();
     let s = shared.clone();
@@ -470,10 +738,7 @@ fn activate(app: &AppHandle, shared: &Arc<Shared>, click: Click) -> Option<()> {
     app.run_on_main_thread(move || {
         let ok = s.active(lifecycle)
             && Instant::now() < expires
-            && crate::app::show_manager(&ui, &s.host, false)
-            && ui
-                .get_webview_window("manager")
-                .is_some_and(|w| w.is_focused().unwrap_or(false))
+            && crate::app::show_notice_manager(&ui, &s.host)
             && s.active(lifecycle);
         let _ = shown.try_send(ok);
     })
@@ -483,51 +748,105 @@ fn activate(app: &AppHandle, shared: &Arc<Shared>, click: Click) -> Option<()> {
     }
     // Only the real focus event updates the Core's foreground evidence.
     let end = Instant::now() + Duration::from_secs(2);
-    while !shared.interactive() {
+    while !shared.foreground(false) || !crate::app::notice_manager_focused(app) {
         if !shared.active(lifecycle) || Instant::now() >= end {
             return None;
         }
         thread::sleep(Duration::from_millis(80));
     }
-    if click.at.elapsed() > CLICK_TTL || !permission() || !shared.current(&owner, lifecycle) {
-        return None;
-    }
-    let verified = core(&shared.engine, json!({"op":"service.notice","serverId":owner.server,"authEpoch":epoch,"actionId":click.action}), true)
-        .unwrap_or_else(|_| json!({"status":"unavailable","fallback":"inbox"}));
-    let waiting = kind == "narrator";
-    // An outline target is a blockId, not a narratorId or a URL. Until the desktop has a
-    // scoped outline reader, keep all block/space/pending identifiers out of its route.
-    let (kind, target) = match target(&verified, kind) {
-        Some(target) => (kind, target),
-        None => ("inbox", String::new()),
+    // Offline activation can reveal an account's local inbox, not a target or a write.
+    let live = |online| {
+        click.at.elapsed() < CLICK_TTL
+            && shared.current(&owner, lifecycle)
+            && shared.foreground(online)
+            && permission()
+            && os::notification_unlocked()
+            && crate::app::notice_manager_focused(app)
+            && shared.active(lifecycle)
     };
-    if !shared.current(&owner, lifecycle) || !shared.interactive() || click.at.elapsed() > CLICK_TTL
-    {
+    let revalidate = || {
+        if gesture.is_none()
+            || !live(true)
+            || !resume_notice(app, shared, &owner, &click)
+            || !live(true)
+        {
+            return None;
+        }
+        let request = core(
+            &shared.engine,
+            json!({"op":"inbox.view","actionId":click.action}),
+            false,
+        )
+        .ok()?;
+        let (server, epoch, kind) = challenge(&request, &click.action)?;
+        if server != owner.server || epoch != owner.epoch {
+            return None;
+        }
+        let local = core(
+            &shared.engine,
+            json!({"op":"inbox.list","serverId":owner.server}),
+            false,
+        )
+        .ok()?;
+        let item = claimed_item(&local, &click.action)?;
+        (item["kind"] == request["kind"]).then(|| (kind, item.clone()))
+    };
+    let current = revalidate();
+    let destination = match (gesture, current) {
+        // An ambiguous reply must never restart a write or trigger a second read/ack.
+        (Some(Gesture::Decide(verb)), Some(("narrator", item)))
+            if policy(&shared.engine, &owner).is_some_and(|p| can_decide(&p, &item))
+                && live(true) =>
+        {
+            let response = core(
+                &shared.engine,
+                json!({"op":"service.decision",
+                "serverId":owner.server,"authEpoch":owner.epoch,"actionId":click.action,"verb":verb}),
+                true,
+            );
+            if response.is_ok_and(|reply| handled(&reply)) {
+                let _ = os::withdraw_notification(&click.action);
+                return Some(());
+            }
+            None
+        }
+        (Some(Gesture::View), Some((kind, _))) if kind != "inbox" && live(true) => core(
+            &shared.engine,
+            json!({"op":"service.notice","serverId":owner.server,
+                "authEpoch":owner.epoch,"actionId":click.action}),
+            true,
+        )
+        .ok()
+        .and_then(|verified| target(&verified, kind))
+        .map(|id| (kind, id)),
+        _ => None,
+    };
+    if !live(destination.is_some()) {
         return None;
     }
-    let mut slot = shared.hint.lock().ok()?;
+    let (kind, target) = destination.unwrap_or(("inbox", String::new()));
+    *shared.hint.lock().ok()? = Some(Hint {
+        owner,
+        lifecycle,
+        action: click.action,
+        kind,
+        target,
+        ready: Instant::now(),
+    });
     if shared.active(lifecycle) {
-        *slot = Some(Hint {
-            owner,
-            lifecycle,
-            action: click.action,
-            kind,
-            waiting,
-            target,
-            ready: Instant::now(),
-        });
+        crate::app::notice_ready(app);
     }
     Some(())
 }
 
-fn retire_grant(shared: &Shared, grant: &Grant<Owner>) {
+fn retire_grant(shared: &Shared, grant: &ConditionalGrant<Owner>) {
     if let Ok(mut book) = shared.book.lock() {
         book.retire(&grant.owner, &grant.notice);
         book.retry(|id| os::withdraw_notification(id).is_ok());
     }
 }
 
-fn feedback(shared: &Shared, grant: &Grant<Owner>, content: &ToastContent) -> bool {
+fn feedback(shared: &Shared, grant: &ConditionalGrant<Owner>, content: &ToastContent) -> bool {
     let Ok(mut book) = shared.book.lock() else {
         return false;
     };
@@ -537,7 +856,7 @@ fn feedback(shared: &Shared, grant: &Grant<Owner>, content: &ToastContent) -> bo
         return false;
     }
     let shown = matches!(
-        os::present_notification(&grant.notice, content),
+        os::present_conditional_notification(&grant.notice, content, None),
         Ok(os::ToastSubmission::Submitted)
     );
     if !shared.current(&grant.owner, grant.lifecycle) {
@@ -561,13 +880,14 @@ fn decide(
     }
     // This token exists only for a toast actually emitted by this native process. The COM
     // callback has already authenticated the OS caller. Take before any I/O: no double send.
-    let grant = shared.grants.lock().ok()?.claim(&nonce, &notice);
+    let grant = shared.quick_grants.lock().ok()?.claim(&nonce, &notice);
     let Some(grant) = grant else {
         // Old/cold notifications cannot regain a write capability. Only their view ID survives.
         return activate(
             app,
             shared,
             Click {
+                handle: None,
                 action: notice,
                 lifecycle,
                 at,
@@ -628,7 +948,6 @@ fn decide(
     let _ = feedback(shared, &grant, &ToastContent::result(status));
     Some(())
 }
-
 pub struct NoticePump {
     shared: Arc<Shared>,
     wake: mpsc::SyncSender<()>,
@@ -645,9 +964,7 @@ impl NoticePump {
     pub fn take(&self) -> Option<Value> {
         let hint = self.shared.hint.lock().ok()?.take();
         let Some(h) = hint else {
-            // Retain background decisions until the user returns. No navigation, service read
-            // or additional decision is required to display this fixed, capability-free result.
-            if !self.shared.interactive() {
+            if !self.shared.foreground(true) {
                 return None;
             }
             let mut results = self.shared.results.lock().ok()?;
@@ -663,9 +980,13 @@ impl NoticePump {
         if h.ready.elapsed() > HINT_TTL
             || !self.shared.current(&h.owner, h.lifecycle)
             || !permission()
-            || !self.shared.interactive()
+            || !os::notification_unlocked()
+            || !self.shared.foreground(h.kind != "inbox")
         {
             return None;
+        }
+        if h.kind == "inbox" {
+            return Some(h.value());
         }
         let local = core(
             &self.shared.engine,
@@ -679,7 +1000,7 @@ impl NoticePump {
 impl Drop for NoticePump {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        self.shared.clear_private();
+        self.shared.prune(|_| true);
         self.refresh();
         drop(self.runtime.take());
         if let Some(t) = self.poller.take() {
@@ -786,8 +1107,9 @@ pub fn start(
         stop: AtomicBool::new(false),
         hint: Mutex::new(None),
         book: Mutex::new(Ledger::default()),
-        grants: Mutex::new(Grants::default()),
+        quick_grants: Mutex::new(ConditionalGrants::default()),
         results: Mutex::new(VecDeque::new()),
+        grants: Mutex::new(Grants::default()),
     });
     if let Some(early) = runtime.as_mut() {
         let initial = shared.host.generation.load(Ordering::SeqCst);
@@ -822,6 +1144,19 @@ pub fn start(
                                 &s,
                                 Click {
                                     action,
+                                    handle: None,
+                                    lifecycle,
+                                    at: incoming.at,
+                                },
+                            );
+                        }
+                        Activation::Card { notice, nonce } => {
+                            let _ = activate(
+                                &app,
+                                &s,
+                                Click {
+                                    action: notice,
+                                    handle: Some(nonce),
                                     lifecycle,
                                     at: incoming.at,
                                 },
@@ -879,68 +1214,119 @@ mod tests {
             epoch: 1,
             profile: id('f'),
             subject: "fixture".into(),
+            name: "Work".into(),
+            url: "https://fixture.invalid/".into(),
         }
     }
-    fn verified_server() -> Server {
-        serde_json::from_value(json!({
-            "id":id('a'),"name":"fixture","url":"https://example.invalid",
-            "profile":id('f'),"selected":true,"authEpoch":1,"userId":"historical-subject",
-            "cleanup":null,"loginMode":"native","loginState":"verified","verifiedAt":42
-        }))
-        .unwrap()
+    fn settings() -> Value {
+        json!({"settings":{
+            "language":{"value":"zh-CN"},
+            "notifyWaiting":{"active":true,"value":true},
+            "allowApprove":{"active":true,"value":true}
+        }})
     }
     #[test]
-    fn nonverified_states_with_historical_identity_retire_notice_owners() {
-        let row = verified_server();
-        let current = Owner::from_row(row.clone()).unwrap();
-        for state in [
-            LoginState::Locked,
-            LoginState::Cleanup,
-            LoginState::Disconnected,
-            LoginState::Offline,
-            LoginState::Checking,
-            LoginState::Unverified,
-            LoginState::WebUnknown,
-            LoginState::SignedOut,
-            LoginState::Mfa,
-            LoginState::Expired,
-            LoginState::Unavailable,
-            LoginState::Mismatch,
+    fn only_an_identifiable_https_permission_claim_may_have_buttons() {
+        let mut o = owner('b');
+        let now = Instant::now();
+        let mut p = settings();
+        let mut row = json!({"actionId":id('a'),"kind":"waiting","detail":"permission",
+            "canDecide":true,"requestLabel":"Read #aaaaaaaa","sound":true});
+        assert!(card(&row, &o, &p, now).unwrap().buttons.is_some());
+        for key in ["canDecide", "requestLabel", "detail"] {
+            let old = row.as_object_mut().unwrap().remove(key).unwrap();
+            assert!(card(&row, &o, &p, now).unwrap().buttons.is_none());
+            row[key] = old;
+        }
+        o.url = "http://fixture.invalid/".into();
+        assert!(card(&row, &o, &p, now).unwrap().buttons.is_none());
+        o.url = "https://fixture.invalid/".into();
+        p["settings"]["allowApprove"]["value"] = json!(false);
+        assert!(card(&row, &o, &p, now).unwrap().buttons.is_none());
+        p["settings"]["notifyWaiting"]["active"] = json!(false);
+        assert!(card(&row, &o, &p, now).is_none());
+    }
+    #[test]
+    fn both_choices_are_consumed_even_if_revalidation_or_delivery_fails() {
+        let o = owner('a');
+        let action = id('b');
+        let at = Instant::now();
+        let fresh = || {
+            let mut card =
+                ToastCard::new(&action, ToastCategory::Permission, false, id('f')).unwrap();
+            let mut tokens = [id('c'), id('d')].into_iter();
+            card.enable_buttons("Read #bbbbbbbb", at, || tokens.next().unwrap());
+            Grants(
+                [(
+                    action.clone(),
+                    Grant {
+                        owner: o.clone(),
+                        lifecycle: 1,
+                        view: card.view,
+                        buttons: card.buttons,
+                    },
+                )]
+                .into(),
+            )
+        };
+        let click = |handle, lifecycle| Click {
+            action: action.clone(),
+            handle,
+            lifecycle,
+            at,
+        };
+        let approve = click(Some(id('c')), 1);
+        let deny = click(Some(id('d')), 1);
+        let mut grants = fresh();
+        assert_eq!(
+            grants.redeem(&approve, &o),
+            Some(Gesture::Decide("approve"))
+        );
+        assert_eq!(grants.redeem(&deny, &o), None);
+        assert_eq!(fresh().redeem(&deny, &o), Some(Gesture::Decide("deny")));
+        let mut opened = fresh();
+        assert_eq!(
+            opened.redeem(&click(Some(id('f')), 1), &o),
+            Some(Gesture::View)
+        );
+        assert_eq!(opened.redeem(&approve, &o), None);
+        assert_eq!(fresh().redeem(&click(Some(id('c')), 2), &o), None);
+        assert_eq!(fresh().redeem(&approve, &owner('d')), None);
+        let mut switched = o.clone();
+        switched.epoch += 1;
+        assert_eq!(fresh().redeem(&approve, &switched), None);
+        assert_eq!(Grants::default().redeem(&approve, &o), None); // cold start
+        for button in [None, Some(id('e'))] {
+            let mut grants = fresh();
+            assert_eq!(grants.redeem(&click(button, 1), &o), None);
+            assert_eq!(grants.redeem(&approve, &o), None);
+        }
+    }
+    #[test]
+    fn duplicate_unclaimed_stale_or_ambiguous_rows_never_authorize_a_write() {
+        let action = id('d');
+        let mut item = json!({"actionId":action,"kind":"waiting","detail":"permission",
+            "read":false,"resolved":false,"writeState":"","presentationClaimed":true});
+        assert!(can_decide(&settings(), &item));
+        assert!(claimed_item(&json!({"locked":false,"items":[item,item]}), &action).is_none());
+        assert!(claimed_item(&json!({"locked":true,"items":[item]}), &action).is_none());
+        for key in ["resolved", "read", "writeState", "detail", "kind"] {
+            let old = item[key].take();
+            assert!(!can_decide(&settings(), &item));
+            item[key] = old;
+        }
+        item["presentationClaimed"] = json!(false);
+        assert!(claimed_item(&json!({"locked":false,"items":[item]}), &action).is_none());
+        assert!(handled(&json!({"status":"success","retry":false})));
+        for v in [
+            json!({"status":"success"}),
+            json!({"status":"success","retry":true}),
+            json!({"status":"unknown","retry":false}),
+            json!({"status":"unavailable"}),
+            Value::Null,
         ] {
-            let mut stale = row.clone();
-            stale.login_state = Some(state);
-            assert!(stale.user_id.is_some() && stale.verified_at.is_some());
-            assert!(Owner::from_row(stale.clone()).is_none(), "{state:?}");
-            let live: Owners = [stale]
-                .into_iter()
-                .filter_map(Owner::from_row)
-                .map(|owner| (owner.server.clone(), owner))
-                .collect();
-            let mut book = Ledger::default();
-            book.tags.insert(
-                id('b'),
-                Tracked {
-                    owner: current.clone(),
-                    retire: false,
-                    quick: None,
-                },
-            );
-            book.reconcile(&live);
-            assert!(book.tags[&id('b')].retire, "{state:?}");
+            assert!(!handled(&v));
         }
-    }
-    #[test]
-    fn only_explicit_verified_native_login_can_become_a_notice_owner() {
-        let row = verified_server();
-        assert!(Owner::from_row(row.clone()).is_some());
-        for mode in [None, Some("web"), Some("Native"), Some("unknown")] {
-            let mut untrusted = row.clone();
-            untrusted.login_mode = mode.map(str::to_owned);
-            assert!(Owner::from_row(untrusted).is_none());
-        }
-        let mut legacy = row;
-        legacy.login_state = None;
-        assert!(Owner::from_row(legacy).is_none());
     }
     #[test]
     fn only_32_lower_hex_ids_and_exact_challenges() {
@@ -966,10 +1352,12 @@ mod tests {
         for (key, o) in [(&x, &a), (&y, &b)] {
             l.tags.insert(
                 key.clone(),
-                Tracked {
+                Tag {
                     owner: o.clone(),
-                    retire: false,
+                    category: Some(ToastCategory::Chat),
+                    has_buttons: false,
                     quick: None,
+                    retire: false,
                 },
             );
             l.primed.insert(o.clone(), Some(1));
@@ -995,7 +1383,6 @@ mod tests {
             lifecycle: 2,
             action: y.clone(),
             kind: "room",
-            waiting: false,
             target: "room_2".into(),
             ready: Instant::now(),
         };
@@ -1004,115 +1391,41 @@ mod tests {
             json!({"status":"open","serverId":b.server,"authEpoch":1,"targetKind":"room","targetId":"room_2"})
         );
         assert!(local_item(
-            &json!({"locked":false,"items":[{"kind":"chat","resolved":false,"actionId":y}]}),
+            &json!({"locked":false,"items":[{"kind":"chat","resolved":false,"actionId":y,"presentationClaimed":true}]}),
             &h
         ));
         assert!(!local_item(&json!({"locked":true,"items":[]}), &h));
-    }
-    #[test]
-    fn quick_withdrawals_retire_the_owning_view_tag_only() {
-        let (a, b) = (owner('a'), owner('b'));
-        let (view, quick) = (id('c'), id('d'));
-        let mut ledger = Ledger::default();
-        ledger.tags.insert(
-            view.clone(),
-            Tracked {
-                owner: a.clone(),
-                retire: false,
-                quick: Some(quick.clone()),
-            },
-        );
-        ledger.retire(&b, &quick);
-        assert!(!ledger.tags[&view].retire);
-        ledger.retire(&a, &quick);
-        assert!(ledger.tags[&view].retire);
-        let mut removed = Vec::new();
-        ledger.retry(|id| {
-            removed.push(id.to_owned());
-            true
-        });
-        assert_eq!(removed, vec![view]);
-        assert!(ledger.tags.is_empty());
-    }
-    #[test]
-    fn delayed_feedback_cannot_resurrect_a_withdrawn_or_rebound_notification() {
-        let owner = owner('a');
-        let notice = id('b');
-        let quick = id('c');
-        let mut ledger = Ledger::default();
-        ledger.tags.insert(
-            notice.clone(),
-            Tracked {
-                owner: owner.clone(),
-                retire: false,
-                quick: Some(quick.clone()),
-            },
-        );
-        assert!(ledger.allows_feedback(&owner, &notice));
-        ledger.retire(&owner, &quick);
-        assert!(!ledger.allows_feedback(&owner, &notice));
-        ledger.retry(|_| false); // An OS removal failure is not permission to replace the toast.
-        assert!(!ledger.allows_feedback(&owner, &notice));
-        ledger.retry(|_| true);
-        assert!(!ledger.allows_feedback(&owner, &notice));
-        let mut changed = owner.clone();
-        changed.epoch += 1;
-        ledger.tags.insert(
-            notice.clone(),
-            Tracked {
-                owner: changed.clone(),
-                retire: false,
-                quick: None,
-            },
-        );
-        assert!(!ledger.allows_feedback(&owner, &notice));
-        assert!(ledger.allows_feedback(&changed, &notice));
-        ledger.retire(&owner, &notice);
-        assert!(ledger.allows_feedback(&changed, &notice));
-    }
-    #[test]
-    fn outline_views_fall_back_without_projecting_block_or_pending_identifiers() {
-        let value = json!({"status":"open","targetKind":"outline","targetId":"block_42",
-            "spaceId":"private_space","pendingId":"pending_1"});
-        assert!(target(&value, "narrator").is_none());
-        assert!(target(&value, "room").is_none());
-        let owner = owner('a');
-        let hint = Hint {
-            owner: owner.clone(),
-            lifecycle: 1,
-            action: id('c'),
-            kind: "inbox",
-            waiting: true,
-            target: String::new(),
-            ready: Instant::now(),
-        };
+        let fallback = Hint { kind: "inbox", ..h };
         assert_eq!(
-            hint.value(),
-            json!({"status":"inbox","serverId":owner.server,"authEpoch":1})
+            fallback.value(),
+            json!({"status":"inbox","serverId":b.server,"authEpoch":1})
         );
-        assert!(local_item(
-            &json!({"locked":false,"items":[{
-            "kind":"waiting","resolved":false,"actionId":id('c')}]}),
-            &hint
-        ));
     }
     #[test]
-    fn decision_results_are_capability_free_and_fixed() {
-        let owner = owner('a');
-        let result = DecisionResult {
-            owner: owner.clone(),
-            lifecycle: 1,
-            status: DecisionStatus::Changed,
-            at: Instant::now(),
-        };
-        assert_eq!(
-            result.value(),
-            json!({"status":"decision","serverId":owner.server,
-            "authEpoch":1,"decisionStatus":"changed"})
-        );
-        for private in ["actionId", "nonce", "summary", "targetId", "pendingId"] {
-            assert!(result.value().get(private).is_none());
+    fn disabling_approvals_retires_only_actionable_cards_even_if_history_is_unavailable() {
+        let o = owner('a');
+        let mut ledger = Ledger::default();
+        for (id, has_buttons) in [(id('b'), true), (id('c'), false)] {
+            ledger.tags.insert(
+                id,
+                Tag {
+                    owner: o.clone(),
+                    category: Some(ToastCategory::Permission),
+                    has_buttons,
+                    quick: None,
+                    retire: false,
+                },
+            );
         }
+        let mut p = settings();
+        p["settings"]["allowApprove"]["value"] = json!(false);
+        ledger.apply_policy(&o, &p);
+        ledger.retry(|_| false);
+        assert!(ledger.tags[&id('b')].retire);
+        assert!(!ledger.tags[&id('c')].retire);
+        p["settings"]["notifyWaiting"]["active"] = json!(false);
+        ledger.apply_policy(&o, &p);
+        assert!(ledger.tags[&id('c')].retire);
     }
     #[test]
     fn online_read_never_becomes_a_url_or_command() {

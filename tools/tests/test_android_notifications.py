@@ -52,23 +52,26 @@ class AndroidNotificationContractTest(unittest.TestCase):
         row = function(self.main, "serverRow")
         for call in ("LoginStatus.state(s, locked(), online)", "LoginStatus.label(loginState, s.user, chinese)",
                      "LoginStatus.source(s.loginMode, chinese)", "LoginStatus.checkedAt(s.verifiedAt, chinese)"):
-            self.assertIn(call, row)
+            self.assertIn(call.replace(" ", ""), row.replace(" ", ""))
         for guessed in ("in verified", "evaluateJavascript", "s.user != null", "isLoggedIn"):
             self.assertNotIn(guessed, row)
         self.assertIn('next.user != old.user || next.loginState != "verified"', function(self.main, "reload"))
 
-    def test_notification_capability_never_grants_native_background_execution(self):
+    def test_notification_capability_preserves_system_scheduled_background_without_enabling_it(self):
         self.assertIn("nativeMessageNotifications = true", self.catalog)
-        self.assertIn("nativeMessageBackground = false", self.catalog)
-        self.assertIn('"eligible" to false', function(self.main, "facts"))
-        self.assertIn("仅前台接收", function(self.main, "notificationState"))
-        self.assertIn('if (!ready || !online || !systemNotificationsEnabled) return', function(self.main, "serviceActions"))
+        self.assertIn("nativeMessageBackground = true", self.catalog)
+        facts = function(self.main, "facts")
+        self.assertIn("backgroundEligible()", facts)
+        self.assertNotIn('"eligible" to true', facts)
+        self.assertIn("Android schedules and may pause background sync", function(self.main, "notificationState"))
+        self.assertIn("sync.tick(foreground, owner)", function(self.main, "serviceActions"))
         self.assertIn('if (!server && item.key in setOf("quickOutline", "quickPlan")) return false', self.catalog)
         for key in ("systemNotifications", "notifyServer", "notifyOutline", "notifyPlan", "notifyWaiting", "notifyChat", "sound", "quickOutline", "quickPlan"):
             self.assertIn(f'"{key}"', self.catalog)
-        service = (SOURCE / "WebTaskService.kt").read_text(encoding="utf-8")
+        service = (SOURCE / "NativeSyncJob.kt").read_text(encoding="utf-8")
         self.assertNotIn("service.decide", service)
-        self.assertNotIn("service.actions", service)
+        self.assertIn("service.actions", service)
+        self.assertFalse((SOURCE / "WebTaskService.kt").exists())
 
     def test_permission_is_only_requested_from_explicit_settings_after_confirmed_enable(self):
         write = function(self.settings, "write")
@@ -76,10 +79,10 @@ class AndroidNotificationContractTest(unittest.TestCase):
         self.assertIn("a.notifications.requestPermission(a)", write)
         permission = function(self.settings, "notificationPermission")
         self.assertIn("Settings.ACTION_APP_NOTIFICATION_SETTINGS", permission)
-        self.assertIn("权限本身不会开启任何提醒分类或授予消息后台资格", permission)
+        self.assertIn("Permission alone does not enable categories, background sync or web rendering", permission)
         self.assertNotIn("requestPermission", function(self.host, "post"))
         self.assertNotIn("requestPermission", self.main.split("override fun onCreate", 1)[1].split("internal fun configureWebNetwork", 1)[0])
-        self.assertIn("permissions.contains(android.Manifest.permission.POST_NOTIFICATIONS)", self.main)
+        self.assertIn("requestCode!=HostNotifications.PERMISSION_REQUEST", self.main.replace(" ", ""))
 
     def test_every_quick_enable_path_including_draft_and_reset_requires_disclosure(self):
         write = function(self.settings, "write")
@@ -121,7 +124,7 @@ class AndroidNotificationContractTest(unittest.TestCase):
             self.assertIn(check, decision)
         for unsafe in ("postDelayed", "restore(", "authenticate(", "approvePlan", "confirmOutline", "executeDraft"):
             self.assertNotIn(unsafe, decision)
-        self.assertIn('trusted && op == "service.decide"', self.core)
+        self.assertIn('trusted && op in setOf("service.notice", "service.decision", "service.decide")', self.core)
         self.assertIn('if (maySubmit != null && !maySubmit()) return failure("decisionCancelled")', self.core)
         self.assertIn("queue.lease", self.core)
 
@@ -129,7 +132,7 @@ class AndroidNotificationContractTest(unittest.TestCase):
         self.assertNotIn("recordDecision", function(self.host, "recordOpen"))
         self.assertNotIn("service.decide", function(self.host, "recordOpen"))
         dismiss = self.host.split("class NotificationDismissReceiver", 1)[1]
-        self.assertIn("HostNotifications(context).cancel(id)", dismiss)
+        self.assertIn("HostNotifications(context).dismiss(id)", dismiss)
         for unsafe in ("nativeRequest", "service.decide", "inbox.dismiss", "inbox.view", "markRead"):
             self.assertNotIn(unsafe, dismiss)
         pages = (SOURCE / "NativePages.kt").read_text(encoding="utf-8")
@@ -144,8 +147,11 @@ class AndroidNotificationContractTest(unittest.TestCase):
         self.assertIn('!index.getBoolean(ENABLED, false)', function(self.host, "post"))
         self.assertIn("if (!enabled) withdrawAll()", function(self.host, "setEnabled"))
         cancel = function(self.host, "cancel")
-        for handle in ("pending(actionId, PendingIntent.FLAG_NO_CREATE)?.cancel()", "dismissIntent(actionId, PendingIntent.FLAG_NO_CREATE)?.cancel()", "removeQuick(actionId)"):
-            self.assertIn(handle, cancel)
+        self.assertIn("removeCard(actionId)", cancel)
+        self.assertIn("removeQuick(actionId)", cancel)
+        removal = function(self.host, "removeCard")
+        self.assertIn("pending(id, prefix, PendingIntent.FLAG_NO_CREATE)?.cancel()", removal)
+        self.assertIn("NoticeId.APPROVE, NoticeId.DENY, NoticeId.DISMISS", removal)
         self.assertIn("decideIntent(id, PendingIntent.FLAG_NO_CREATE)?.cancel()", function(self.host, "removeQuick"))
         for method in ("withdrawAll", "withdrawServer"):
             body = function(self.host, method)

@@ -93,6 +93,43 @@ fn accelerator_gate_excludes_altgr_ime_system_and_text_keys() {
     }
 }
 
+#[test]
+fn browser_zoom_gate_only_enables_zoom_not_other_browser_accelerators() {
+    let zoom = [0xbb, 0x6b, 0xbd, 0x6d, 0x30, 0x60];
+    for key in 0..=0xff {
+        assert_eq!(
+            browser_zoom_key(key, true, false, false, false),
+            zoom.contains(&key),
+            "unexpected Ctrl+{key:x} browser accelerator"
+        );
+    }
+    for key in zoom {
+        assert!(!browser_zoom_key(key, false, false, false, false));
+        assert!(!browser_zoom_key(key, true, true, false, false));
+        assert!(!browser_zoom_key(key, true, false, false, true));
+        assert!(!browser_zoom_key(key, true, true, true, false));
+        assert_eq!(
+            browser_zoom_key(key, true, false, true, false),
+            matches!(key, 0xbb | 0x6b)
+        );
+    }
+}
+
+#[test]
+fn zoom_is_independent_of_shell_bindings_but_a_configured_reset_key_keeps_its_action() {
+    for key in [0xbb, 0xbd, 0x6b, 0x6d] {
+        assert!(browser_zoom_key(key, true, false, false, false));
+        assert!(physical(key, true, false, false, false).is_none());
+    }
+    let chord = physical(0x30, true, false, false, false).unwrap();
+    assert_eq!(chord, "Ctrl+0");
+    assert!(Bindings::new(true, defaults()).resolve(&chord).is_none());
+    let mut custom = defaults();
+    custom[0] = chord.clone();
+    assert_eq!(Bindings::new(true, custom).resolve(&chord), Some(Action::Save));
+    assert!(Bindings::new(false, defaults()).resolve(&chord).is_none());
+}
+
 fn step(core: &ICoreWebView2, expr: &str) -> u8 {
     let answer = Rc::new(Cell::new(None));
     let out = answer.clone();
@@ -196,6 +233,44 @@ fn real_controller_routes_focused_keys_and_leaves_terminal_input_alone() {
     pump_until(|| {
         platform::string(|p| unsafe { core.DocumentTitle(p) }).is_ok_and(|s| s == "saved")
     });
+    // Exercise the real native accelerator -> browser zoom -> SDK notification path,
+    // not a direct Surface call or a renderer-only CDP key. Ctrl+0 is not bound here.
+    let zoom_count = || {
+        events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, NativeEvent::ZoomChanged(_)))
+            .count()
+    };
+    let before_zoom = zoom_count();
+    key(hwnd, &core, VK_ADD);
+    pump_until(|| zoom_count() > before_zoom);
+    let factor = events
+        .borrow()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            NativeEvent::ZoomChanged(factor) => Some(*factor),
+            _ => None,
+        })
+        .unwrap();
+    assert!(factor > 1.0);
+    assert_eq!(step(&core, "document.activeElement.id==='field'?1:0"), 1);
+    assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
+    let before_reset = zoom_count();
+    key(hwnd, &core, VK_0);
+    pump_until(|| zoom_count() > before_reset);
+    assert!(
+        events
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                NativeEvent::ZoomChanged(factor) => Some((*factor - 1.0).abs() < 1e-6),
+                _ => None,
+            })
+            .unwrap()
+    );
     // An unsupported Save must stay with this same physical foreground document.
     let source = platform::string(|p| unsafe { core.Source(p) }).unwrap();
     let unavailable = events

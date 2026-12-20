@@ -1,8 +1,14 @@
 !ifndef NF_NOTIFICATION_HOOKS
 !define NF_NOTIFICATION_HOOKS
-!define NF_TOAST_CLASS "{6DAFD726-F00D-4025-8A44-C4D8C5FD7449}"
+!ifdef NF_CONNECTOR_STANDALONE
+  !define NF_TOAST_CLASS "{F8026E70-84F0-48C7-B5B8-01AE5E6F0C05}"
+  !define NF_TOAST_AUMID "app.narrafork.connector.standalone"
+!else
+  !define NF_TOAST_CLASS "{6DAFD726-F00D-4025-8A44-C4D8C5FD7449}"
+  !define NF_TOAST_AUMID "app.narrafork.connector"
+!endif
 !define NF_TOAST_COM "Software\Classes\CLSID\${NF_TOAST_CLASS}"
-!define NF_TOAST_APP "Software\Classes\AppUserModelId\app.narrafork.connector"
+!define NF_TOAST_APP "Software\Classes\AppUserModelId\${NF_TOAST_AUMID}"
 
 ; Only remove registrations owned by this exact installation. Leave other
 ; Desktop Shell values under AppUserModelId intact (pinning, Jump Lists, etc).

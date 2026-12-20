@@ -18,6 +18,24 @@ test('native DTO stays nested, no arbitrary bridge, secrets or native lifecycle/
   for(const [op,args] of [['cleaned',{serverId:A}],['assets.rebuild',{serverId:A}],['device.scope',{serverId:A}],['open',{serverId:A,profile:X}],['open',{serverId:A,url:'https://else.invalid/'}],['nativeLogin',{serverId:A,password:'fixture'}],['policy.set',{scope:'global',op:'remove'}],['toString',{}],['back',{paneId:'wrong'}],['movePane',{paneId:X,slot:'other'}],['tile',{ratio:99}],['restoreLayout',{revision:-1}]])await assert.rejects(f(op,args));
   assert.equal(calls.length,1);await assert.rejects(m.client(null)('list'),{code:'preview'});
 });
+test('standalone commands project service facts only and never pass a profile path to or from the Manager',async()=>{
+  const calls=[],status={phase:'missing',host:'127.0.0.1',port:7778,source:'github',installed:false,prerelease:false,
+    received:0,total:null,pid:null,url:null,version:null,error:null,lanUrls:[],logs:[]};
+  const client=m.client(async(cmd,{request})=>{calls.push([cmd,request]);return {ok:true,data:{...(request.op==='edition'?{standalone:true}:status),root:'excluded',args:['excluded']}};});
+  assert.deepEqual(await client('edition'),{standalone:true});
+  assert.deepEqual(await client('hosted.status'),status);
+  await client('hosted.configure',{host:'LOCALHOST',port:1024});await client('hosted.configure',{host:'::',port:65535});
+  await client('hosted.install',{source:'official'});
+  for(const [op,args] of [['hosted.status',{path:'excluded'}],['hosted.install',{source:'mirror'}],['hosted.install',{source:'github',root:'excluded'}],
+    ['hosted.start',{args:[]}],['hosted.configure',{host:'0.0.0.0',port:1023}],['hosted.configure',{host:'::1',port:65536}],
+    ['hosted.configure',{host:'172.16.0.1',port:7778}],['hosted.configure',{host:'fixture.invalid',port:7778}]])await assert.rejects(client(op,args));
+  assert.deepEqual(calls,[{op:'edition'},{op:'hosted.status'},{op:'hosted.configure',host:'127.0.0.1',port:1024},
+    {op:'hosted.configure',host:'::',port:65535},{op:'hosted.install',source:'official'}].map(request=>['connector',request]));
+  for(const bad of [{phase:'unknown'},{host:'invalid'},{port:443},{pid:0},{lanUrls:['file:///local']},{logs:[null]},{total:-1}])
+    assert.throws(()=>m.hostedStatus({...status,...bad}),{code:'invalidCoreReply'});
+  assert.throws(()=>m.edition({standalone:'false'}),{code:'invalidCoreReply'});
+});
+
 test('reader management IPC requires scoped positive handles and keeps host consent native', async()=>{
   const requests=[],client=m.client(async(_,body)=>{requests.push(body.request);return {ok:true,data:null};});
   const server={serverId:A}, subject={...server,narratorId:'thread_1'}, pane={...subject,paneHandle:3};
@@ -76,6 +94,18 @@ test('mount inputs preserve subpath and do not normalize away secret or unsafe s
   assert.notEqual(m.mount('http://fixture.invalid:443/a/'),m.mount('https://fixture.invalid/a/'));
   assert.equal(m.serverView({...server(),url:'http://fixture.invalid/a/'}).url,'http://fixture.invalid/a/');
   for(const u of ['http://e.invalid:0/','https://e.invalid:0/','ftp://e.invalid/mount/','https://e.invalid/?t=1','https://e.invalid/#auth','https://a:b@e.invalid/a','https://e.invalid/a/../b','https://e.invalid/%2e/','https://e.invalid/a//b','https://e.invalid/a\\b','https://e.invalid:/','file:///a','https://e.invalid/a\tb'])assert.throws(()=>m.mount(u));
+});
+test('only an explicit local-core decision hides HTTP warnings, and inspection preserves the raw host',async()=>{
+  const local='http://[fd01::2]:8080/team/', external='http://localhost.example/';
+  assert.equal(m.serverView({...server(),url:local,warnHttp:false}).warnHttp,false);
+  assert.equal(m.serverView({...server(),url:external,warnHttp:true}).warnHttp,true);
+  for(const warnHttp of [undefined,null,'false',0])assert.equal(m.serverView({...server(),url:local,warnHttp}).warnHttp,true);
+  assert.equal(m.serverView(server()).warnHttp,false);
+  const calls=[],client=m.client(async(_,body)=>{calls.push(body.request);return {ok:true,data:{warnHttp:true}};});
+  const url='HTTP://127.1:80/nf/';
+  assert.deepEqual(await client('network.inspect',{url}),{warnHttp:true});
+  for(const args of [{},{url:123},{url:'http://user@localhost/'},{url:'http://localhost/?token=test'},{url,warnHttp:false}])await assert.rejects(client('network.inspect',args));
+  assert.deepEqual(calls,[{op:'network.inspect',url}]);
 });
 test('proxy DTO accepts only explicit direct or HTTP/SOCKS5 routes with separate credentials',async()=>{
   assert.deepEqual(m.proxy({mode:'direct'}),{mode:'direct'});

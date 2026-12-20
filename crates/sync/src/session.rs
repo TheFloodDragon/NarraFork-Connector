@@ -1105,6 +1105,34 @@ impl Session {
             }
         }
     }
+    /// Query the online REST proof without projecting, copying or persisting the document.
+    /// Neither list membership nor a WS overlay alone can make a tail ready.
+    pub fn online_tail_ready(&mut self, p: &Pane, now: i64, min_version: Option<u64>) -> bool {
+        if self.check_pane(p).is_err()
+            || self.time(now).is_err()
+            || self.frozen
+            || !self.online
+            || self.unsupported
+            || self.check_online_store(&p.narrator, now).is_err()
+        {
+            return false;
+        }
+        let o = &self.objects[&p.narrator];
+        !o.denied
+            && !o.unsupported
+            && o.pages.get(&PageKey::Tail).is_some_and(|loaded| {
+                loaded.fresh_at(now)
+                    && !loaded.gap
+                    && min_version.is_none_or(|version| loaded.page.version >= version)
+                    && loaded.page.rows.iter().any(|row| {
+                        row.blocks.iter().any(|block| {
+                            block.content.iter().any(
+                                |atom| matches!(atom, Atom::Text(text) if !text.trim().is_empty()),
+                            )
+                        })
+                    })
+            })
+    }
     /// An offline Tail from this verified identity's Store, including after the last
     /// pane closed. Only a previously authorized encrypted entry can supply rows.
     /// This does not open a pane, populate online proof, or renew the Store lease.

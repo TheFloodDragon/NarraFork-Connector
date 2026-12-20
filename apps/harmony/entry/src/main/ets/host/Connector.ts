@@ -4,7 +4,7 @@ export type LoginState = 'locked' | 'cleanup' | 'disconnected' | 'offline' | 'ch
   'webUnknown' | 'signedOut' | 'mfa' | 'expired' | 'unavailable' | 'mismatch';
 export interface LoginSnapshot { loginMode: LoginMode; loginState: LoginState; verifiedAt: number | null; }
 export interface Server {
-  id: string; name: string; url: string; profile: string; selected: boolean;
+  id: string; name: string; url: string; warnHttp?: boolean; profile: string; selected: boolean;
   authEpoch: number; userId: string | null; cleanup: 'logout' | 'remove' | null;
   // list supplies the read-only snapshot; allocation replies from older cores may omit it.
   loginMode?: LoginMode; loginState?: LoginState; verifiedAt?: number | null;
@@ -26,7 +26,8 @@ export function loginSnapshot(row: Server): LoginSnapshot {
 }
 export type Scalar = boolean | string | number;
 export interface Setting { value: Scalar; source: string; override: Scalar | null; parentValue?: Scalar; active?: boolean; blockedReasons?: string[];
-  type?: string; scope?: string; editable?: boolean; readOnly?: boolean; }
+  type?: string; scope?: string; editable?: boolean; readOnly?: boolean;
+  supported?: boolean; category?: string; advanced?: boolean; }
 export interface Policy { revision: number; scope: string; serverId?: string | null; settings: Record<string, Setting>; blockedReasons: string[];
   editable?: boolean; readOnly?: boolean; }
 export interface ProxyConfig { mode: 'direct' | 'http' | 'socks5'; host?: string; port?: number; }
@@ -75,7 +76,8 @@ export interface ReaderPane { serverId: string; narratorId: string; paneHandle: 
 interface ReaderOpenReply { paneHandle: number | null; preview: ReaderPage; }
 export interface ReaderOpen { pane: ReaderPane | null; preview: ReaderPage; }
 export interface RecentNarrator { narratorId: string; lastViewedAt: number; trackingUntil: number | null; }
-interface ReaderRecentReply { items: RecentNarrator[]; }
+interface ReaderRecentReply { items: RecentNarrator[]; preparedUnread?: string[]; }
+export interface ReaderDirectory { items: RecentNarrator[]; preparedUnread: string[]; }
 export interface DeviceFacts { foreground: boolean; locked: boolean; eligible: boolean; online: boolean; metered: boolean; notificationPermission: boolean; minuteOfDay: number; }
 export interface Bridge {
   open(dir: string): Promise<string>; call(handle: string, request: string): Promise<string>;
@@ -98,7 +100,8 @@ interface Command { op: string; proxy?: ProxyConfig; credentials?: ProxyCredenti
 interface Reply<T> { ok: boolean; data?: T; error?: string; }
 export function validId(id: string): boolean { return typeof id === 'string' && id.length === 32 && /^[a-f0-9]{32}$/.test(id); }
 // Presentation only: the core remains responsible for validating and canonicalizing service URLs.
-export function isPlainHttp(url: string): boolean { return /^http:/i.test(url.trim()); }
+interface HttpInspection { warnHttp: boolean; }
+export function showHttpWarning(url: string, warnHttp?: boolean): boolean { return /^http:/i.test(url.trim()) && warnHttp !== false; }
 function validProxy(proxy: ProxyStatus, status: boolean = false): boolean {
   if (!proxy || typeof proxy !== 'object' || Array.isArray(proxy)) return false;
   const keys = Object.keys(proxy);
@@ -277,6 +280,15 @@ export class Connector {
     try { if (!live() || !await this.bound(row) || !live()) throw new Error('STALE_SCOPE'); return bytes; }
     catch { bytes.fill(0); throw new Error('STALE_SCOPE'); }
   }
+  async inspectHttp(raw: string): Promise<boolean> {
+    const url = raw.trim();
+    if (!showHttpWarning(url)) return false;
+    if (url.length > 2048 || /[@?#]/.test(url)) return true;
+    try {
+      const result = await this.ask<HttpInspection>({ op: 'network.inspect', url });
+      return result?.warnHttp !== false;
+    } catch { return true; }
+  }
   add(url: string, name: string): Promise<Server> {
     return this.exclusive(async () => {
       const before = await this.list();
@@ -450,9 +462,16 @@ export class Connector {
     return displayPage(await this.ask(this.readerCommand(before === null ? 'reader.view' : 'reader.page',pane,before)));
   }
   async recentRead(id: string): Promise<RecentNarrator[]> {
-    if (!validId(id)) return [];
+    return (await this.readerDirectory(id)).items;
+  }
+  async readerDirectory(id: string): Promise<ReaderDirectory> {
+    const empty: ReaderDirectory = { items: [], preparedUnread: [] };
+    if (!validId(id)) return empty;
     const reply = await this.ask<ReaderRecentReply>({ op:'reader.recent', serverId:id });
-    if (!reply || !Array.isArray(reply.items)) return [];
+    if (!reply || !Array.isArray(reply.items)) return empty;
+    const unread = reply.preparedUnread;
+    const prepared = Array.isArray(unread) && unread.length <= 50 && unread.every((id: string) => validNarrator(id))
+      ? Array.from(new Set<string>(unread)) : [];
     const seen = new Set<string>();
     const items: RecentNarrator[] = [];
     for (const item of reply.items.slice(0,100)) {
@@ -462,7 +481,7 @@ export class Connector {
       seen.add(item.narratorId);
       items.push({ narratorId:item.narratorId, lastViewedAt:item.lastViewedAt, trackingUntil:item.trackingUntil });
     }
-    return items;
+    return { items: items, preparedUnread: prepared };
   }
   async forgetRead(id: string, narrator?: string): Promise<void> {
     if (!validId(id) || (narrator !== undefined && !validNarrator(narrator))) throw new Error('INVALID_READER_SCOPE');

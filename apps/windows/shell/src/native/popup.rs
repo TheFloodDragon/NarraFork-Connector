@@ -49,22 +49,18 @@ fn same_object<A: Interface, B: Interface>(a: &A, b: &B) -> bool {
 
 // A same-origin URL is insufficient: a same-origin child can use exactly the top URL.
 // Require the runtime's original initiating frame identity and kind as well.
-fn provenance(
+pub(super) fn top_source(
     owner: &State,
     sender: &ICoreWebView2,
     args: &ICoreWebView2NewWindowRequestedEventArgs,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<String>> {
     if !owner.interactive() || owner.popup.borrow().is_some() {
         return Ok(None);
     }
+    let epoch = owner.doc.get();
     unsafe {
         let current = owner.current().ok_or(E_POINTER)?.CoreWebView2()?;
         if !same_object(&current, sender) {
-            return Ok(None);
-        }
-        let mut gesture = BOOL::default();
-        args.IsUserInitiated(&mut gesture)?;
-        if !gesture.as_bool() {
             return Ok(None);
         }
         let original = args
@@ -80,15 +76,38 @@ fn provenance(
             return Ok(None);
         }
         let source = string(|p| original.Source(p))?;
-        let target = string(|p| args.Uri(p))?;
         if source != string(|p| current.Source(p))?
             || !owner.mount.document(&source)
-            || !(owner.mount.document(&target) || owner.mount.external(&target).is_some())
+            || owner.doc.get() != epoch
+            || !owner.interactive()
         {
             return Ok(None);
         }
-        Ok(Some((source, target)))
+        Ok(Some(source))
     }
+}
+
+fn provenance(
+    owner: &State,
+    sender: &ICoreWebView2,
+    args: &ICoreWebView2NewWindowRequestedEventArgs,
+) -> Result<Option<(String, String)>> {
+    if !owner.interactive() || owner.popup.borrow().is_some() {
+        return Ok(None);
+    }
+    let mut gesture = BOOL::default();
+    unsafe { args.IsUserInitiated(&mut gesture)? };
+    if !gesture.as_bool() {
+        return Ok(None);
+    }
+    let Some(source) = top_source(owner, sender, args)? else {
+        return Ok(None);
+    };
+    let target = string(|p| unsafe { args.Uri(p) })?;
+    if !(owner.mount.document(&target) || owner.mount.external(&target).is_some()) {
+        return Ok(None);
+    }
+    Ok(Some((source, target)))
 }
 
 pub(super) fn request(
@@ -96,7 +115,7 @@ pub(super) fn request(
     sender: Option<ICoreWebView2>,
     args: ICoreWebView2NewWindowRequestedEventArgs,
 ) -> Result<()> {
-    // Fail closed also when an API is missing. Accepted requests always receive a real NewWindow.
+    // Fail closed also when an API is missing. Only ordinary popups receive a NewWindow.
     if let Err(error) = unsafe { args.SetHandled(true) } {
         owner.fail("POPUP_POLICY_FAILED");
         return Err(error);
@@ -104,6 +123,9 @@ pub(super) fn request(
     let Some(sender) = sender else {
         return Ok(());
     };
+    if super::save::ticket_window(owner, &sender, &args)? {
+        return Ok(());
+    }
     let decision = provenance(owner, &sender, &args);
     #[cfg(test)]
     tests::request_decision(owner, &sender, &args, &decision);

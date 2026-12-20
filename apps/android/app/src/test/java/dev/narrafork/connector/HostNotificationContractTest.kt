@@ -127,7 +127,8 @@ class HostNotificationContractTest {
         for (bundled in listOf(false, true)) {
             val capabilities = SettingsCapabilities.android(bundled, true)
             assertTrue(capabilities.nativeMessageNotifications)
-            assertFalse(capabilities.nativeMessageBackground)
+            assertTrue(capabilities.nativeMessageBackground) // Availability is not running or enabled.
+            assertFalse(settings.has("background")) // Notification consent does not switch on sync.
         }
         assertFalse(NotificationPolicy.editable("notifyChat", rows("systemNotifications" to false)))
         assertTrue(NotificationPolicy.editable("systemNotifications", JSONObject()))

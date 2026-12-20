@@ -175,6 +175,14 @@ pub(super) fn install(
             })),
             &mut token,
         )?;
+        // A profile may already contain a notification grant. Never let a page or
+        // service worker bypass the native, policy-checked outbox, even on a visible tab.
+        core.cast::<ICoreWebView2_24>()?.add_NotificationReceived(
+            &NotificationReceivedEventHandler::create(Box::new(|_, args| {
+                args.ok_or(E_POINTER)?.SetHandled(true)
+            })),
+            &mut token,
+        )?;
         core.add_PermissionRequested(
             &PermissionRequestedEventHandler::create(Box::new(|_, a| {
                 let a = a.ok_or(E_POINTER)?;
@@ -390,9 +398,18 @@ pub(super) fn resources(
                     !t.closed.get()
                         && t.navigated.get()
                         && a.ResourceContext(&mut ctx).is_ok()
-                        && a.Request()
-                            .and_then(|r| string(|p| r.Uri(p)))
-                            .is_ok_and(|url| {
+                        && a.Request().is_ok_and(|request| {
+                            string(|p| request.Uri(p)).is_ok_and(|url| {
+                                // Preserve ordinary in-flight edits on tab changes, but never
+                                // acknowledge new messages just because the page rendered them.
+                                if !t.interactive()
+                                    && !string(|p| request.Method(p)).is_ok_and(|method| {
+                                        super::activity::background_method(&method)
+                                    })
+                                    && t.mount.marks_read(&url)
+                                {
+                                    return false;
+                                }
                                 if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
                                     // The network event includes subdocuments, whose URLs need not
                                     // be SPA routes. NavigationStarting separately gates the top frame.
@@ -408,6 +425,7 @@ pub(super) fn resources(
                                 // remains subject to the original document's CSP and sandbox.
                                 t.mount.blob(&url)
                             })
+                        })
                 });
                 if !allowed && let Err(error) = a.SetResponse(&denied) {
                     if let Some(t) = t {

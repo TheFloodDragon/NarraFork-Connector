@@ -14,6 +14,7 @@ pub(crate) fn valid_action(value: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Activation {
     View(String),
+    Card { notice: String, nonce: String },
     Decide { notice: String, nonce: String },
 }
 impl Activation {
@@ -22,10 +23,21 @@ impl Activation {
         if valid_action(value) {
             return Some(Self::View(value.into()));
         }
-        let (notice, nonce) = value.strip_prefix("decide:")?.split_once(':')?;
-        (valid_action(notice) && valid_action(nonce)).then(|| Self::Decide {
-            notice: notice.into(),
-            nonce: nonce.into(),
+        let conditional = value.strip_prefix("decide:");
+        let (notice, nonce) = conditional.unwrap_or(value).split_once(':')?;
+        if !valid_action(notice) || !valid_action(nonce) || notice == nonce {
+            return None;
+        }
+        Some(if conditional.is_some() {
+            Self::Decide {
+                notice: notice.into(),
+                nonce: nonce.into(),
+            }
+        } else {
+            Self::Card {
+                notice: notice.into(),
+                nonce: nonce.into(),
+            }
         })
     }
 }

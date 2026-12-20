@@ -96,13 +96,11 @@ android {
         // implement Gradle's PatternFilterable. Filter both the IDE/lint model and compiler.
         (java as org.gradle.api.tasks.util.PatternFilterable).exclude("**/SystemBrowserEdition.kt")
         (kotlin as org.gradle.api.tasks.util.PatternFilterable).exclude("**/SystemBrowserEdition.kt")
-        res.setSrcDirs(listOf("../app/src/main/res"))
+        // Both editions use the same launcher name and icon; only engine resources are local.
+        res.setSrcDirs(listOf("../app/src/main/res", "src/main/res"))
         assets.setSrcDirs(listOf("src/main/assets"))
         jniLibs.setSrcDirs(emptyList<String>())
     }
-    // Separate resource priorities are required: two main res dirs cannot override app_name.
-    sourceSets.getByName("debug").res.srcDir("src/main/res")
-    sourceSets.getByName("release").res.srcDir("src/main/res")
     buildTypes {
         debug { applicationIdSuffix = ".debug" }
         release {

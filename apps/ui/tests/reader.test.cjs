@@ -357,3 +357,48 @@ test("stale asset read and destructive confirmation cannot cross an instance, lo
   const f=fixture(),h=f.context(A,{native:false});await f.api.renderAssets(h.ctx);
   assert.deepEqual(h.calls,[]);assert.doesNotMatch(text(f),/0 B|0 items|Index enabled/);
 });
+
+test('prepared unread shortcuts render authorized rows before refresh and never auto-open', async () => {
+  const f=fixture(), h=f.context(), request=h.ctx.call, delayed=deferred();
+  h.ctx.call=(op,args)=>op==='reader.recent'?{items:[],preparedUnread:['abc','abc']}:request(op,args);
+  h.opens.push({paneHandle:42,preview:page([row(3,'warm body')],{source:'online'})});
+  await f.api.renderReader(h.ctx);
+  assert.deepEqual(bodyCalls(h),[]);
+  assert.equal(all(f.root).filter(n=>n.tagName==='button'&&n.textContent==='abc').length,1);
+  await click(f,'abc',false);assert.deepEqual(bodyCalls(h),[]);
+  h.responses.push(delayed.promise);
+  const pending=click(f,'abc');await new Promise(resolve=>setImmediate(resolve));
+  assert.match(text(f),/warm body/);assert.deepEqual(bodyCalls(h).map(([op])=>op),['reader.open','reader.view']);
+  delayed.resolve(page([row(4,'actual body')],{source:'online'}));await pending;
+  assert.doesNotMatch(text(f),/warm body/);assert.match(text(f),/actual body/);
+  assert.deepEqual(h.notifications,[]);h.dispose();
+});
+
+test('same-binding reader resume acquires a new nonmanual pane and never promotes a local preview',async()=>{
+  const f=fixture(),seen=[],h=f.context(A,{resumeNarrator:'abc',onReaderTarget:id=>seen.push(id)});
+  h.responses.push(page([row(7,'resumed')],{source:'online'}));
+  await f.api.renderReader(h.ctx);
+  assert.deepEqual(bodyCalls(h)[0],['reader.open',{serverId:A.id,narratorId:'abc',manual:false}]);
+  assert.match(text(f),/resumed/);assert.equal(seen.at(-1),'abc');
+  await typeId(f,'local');assert.equal(seen.at(-1),null);
+  h.opens.push({paneHandle:3,preview:page([row(8,'local','local')],{status:'offline'})});
+  await click(f,'Preview local cache');assert.equal(seen.at(-1),null);
+  assert.equal(bodyCalls(h).at(-1)[0],'reader.open');h.dispose();
+});
+
+test('resume only revalidates the matching native account once, never a password or a changed identity',async()=>{
+  for(const changed of [false,true]) {
+    const f=fixture(),h=f.context(A,{resumeNarrator:'abc'}),call=h.ctx.call;
+    h.status.verified=false;
+    if(changed) h.status.authEpoch++;
+    h.ctx.call=async(op,args)=>{
+      if(op==='nativeRestore'){h.calls.push([op,args]);h.status.verified=true;return {status:'verified'};}
+      return call(op,args);
+    };
+    h.responses.push(page([row(1,'fresh body')],{source:'online'}));
+    await f.api.renderReader(h.ctx);
+    assert.deepEqual(bodyCalls(h).map(([op])=>op),changed?[]:['nativeRestore','reader.open','reader.view']);
+    assert.equal(text(f).includes('fresh body'), !changed);
+    h.dispose();
+  }
+});

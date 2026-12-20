@@ -26,6 +26,15 @@ internal class MountPolicy private constructor(private val root: URI) {
         return if (first in setOf("shared", "share", "public")) LinkKind.PUBLIC else LinkKind.OWN
     }
 
+    /** A confirmed hand-off must never hand the current or another configured account to Android. */
+    fun externalBrowserUrl(target: String, neighbours: Collection<MountPolicy>): URI? {
+        val uri = secureUri(target) ?: return null
+        if (classify(target, neighbours) != LinkKind.EXTERNAL || neighbours.any { it.sameOrigin(uri) }) return null
+        // A native sign-in continuation may contain these, but it stays inside its original partition.
+        if (listOf(uri.query, uri.fragment).any { value -> value != null && privateParameter.containsMatchIn(value) }) return null
+        return uri
+    }
+
     fun sameOrigin(uri: URI): Boolean =
         uri.scheme.equals(root.scheme, true) &&
             uri.host.equals(root.host, true) &&
@@ -36,6 +45,7 @@ internal class MountPolicy private constructor(private val root: URI) {
 
     companion object {
         private val ambiguous = Regex("%(?:2f|5c|2e|25|00|3b|3f|23)", RegexOption.IGNORE_CASE)
+        private val privateParameter = Regex("(?:^|[?&;])(?:code|state|ticket|token|access_token|id_token|refresh_token|authorization|password|secret|session|api_key)=", RegexOption.IGNORE_CASE)
 
         /** External identity providers remain HTTPS-only. */
         fun secureUri(s: String): URI? = networkUri(s)?.takeIf { it.scheme.equals("https", true) }
@@ -48,7 +58,7 @@ internal class MountPolicy private constructor(private val root: URI) {
                 u.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https") ||
                     u.isOpaque ||
                     u.host.isNullOrEmpty() ||
-                    u.rawUserInfo != null ||
+                    u.rawUserInfo != null || u.rawAuthority.endsWith(':') || '%' in u.rawAuthority ||
                     u.port !in -1..65535 ||
                     u.port == 0
             )
@@ -72,6 +82,23 @@ internal class MountPolicy private constructor(private val root: URI) {
 
         fun port(u: URI): Int =
             if (u.port >= 0) u.port else if (u.scheme.equals("http", true)) 80 else 443
+    }
+}
+
+/** File prompts don't expose a frame or gesture. Tie a single native activation to a committed
+ * document and still require the user to authorize the recipient in a native dialog. */
+internal class DocumentGesture {
+    private var epoch = -1L
+    private var at = 0L
+    fun record(document: Long, now: Long) { epoch = document; at = now }
+    fun clear() { epoch = -1L }
+    fun consume(document: Long, now: Long, exactTicket: Boolean = false): Boolean {
+        // Only a canonical NF ticket, still subject to native confirmation, may be delivered
+        // asynchronously after the server mints it. A file picker cannot use that longer grant.
+        val ttl = if (exactTicket) 60_000L else 3_000L
+        val valid = epoch >= 0 && document == epoch && now >= at && now - at <= ttl
+        clear()
+        return valid
     }
 }
 

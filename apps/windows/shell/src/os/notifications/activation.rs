@@ -39,7 +39,10 @@ fn ascii(value: PCWSTR, count: usize) -> Option<String> {
     let mut out = String::with_capacity(count);
     for i in 0..count {
         let c = unsafe { *value.0.add(i) };
-        if c == 0 || c > 127 {
+        if c == 0 {
+            return Some(out);
+        }
+        if c > 127 {
             return None;
         }
         out.push(c as u8 as char);
@@ -86,7 +89,7 @@ impl INotificationActivationCallback_Impl for Activator_Impl {
             return Err(Error::from_hresult(E_ACCESSDENIED));
         }
         let activation = argument(*args).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
-        if matches!(activation, Activation::Decide { .. })
+        if !matches!(activation, Activation::View(_))
             && (!caller::trusted_notification_process()
                 || !NotificationRuntime::decision_desktop_unlocked())
         {
@@ -222,10 +225,11 @@ impl Drop for NotificationRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::os::notifications::card::valid_action;
     use windows::Win32::System::Com::{CoCreateGuid, CoCreateInstance};
     use windows::core::HSTRING;
     #[test]
-    fn real_com_factory_dispatches_only_valid_view_hints() {
+    fn real_com_factory_accepts_only_bounded_opaque_handles_and_no_user_input() {
         let _rt = RtApartment::enter().unwrap();
         let (tx, rx) = mpsc::channel();
         let live = Arc::new(AtomicBool::new(true));
@@ -254,6 +258,9 @@ mod tests {
             "0123456789abcdefedcba98765432100",
             "0123456789ABCDEFedcba98765432100",
         );
+        assert!(valid_action(t1));
+        assert_eq!(t2.len(), t1.len());
+        assert!(!valid_action(t2));
         std::thread::scope(|s| {
             s.spawn(|| {
                 let _mta = RtApartment::enter().unwrap();
@@ -263,11 +270,16 @@ mod tests {
                     a.Activate(&HSTRING::from(app), &HSTRING::from(v), &[])
                 };
                 assert!(activate(AUMID, t1).is_ok());
-                // A real COM call from this test executable still cannot issue a write,
-                // even with syntactically valid IDs and the product's exact AUMID.
                 assert!(activate(AUMID, &format!("decide:{t1}:{t1}")).is_err());
-                assert!(activate(AUMID, &format!("decide:{t1}")).is_err());
+                assert!(activate(AUMID, &format!("decide:{t1}:{}", "b".repeat(32))).is_err());
+                assert!(activate(AUMID, &format!("{t1}:{}", "a".repeat(32))).is_err());
                 assert!(activate("other.app", t1).is_err());
+                let other_product = if cfg!(feature = "standalone") {
+                    "app.narrafork.connector"
+                } else {
+                    "app.narrafork.connector.standalone"
+                };
+                assert!(activate(other_product, t1).is_err());
                 assert!(activate(AUMID, t2).is_err());
                 assert!(activate(AUMID, "https://example.org/").is_err());
                 assert!(

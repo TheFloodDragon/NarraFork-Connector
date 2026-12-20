@@ -59,9 +59,19 @@ impl Core {
         let total = v["activityLimit"]["value"].as_u64().unwrap_or(0).min(99) as usize;
         reader.set_budget(hot, total.max(hot))?;
         let work = f.reader_foreground || f.messages;
-        let discover = work && v["autoFollowActive"]["value"] == true;
+        let follow = reader::Follow {
+            active: work && v["autoFollowActive"]["value"] == true,
+            unread: work && v["autoFollowUnread"]["value"] == true,
+            // Status consent grants metadata scans only, never a document or a socket.
+            notify_done: v["notifyDone"]["value"] == true
+                && self
+                    .policy
+                    .lock()
+                    .map_err(policy_err)?
+                    .allowed(&s.id, "status"),
+        };
         let _runtime = self.handle.enter();
-        reader.configure_work(discover, ws && work);
+        reader.configure_work(follow, ws && work);
         Ok(())
     }
     pub(super) fn deny_object(
@@ -109,6 +119,7 @@ impl Services {
             "service.notice" | "service.decide" => {
                 keys(r, &["op", "serverId", "authEpoch", "actionId"])?
             }
+            "service.decision" => keys(r, &["op", "serverId", "authEpoch", "actionId", "verb"])?,
             "service.streaming" => keys(r, &["op", "serverId", "authEpoch", "allow"])?,
             _ => return Err("unsupportedNativeOperation".into()),
         }
@@ -155,8 +166,23 @@ impl Services {
             }
             return Ok(response);
         }
-        if op == "service.notice" {
-            let fallback = || json!({"status":"unavailable","fallback":"inbox"});
+        if matches!(op, "service.notice" | "service.decision") {
+            let decision = if op == "service.decision" {
+                Some(match field(r, "verb")? {
+                    "approve" => connector_net::PermissionDecision::Approve,
+                    "deny" => connector_net::PermissionDecision::Deny,
+                    _ => return Err("invalidVerb".into()),
+                })
+            } else {
+                None
+            };
+            let fallback = || {
+                if decision.is_some() {
+                    json!({"status":"unavailable","fallback":"inbox","retry":false})
+                } else {
+                    json!({"status":"unavailable","fallback":"inbox"})
+                }
+            };
             let aid = field(r, "actionId")?;
             if !valid_id(aid) {
                 return Err("invalidActionId".into());
@@ -170,7 +196,12 @@ impl Services {
             let aid = aid.to_owned();
             let response = self
                 .driver
-                .run(async move { feed.activate(&aid).await })
+                .run(async move {
+                    match decision {
+                        Some(verb) => feed.decide(&aid, verb).await,
+                        None => feed.activate(&aid).await,
+                    }
+                })
                 .unwrap_or_else(|_| fallback());
             let st = lock(&s.state);
             if st.generation != generation
@@ -178,6 +209,13 @@ impl Services {
                 || !self.core.facts(id)?.interactive()
             {
                 return Ok(fallback());
+            }
+            if decision.is_some() {
+                return Ok(match response["status"].as_str() {
+                    Some("success") => json!({"status":"success","retry":false}),
+                    Some("unknown") => json!({"status":"unknown","fallback":"inbox","retry":false}),
+                    _ => fallback(),
+                });
             }
             if response["status"] == "open"
                 && response["targetKind"] == "outline"
@@ -376,7 +414,10 @@ impl Services {
         let mut st = lock(&s.state);
         if epoch != s.epoch
             || !self.core.policy_proof(&s, &st)
-            || !self.core.facts(id).is_ok_and(|f| f.interactive())
+            || !self
+                .core
+                .facts(id)
+                .is_ok_and(|f| f.interactive() || f.messages)
         {
             return -2;
         }
@@ -462,7 +503,7 @@ impl Services {
         }
         let masked = || match op {
             "reader.open" => json!({"paneHandle":null,"preview":hidden("locked")}),
-            "reader.recent" => json!({"items":[]}),
+            "reader.recent" => json!({"items":[],"preparedUnread":[]}),
             "reader.forget" => json!({"forgotten":false}),
             "reader.release" => json!({"released":true}),
             _ => hidden("locked"),
@@ -525,7 +566,7 @@ impl Services {
             return Ok(masked());
         }
         match op {
-            "reader.recent" => return Ok(reader.recent()),
+            "reader.recent" => return Ok(reader.recent(online)),
             "reader.forget" => {
                 let n = r.get("narratorId").map(|_| target()).transpose()?;
                 reader.forget_recent(n);

@@ -1,6 +1,6 @@
-"""Offline foreground-service sandbox. Uses JDK17, the check-host compiler jars and Robolectric 4.13.
+"""Offline native sync and inbox sandbox. Uses JDK17, the check-host compiler jars and Robolectric 4.13.
 
-Example: python apps/android/tests/check-web-task-service.py
+Example: python apps/android/tests/check-native-sync.py
  --compiler-libs defaults to app/build/compile-only (android-test.jar is the raw API34 android-all).
  --sandbox-libs defaults to app/build/ui-sandbox/libs (Robolectric's runtime + preinstrumented API28).
 With other local cache layouts supply these paths explicitly. No APK, accounts or network are used.
@@ -39,21 +39,22 @@ def main():
     android28 = sandbox / 'android-all-instrumented-9-robolectric-4913185-2-i6.jar'
     jars = [libs / f'{name}.jar' for name in ('junit', 'hamcrest-core', 'kotlin-stdlib', 'annotations')]
     robo = sorted(p for p in sandbox.glob('*.jar') if not p.name.startswith('android-all') and zipfile.is_zipfile(p))
-    for path in [java, javac, *compiler, *jars, android34, android36, sandbox / 'robolectric-4.13.jar',
+    for path in [java, javac, *compiler, *jars, android34, android36, libs / 'webkit118.jar', libs / 'json.jar', sandbox / 'robolectric-4.13.jar',
                  *([android28] if '28' in args.sdk else [])]:
         if not path.is_file():
             parser.error(f'missing local input: {path}')
     src = ROOT / 'app/src/main/java/dev/narrafork/connector'
-    test = TESTS / 'WebTaskServiceSandbox.java'
+    test = TESTS / 'NativeSyncSandbox.java'
     BUILD.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='web-service-', dir=BUILD) as temp:
+    with tempfile.TemporaryDirectory(prefix='native-sync-', dir=BUILD) as temp:
         out = Path(temp)
-        service = out / 'service.jar'
+        service = out / 'host.jar'
+        webkit = libs / 'webkit118.jar'
         subprocess.run([java, '-cp', classpath(compiler), 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler',
-                        '-no-stdlib', '-no-reflect', '-jvm-target', '17', '-classpath', classpath([android36, *jars]),
-                        '-d', service, src / 'WebTaskService.kt', src / 'HostModel.kt', test,
-                        ROOT / 'app/src/androidTest/java/dev/narrafork/connector/WebTaskServiceInstrumentation.kt'], check=True)
-        cp = classpath([out, service, *jars, android34, *robo])
+                        '-no-stdlib', '-no-reflect', '-jvm-target', '17', '-classpath', classpath([libs / 'json.jar', android36, webkit, *jars]),
+                        '-d', service, *sorted(src.glob('*.kt')),
+                        ROOT / 'app/src/androidTest/java/dev/narrafork/connector/NativeSyncInstrumentation.kt'], check=True)
+        cp = classpath([out, service, *jars, android34, webkit, *robo])
         subprocess.run([javac, '-proc:none', '-encoding', 'UTF-8', '-cp', cp, '-d', out, test], check=True)
         deps = out / 'deps.properties'
         deps.write_text('\n'.join(f'{key.replace(":", chr(92) + ":")}={path.as_posix()}' for key, path in {
@@ -62,11 +63,11 @@ def main():
             'org.robolectric:android-all:14-robolectric-10818077': android34,
         }.items()) + '\n', encoding='utf-8')
         for sdk in args.sdk:
-            print(f'Running foreground-service sandbox on API {sdk}', flush=True)
+            print(f'Running native sync and inbox sandbox on API {sdk}', flush=True)
             subprocess.run([java, '-Xmx1g', '-Drobolectric.areWindowsMarkedVisible=true', f'-Drobolectric.enabledSdks={sdk}',
                             f'-Drobolectric.usePreinstrumentedJars={str(sdk == "28").lower()}',
                             f'-Drobolectric-deps.properties={deps}', f'-Djava.io.tmpdir={out}',
-                            '-cp', cp, 'org.junit.runner.JUnitCore', 'dev.narrafork.connector.WebTaskServiceSandbox'], check=True)
+                            '-cp', cp, 'org.junit.runner.JUnitCore', 'dev.narrafork.connector.NativeSyncSandbox'], check=True)
 
 
 if __name__ == '__main__':

@@ -20,11 +20,33 @@ import java.io.ByteArrayInputStream
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
-/** Hidden site documents stay detached and cannot acquire an IME, Android selection, or accessibility actions. */
+internal fun android.view.KeyEvent.isActivation() = action == android.view.KeyEvent.ACTION_UP && !isCanceled &&
+    keyCode in setOf(android.view.KeyEvent.KEYCODE_ENTER, android.view.KeyEvent.KEYCODE_DPAD_CENTER,
+        android.view.KeyEvent.KEYCODE_NUMPAD_ENTER, android.view.KeyEvent.KEYCODE_SPACE)
+
+/** Called only after native confirmation. Never forward the source Intent, headers, cookies or grants. */
+internal fun openBrowserLink(activity: Activity, uri: java.net.URI): Boolean = runCatching {
+    require(!activity.isFinishing && !activity.isDestroyed && MountPolicy.secureUri(uri.toString()) == uri)
+    activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(uri.toASCIIString()))
+        .addCategory(android.content.Intent.CATEGORY_BROWSABLE))
+    true
+}.getOrDefault(false)
+
+/** Hidden site documents may remain attached for Recents but cannot acquire an IME or selection. */
 @SuppressLint("ViewConstructor")
 private class SiteWebView(activity: Activity) : WebView(activity) {
     private var inputAllowed = false
     private var selection: ActionMode? = null
+    var userAction: (() -> Unit)? = null
+    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        if (inputLive() && event.actionMasked == android.view.MotionEvent.ACTION_UP &&
+            event.flags and android.view.MotionEvent.FLAG_WINDOW_IS_OBSCURED == 0) userAction?.invoke()
+        return super.dispatchTouchEvent(event)
+    }
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (inputLive() && event.isActivation()) userAction?.invoke()
+        return super.dispatchKeyEvent(event)
+    }
     fun allowInput(value: Boolean) {
         if (!value) {
             inputAllowed = false
@@ -110,18 +132,35 @@ private constructor(
     @Volatile private var suspended = false // external system picker only; never for Home
     private var renderEnabled = true
     private var enginePaused = false
+    private val fileGesture = DocumentGesture()
     @Volatile private var presented = false
     private var jsDialog: android.app.AlertDialog? = null
     private fun canShowUi() = presented && !closed && !suspended && host.interactive(this)
     val canKeepInBackground get() = !publicPage && !atIdentityProvider && idpOrigin == null
+    val allowBackgroundRendering get() = !presented && silentPreload && !suspended && !closed && canKeepInBackground
 
     fun setPresented(value: Boolean) {
         presented = value && !closed
-        if (presented && silentPreload) {
-            runCatching { WebViewCompat.setAudioMuted(web, false) }.onSuccess { silentPreload = false }
-        }
+        // This controls the individual profile view, never Android's system-wide volume.
+        silentPreload = preloadSilentlySupported() && runCatching {
+            WebViewCompat.setAudioMuted(web, !presented)
+            !presented && WebViewCompat.isAudioMuted(web)
+        }.getOrDefault(false)
         (web as SiteWebView).allowInput(presented)
-        if (!presented) { jsDialog?.dismiss(); jsDialog = null }
+        if (!presented) { fileGesture.clear(); opener = null; jsDialog?.dismiss(); jsDialog = null }
+        if (!closed) updateEnginePause()
+    }
+
+    fun consumeFileGesture(exactTicket: Boolean = false): Boolean =
+        fileGesture.consume(doc.get(), android.os.SystemClock.elapsedRealtime(), exactTicket) &&
+        canShowUi() && web.hasWindowFocus() && fileScope != null && idpOrigin == null && !loadError &&
+        mount.classify(web.url.orEmpty(), neighbours) == LinkKind.OWN
+
+    fun openExternal(url: String) {
+        if (!canShowUi() || !committed || publicPage || atIdentityProvider || idpOrigin != null) return
+        val target = mount.externalBrowserUrl(url, neighbours)
+        if (target == null || !openBrowserLink(web.context as Activity, target))
+            host.notice("未将此链接交给外部应用。", "This link was not sent to another app.")
     }
     @Volatile private var idpOrigin: String? = null
     private var waitingForTarget = true
@@ -143,8 +182,8 @@ private constructor(
             if (
                 closed ||
                     publicPage ||
-                    atIdentityProvider ||
-                    !committed ||
+                    atIdentityProvider || idpOrigin != null ||
+                    !committed || loadError ||
                     suspended || !presented ||
                     !WebViewNetwork.ready(networkOwner)
             )
@@ -161,6 +200,9 @@ private constructor(
         if (closed || suspended || workerGate.grants.isEmpty() || !grant() || !WebViewNetwork.ready(networkOwner)) return false
         if (publicPage && !presented) return false
         if (url == "about:blank") return waitingForTarget && top
+        // A ticket can only be redeemed by the dedicated native client, never by a worker,
+        // POST, browser retry, hidden tab or frame. The first navigation is handled below.
+        if (FileRules.ticketPath(server.url, url)) return false
         return when (mount.classify(url, neighbours)) {
             LinkKind.OWN -> !publicPage || !top
             LinkKind.PUBLIC -> publicPage
@@ -176,7 +218,8 @@ private constructor(
                 suspended ||
                 !WebViewNetwork.ready(networkOwner) ||
                 publicPage ||
-                !canShowUi() || mount.classify(url, neighbours) != LinkKind.EXTERNAL
+                !canShowUi() || !committed || neighbours.any { it.sameOrigin(uri) } ||
+                mount.classify(url, neighbours) != LinkKind.EXTERNAL
         )
             return
         idpOrigin = "https://${uri.host.lowercase()}:${MountPolicy.port(uri)}"
@@ -196,14 +239,23 @@ private constructor(
             canShowUi() &&
             mount.classify(url, neighbours) == LinkKind.OWN
 
-    fun ownsPublicMarkdown(url: String) =
-        !publicPage &&
-            !atIdentityProvider &&
-            committed &&
-            !closed &&
-            canShowUi() &&
-            mount.classify(url, neighbours) == LinkKind.PUBLIC &&
-            url.substringBefore('?').substringBefore('#').substringAfterLast('/').endsWith(".md", ignoreCase = true)
+    fun ownsPublicDownload(url: String) = fileScope != null && idpOrigin == null && canShowUi() &&
+        mount.classify(url, neighbours) in setOf(LinkKind.OWN, LinkKind.PUBLIC) && FileRules.target(server.url, url) != null
+
+    private data class PopupOrigin(val parent: SitePane, val epoch: Long, val at: Long)
+    private var opener: PopupOrigin? = null
+
+    fun armPopup(parent: SitePane) {
+        require(waitingForTarget && parent.canShowUi() && parent.committed && parent.fileScope != null &&
+            parent.profileName == profileName && parent.server.id == server.id && parent.server.epoch == server.epoch)
+        parent.fileGesture.clear()
+        opener = PopupOrigin(parent, parent.doc.get(), android.os.SystemClock.elapsedRealtime())
+    }
+
+    // NF can reserve about:blank during the user click and replace it only after its async
+    // ticket arrives. The longer allowance applies solely to that verified one-shot target.
+    private fun popupLive(source: PopupOrigin, ticket: Boolean) = !source.parent.closed && source.parent.doc.get() == source.epoch &&
+        source.parent.grant() && android.os.SystemClock.elapsedRealtime() - source.at in 0L..(if (ticket) 60_000L else 3_000L)
 
     fun verifiedBack(): Boolean {
         if (!canShowUi()) return false
@@ -257,6 +309,9 @@ private constructor(
             mediaPlaybackRequiresUserGesture = true
             disabledActionModeMenuItems = WebSettings.MENU_ITEM_SHARE or WebSettings.MENU_ITEM_WEB_SEARCH or WebSettings.MENU_ITEM_PROCESS_TEXT
         }
+        (web as SiteWebView).userAction = {
+            if (canShowUi() && fileScope != null) fileGesture.record(doc.get(), android.os.SystemClock.elapsedRealtime())
+        }
         web.isSaveEnabled =
             false // never persist a ticket, private URL, form or screenshot in Activity state
         web.importantForAutofill = WebView.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
@@ -267,38 +322,43 @@ private constructor(
                     request: WebResourceRequest,
                 ): Boolean {
                     val url = request.url.toString()
-                    val name = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
-                    if (
-                        !publicPage && canShowUi() && request.isForMainFrame && request.hasGesture() &&
-                            !request.isRedirect && request.method == "GET" &&
-                            mount.classify(url, neighbours) == LinkKind.PUBLIC && name.endsWith(".md", ignoreCase = true)
-                    ) {
-                        host.downloadPublicMarkdown(this@SitePane, url)
+                    if (!request.isForMainFrame || url == "about:blank") return !allowed(url, request.isForMainFrame)
+                    val popup = opener
+                    opener = null // Android reports the gesture to onCreateWindow, not always to its first request.
+                    val kind = mount.classify(url, neighbours)
+                    val ticket = kind == LinkKind.OWN && FileRules.ticket(server.url, url) != null
+                    if (popup != null && !popupLive(popup, ticket)) {
+                        noticeBlocked()
+                        web.post { if (!closed && waitingForTarget) host.close(this@SitePane) }
                         return true
                     }
-                    if (allowed(url, request.isForMainFrame)) return false
-                    if (
-                        canShowUi() &&
-                            request.isForMainFrame &&
-                            request.hasGesture() &&
-                            !request.isRedirect &&
-                            request.method == "GET"
-                    ) {
-                        when (mount.classify(url, neighbours)) {
-                            LinkKind.PUBLIC ->
-                                if (!publicPage) {
-                                    host.share(this@SitePane, url)
-                                    return true
-                                }
-                            LinkKind.EXTERNAL ->
-                                if (!publicPage) {
-                                    host.external(this@SitePane, url)
-                                    return true
-                                }
-                            else -> Unit
-                        }
+                    val userGet = !publicPage && !atIdentityProvider && idpOrigin == null && canShowUi() &&
+                        web.hasWindowFocus() && !request.isRedirect && request.method == "GET" &&
+                        (popup != null || if (ticket) consumeFileGesture(exactTicket = true) else request.hasGesture())
+                    val download = userGet && (ticket || FileRules.target(server.url, url) != null && (kind == LinkKind.PUBLIC ||
+                        kind == LinkKind.OWN && url.substringAfterLast('.').lowercase() in setOf("md", "zip", "bin", "csv")))
+                    if (!download && allowed(url, true)) return false
+                    if (!userGet || (!download && kind != LinkKind.PUBLIC && kind != LinkKind.EXTERNAL)) {
+                        noticeBlocked()
+                        return true
                     }
-                    if (request.isForMainFrame) noticeBlocked()
+                    fun handOff(owner: SitePane) {
+                        val scope = owner.fileScope ?: return
+                        if (!owner.canShowUi() || owner.mount.classify(owner.web.url.orEmpty(), owner.neighbours) != LinkKind.OWN) return
+                        // Decide before the first request, not from an ambiguous DownloadListener.
+                        if (ticket) (owner.web.context as MainActivity).files.saveTicket(owner.web, scope, url)
+                        else if (download) host.downloadPublicMarkdown(owner, url)
+                        else if (kind == LinkKind.PUBLIC) host.share(owner, url)
+                        else if (MountPolicy.secureUri(url) != null) host.external(owner, url)
+                        else owner.noticeBlocked()
+                    }
+                    if (popup == null) handOff(this@SitePane) else web.post {
+                        // The empty popup must not be retained as a back destination or receive
+                        // private grants. Return to the original pane, then revalidate its epoch.
+                        if (!canShowUi() || !waitingForTarget) return@post
+                        host.close(this@SitePane)
+                        if (popupLive(popup, ticket)) handOff(popup.parent)
+                    }
                     return true
                 }
 
@@ -311,6 +371,7 @@ private constructor(
                 override fun onPageStarted(v: WebView, url: String, favicon: Bitmap?) {
                     if (closed) return
                     doc.set(next.incrementAndGet())
+                    fileGesture.clear()
                     committed = false
                     loading = true; loadError = false; loadProgress = 0
                     if (!allowed(url, true)) {
@@ -320,6 +381,7 @@ private constructor(
                         return
                     }
                     if (url != "about:blank") {
+                        opener = null
                         if (atIdentityProvider && !isIdp(url)) idpOrigin = null
                         atIdentityProvider = isIdp(url)
                         waitingForTarget = false
@@ -414,12 +476,8 @@ private constructor(
                     gesture: Boolean,
                     msg: Message,
                 ): Boolean =
-                    canShowUi() &&
-                        !publicPage &&
-                        !atIdentityProvider &&
-                        committed &&
-                        gesture &&
-                        host.popup(this@SitePane, msg)
+                    view === web && canShowUi() && web.hasWindowFocus() && fileScope != null &&
+                        gesture && host.popup(this@SitePane, msg)
 
                 override fun onCloseWindow(window: WebView) {
                     if (!closed) host.close(this@SitePane)
@@ -444,7 +502,8 @@ private constructor(
                     reply: ValueCallback<Array<Uri>>,
                     params: FileChooserParams,
                 ): Boolean {
-                    if (canShowUi()) return host.choose(this@SitePane, params, reply)
+                    if (v === web && canShowUi() && web.hasWindowFocus() && fileScope != null && idpOrigin == null)
+                        return host.choose(this@SitePane, params, reply)
                     reply.onReceiveValue(null); return true
                 }
 
@@ -461,7 +520,9 @@ private constructor(
     }
 
     private fun updateEnginePause() {
-        val pause = suspended || !renderEnabled
+        // If the installed provider cannot mute, fail closed to per-view pause instead of
+        // allowing a hidden tab to play. Never pause another tab's JS with pauseTimers().
+        val pause = suspended || !renderEnabled || (!presented && !silentPreload)
         if (pause == enginePaused) return
         // WebView can best-effort pause this view, not its JS timers. Never pauseTimers() here:
         // it affects every WebView, including visible tabs. Don't stop or reload the document.
@@ -573,6 +634,7 @@ private constructor(
                             val kind = mount.classify(request.url.toString(), neighbours)
                             return if (
                                 gate.allowed() && WebViewNetwork.ready(networkOwner) &&
+                                    !FileRules.ticketPath(server.url, request.url.toString()) &&
                                     (kind == LinkKind.OWN ||
                                         (publicPage && kind == LinkKind.PUBLIC))
                             )
@@ -585,6 +647,7 @@ private constructor(
                 if (silentPreload) {
                     check(preloadSilentlySupported())
                     WebViewCompat.setAudioMuted(view, true)
+                    check(WebViewCompat.isAudioMuted(view))
                 }
                 val pane =
                     SitePane(server, taskToken, name, publicPage, view, mount, neighbours, host, networkOwner, silentPreload, gate, grant)

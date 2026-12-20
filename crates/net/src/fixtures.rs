@@ -139,6 +139,12 @@ impl Dialer for Playback {
                 if io.read_exact(&mut request).await.is_err() {
                     return;
                 }
+                if f.method == "POST"
+                    && route.contains("/api/narrators/permissions/")
+                    && request.as_slice() != b"{}"
+                {
+                    return;
+                }
                 drop(request);
                 if let Some(n) = f.started {
                     n.notify_one();
