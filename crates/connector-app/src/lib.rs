@@ -1,10 +1,13 @@
 //! Trusted application entry point. Never expose this dispatcher to a remote document.
+#[cfg(target_os = "android")]
+mod android_download;
 mod ffi;
 mod host;
 mod proxy_settings;
 mod registry;
 mod secrets;
 use connector_policy::PolicyStore;
+pub use connector_profile_scope::warn_http;
 #[cfg(windows)]
 pub use connector_service::download;
 pub use connector_service::{ProxyConfig, ProxyCredentials};
@@ -143,6 +146,13 @@ impl Engine {
             (false, "add") => Ok(json!(lock(&self.registry)?
                 .add(text(&r, "url")?, r.get("name").and_then(Value::as_str))?)),
             (false, "diagnostics.export") => self.diagnostic_counts(&r),
+            (false, "network.inspect") => {
+                let url = text(&r, "url")?;
+                if url.len() > 2048 || r.as_object().is_none_or(|o| o.len() != 2) {
+                    return Err("invalidRequest".into());
+                }
+                Ok(json!({"warnHttp": warn_http(url)}))
+            }
             (false, "network.get" | "network.set") => self.network_settings(&r),
             (false, "rename") => Ok(json!(
                 lock(&self.registry)?.rename(text(&r, "serverId")?, text(&r, "name")?)?
@@ -196,7 +206,7 @@ impl Engine {
             (true, "device.update" | "device.state" | "device.scope" | "device.revoke") => {
                 self.native_device(&r)
             }
-            (true, "service.actions" | "service.streaming" | "service.notice") => {
+            (true, "service.actions" | "service.streaming" | "service.notice" | "service.decision") => {
                 self.service_native(&r)
             }
             _ => Err("unknownOperation".into()),

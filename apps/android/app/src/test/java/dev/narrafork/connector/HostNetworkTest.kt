@@ -10,6 +10,20 @@ class HostNetworkTest {
     private val socks = HostProxy.input("socks5", "::1", "1080")
 
     @Test
+    fun onlyExplicitCoreDecisionsSuppressHttpWarnings() {
+        val local = "http://[fd00::1]:8080/nf/"
+        val row = JSONObject().put("id", "a".repeat(32)).put("profile", "b".repeat(32))
+            .put("authEpoch", 1L).put("selected", false).put("name", "NF").put("url", local)
+        assertTrue(Server.parse(row).warnHttp)
+        assertTrue(Server.parse(row.put("warnHttp", "false")).warnHttp)
+        assertFalse(Server.parse(row.put("warnHttp", false)).warnHttp)
+        assertFalse(showHttpWarning(local, row))
+        assertTrue(showHttpWarning(" HTTP://localhost.example/ ", JSONObject().put("warnHttp", true)))
+        assertTrue(showHttpWarning("http://127.0.0.1@example.org/"))
+        assertFalse(showHttpWarning("https://example.org/"))
+    }
+
+    @Test
     fun explicitDirectAndManualRulesHaveNoFallbackOrLoopbackBypass() {
         val d = direct.webViewConfig()
         assertEquals("direct://", d.proxyRules.single().url)
@@ -215,12 +229,15 @@ class HostNetworkTest {
 
     @Test
     fun attachmentPathCannotBypassManualOrSystemProxy() {
-        assertTrue(FileRules.permitsSystemDownload("direct", false))
-        for (mode in listOf(null, "http", "socks5", "system")) {
-            assertFalse(FileRules.permitsSystemDownload(mode, false))
-            assertFalse(FileRules.permitsSystemDownload(mode, true))
+        assertTrue(FileRules.permitsNativeDownload(direct, false))
+        assertFalse(FileRules.permitsNativeDownload(null, false))
+        assertFalse(FileRules.permitsNativeDownload(direct, true))
+        // The shared client uses the configured manual route itself, never the OS default.
+        for (proxy in listOf(http, socks)) {
+            assertTrue(FileRules.permitsNativeDownload(proxy, false))
+            assertTrue(FileRules.permitsNativeDownload(proxy, true))
+            assertFalse(FileRules.permitsNativeDownload(HostProxy.parse(proxy.json().put("hasCredentials", true)), false))
         }
-        assertFalse(FileRules.permitsSystemDownload("direct", true))
         assertNotNull(
             FileRules.target("http://example.test/nf/", "http://example.test:80/nf/file.pdf")
         )

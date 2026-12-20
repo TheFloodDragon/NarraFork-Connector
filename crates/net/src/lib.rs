@@ -4,7 +4,7 @@
 #![deny(unsafe_code)] // Only the checked, synchronous HarmonyOS verification FFI opts in.
 
 mod auth;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "android", test))]
 pub mod download;
 #[cfg(any(test, all(debug_assertions, feature = "test-fixtures")))]
 pub mod fixtures;
@@ -23,7 +23,7 @@ pub use auth::{
 };
 pub use connector_profile_scope::Endpoint;
 pub use http::ReadReply;
-pub use lifecycle::{LegacyWsPolicy, Network, Server};
+pub use lifecycle::{LegacyWsPolicy, Network, PermissionDecision, Server};
 use lifecycle::{Lifetime, SocketSlot};
 pub use proxy::{ProxyConfig, ProxyCredentials};
 pub use routes::*;

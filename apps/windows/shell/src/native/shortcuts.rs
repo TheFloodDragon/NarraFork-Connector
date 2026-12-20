@@ -238,6 +238,15 @@ unsafe extern "system" fn tick(_: HWND, _: u32, id: usize, _: u32) {
         }
     });
 }
+fn browser_zoom_key(key: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
+    ctrl && !alt
+        && !win
+        && match key {
+            0xbb | 0x6b => true, // Ctrl+= / Ctrl++ and numpad +
+            0xbd | 0x6d | 0x30 | 0x60 => !shift, // Ctrl+- and Ctrl+0, including numpad
+            _ => false,
+        }
+}
 fn physical(key: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> Option<String> {
     if win {
         return None;
@@ -320,23 +329,37 @@ pub(super) fn install(
                 let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
                 a.VirtualKey(&mut key)?;
                 a.PhysicalKeyStatus(&mut status)?;
-                if status.WasKeyDown.as_bool() || status.IsKeyReleased.as_bool() {
+                if status.IsKeyReleased.as_bool() {
                     return Ok(());
                 }
                 let down = |vk| GetKeyState(vk) < 0;
-                let Some(chord) = physical(
-                    key,
+                let (ctrl, alt, shift, win) = (
                     down(0x11),
                     down(0x12),
                     down(0x10),
                     down(0x5b) || down(0x5c),
-                ) else {
-                    return Ok(());
-                };
+                );
                 let Some(t) = weak.upgrade() else {
                     return Ok(());
                 };
-                let Some(action) = t.shortcuts.bindings.borrow().resolve(&chord) else {
+                let action = physical(key, ctrl, alt, shift, win)
+                    .as_deref()
+                    .and_then(|chord| t.shortcuts.bindings.borrow().resolve(chord));
+                // Keep browser Save/Find/Reload/DevTools disabled. Only let WebView2 handle
+                // zoom, including repeats, before it processes this key. Never SetHandled
+                // or read the remote DOM here; the actual factor arrives via ZoomFactorChanged.
+                // A configured Ctrl+0 action still owns its key instead of resetting zoom.
+                if action.is_none() && browser_zoom_key(key, ctrl, alt, shift, win) {
+                    if t.interactive()
+                        && !t.picking.get()
+                        && t.shortcuts.guard.borrow().as_ref().is_some_and(|guard| guard())
+                    {
+                        a.cast::<ICoreWebView2AcceleratorKeyPressedEventArgs2>()?
+                            .SetIsBrowserAcceleratorKeyEnabled(true)?;
+                    }
+                    return Ok(());
+                }
+                let Some(action) = action.filter(|_| !status.WasKeyDown.as_bool()) else {
                     return Ok(());
                 };
                 // No cross-process focus/DOM requests during synchronous input. tick() rechecks source.

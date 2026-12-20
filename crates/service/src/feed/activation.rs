@@ -1,5 +1,5 @@
 //! A clicked action ID is not a capability. No target is recovered from disk, no
-//! notification payload is trusted, and the only permitted local verb is `view`.
+//! notification payload is trusted. This path only views; decisions have a distinct gate.
 use super::*;
 use connector_net::{NotificationFilter, ResourceId};
 const LIMIT: u16 = projection::PAGE as u16;
@@ -77,36 +77,58 @@ pub(super) async fn open(b: &Binding, aid: &str) -> Result<Value> {
     };
     let kind = challenge["kind"]
         .as_str()
-        .filter(|s| matches!(*s, "waiting" | "chat"))
+        .filter(|s| matches!(*s, "waiting" | "chat" | "done"))
         .ok_or(NetError::PolicyDenied)?;
+    // Outline decisions are not narrator routes, even if a proposer is shown.
+    // There is no supported native outline target; let the host open its inbox.
+    if challenge["detail"] == "outline" {
+        return Err(NetError::PolicyDenied);
+    }
     let ticket = challenge["challengeId"]
         .as_str()
         .filter(|id| opaque(id))
         .ok_or(NetError::Protocol)?;
-    let acts = projection::activity_page(
-        &read(
+    let acts = if kind == "done" {
+        projection::Activities::default()
+    } else {
+        projection::activity_page(
+            &projection::pages(|r| read(b, r), Some(NotificationFilter::All)).await?,
+            false,
+        )?
+    };
+    let n = if kind == "done" {
+        // Completion is an observed state transition, not a notification-center
+        // row. After process death there is no trusted mapping: use the inbox.
+        let known = b
+            .local()
+            .known
+            .get(aid)
+            .cloned()
+            .filter(|k| k.detail == "done")
+            .ok_or(NetError::PolicyDenied)?;
+        {
+            let mut p = b.policy()?;
+            if !match_row(b, &mut p, aid, kind, &known.target, &known.business) {
+                return Err(NetError::PolicyDenied);
+            }
+        }
+        let doc = read(
             b,
-            ReadRoute::Notifications {
-                filter: NotificationFilter::All,
-                cursor: None,
-                limit: LIMIT,
+            ReadRoute::Document {
+                narrator: ResourceId::parse(&known.target)?,
+                window: connector_net::Window::Tail,
+                limit: 1,
             },
         )
-        .await?,
-        false,
-    )?;
-    let n = if kind == "waiting" {
-        let a = projection::attention(
-            &read(
-                b,
-                ReadRoute::HumanAttention {
-                    cursor: None,
-                    limit: LIMIT,
-                },
-            )
-            .await?,
-        )?;
-        let candidates = a.targeted(&acts);
+        .await?;
+        (doc.get("narratorId").is_none_or(|id| id == &known.target)
+            && doc["messages"].as_array().is_some_and(|rows| {
+                !rows.is_empty() && rows.iter().all(|m| m["narratorId"] == known.target)
+            }))
+        .then(|| projection::Notice::done(&known.target, &known.business))
+    } else if kind == "waiting" {
+        let a = projection::attention(&projection::pages(|r| read(b, r), None).await?)?;
+        let candidates = a.targeted(&acts, |target| b.owns(target));
         let mut p = b.policy()?;
         foreground(b, &mut p)?;
         candidates
@@ -157,20 +179,15 @@ pub(super) async fn open(b: &Binding, aid: &str) -> Result<Value> {
     {
         return Err(NetError::PolicyDenied);
     }
+    b.retire(&[aid.to_owned()]);
     {
         let mut l = b.local();
-        if l.known.len() < MAX_TRACKED || l.known.contains_key(aid) {
-            l.known.insert(
-                aid.into(),
-                Known {
-                    domain: if kind == "waiting" { "status" } else { "chat" },
-                    target: n.target.clone(),
-                    business: n.business.clone(),
-                },
-            );
+        if l.known.len() < MAX_TRACKED {
+            let domain = if kind == "chat" { "chat" } else { "status" };
+            l.known.insert(aid.to_owned(), Known::new(domain, &n));
         }
     }
     Ok(
-        json!({"status":"open","targetKind":if kind=="waiting"{"narrator"}else{"room"},"targetId":n.target}),
+        json!({"status":"open","targetKind":if kind=="chat"{"room"}else{"narrator"},"targetId":n.target}),
     )
 }

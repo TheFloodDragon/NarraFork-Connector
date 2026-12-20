@@ -198,22 +198,26 @@ def check_zip_alignment(path, member, minimum):
     require(start % minimum == 0, f"Native ZIP entry lacks {minimum}-byte alignment: {member.filename}")
 
 
-def verify_badging(path, abi, build_type, *, require_baseline_label=True):
+def verify_badging(path, abi, build_type):
     badging = path.read_text(encoding="utf-8-sig")
     package_line = next((line for line in badging.splitlines() if line.startswith("package: ")), "")
     package = dict(re.findall(r"(\w+)='([^']*)'", package_line))
     props = dict(line.split("=", 1) for line in (ROOT.parent / "gradle.properties").read_text(encoding="utf-8").splitlines()
                  if "=" in line and not line.lstrip().startswith("#"))
     expected_package = props["nfApplicationId"] + (".debug" if build_type == "debug" else "")
-    require(package.get("name") == expected_package, f"Unexpected baseline application ID: {package.get('name')}")
+    require(package.get("name") == expected_package, f"Unexpected application ID: {package.get('name')}")
     require(package.get("versionName") == props["nfVersionName"] and package.get("versionCode") == props["nfVersionCode"],
-            "Unexpected baseline app version")
-    require(re.search(r"^sdkVersion:'26'$", badging, re.MULTILINE), "Embedded APK must preserve minSdk 26")
+            "Unexpected app version")
+    require(re.search(r"^sdkVersion:'26'$", badging, re.MULTILINE), "APK must preserve minSdk 26")
     require(re.search(r"^targetSdkVersion:'36'$", badging, re.MULTILINE), "Unexpected target SDK")
     native_line = next((line for line in badging.splitlines() if line.startswith("native-code:")), "")
     require(re.findall(r"'([^']*)'", native_line) == [abi], "APK must contain exactly its selected ABI")
-    if require_baseline_label:
-        require("application-label:'NarraFork 兼容版'" in badging, "Missing baseline launcher name")
+    labels = [line for line in badging.splitlines() if line.startswith("application-label")]
+    require("application-label:'NarraFork Connector'" in labels and
+            all(line.partition(":")[2] == "'NarraFork Connector'" for line in labels),
+            "Unexpected or missing Connector launcher name")
+    for activity in re.findall(r"^launchable-activity: .*?\blabel='([^']*)'", badging, re.MULTILINE):
+        require(activity in ("", "NarraFork Connector"), "Activity overrides Connector launcher name")
     return expected_package, package["versionName"], int(package["versionCode"])
 
 

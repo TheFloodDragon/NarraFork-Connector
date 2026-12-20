@@ -12,6 +12,64 @@ internal fun wireInteger(value: Any?): Long? = when (value) {
     else -> null
 }?.takeIf { it in 1..MAX_WIRE_INTEGER }
 
+/** Home drops the UI's verified flag, but restoring an already-live core session destroys its reader. */
+internal class NativeSessionCheck(
+    private val verified: MutableSet<Pair<String, Long>>,
+    private val request: (JSONObject, (JSONObject) -> Unit) -> Unit,
+    private val scopes: () -> Unit,
+    private val render: () -> Unit,
+) {
+    private class Visit(val server: Server, val generation: Long, var readerReady: ((Boolean) -> Unit)?)
+    private var pending: Visit? = null
+
+    fun cancel() { pending = null }
+
+    fun verify(
+        server: Server, generation: Long, online: Boolean, readerReady: ((Boolean) -> Unit)?,
+        currentServer: () -> Server?,
+        restore: (active: () -> Boolean, done: (Boolean) -> Unit) -> Unit,
+    ) {
+        if (!online || server.user == null) {
+            // The core alone decides whether an offline projection is still available.
+            readerReady?.invoke(server.user != null)
+            return
+        }
+        // A user refresh can arrive while a shell-initiated restoration is still in flight.
+        pending?.takeIf { it.generation == generation && webBinding(it.server, server) }?.let {
+            if (readerReady != null) it.readerReady = readerReady
+            return
+        }
+        val visit = Visit(server, generation, readerReady)
+        pending = visit
+        val binding = server.id to server.epoch
+        val wasVerified = binding in verified
+        fun active() = pending === visit && webBinding(server, currentServer())
+        fun finish(success: Boolean) {
+            if (!active()) return
+            pending = null
+            val changed = if (success) verified.add(binding) else verified.remove(binding)
+            if (changed) scopes()
+            val open = visit.readerReady
+            if (open != null) open(success) else if (changed || success != wasVerified) render()
+        }
+        var checked = false
+        request(cmd("service.status", "serverId" to server.id)) { reply ->
+            if (checked || !active()) return@request
+            checked = true
+            val data = reply.optJSONObject("data").takeIf { reply.opt("ok") == true }
+            when {
+                wireInteger(data?.opt("authEpoch")) != server.epoch -> finish(false)
+                data?.opt("verified") == true -> finish(true)
+                data?.opt("verified") == false -> {
+                    if (verified.remove(binding)) scopes()
+                    restore(::active, ::finish)
+                }
+                else -> finish(false)
+            }
+        }
+    }
+}
+
 internal fun openReaderCommand(server: String, topic: String, manual: Boolean) =
     cmd("reader.open", "serverId" to server, "narratorId" to topic, "manual" to manual)
 
@@ -29,6 +87,35 @@ internal class ReaderPaneSlot(private val release: (ReaderPane) -> Unit) {
     private var pending: Any? = null
     var pane: ReaderPane? = null
         private set
+
+    /** A manual open waits for this visit's account check, including its optional cache mount. */
+    fun open(
+        server: String, topic: String, manual: Boolean,
+        current: () -> Boolean,
+        verify: ((Boolean) -> Unit) -> Unit,
+        request: (JSONObject, (JSONObject) -> Unit) -> Unit,
+        display: (JSONObject?) -> Unit,
+        readLatest: () -> Unit,
+    ) {
+        val check = begin()
+        fun ready(allowed: Boolean) {
+            if (pending !== check || !current()) return
+            if (!allowed) {
+                pending = null
+                display(null)
+                return
+            }
+            val ticket = begin()
+            request(openReaderCommand(server, topic, manual)) { reply ->
+                val data = reply.optJSONObject("data").takeIf { reply.optBoolean("ok") }
+                val opened = wireInteger(data?.opt("paneHandle"))?.let { ReaderPane(server, topic, it) }
+                if (!complete(ticket, opened, current())) return@request
+                display(if (opened == null) null else data?.optJSONObject("preview"))
+                if (manual && opened != null) readLatest()
+            }
+        }
+        if (manual) verify(::ready) else ready(true)
+    }
 
     fun begin(): Any {
         clear()

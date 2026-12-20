@@ -27,9 +27,15 @@ use windows_sys::Win32::UI::Shell::*;
 mod activation;
 #[path = "notifications/audio_permission.rs"]
 mod audio_permission;
+#[path = "notifications/card.rs"]
+mod card;
 #[path = "notifications/identity.rs"]
 mod identity;
 pub use activation::NotificationRuntime;
+pub(crate) use card::{
+    Activation as ToastActivation, Buttons as ToastButtons, Card as ToastCard,
+    Category as ToastCategory,
+};
 const AUMID: &str = "app.narrafork.connector";
 const CLASS_TEXT: &str = "{6DAFD726-F00D-4025-8A44-C4D8C5FD7449}";
 const CLSID: GUID = GUID::from_u128(0x6dafd726_f00d_4025_8a44_c4d8c5fd7449);
@@ -70,13 +76,8 @@ impl Drop for RtApartment {
     }
 }
 
-fn valid_action(v: &str) -> bool {
-    v.len() == 32
-        && v.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
 fn tags(v: &str) -> io::Result<(&str, &str)> {
-    if !valid_action(v) {
+    if !card::valid_action(v) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid local action",
@@ -188,11 +189,23 @@ pub enum ToastSubmission {
     Suppressed,
 }
 
-fn content(id: &str) -> io::Result<String> {
-    tags(id)?;
-    Ok(format!(
-        r#"<toast activationType="foreground" launch="{id}"><visual><binding template="ToastGeneric"><text>NarraFork Connector</text><text>Open your inbox.</text></binding></visual><audio silent="true"/></toast>"#
-    ))
+pub(crate) fn notification_unlocked() -> bool {
+    current_desktop() == DesktopState::Unlocked
+}
+
+pub(crate) fn notification_language(preference: Option<&str>) -> bool {
+    match preference {
+        Some("zh-CN") => true,
+        Some("en") => false,
+        _ => {
+            // The low ten bits are the primary language ID (LANG_CHINESE = 4).
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetUserDefaultUILanguage() -> u16;
+            }
+            unsafe { GetUserDefaultUILanguage() & 0x03ff == 4 }
+        }
+    }
 }
 
 /// A successful Show does not mean that the OS allows an audible interruption.
@@ -227,8 +240,8 @@ pub fn play_notification_cue(cue: crate::notices::Cue) -> bool {
 }
 
 /// Submitted only means Show returned success. Windows can still defer or suppress display.
-pub fn present_notification(action_id: &str) -> io::Result<ToastSubmission> {
-    let (tag, group) = tags(action_id)?;
+pub(crate) fn present_notification(card: &ToastCard<'_>) -> io::Result<ToastSubmission> {
+    let (tag, group) = tags(card.action)?;
     if READY.load(Ordering::Acquire) != 2 || elevated() != Some(false) {
         return Ok(ToastSubmission::Suppressed);
     }
@@ -244,8 +257,7 @@ pub fn present_notification(action_id: &str) -> io::Result<ToastSubmission> {
         return Ok(ToastSubmission::Suppressed);
     }
     let doc = XmlDocument::new().map_err(platform)?;
-    doc.LoadXml(&HSTRING::from(content(action_id)?))
-        .map_err(platform)?;
+    doc.LoadXml(&HSTRING::from(card.xml())).map_err(platform)?;
     let toast = ToastNotification::CreateToastNotification(&doc).map_err(platform)?;
     toast.SetTag(&HSTRING::from(tag)).map_err(platform)?;
     toast.SetGroup(&HSTRING::from(group)).map_err(platform)?;
@@ -324,20 +336,20 @@ mod tests {
         assert_eq!(setting(NotificationSetting(20)), None);
         let id = "0123456789abcdef0123456789abcdef";
         assert_eq!(
-            present_notification(id).unwrap(),
+            present_notification(&ToastCard::new(id, ToastCategory::Done, false, "b".repeat(32)).unwrap()).unwrap(),
             ToastSubmission::Suppressed
         );
-        assert!(present_notification("https://example.org").is_err());
+        assert!(ToastCard::new("https://example.org", ToastCategory::Done, false, "b".repeat(32)).is_none());
     }
 
     #[test]
-    fn real_winrt_toast_has_fixed_text_and_only_an_opaque_identifier() {
+    fn real_winrt_toasts_use_fixed_templates_and_opaque_handles() {
         let _rt = RtApartment::enter().unwrap();
         let id = "0123456789abcdefedcba98765432100";
         let (tag, group) = tags(id).unwrap();
         assert_eq!((tag.len(), group.len()), (16, 16));
         assert_eq!(format!("{tag}{group}"), id);
-        let xml = content(id).unwrap();
+        let xml = ToastCard::new(id, ToastCategory::Done, false, "b".repeat(32)).unwrap().xml();
         let doc = XmlDocument::new().unwrap();
         doc.LoadXml(&HSTRING::from(&xml)).unwrap();
         let toast = ToastNotification::CreateToastNotification(&doc).unwrap();
@@ -355,8 +367,16 @@ mod tests {
             "<action/>",
             "0123456789abcdefedcba98765432100 extra",
         ] {
-            assert!(content(bad).is_err());
+            assert!(ToastCard::new(bad, ToastCategory::Done, false, "b".repeat(32)).is_none());
         }
+        let mut card = ToastCard::new(id, ToastCategory::Permission, true, "c".repeat(32)).unwrap();
+        card.enable_buttons("Read #01234567", std::time::Instant::now(), || {
+            uuid::Uuid::new_v4().simple().to_string()
+        });
+        let xml = card.xml();
+        assert_eq!(xml.matches("<action ").count(), 2);
+        doc.LoadXml(&HSTRING::from(xml)).unwrap();
+        ToastNotification::CreateToastNotification(&doc).unwrap();
         // Deliberately do not call Show here: creating a toast is not delivery evidence.
     }
 }

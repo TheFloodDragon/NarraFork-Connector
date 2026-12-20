@@ -6,7 +6,7 @@ import android.content.Context
 /** Edition boundary: the ordinary app never resolves or initializes the bundled engine. */
 internal object BrowserEdition {
     const val bundled = false
-    const val label = "NarraFork"
+    const val label = "NarraFork Connector"
 
     fun claim(): Long = WebViewNetwork.claim()
     fun release(owner: Long) = WebViewNetwork.release(owner)
@@ -23,17 +23,17 @@ internal object BrowserEdition {
     fun open(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy): Boolean = false
     fun stage(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy, token: String) = false
     fun present(activity: Activity, token: String) = false
-    fun canStartTask(context: Context, token: String) = true
     fun stopTask(context: Context, token: String) = Unit
-    private val observers = mutableMapOf<String, (Boolean) -> Unit>() // manager and service share the UI looper
-    fun observeTask(context: Context, token: String, listener: (Boolean) -> Unit): () -> Unit {
-        check(opaqueId.matches(token) && token !in observers)
-        observers[token] = listener
-        return { observers.remove(token, listener) }
-    }
-    fun ownerStopped(context: Context, token: String) { observers.remove(token)?.invoke(false) }
+    fun observeTask(context: Context, token: String, listener: (Boolean) -> Unit): () -> Unit = {}
     fun clear(context: Context, profile: String, done: (Boolean) -> Unit) =
         done(SitePane.deletePrivate(profile))
     fun requestClose(context: Context, profile: String? = null) = Unit
-    fun showInfo(activity: Activity) = Unit
+    fun showInfo(activity: Activity) {
+        val ui = (activity as? MainActivity)?.ui ?: return
+        ui.dialog(ui.dialogBuilder().setTitle(ui.t("系统 WebView", "System WebView"))
+            .setMessage(ui.t(
+                "从 Android 8 起支持受控的公开静态 GET 文件及两类 NF 一次性下载票据。不会重放无法验证来源或获取原始响应流的 Blob 或 POST。可选择最多 8 个本机文件，共 16 MiB。",
+                "Android 8 and later support verified public static GET files and both NF single-use download tickets. Blob and POST downloads without a verified source or original response are never replayed. Select up to 8 local files (16 MiB total)."))
+            .setPositiveButton(android.R.string.ok, null))
+    }
 }

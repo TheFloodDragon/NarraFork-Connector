@@ -76,7 +76,21 @@ function allowsRequest(details, current) {
   }
   const target = networkUrl(details.url);
   if (target.websocket !== (details.type === "websocket")) return false;
-  return isOwnTarget(target, current);
+  const relative = target.path.slice(current.mount.prefix.length).replace(/\/$/, "");
+  if (["api/fs/download", "api/storage/export/download"].includes(relative)) {
+    // Restrict ticket consumption to the initiating top navigation. Subframes, workers,
+    // authenticated share contexts and malformed query variants cannot consume a download.
+    if (details.incognito === true || details.type !== "main_frame" || details.method !== "GET" ||
+        !Number.isInteger(details.tabId) || details.tabId < 0 || details.frameId !== 0) return false;
+    const expected = current.mount.prefix + relative;
+    const raw = new URL(details.url);
+    if (raw.pathname !== expected || !/^\?ticket=[A-Za-z0-9._-]{16,512}$/.test(raw.search) ||
+        details.url.includes("#")) return false;
+  }
+  // Only the owner can create a private session, always with a unique, temporary contextId.
+  // Its main frame must stay on a share. Static resources, APIs and sockets stay in that
+  // same private cookie jar; a normal session cannot load share routes, even as subresources.
+  return isOwnTarget(target, current, details.incognito === true, details.type === "main_frame");
 }
 
 function hasSameOriginContext(details, current) {
@@ -91,7 +105,7 @@ function hasSameOriginContext(details, current) {
   return verified;
 }
 
-function isOwnTarget(target, current) {
+function isOwnTarget(target, current, privateShare, mainFrame) {
   const mount = current.mount;
   if (target.origin !== mount.origin || !contains(mount, target.path)) return false;
   if (current.neighbours.some((neighbour) =>
@@ -99,7 +113,8 @@ function isOwnTarget(target, current) {
     contains(neighbour, target.path))) return false;
   const first = target.path === mount.base ? "" :
     target.path.slice(mount.prefix.length).split("/", 1)[0].toLowerCase();
-  return !["shared", "share", "public"].includes(first);
+  const share = ["shared", "share", "public"].includes(first);
+  return privateShare ? share || !mainFrame : !share;
 }
 
 function contains(mount, path) {
@@ -233,6 +248,17 @@ function connectNative() {
     port.onMessage.addListener((message) => {
       if (activePort !== port || stopped) return;
       try {
+        if (config !== null && message?.type === "stop") {
+          requireFields(message, ["type", "version", "nonce"]);
+          if (message.version !== 1 || message.nonce !== config.nonce) throw new Error("Invalid stop");
+          const nonce = config.nonce;
+          // Cancellation of an in-flight fetch may trigger a new fetch from the page's error handler.
+          // Block new requests before native code stops the sessions, including during shutdown.
+          config = null;
+          stopped = true;
+          port.postMessage({ type: "stopped", version: 1, nonce });
+          return;
+        }
         // A port gets one configuration; reconfiguration requires a new process.
         if (config !== null) throw new Error("Duplicate configuration");
         const next = parseConfiguration(message);

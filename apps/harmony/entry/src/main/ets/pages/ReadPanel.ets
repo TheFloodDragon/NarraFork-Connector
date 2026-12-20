@@ -25,6 +25,7 @@ export struct ReadPanel {
   @State private busy: boolean = false;
   @State private message: string = '';
   @State private recent: RecentNarrator[] = [];
+  @State private preparedUnread: string[] = [];
   private inboxOwner: Server | null = null;
   private readerOwner: Server | null = null;
   private readerCore: Connector | null = null;
@@ -49,7 +50,7 @@ export struct ReadPanel {
   }
   private invalidate(): void {
     this.leaveReader();
-    this.inboxOwner = null; this.name = ''; this.recent = []; this.inbox = { locked: true, items: [] };
+    this.inboxOwner = null; this.name = ''; this.recent = []; this.preparedUnread = []; this.inbox = { locked: true, items: [] };
   }
   private active(gen: number, id: string): boolean {
     return this.attached && gen === this.generation && this.reveal && AppStorage.get<boolean>('nfPrivateVisible') === true && this.selected && this.serverId === id;
@@ -115,9 +116,12 @@ export struct ReadPanel {
     try {
       const owner = (await core.list()).find(row => this.ownerMatches(row));
       if (!owner || !this.active(gen,id) || host.core !== core) return;
-      const recent = await core.recentRead(id);
-      if (this.active(gen,id) && await core.bound(owner) && this.active(gen,id) && host.core === core) this.recent = recent;
-    } catch { if (this.active(gen,id)) this.recent = []; }
+      const directory = await core.readerDirectory(id);
+      if (this.active(gen,id) && await core.bound(owner) && this.active(gen,id) && host.core === core) {
+        this.recent = directory.items;
+        this.preparedUnread = directory.preparedUnread;
+      }
+    } catch { if (this.active(gen,id)) { this.recent = []; this.preparedUnread = []; } }
   }
   private async forgetRecent(narrator?: string): Promise<void> {
     const core = host.core, gen = this.generation, id = this.serverId;
@@ -217,7 +221,13 @@ export struct ReadPanel {
       default: return this.t('已锁定：没有可展示的授权内容','Locked: no authorized content');
     }
   }
-  private kind(k: string): string {
+  private kind(k: string, detail?: string): string {
+    if (k === 'waiting') {
+      if (detail === 'question') return this.t('待回答的问题', 'Question waiting for input');
+      if (detail === 'permission') return this.t('权限请求', 'Permission request');
+      if (detail === 'plan') return this.t('待审批计划', 'Plan awaiting approval');
+      if (detail === 'outline') return this.t('待处理大纲', 'Outline awaiting review');
+    }
     switch (k) { case 'done': return this.t('已完成','Completed'); case 'waiting': return this.t('等待处理','Waiting');
       case 'chat': return this.t('聊天','Chat'); case 'review': return this.t('待审核','Review'); default: return this.t('待查看','To review'); }
   }
@@ -229,7 +239,7 @@ export struct ReadPanel {
   private block(block: ReaderBlock): string { return block.kind === 'text' ? (block.text || '') : (block.kind === 'tool' ? this.t('工具活动','Tool activity') : this.t('未支持的消息块','Unsupported block')); }
   @Builder
   action(label: string, click: () => void, enabled: boolean = true) {
-    Button(label,{ type: ButtonType.Normal }).fontSize(14).borderRadius(4).backgroundColor($r('app.color.tint')).fontColor($r('app.color.signal')).enabled(enabled && this.selected && !this.busy).onClick(click)
+    Button(label,{ type: ButtonType.Normal }).fontSize(14).borderRadius(7).backgroundColor($r('app.color.tint')).fontColor($r('app.color.signal')).enabled(enabled && this.selected && !this.busy).onClick(click)
   }
   build() {
     Column({ space: 12 }) {
@@ -241,7 +251,7 @@ export struct ReadPanel {
         if (this.reveal && !this.inbox.locked) {
           ForEach(this.inbox.items, (item: InboxItem) => {
             Row({ space: 10 }) {
-              Text(this.kind(item.kind)).fontColor($r('app.color.ink')).layoutWeight(1)
+              Text(this.kind(item.kind, item.detail)).fontColor($r('app.color.ink')).layoutWeight(1)
               Text(item.resolved ? this.t('已处理','Resolved') : (item.read ? this.t('已读','Read') : this.t('未读','Unread'))).fontSize(13).fontColor($r('app.color.muted'))
               this.action(this.t('查看','View'), () => this.viewItem(item), !item.resolved)
             }.width('100%')
@@ -259,6 +269,12 @@ export struct ReadPanel {
           this.action(this.t('读取最新页','Read latest page'), () => this.read(false), this.reveal && this.validNarrator(this.name.trim()))
           this.action(this.t('读取更早一页','Read earlier page'), () => this.read(true), this.reveal && this.page.beforeSeq !== null)
           this.action(this.t('打开在线原页','Open original site'), () => this.openSite(), this.reveal)
+        }
+        if (this.reveal && this.preparedUnread.length > 0) {
+          Text(this.t('已完成未读','Completed unread')).fontSize(17).fontColor($r('app.color.ink'))
+          ForEach(this.preparedUnread, (id: string) => {
+            this.action(id, () => this.openLatest(id,true))
+          }, (id: string): string => id)
         }
         if (this.reveal && this.recent.length > 0) {
           Text(this.t('最近人工查看','Recently viewed')).fontSize(17).fontColor($r('app.color.ink'))
@@ -279,9 +295,11 @@ export struct ReadPanel {
         if (this.page.anchorLost) { Text(this.t('原阅读位置已失效。','Previous reading position has expired.')).fontColor($r('app.color.caution')) }
         if (this.reveal) {
           ForEach(this.page.rows, (row: ReaderRow) => {
-            Divider().color($r('app.color.rule'))
-            Text(row.role + (row.time === null ? '' : '  /  ' + row.time)).fontWeight(FontWeight.Medium).fontSize(13).fontColor($r('app.color.muted'))
-            ForEach(row.blocks, (b: ReaderBlock) => { Text(this.block(b)).width('100%').fontSize(16).fontColor($r('app.color.ink')).copyOption(CopyOptions.InApp) }, (_b: ReaderBlock, i: number): string => i.toString())
+            Column({ space: 5 }) {
+              Text(row.role + (row.time === null ? '' : '  /  ' + row.time)).fontWeight(FontWeight.Medium).fontSize(13).fontColor($r('app.color.muted'))
+              ForEach(row.blocks, (b: ReaderBlock) => { Text(this.block(b)).width('100%').fontSize(16).fontColor($r('app.color.ink')).copyOption(CopyOptions.InApp) }, (_b: ReaderBlock, i: number): string => i.toString())
+            }.alignItems(HorizontalAlign.Start).padding(12).width('100%').borderRadius(10)
+            .backgroundColor(row.role === 'user' ? $r('app.color.tint') : $r('app.color.surface'))
           }, (row: ReaderRow): string => JSON.stringify([row.stream,row.id]))
         }
       }

@@ -5,9 +5,9 @@ use crate::{
 };
 use connector_app::Engine;
 use serde_json::{Value, json};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
 };
 use tauri::{AppHandle, Manager};
 use zeroize::Zeroizing;
@@ -43,11 +43,14 @@ pub(crate) fn start(
     app: AppHandle,
     host: Host,
     e: Arc<Engine>,
-    gate: Arc<Mutex<()>>,
-    busy: Arc<AtomicBool>,
     q: Value,
+    // Never supplied by IPC. A notification can only resume its original binding,
+    // even if the worker starts after a logout, lock or change of account.
+    notice: Option<(crate::preload::Binding, u64, Instant)>,
     done: impl FnOnce(Reply) + Send + 'static,
 ) {
+    let gate = host.auth_gate.clone();
+    let busy = host.auth_busy.clone();
     if busy.swap(true, Ordering::AcqRel) {
         done(Err("busy".into()));
         return;
@@ -57,6 +60,22 @@ pub(crate) fn start(
             let id = q["serverId"].as_str().ok_or("invalidServerId")?;
             let srv = selected(&e, id)?;
             let g = host.generation.load(Ordering::SeqCst);
+            let notice_current = || {
+                notice.as_ref().is_none_or(|(binding, generation, deadline)| {
+                    q["op"] == "nativeRestore"
+                        && g == *generation
+                        && host.active(g)
+                        && Instant::now() < *deadline
+                        && binding.user_id.is_some()
+                        && srv.web_binding().as_ref() == Some(binding)
+                        && selected(&e, id).is_ok_and(|s| s.web_binding().as_ref() == Some(binding))
+                        && os::notification_unlocked()
+                        && crate::app::notice_manager_focused(&app)
+                })
+            };
+            if !notice_current() {
+                return Err("staleSession".into());
+            }
             current(&host, &e, &srv, g)?;
             if !url::Url::parse(&srv.url).is_ok_and(|u| {
                 matches!(u.scheme(), "http" | "https")
@@ -119,6 +138,16 @@ pub(crate) fn start(
                         current(&host, &e, &srv, g)?;
                         io(os::read_session(&srv.profile))?.ok_or("sessionUnavailable")?
                     };
+                    if !notice_current() {
+                        return Err("staleSession".into());
+                    }
+                    // Another foreground consumer may have completed between the
+                    // original status read and acquiring the shared auth slot.
+                    if notice.is_some() && crate::app::core(&e,
+                        json!({"op":"service.status", "serverId":id}), false
+                    ).is_ok_and(|s| s["verified"] == true && s["authEpoch"] == srv.auth_epoch) {
+                        return status(0);
+                    }
                     e.restore(id, srv.auth_epoch, &token, true)
                 }
                 _ => return Err("nativeGestureRequired".into()),

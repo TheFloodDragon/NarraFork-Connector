@@ -9,7 +9,7 @@ mod requests;
 #[cfg(all(test, debug_assertions))]
 mod tests;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 pub use connector_net::download;
 #[cfg(target_os = "android")]
 pub use connector_net::init_android_verifier;

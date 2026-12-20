@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from xml.etree import ElementTree
 import zipfile
 
 
@@ -85,9 +86,9 @@ def fake_aar(path, *, omit=None, minor=2, license_present=True):
 
 def badging(path, abi="arm64-v8a", build_type="debug", package=None):
     package = package or "dev.narrafork.connector" + (".debug" if build_type == "debug" else "")
-    path.write_text(f"package: name='{package}' versionCode='4' versionName='0.3.0'\n"
+    path.write_text(f"package: name='{package}' versionCode='5' versionName='0.2.0'\n"
                     "sdkVersion:'26'\ntargetSdkVersion:'36'\n"
-                    "application-label:'NarraFork 兼容版'\n"
+                    "application-label:'NarraFork Connector'\n"
                     f"native-code: '{abi}'\n", encoding="utf-8")
 
 
@@ -154,19 +155,38 @@ class EmbeddedAuditTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "16384-byte"):
                     audit.check_page_alignment(loads, 16384, "libxul.so")
 
+    def test_editions_use_one_launcher_name_and_icon(self):
+        android = "{http://schemas.android.com/apk/res/android}"
+        declarations = []
+        for module in ("app", "embedded"):
+            source = ROOT / "apps/android" / module / "src"
+            app = ElementTree.parse(source / "main/AndroidManifest.xml").find("application")
+            self.assertEqual(app.get(android + "label"), "@string/app_name")
+            self.assertEqual(app.get(android + "icon"), "@drawable/connector_mark")
+            for path in source.glob("*/res/values*/*.xml"):
+                for name in ElementTree.parse(path).findall("string[@name='app_name']"):
+                    declarations.append((module, name.text))
+        self.assertEqual(declarations, [("app", "NarraFork Connector")])
+
     def test_baseline_reuses_the_ordinary_application_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "package.txt"
             for kind, package in (("debug", "dev.narrafork.connector.debug"),
                                   ("release", "dev.narrafork.connector")):
                 badging(path, build_type=kind)
-                self.assertEqual(audit.verify_badging(path, "arm64-v8a", kind), (package, "0.3.0", 4))
-            label_free = path.read_text(encoding="utf-8").replace("NarraFork 兼容版", "NarraFork")
-            path.write_text(label_free, encoding="utf-8")
-            self.assertEqual(audit.verify_badging(path, "arm64-v8a", "release", require_baseline_label=False),
-                             ("dev.narrafork.connector", "0.3.0", 4))
-            with self.assertRaisesRegex(ValueError, "baseline launcher"):
-                audit.verify_badging(path, "arm64-v8a", "release")
+                self.assertEqual(audit.verify_badging(path, "arm64-v8a", kind), (package, "0.2.0", 5))
+                original = path.read_text(encoding="utf-8")
+                for invalid in (original.replace("NarraFork Connector", "NarraFork 兼容版"),
+                                original.replace("application-label:'NarraFork Connector'", ""),
+                                original + "application-label-zh-CN:'NarraFork'\n",
+                                original + "launchable-activity: name='.MainActivity' label='NarraFork'\n"):
+                    path.write_text(invalid, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "launcher name"):
+                        audit.verify_badging(path, "arm64-v8a", kind)
+                for invalid in (original.replace("0.2.0", "0.3.0"), original.replace("versionCode='5'", "versionCode='4'")):
+                    path.write_text(invalid, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "app version"):
+                        audit.verify_badging(path, "arm64-v8a", kind)
             badging(path, package="dev.narrafork.connector.embedded.debug")
             with self.assertRaisesRegex(ValueError, "application ID"):
                 audit.verify_badging(path, "arm64-v8a", "debug")

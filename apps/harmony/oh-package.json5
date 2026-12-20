@@ -1,7 +1,7 @@
 {
   "modelVersion": "26.0.0",
   "name": "narrafork-connector-harmony",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Native ArkUI NF connection manager for the commercial HarmonyOS 7 SDK",
   "dependencies": {}
 }

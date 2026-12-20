@@ -226,6 +226,14 @@ fn globally_paused_system_does_not_select_servers_or_mount_an_unverified_layout(
     assert_eq!(
         invoke(
             &e,
+            json!({"op":"service.decision","serverId":id,"authEpoch":1,"actionId":"abcd","verb":"approve"}),
+            false
+        )["error"],
+        "unknownOperation"
+    );
+    assert_eq!(
+        invoke(
+            &e,
             json!({"op":"service.notice","serverId":id,"authEpoch":1,"actionId":"abcd"}),
             false
         )["error"],

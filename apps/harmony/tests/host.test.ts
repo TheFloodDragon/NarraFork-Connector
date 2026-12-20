@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { Connector, displayLeaseMs, displayPage, isPlainHttp, lockedPage, proxyCredentialInput, proxyInput, validId } from '../entry/src/main/ets/host/Connector';
+import { Connector, displayLeaseMs, displayPage, showHttpWarning, lockedPage, proxyCredentialInput, proxyInput, validId } from '../entry/src/main/ets/host/Connector';
 import type { Bridge, Isolation, NetworkSettings, Policy, ProxyConfig, ProxyStatus, ReaderPage, Scalar, Server, Setting } from '../entry/src/main/ets/host/Connector';
 const A='a'.repeat(32), B='b'.repeat(32), P='1'.repeat(32), Q='2'.repeat(32), NEXT='3'.repeat(32);
 const record=(id=A,p=P,url='https://same.invalid/a/'):Server=>({id,profile:p,name:'NF',url,selected:false,authEpoch:1,userId:null,cleanup:null});
@@ -151,9 +151,26 @@ describe('native connection settings; no browser transport or live reconnect',()
     const {c,e}=await create();e.replies.set('network.get',state(socks,socks,false));expect((await c.network()).restartRequired).toBe(false);
     e.replies.set('network.set',state(direct,socks,true));expect(await c.setNetwork(direct)).toEqual(state(direct,socks,true));
   });
+  test('HTTP inspection is local, keeps raw spelling, and only hides on a boolean false',async()=>{
+    const {c,e}=await create();e.requests=[];
+    const local='http://[fd00::1]:8080/team/', ambiguous='HTTP://127.1:80/';
+    e.replies.set('network.inspect',{warnHttp:false});
+    expect(await c.inspectHttp(' '+local+' ')).toBe(false);
+    expect(showHttpWarning(local,false)).toBe(false);
+    expect(showHttpWarning(local)).toBe(true);
+    expect(await c.inspectHttp('http://localhost@public.example/')).toBe(true);
+    expect(await c.inspectHttp('https://example.org/')).toBe(false);
+    e.replies.set('network.inspect',{warnHttp:true});
+    expect(await c.inspectHttp(ambiguous)).toBe(true);
+    expect(e.requests).toEqual([{op:'network.inspect',url:local},{op:'network.inspect',url:ambiguous}]);
+    for (const value of [null,{}, {warnHttp:'false'}]) {
+      e.replies.set('network.inspect',value);expect(await c.inspectHttp(local)).toBe(true);
+    }
+    await c.stop();expect(await c.inspectHttp(local)).toBe(true);
+  });
   test('HTTP presentation handles case and whitespace without enabling an unqualified ArkWeb partition',async()=>{
-    expect(isPlainHttp(' HTTP://same.invalid/a/ ')).toBe(true);expect(isPlainHttp('https://same.invalid/')).toBe(false);
-    expect(isPlainHttp('https://same.invalid/http://other/')).toBe(false);expect(isPlainHttp('')).toBe(false);
+    expect(showHttpWarning(' HTTP://same.invalid/a/ ')).toBe(true);expect(showHttpWarning('https://same.invalid/')).toBe(false);
+    expect(showHttpWarning('https://same.invalid/http://other/')).toBe(false);expect(showHttpWarning('')).toBe(false);
     const {c,e}=await create();const row=await c.add(' http://same.invalid/a/ ','HTTP');await c.select(row.id,true);
     expect(e.requests).toContainEqual({op:'add',url:'http://same.invalid/a/',name:'HTTP'});
     expect(c.supports(row)).toBe(false);await expect(c.openPane(row.id)).rejects.toThrow('PARTITION_UNVERIFIED');expect(e.log).not.toContain('ui:open');
@@ -305,6 +322,16 @@ const policySetting=(value:Scalar,override:Scalar|null=value,metadata:Partial<Se
   ({value,override,source:override===null?'global':'server',...metadata});
 const serverPolicy=(settings:Record<string,Setting>,revision=21):Policy=>({revision,scope:'server',serverId:A,settings,blockedReasons:[]});
 
+test('warm unread entries never imply a manual view or authorize a malformed route', async()=>{
+  const {c,e}=await create();e.requests=[];
+  e.replies.set('reader.recent',{items:[],preparedUnread:['warm','warm','second']});
+  expect(await c.readerDirectory(A)).toEqual({items:[],preparedUnread:['warm','second']});
+  for(const preparedUnread of [['warm','bad/link'],Array(51).fill('warm'),['https://invalid/'],{}]) {
+    e.replies.set('reader.recent',{items:[],preparedUnread});
+    expect((await c.readerDirectory(A)).preparedUnread).toEqual([]);
+  }
+  expect(e.requests.every(item=>item.op==='reader.recent')).toBe(true);
+});
 describe('Huawei executable preferences and preservation of hidden historical overrides',()=>{
   test('retired shared settings and rebuild have no UI entry; unsupported host settings never become editing entries',async()=>{
     const ui=await preferenceSource(),keys=[...ui.matchAll(/new Option\('([^']+)'/g)].map(row=>row[1]);
@@ -312,7 +339,7 @@ describe('Huawei executable preferences and preservation of hidden historical ov
       expect(keys).not.toContain(key);expect(ui).not.toContain(`'${key}'`);
     }
     for(const key of ['background','status','messages','chat','review','notifyWaiting','notifyChat','sound','quietEnabled','quietStart','quietEnd','reduceMotion','chargingOnly','respectPowerSaving'])expect(keys).not.toContain(key);
-    for(const key of ['autoFollowActive','pauseAll','unmeteredOnly','cacheMessages','offlineLeaseMinutes','hotLimit','activityLimit'])expect(keys).toContain(key);
+    for(const key of ['autoFollowActive','autoFollowUnread','pauseAll','unmeteredOnly','cacheMessages','offlineLeaseMinutes','hotLimit','activityLimit'])expect(keys).toContain(key);
     expect(ui).not.toMatch(/notificationPermission\(\)|requestNotificationPermission\(/);
     expect(ui).not.toMatch(/Request rebuild|请求重建索引|\.rebuild\s*\(|\.reset\s*\(|policy\.reset/);
     expect(ui).toContain('this.prepareReset()');expect(ui).toContain('this.resetNames.join');

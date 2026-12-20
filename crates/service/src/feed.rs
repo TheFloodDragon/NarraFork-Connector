@@ -1,11 +1,12 @@
 //! Invalidations carry no data or authority. Inbox facts come from typed, leased GETs.
 mod activation;
+mod decision;
 mod projection;
 #[cfg(test)]
 mod tests;
 mod worker;
 
-use connector_net::{NetError, ReadRoute, Server};
+use connector_net::{NetError, PermissionDecision, ReadRoute, ResourceId, Server};
 use connector_policy::PolicyStore;
 use serde_json::{json, Value};
 use std::{
@@ -27,6 +28,10 @@ use tokio::{
 type Result<T> = std::result::Result<T, NetError>;
 type Returned<'a> = Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
 type Callback = Arc<dyn Fn() + Send + Sync>;
+type Completed = Arc<dyn Fn(&str, &str) + Send + Sync>;
+type OwnerCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+type Sent<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+const DECISION_TTL: Duration = Duration::from_secs(300);
 type Hint = Arc<dyn Fn(&'static str) + Send + Sync>;
 const STATUS: u8 = 1;
 const CHAT: u8 = 2;
@@ -41,6 +46,14 @@ const PROOF_TTL: Duration = Duration::from_secs(30);
 trait Transport: Send + Sync {
     fn identity(&self, subject: &str) -> Result<()>;
     fn read(&self, route: ReadRoute) -> Returned<'_>;
+    fn detail(&self, route: ReadRoute) -> Returned<'_>;
+    fn secure(&self) -> bool;
+    fn decide<'a>(
+        &'a self,
+        request: &'a ResourceId,
+        verb: PermissionDecision,
+        allowed: &'a (dyn Fn() -> bool + Sync),
+    ) -> Sent<'a>;
 }
 impl Transport for Server {
     fn identity(&self, subject: &str) -> Result<()> {
@@ -52,6 +65,23 @@ impl Transport for Server {
             serde_json::from_slice(reply.body()).map_err(|_| NetError::Protocol)
         })
     }
+    fn detail(&self, route: ReadRoute) -> Returned<'_> {
+        Box::pin(async move {
+            let reply = self.read_foreground(route).await?;
+            serde_json::from_slice(reply.body()).map_err(|_| NetError::Protocol)
+        })
+    }
+    fn secure(&self) -> bool {
+        self.permits_permission_decisions()
+    }
+    fn decide<'a>(
+        &'a self,
+        request: &'a ResourceId,
+        verb: PermissionDecision,
+        allowed: &'a (dyn Fn() -> bool + Sync),
+    ) -> Sent<'a> {
+        Box::pin(self.decide_permission(request, verb, allowed))
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -60,12 +90,33 @@ pub(crate) struct SystemNotice {
     pub action_id: String,
     pub sound: bool,
     pub kind: &'static str,
+    pub detail: &'static str,
+    pub can_decide: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_label: Option<String>,
 }
 
+#[derive(Clone)]
 struct Known {
     domain: &'static str,
     target: String,
     business: String,
+    detail: &'static str,
+    offer: Option<projection::Offer>,
+    // Eligibility is only issued on actual delivery. It is not a disk capability.
+    issued: Option<(Instant, u64)>,
+}
+impl Known {
+    fn new(domain: &'static str, n: &projection::Notice) -> Self {
+        Self {
+            domain,
+            target: n.target.clone(),
+            business: n.business.clone(),
+            detail: n.detail,
+            offer: n.offer.clone(),
+            issued: None,
+        }
+    }
 }
 #[derive(Default)]
 struct Local {
@@ -92,8 +143,17 @@ struct Binding {
     local: Mutex<Local>,
     runtime: Handle,
     activation: Semaphore,
+    owner: std::sync::OnceLock<OwnerCheck>,
+    viewing: std::sync::OnceLock<OwnerCheck>,
 }
 impl Binding {
+    fn owns(&self, target: &str) -> bool {
+        self.owner.get().is_some_and(|check| check(target))
+    }
+    fn viewing(&self, detail: &str, target: &str) -> bool {
+        matches!(detail, "permission" | "plan" | "question" | "done")
+            && self.viewing.get().is_some_and(|check| check(target))
+    }
     fn stopped(&self) -> bool {
         *self.stop.borrow() || self.stop.has_changed().is_err()
     }
@@ -158,6 +218,30 @@ impl Binding {
         for aid in ids {
             let _ = self.native(p, json!({"op":"inbox.invalidate","actionId":aid}));
         }
+        self.retire(ids);
+    }
+    fn reconcile_notices(
+        &self,
+        p: &mut PolicyStore,
+        kind: &str,
+        present: Vec<Value>,
+    ) -> Result<()> {
+        let v = self.native(
+            p,
+            json!({"op":"inbox.reconcile","kind":kind,"present":present}),
+        )?;
+        let ids = v["withdrawnActionIds"]
+            .as_array()
+            .ok_or(NetError::Protocol)?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| opaque(id))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        self.retire(&ids);
+        Ok(())
+    }
+    fn retire(&self, ids: &[String]) {
         let mut l = self.local();
         for id in ids {
             l.known.remove(id);
@@ -173,6 +257,7 @@ impl Binding {
         domain: &'static str,
         notice: &projection::Notice,
         ring: bool,
+        viewing: bool,
     ) {
         if self.stopped() || !p.allowed(&self.server, domain) {
             return;
@@ -191,23 +276,36 @@ impl Binding {
                 return;
             }
         }
-        let visible = p.device_state().0 && p.visible_panes(&self.server) > 0;
+        let visible = p.device_state().0 && viewing;
         let r = json!({"op":"inbox.ingest","kind":notice.kind,"detail":notice.detail,"source":notice.source,
-            "businessId":notice.business,"targetId":notice.target,"watermark":notice.seq,"belongsToMe":true,"resolved":false,"visible":visible});
+            "businessId":notice.business,"targetId":notice.target,"watermark":notice.seq,"belongsToMe":true,"resolved":false,"visible":visible,"baseline":!ring});
         let Ok(v) = self.native(p, r) else { return };
         let Some(aid) = v["actionId"].as_str().filter(|a| opaque(a)) else {
             return;
         };
+        if let Some(old) = v["withdraw"].as_str().filter(|a| opaque(a)) {
+            if self.local().known.contains_key(old) || old != aid {
+                self.retire(&[old.to_owned()]);
+            }
+            if old == aid {
+                return;
+            }
+        }
         let mut l = self.local();
-        if l.known.len() < MAX_TRACKED || l.known.contains_key(aid) {
-            l.known.insert(
-                aid.into(),
-                Known {
-                    domain,
-                    target: notice.target.clone(),
-                    business: notice.business.clone(),
-                },
-            );
+        // A refresh may not silently update a delivered or queued approval to
+        // a different call version, even on a partially loaded result.
+        if l.known
+            .get(aid)
+            .is_some_and(|old| old.offer != notice.offer)
+        {
+            drop(l);
+            self.withdraw(p, &[aid.to_owned()]);
+            return;
+        }
+        if l.known.len() < MAX_TRACKED {
+            l.known
+                .entry(aid.into())
+                .or_insert_with(|| Known::new(domain, notice));
         }
         if ring
             && !visible
@@ -256,8 +354,17 @@ impl Feed {
         subject: String,
         server: Server,
         stop: watch::Receiver<bool>,
+        previous: Option<&Feed>,
     ) -> Self {
-        Self::start_inner(policy, server_id, epoch, subject, Arc::new(server), stop)
+        Self::start_inner(
+            policy,
+            server_id,
+            epoch,
+            subject,
+            Arc::new(server),
+            stop,
+            previous,
+        )
     }
     fn start_inner(
         policy: Arc<Mutex<PolicyStore>>,
@@ -266,7 +373,26 @@ impl Feed {
         subject: String,
         net: Arc<dyn Transport>,
         stop: watch::Receiver<bool>,
+        previous: Option<&Feed>,
     ) -> Self {
+        // Only a paused reader of the same re-verified binding can resume. Never
+        // revive a candidate, recipient proof, or already consumed gesture.
+        let mut local = Local::default();
+        if let Some(old) = previous.map(|f| &f.binding).filter(|b| {
+            b.stopped()
+                && b.server == server
+                && b.epoch == epoch
+                && b.subject == subject
+                && Arc::ptr_eq(&b.policy, &policy)
+        }) {
+            let mut prior = old.local();
+            if !prior.access_lost {
+                local.known = std::mem::take(&mut prior.known);
+                local.withdrawn = std::mem::take(&mut prior.withdrawn);
+                local.denied = std::mem::take(&mut prior.denied);
+                local.deny_all = prior.deny_all;
+            }
+        }
         let hints = Arc::new(AtomicU8::new(0));
         let runtime = Handle::current();
         let binding = Arc::new(Binding {
@@ -277,9 +403,11 @@ impl Feed {
             net,
             stop: stop.clone(),
             hints,
-            local: Mutex::default(),
+            local: Mutex::new(local),
             runtime: runtime.clone(),
             activation: Semaphore::new(1),
+            owner: Default::default(),
+            viewing: Default::default(),
         });
         let w = binding.clone();
         let task = runtime.spawn(async move {
@@ -287,6 +415,47 @@ impl Feed {
             tokio::select! {biased; _=stop.wait_for(|v|*v)=>{}, _=worker::run(w)=>{}}
         });
         Self { binding, task }
+    }
+    pub(crate) fn set_viewing(&self, callback: OwnerCheck) {
+        let _ = self.binding.viewing.set(callback);
+    }
+    pub(crate) fn set_owner_check(&self, callback: OwnerCheck) {
+        let _ = self.binding.owner.set(callback);
+    }
+    /// Reader emits only verified active -> successful unread transitions. A
+    /// positive change supersedes the previous revision; an empty one revokes it.
+    pub(crate) fn completed_handle(&self) -> Completed {
+        let weak = Arc::downgrade(&self.binding);
+        Arc::new(move |target, revision| {
+            let Some(b) = weak.upgrade() else { return };
+            if ResourceId::parse(target).is_err()
+                || (!revision.is_empty() && !projection::id(revision))
+            {
+                return;
+            }
+            let viewing = b.viewing("done", target);
+            let Ok(mut p) = b.policy() else { return };
+            if b.live().is_err() || !p.verified_scope(&b.server, b.epoch, &b.subject) {
+                return;
+            }
+            let old = b
+                .local()
+                .known
+                .iter()
+                .filter(|(_, n)| n.detail == "done" && n.target == target && n.business != revision)
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            b.withdraw(&mut p, &old);
+            if !revision.is_empty() {
+                b.stage(
+                    &mut p,
+                    "status",
+                    &projection::Notice::done(target, revision),
+                    true,
+                    viewing,
+                );
+            }
+        })
     }
     pub(crate) fn hint_handle(&self) -> Hint {
         let hints = self.binding.hints.clone();
@@ -345,10 +514,9 @@ impl Feed {
         }
     }
     /// No URL, credential, private title, text, target or server identifier reaches the OS.
-    /// The enum-like category is for local audio selection only, never the OS payload.
+    /// The only public label is an allowlisted tool name and a local, random short code.
     pub(crate) fn system_notifications(&self) -> Vec<SystemNotice> {
         let b = &self.binding;
-        let Ok(mut p) = b.policy() else { return vec![] };
         if b.live().is_err() {
             b.local().claims.clear();
             return vec![];
@@ -356,7 +524,13 @@ impl Feed {
         let claims = std::mem::take(&mut b.local().claims);
         let mut out = Vec::new();
         for (aid, domain) in claims {
-            let visible = p.device_state().0 && p.visible_panes(&b.server) > 0;
+            let Some(n) = b.local().known.get(&aid).cloned() else {
+                continue;
+            };
+            // Do not call a reader while holding either the feed or policy lock.
+            let viewing = b.viewing(n.detail, &n.target);
+            let Ok(mut p) = b.policy() else { return vec![] };
+            let visible = p.device_state().0 && viewing;
             if !p.allowed(&b.server, domain)
                 || (domain == "chat" && !p.allowed(&b.server, "status"))
             {
@@ -380,10 +554,28 @@ impl Feed {
                 && v["notification"]["actionId"].as_str() == Some(&aid)
                 && b.live().is_ok()
             {
+                let mut l = b.local();
+                let Some(known) = l.known.get_mut(&aid).filter(|n| v["detail"] == n.detail) else {
+                    continue;
+                };
+                let mut request_label = None;
+                if kind == "waiting"
+                    && known.detail == "permission"
+                    && v["canDecide"] == true
+                    && b.net.secure()
+                {
+                    if let (Some(offer), Some(revision)) = (&known.offer, v["revision"].as_u64()) {
+                        known.issued = Some((Instant::now(), revision));
+                        request_label = Some(format!("{} #{}", offer.tool, &aid[..8]));
+                    }
+                }
                 out.push(SystemNotice {
                     action_id: aid,
                     sound: v["sound"] == true,
                     kind,
+                    detail: known.detail,
+                    can_decide: request_label.is_some(),
+                    request_label,
                 });
             }
         }
@@ -426,7 +618,8 @@ impl Feed {
             }
         }
         json!({"domains":view,"summaries":summary,"git":"unsupportedBackgroundRoute","tasks":"unsupportedBackgroundRoute",
-            "done":"unsupportedOwnershipEvidence","reviewNotices":"countOnly","outline":"foregroundWebOnly","readOnly":true})
+            "done":"unreadTransition","reviewNotices":"countOnly","outline":"personalInbox",
+            "readOnly":true,"nativeDecisions":"singlePermissionOnly"})
     }
 }
 impl Drop for Feed {

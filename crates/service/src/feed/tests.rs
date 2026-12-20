@@ -28,6 +28,9 @@ struct TestNet {
     reads: Mutex<Vec<ReadRoute>>,
     atts: Mutex<Value>,
     activity: Mutex<Value>,
+    detail: Mutex<Value>,
+    writes: Mutex<Vec<(String, PermissionDecision)>>,
+    write_error: Mutex<Option<NetError>>,
     unread: Mutex<Value>,
     room: Mutex<Value>,
     error: Mutex<Option<NetError>>,
@@ -42,6 +45,9 @@ impl Default for TestNet {
             reads: Mutex::default(),
             atts: Mutex::new(page(vec![])),
             activity: Mutex::new(page(vec![])),
+            detail: Mutex::default(),
+            writes: Mutex::default(),
+            write_error: Mutex::default(),
             unread: Mutex::new(json!({"dmTotal":0,"dmTotalCapped":false,"byRoom":{}})),
             room: Mutex::new(json!({"messages":[],"hasMore":false,"nextBeforeSeq":null})),
             error: Mutex::default(),
@@ -60,6 +66,29 @@ impl Transport for TestNet {
         } else {
             Ok(())
         }
+    }
+    fn secure(&self) -> bool {
+        true
+    }
+    fn detail(&self, route: ReadRoute) -> Returned<'_> {
+        self.read(route)
+    }
+    fn decide<'a>(
+        &'a self,
+        request: &'a ResourceId,
+        verb: PermissionDecision,
+        allowed: &'a (dyn Fn() -> bool + Sync),
+    ) -> Sent<'a> {
+        Box::pin(async move {
+            if !allowed() {
+                return Err(NetError::PolicyDenied);
+            }
+            self.writes
+                .lock()
+                .unwrap()
+                .push((request.as_str().to_owned(), verb));
+            self.write_error.lock().unwrap().map_or(Ok(()), Err)
+        })
     }
     fn read(&self, route: ReadRoute) -> Returned<'_> {
         Box::pin(async move {
@@ -80,12 +109,20 @@ impl Transport for TestNet {
             }
             Ok(match route {
                 ReadRoute::HumanAttention { .. } => self.atts.lock().unwrap().clone(),
+                ReadRoute::HumanAttentionDetail { .. } => self.detail.lock().unwrap().clone(),
                 ReadRoute::Notifications { .. } => self.activity.lock().unwrap().clone(),
                 ReadRoute::NotificationCounts => {
                     json!({"unreadActivities":2,"activitiesLowerBound":false})
                 }
                 ReadRoute::ChatUnread => self.unread.lock().unwrap().clone(),
                 ReadRoute::ChatMessages { .. } => self.room.lock().unwrap().clone(),
+                ReadRoute::Document {
+                    narrator,
+                    limit: 1,
+                    window: connector_net::Window::Tail,
+                } => {
+                    json!({"messages":[{"narratorId":narrator.as_str(),"content":"never return this"}]})
+                }
                 ReadRoute::KnowledgeReviewCount => json!({"count":4,"capped":true}),
                 _ => panic!("unexpected route"),
             })
@@ -115,6 +152,7 @@ impl Env {
             "alice".into(),
             net.clone(),
             rx,
+            None,
         );
         // Drive one production cycle at a time; only its local monotonic hint budget uses this clock.
         f.task.abort();
@@ -263,7 +301,7 @@ async fn recipient_and_attention_must_match_and_only_live_new_events_ring() {
     assert_eq!(ids[0].kind, "waiting");
     assert_eq!(
         serde_json::to_value(&ids[0]).unwrap(),
-        json!({"actionId":ids[0].action_id,"sound":true,"kind":"waiting"})
+        json!({"actionId":ids[0].action_id,"sound":true,"kind":"waiting","detail":"permission","canDecide":false})
     );
     assert!(e.f.system_notifications().is_empty());
     assert_eq!(e.inbox().len(), 2);
@@ -321,6 +359,43 @@ async fn fresh_dm_requires_current_user_activity_room_id_message_watermark_and_n
 }
 
 #[tokio::test]
+async fn dm_read_or_explicit_deletion_withdraws_but_truncated_snapshots_do_not() {
+    for deleted in [false, true] {
+        let e = Env::new(true);
+        let mut s = Default::default();
+        e.tick(&mut s, 0).await;
+        *e.net.activity.lock().unwrap() = page(vec![activity_room("room", "msg")]);
+        *e.net.unread.lock().unwrap() =
+            json!({"dmTotal":1,"dmTotalCapped":false,"byRoom":{"room":1}});
+        *e.net.room.lock().unwrap() = json!({"messages":[message("room","msg",2,"other")],"hasMore":false,"nextBeforeSeq":null});
+        e.f.hint("chat:unread_changed");
+        e.tick(&mut s, 16).await;
+        e.tick(&mut s, 18).await;
+        let aid = e.f.system_actions().pop().unwrap();
+        *e.net.activity.lock().unwrap() = json!({"items":[],"nextCursor":"incomplete"});
+        *e.net.unread.lock().unwrap() = json!({"dmTotal":1,"dmTotalCapped":true,"byRoom":{}});
+        e.f.hint("chat:unread_changed");
+        e.tick(&mut s, 32).await;
+        assert!(e.f.withdrawn_actions().is_empty());
+        if deleted {
+            *e.net.activity.lock().unwrap() = page(vec![activity_room("room", "msg")]);
+            *e.net.unread.lock().unwrap() =
+                json!({"dmTotal":1,"dmTotalCapped":false,"byRoom":{"room":1}});
+            e.net.room.lock().unwrap()["messages"][0]["deletedAt"] =
+                json!("2026-12-18T04:05:06.000Z");
+        } else {
+            *e.net.activity.lock().unwrap() = page(vec![]);
+            *e.net.unread.lock().unwrap() = json!({"dmTotal":0,"dmTotalCapped":false,"byRoom":{}});
+        }
+        e.f.hint("chat:unread_changed");
+        e.tick(&mut s, 48).await;
+        e.tick(&mut s, 50).await;
+        assert_eq!(e.f.withdrawn_actions(), vec![aid]);
+        assert!(e.f.system_actions().is_empty());
+        assert!(e.inbox().is_empty());
+    }
+}
+#[tokio::test]
 async fn changing_the_domain_drops_blocked_get_before_any_followup_or_ingest() {
     let e = Env::new(true);
     e.set(json!({"chat":false}));
@@ -356,6 +431,7 @@ async fn watch_stop_drops_network_and_an_unauthorized_status_freezes_entire_bind
         b.subject.clone(),
         e.net.clone(),
         e.stop.subscribe(),
+        None,
     );
     tokio::time::timeout(Duration::from_secs(3), e.net.started.notified())
         .await
@@ -380,6 +456,7 @@ async fn watch_stop_drops_network_and_an_unauthorized_status_freezes_entire_bind
         b.subject.clone(),
         a.net.clone(),
         a.stop.subscribe(),
+        None,
     );
     tokio::time::timeout(Duration::from_secs(3), async {
         while !f.binding.local().access_lost {
@@ -449,7 +526,10 @@ fn malformed_or_cross_room_rows_are_never_read_watermarks() {
     reflected["kind"] = json!("reflection");
     let att = projection::attention(&page(vec![reflected])).unwrap();
     assert!(att
-        .targeted(&projection::activities(&page(vec![addressed("x", "tool")])).unwrap())
+        .targeted(
+            &projection::activities(&page(vec![addressed("x", "tool")])).unwrap(),
+            |_| false
+        )
         .is_empty());
 }
 
@@ -501,6 +581,7 @@ async fn verified_server_serves_exact_mount_readonly_http_into_local_inbox() {
         current.subject().into(),
         server,
         env.stop.subscribe(),
+        None,
     );
     tokio::time::timeout(Duration::from_secs(3), async {
         while env.inbox().is_empty() {
@@ -567,6 +648,558 @@ async fn cold_click_needs_foreground_fresh_recipient_and_a_real_match() {
     assert_eq!(e.net.reads.lock().unwrap().len(), n);
 }
 
+#[tokio::test]
+async fn upgrade_retains_dedup_but_does_not_invent_a_checkpoint_or_resurrect_approvals() {
+    let e = Env::new(true);
+    let aid = e.offer(true).await.action_id;
+    let db = rusqlite::Connection::open(e._dir.path().join("connector-policy.sqlite3")).unwrap();
+    db.execute_batch("DROP TABLE notice_baselines; PRAGMA user_version=1;")
+        .unwrap();
+    drop(db);
+    let mut policy = PolicyStore::open(e._dir.path()).unwrap();
+    policy.dispatch_native(&json!({"op":"device.update","foreground":true,"locked":false,"eligible":true,"online":true,"powerSaving":false,"notificationPermission":true})).unwrap();
+    policy.dispatch_native(&json!({"op":"device.scope","serverId":"server","visiblePanes":0,"userId":"alice","authEpoch":1,"selected":true,"verified":true})).unwrap();
+    assert_eq!(
+        policy
+            .dispatch(&json!({"op":"inbox.list","serverId":"server"}))
+            .unwrap()["items"][0]["actionId"],
+        aid
+    );
+    assert_eq!(policy.dispatch_native(&json!({"op":"inbox.baseline","serverId":"server","userId":"alice","authEpoch":1,"domain":"status","record":false})).unwrap()["ready"],false);
+    let f = Feed::start_inner(
+        Arc::new(Mutex::new(policy)),
+        "server".into(),
+        1,
+        "alice".into(),
+        e.net.clone(),
+        e.stop.subscribe(),
+        None,
+    );
+    f.task.abort();
+    worker::cycle(&f.binding, &mut Default::default(), Instant::now())
+        .await
+        .unwrap();
+    assert!(f.system_actions().is_empty());
+    assert_eq!(
+        f.decide(&aid, PermissionDecision::Approve).await["status"],
+        "unavailable"
+    );
+    assert!(e.net.writes.lock().unwrap().is_empty());
+}
+#[tokio::test]
+async fn durable_baseline_suppresses_history_then_only_rings_new_facts_after_cold_start() {
+    let e = Env::new(true);
+    e.add("old", "oldTool", "oldRequest");
+    e.tick(&mut Default::default(), 0).await;
+    let old = e.inbox()[0]["actionId"].as_str().unwrap().to_owned();
+    assert!(e.f.system_actions().is_empty());
+    let reopen = |epoch| {
+        let mut p = PolicyStore::open(e._dir.path()).unwrap();
+        p.dispatch_native(&json!({"op":"device.update","foreground":false,"locked":false,"eligible":true,"online":true,"powerSaving":false,"notificationPermission":true})).unwrap();
+        p.dispatch_native(&json!({"op":"device.scope","serverId":"server","visiblePanes":0,"userId":"alice","authEpoch":epoch,"selected":true,"verified":true})).unwrap();
+        let f = Feed::start_inner(
+            Arc::new(Mutex::new(p)),
+            "server".into(),
+            epoch,
+            "alice".into(),
+            e.net.clone(),
+            e.stop.subscribe(),
+            None,
+        );
+        f.task.abort();
+        f
+    };
+    let next = reopen(1);
+    *e.net.atts.lock().unwrap() = page(vec![]);
+    *e.net.activity.lock().unwrap() = page(vec![]);
+    e.add("new", "newTool", "newRequest");
+    worker::cycle(&next.binding, &mut Default::default(), Instant::now())
+        .await
+        .unwrap();
+    assert_eq!(next.withdrawn_actions(), vec![old]);
+    assert_eq!(next.system_actions().len(), 1);
+    let duplicate = reopen(1);
+    worker::cycle(&duplicate.binding, &mut Default::default(), Instant::now())
+        .await
+        .unwrap();
+    assert!(duplicate.system_actions().is_empty());
+    let other_epoch = reopen(2);
+    e.add("two", "twoTool", "twoRequest");
+    worker::cycle(
+        &other_epoch.binding,
+        &mut Default::default(),
+        Instant::now(),
+    )
+    .await
+    .unwrap();
+    assert!(other_epoch.system_actions().is_empty());
+}
+#[tokio::test]
+async fn completion_is_scoped_to_one_narrator_one_revision_and_retracts_on_read() {
+    let e = Env::new(true);
+    let done = e.f.completed_handle();
+    done("one", "10");
+    done("one", "10");
+    done("two", "10");
+    let list = e.f.system_notifications();
+    assert_eq!(list.len(), 2);
+    assert!(list
+        .iter()
+        .all(|n| n.kind == "done" && n.detail == "done" && !n.can_decide));
+    let mut s = Default::default();
+    e.tick(&mut s, 0).await;
+    assert!(e.f.withdrawn_actions().is_empty());
+    done("one", "");
+    assert_eq!(e.f.withdrawn_actions(), vec![list[0].action_id.clone()]);
+    done("one", "10"); // a late scan is not a new completion
+    assert!(e.f.system_actions().is_empty());
+    done("two", "2026-12-19T01:02:03.000Z");
+    assert_eq!(e.f.withdrawn_actions(), vec![list[1].action_id.clone()]);
+    let newer = e.f.system_actions().pop().unwrap();
+    foreground(&e);
+    assert_eq!(
+        e.f.activate(&newer).await,
+        json!({"status":"open","targetId":"two","targetKind":"narrator"})
+    );
+    assert_eq!(e.inbox().len(), 1);
+}
+#[tokio::test]
+async fn foreground_only_suppresses_the_narrator_being_viewed() {
+    let e = Env::new(true);
+    foreground(&e);
+    e.policy().dispatch_native(&json!({"op":"device.scope","serverId":"server","visiblePanes":1,"userId":"alice","authEpoch":1,"selected":true,"verified":true})).unwrap();
+    e.f.set_viewing(Arc::new(|id| id == "current"));
+    let done = e.f.completed_handle();
+    done("current", "2");
+    done("other", "3");
+    let ids = e.f.system_actions();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(e.f.binding.local().known[&ids[0]].target, "other");
+}
+#[tokio::test]
+async fn personal_outline_works_without_narrator_or_tool_and_other_waits_require_recipient() {
+    let e = Env::new(true);
+    e.set(json!({"allowApprove":true}));
+    e.f.set_owner_check(Arc::new(|id| id == "mine"));
+    let mut s = Default::default();
+    e.tick(&mut s, 0).await;
+    let mut question = attention("member", "ask", "ask", true);
+    question["kind"] = json!("blocking_question");
+    question["toolName"] = json!("AskUserQuestion");
+    let mut plan = attention("member", "plan", "plan", true);
+    plan["kind"] = json!("plan_approval");
+    plan["toolName"] = json!("ExitPlanMode");
+    let q = |id: &str, n: &str| json!({"id":format!("question:{id}"),"requestId":id,"narratorId":n,"toolCallId":id,"source":"question","kind":"async_question","canAct":true});
+    let outline = |id: &str, kind: &str| json!({"id":format!("outline:{id}"),"requestId":id,"narratorId":"","toolCallId":"","source":"outline","kind":kind,"canAct":true});
+    *e.net.atts.lock().unwrap() = page(vec![
+        question,
+        plan,
+        q("ask", "mine"),
+        q("foreign", "other"),
+        outline("p:change", "outline_decision"),
+        outline("q:group", "outline_decision"),
+        outline("d:digest", "outline_digest"),
+    ]);
+    *e.net.activity.lock().unwrap() = page(vec![
+        addressed("member", "ask"),
+        addressed("member", "plan"),
+    ]);
+    e.f.hint("human_attention_changed");
+    e.tick(&mut s, 16).await;
+    let list = e.f.system_notifications();
+    assert_eq!(list.len(), 6);
+    assert_eq!(list.iter().filter(|n| n.detail == "question").count(), 2);
+    assert_eq!(list.iter().filter(|n| n.detail == "plan").count(), 1);
+    assert_eq!(list.iter().filter(|n| n.detail == "outline").count(), 3);
+    assert!(list
+        .iter()
+        .all(|n| n.kind == "waiting" && !n.can_decide && n.request_label.is_none()));
+    assert!(e.net.writes.lock().unwrap().is_empty());
+    *e.net.atts.lock().unwrap() = json!({"items":[],"nextCursor":"more"});
+    e.f.hint("human_attention_changed");
+    e.tick(&mut s, 32).await;
+    assert!(e.f.withdrawn_actions().is_empty());
+    *e.net.atts.lock().unwrap() = page(vec![]);
+    e.f.hint("human_attention_changed");
+    e.tick(&mut s, 48).await;
+    assert_eq!(e.f.withdrawn_actions().len(), 6);
+    assert!(e.inbox().is_empty());
+}
+fn ordinary() -> Value {
+    let mut item = attention("owner", "req_1", "req_1", true);
+    item["toolName"] = json!("Read");
+    item["createdAt"] = json!("2026-12-18T11:11:11.000Z");
+    item["blocking"] = json!(true);
+    item
+}
+fn ordinary_detail() -> Value {
+    json!({"item":ordinary(),"permission":{"ownerNarratorId":"owner","id":"req_1","toolName":"Read",
+        "toolUseId":"use_1","inputJson":{"file_path":"private path"}}})
+}
+impl Env {
+    async fn offer(&self, enabled: bool) -> SystemNotice {
+        self.set(json!({"allowApprove":enabled}));
+        let mut schedule = Default::default();
+        self.tick(&mut schedule, 0).await;
+        *self.net.atts.lock().unwrap() = page(vec![ordinary()]);
+        *self.net.activity.lock().unwrap() = page(vec![addressed("owner", "req_1")]);
+        *self.net.detail.lock().unwrap() = ordinary_detail();
+        self.f.hint("human_attention_changed");
+        self.tick(&mut schedule, 16).await;
+        assert!(!self
+            .net
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| matches!(r, ReadRoute::HumanAttentionDetail { .. })));
+        let mut notices = self.f.system_notifications();
+        assert_eq!(notices.len(), 1);
+        let notice = notices.pop().unwrap();
+        assert_eq!(notice.can_decide, enabled);
+        assert_eq!(
+            notice.request_label,
+            enabled.then(|| format!("Read #{}", &notice.action_id[..8]))
+        );
+        assert!(!json!(&notice).to_string().contains("owner"));
+        assert!(!json!(&notice).to_string().contains("private"));
+        notice
+    }
+}
+#[cfg(debug_assertions)]
+#[test]
+fn native_dispatch_spends_one_claim_via_the_verified_mounted_http_route() {
+    use connector_net::{fixtures::SyntheticReply, Network};
+    const SERVER: &str = "aabbccddeeff00112233445566778899";
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = PolicyStore::open(dir.path()).unwrap();
+    p.dispatch_native(&json!({"op":"device.update","foreground":true,"locked":false,"eligible":true,"online":true,"powerSaving":false,"notificationPermission":true})).unwrap();
+    p.dispatch_native(&json!({"op":"device.scope","serverId":SERVER,"visiblePanes":0,"userId":"alice","authEpoch":1,"selected":true,"verified":true})).unwrap();
+    p.dispatch(&json!({"op":"policy.set","scope":"server","serverId":SERVER,"expectedRevision":0,"patch":{
+        "background":true,"notifyDone":false,"autoFollowActive":false,"autoFollowUnread":false,"allowApprove":true}})).unwrap();
+    p.dispatch_native(&json!({"op":"inbox.baseline","serverId":SERVER,"userId":"alice","authEpoch":1,"domain":"status","record":true})).unwrap();
+    let reply = |method: &str, rel: &str, body: Value| {
+        SyntheticReply::json(
+            method,
+            &format!("/tenant/api/{rel}"),
+            200,
+            &body.to_string(),
+        )
+        .unwrap()
+    };
+    let addressed = page(vec![addressed("owner", "req_1")]);
+    let script = vec![
+        reply("GET", "health", json!({"status":"ok","version":"fixture"})),
+        reply(
+            "GET",
+            "auth/status",
+            json!({"hasUsers":true,"registrationOpen":false}),
+        ),
+        reply("GET", "auth/me", json!({"id":"alice"})),
+        reply(
+            "GET",
+            "narrators/human-attention?limit=40",
+            json!({"items":[],"nextCursor":"resume"}),
+        ),
+        reply(
+            "GET",
+            "narrators/human-attention?limit=40&cursor=resume",
+            page(vec![ordinary()]),
+        ),
+        reply(
+            "GET",
+            "notifications?status=unread&limit=40",
+            addressed.clone(),
+        ),
+        reply(
+            "GET",
+            "notifications/unread-count",
+            json!({"unreadActivities":1,"activitiesLowerBound":false}),
+        ),
+        reply("GET", "notifications?status=unread&limit=40", addressed),
+        reply(
+            "GET",
+            "narrators/human-attention/permission:req_1",
+            ordinary_detail(),
+        ),
+        reply(
+            "POST",
+            "narrators/permissions/req_1/approve",
+            json!({"ok":true}),
+        ),
+    ];
+    let services = crate::Services::new(
+        dir.path(),
+        Arc::new(Mutex::new(p)),
+        Network::scripted_fixture(script).unwrap(),
+    )
+    .unwrap();
+    services
+        .select(
+            SERVER,
+            "https://connector-fixture.invalid/tenant/",
+            1,
+            Some("alice"),
+        )
+        .unwrap();
+    assert_eq!(
+        services.restore(SERVER, 1, b"nfs_fixture", true, |_| Ok(())),
+        0
+    );
+    let scope = services.core.scope(SERVER).unwrap();
+    let feed = scope
+        .state
+        .lock()
+        .unwrap()
+        .private
+        .as_ref()
+        .unwrap()
+        .feed
+        .clone();
+    services
+        .driver
+        .run(async move {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while feed.binding.local().claims.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+        })
+        .unwrap()
+        .unwrap();
+    let actions = json!({"op":"service.actions","serverId":SERVER,"authEpoch":1});
+    let batch = services.native(&actions).unwrap();
+    let notification = &batch["notifications"][0];
+    assert_eq!(notification["canDecide"], true);
+    assert_eq!(notification["detail"], "permission");
+    assert_eq!(
+        services.native(&actions).unwrap()["notifications"],
+        json!([])
+    );
+    let command = json!({"op":"service.decision","serverId":SERVER,"authEpoch":1,"actionId":notification["actionId"],"verb":"approve"});
+    assert!(services.request(&command).is_err());
+    for (k, v) in [
+        ("verb", json!("reply")),
+        ("actionId", json!("fake")),
+        ("authEpoch", json!(2)),
+        ("targetId", json!("other")),
+        ("answers", json!({})),
+    ] {
+        let mut forged = command.clone();
+        forged[k] = v;
+        assert!(services.native(&forged).is_err());
+    }
+    assert_eq!(
+        services.native(&command).unwrap(),
+        json!({"status":"success","retry":false})
+    );
+    assert_eq!(services.native(&command).unwrap()["status"], "unavailable");
+    assert_eq!(
+        services.native(&actions).unwrap()["withdrawnActionIds"],
+        json!([notification["actionId"]])
+    );
+}
+#[tokio::test]
+async fn ordinary_permission_has_one_gesture_and_no_replay_across_verbs() {
+    for verb in [PermissionDecision::Approve, PermissionDecision::Deny] {
+        let e = Env::new(true);
+        let aid = e.offer(true).await.action_id;
+        foreground(&e);
+        let response = e.f.decide(&aid, verb).await;
+        assert_eq!(response, json!({"status":"success","retry":false}));
+        assert_eq!(
+            e.net.writes.lock().unwrap().as_slice(),
+            &[("req_1".to_owned(), verb)]
+        );
+        assert_eq!(e.inbox()[0]["resolved"], true);
+        assert_eq!(e.inbox()[0]["writeState"], "success");
+        assert_eq!(e.f.withdrawn_actions(), vec![aid.clone()]);
+        let n = e.net.reads.lock().unwrap().len();
+        assert_eq!(
+            e.f.decide(&aid, PermissionDecision::Deny).await["status"],
+            "unavailable"
+        );
+        assert_eq!(e.net.reads.lock().unwrap().len(), n);
+        assert_eq!(e.net.writes.lock().unwrap().len(), 1);
+    }
+}
+#[tokio::test]
+async fn disabled_or_expired_or_unclaimed_never_reaches_network() {
+    for mode in [
+        "off",
+        "changed",
+        "expired",
+        "cold",
+        "withdrawn",
+        "locked",
+        "oldEpoch",
+        "unverified",
+        "background",
+    ] {
+        let e = Env::new(true);
+        let aid = e.offer(mode != "off").await.action_id;
+        if mode != "background" {
+            foreground(&e);
+        }
+        match mode {
+            "changed" => e.set(json!({"allowApprove":false})),
+            "expired" => {
+                e.f.binding
+                    .local()
+                    .known
+                    .get_mut(&aid)
+                    .unwrap()
+                    .issued
+                    .as_mut()
+                    .unwrap()
+                    .0 -= DECISION_TTL
+            }
+            "cold" => e.f.binding.local().known.clear(),
+            "withdrawn" => e.f.deny_target("owner"),
+            "locked" => {
+                e.policy()
+                    .dispatch_native(&json!({"op":"device.update","locked":true}))
+                    .unwrap();
+            }
+            "oldEpoch" => {
+                e.policy().dispatch_native(&json!({"op":"device.scope","serverId":"server","visiblePanes":0,"userId":"alice","authEpoch":2,"verified":true,"selected":true})).unwrap();
+            }
+            "unverified" => e.net.ready.store(false, Ordering::Release),
+            _ => (),
+        }
+        let n = e.net.reads.lock().unwrap().len();
+        assert_eq!(
+            e.f.decide(&aid, PermissionDecision::Deny).await["status"],
+            "unavailable",
+            "{mode}"
+        );
+        assert_eq!(e.net.reads.lock().unwrap().len(), n, "{mode}");
+        assert!(e.net.writes.lock().unwrap().is_empty(), "{mode}");
+    }
+}
+#[tokio::test]
+async fn changed_permission_questions_reflections_and_foreign_owners_never_write() {
+    for (path, value) in [
+        ("/item/kind", json!("reflection")),
+        ("/item/kind", json!("plan_approval")),
+        ("/item/kind", json!("blocking_question")),
+        ("/item/source", json!("question")),
+        ("/item/toolName", json!("Bash")),
+        ("/item/createdAt", json!("2026-12-19T11:11:11.000Z")),
+        ("/item/canAct", json!(false)),
+        ("/item/toolCallId", json!("other")),
+        ("/permission/id", json!("other")),
+        ("/permission/toolName", json!("ExitPlanMode")),
+        ("/permission/ownerNarratorId", json!("other")),
+        ("/permission/inputJson", json!({"requiresInput":true})),
+        ("/permission/inputJson", json!({"_planRoot":"secret"})),
+        ("/permission/inputJson", json!(null)),
+    ] {
+        let e = Env::new(true);
+        let aid = e.offer(true).await.action_id;
+        foreground(&e);
+        *e.net.detail.lock().unwrap().pointer_mut(path).unwrap() = value;
+        assert_eq!(
+            e.f.decide(&aid, PermissionDecision::Approve).await["status"],
+            "unavailable",
+            "{path}"
+        );
+        assert!(e.net.writes.lock().unwrap().is_empty(), "{path}");
+        assert_eq!(e.inbox()[0]["writeState"], "");
+    }
+}
+#[tokio::test]
+async fn resolved_or_missing_recipient_and_canceled_read_can_never_spend_the_tap() {
+    for mode in ["missing", "resolved", "read", "changedOwner", "cancelled"] {
+        let e = Env::new(true);
+        let aid = e.offer(true).await.action_id;
+        foreground(&e);
+        match mode {
+            "missing" => *e.net.activity.lock().unwrap() = page(vec![]),
+            "resolved" => {
+                e.net.activity.lock().unwrap()["items"][0]["sourceState"] = json!("resolved")
+            }
+            "read" => e.net.activity.lock().unwrap()["items"][0]["readAt"] = json!(42),
+            "changedOwner" => {
+                *e.net.activity.lock().unwrap() = page(vec![addressed("foreign", "req_1")])
+            }
+            _ => e.net.stall.store(true, Ordering::Release),
+        }
+        let decide = e.f.decide(&aid, PermissionDecision::Deny);
+        if mode == "cancelled" {
+            tokio::pin!(decide);
+            tokio::select! { biased; _ = &mut decide => panic!("expected a pending read"), _ = e.net.started.notified() => () }
+            assert_eq!(
+                e.f.decide(&aid, PermissionDecision::Approve).await["status"],
+                "unavailable"
+            );
+            e.stop.send_replace(true);
+            assert_eq!(decide.await["status"], "unavailable");
+        } else {
+            assert_eq!(decide.await["status"], "unavailable");
+        }
+        assert!(e.net.writes.lock().unwrap().is_empty());
+        assert!(!e
+            .net
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| matches!(r, ReadRoute::HumanAttentionDetail { .. })));
+        assert_eq!(e.f.withdrawn_actions(), vec![aid]);
+    }
+}
+#[tokio::test]
+async fn uncertain_transport_is_durably_spent_never_rearmed_by_replayed_pages() {
+    let e = Env::new(true);
+    let aid = e.offer(true).await.action_id;
+    foreground(&e);
+    *e.net.write_error.lock().unwrap() = Some(NetError::Timeout);
+    assert_eq!(
+        e.f.decide(&aid, PermissionDecision::Approve).await,
+        json!({"status":"unknown","retry":false,"fallback":"inbox"})
+    );
+    assert_eq!(e.inbox()[0]["writeState"], "uncertain");
+    let mut next = Default::default();
+    e.tick(&mut next, 0).await;
+    assert!(e.f.system_notifications().is_empty());
+    assert_eq!(
+        e.f.decide(&aid, PermissionDecision::Approve).await["status"],
+        "unavailable"
+    );
+    assert_eq!(e.net.writes.lock().unwrap().len(), 1);
+}
+#[tokio::test]
+async fn same_binding_can_resume_a_gesture_once_but_cannot_extend_its_lifetime() {
+    let e = Env::new(true);
+    let aid = e.offer(true).await.action_id;
+    let b = &e.f.binding;
+    let issued = b.local().known[&aid].issued;
+    e.stop.send_replace(true);
+    foreground(&e);
+    let (_tx, rx) = watch::channel(false);
+    let resumed = Feed::start_inner(
+        b.policy.clone(),
+        "server".into(),
+        1,
+        "alice".into(),
+        e.net.clone(),
+        rx,
+        Some(&e.f),
+    );
+    resumed.task.abort();
+    assert_eq!(resumed.binding.local().known[&aid].issued, issued);
+    assert_eq!(
+        resumed.decide(&aid, PermissionDecision::Approve).await["status"],
+        "success"
+    );
+    assert_eq!(
+        e.f.decide(&aid, PermissionDecision::Approve).await["status"],
+        "unavailable"
+    );
+    assert_eq!(e.net.writes.lock().unwrap().len(), 1);
+}
 #[tokio::test]
 async fn cold_chat_click_matches_one_room_and_original_message_without_touching_read_watermark() {
     let e = Env::new(true);

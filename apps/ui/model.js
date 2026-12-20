@@ -16,7 +16,7 @@
     back: ['paneId'], tile: ['ratio'], movePane: ['paneId','slot'], detachPane: ['paneId'], nativeLogin: ['serverId'],
     nativeRestore: ['serverId'], nativeMfa: ['serverId','method'], 'layout.get': [], 'layout.save': ['revision','layout'],
     'layout.reset': ['revision'], 'layout.savePreset':['revision','slot'], 'layout.restorePreset':['revision','slot'], 'layout.removePreset':['revision','slot'],
-    restoreLayout: ['revision'], 'network.get': [], 'network.set': ['proxy','credentials'], 'policy.get': ['scope','serverId'],
+    restoreLayout: ['revision'], 'network.get': [], 'network.inspect': ['url'], 'network.set': ['proxy','credentials'], 'policy.get': ['scope','serverId'],
     'policy.set': ['scope','serverId','expectedRevision','patch'], 'policy.reset': ['scope','serverId','expectedRevision'],
     'inbox.list': ['serverId'], 'inbox.view': ['actionId'], 'assets.usage': ['serverId'], 'assets.clear': ['serverId'],
     'assets.gc': ['serverId'], 'service.status':['serverId'],
@@ -55,6 +55,7 @@
       if (Object.hasOwn(args,'ratio') && !(Number.isInteger(args.ratio) && args.ratio >= 20 && args.ratio <= 80)) throw fail('invalidRequest');
       if (Object.hasOwn(args,'method') && !['totp','backup'].includes(args.method)) throw fail('invalidRequest');
       if ((Object.hasOwn(args,'revision') && !number(args.revision)) || (Object.hasOwn(args,'expectedRevision') && !number(args.expectedRevision))) throw fail('invalidRequest');
+      if (op === 'network.inspect') mount(args.url); // Validate, but preserve the original host spelling for Rust.
       if (op === 'network.set') {
         const route = proxy(args.proxy);
         args = Object.hasOwn(args,'credentials') ? {proxy:route,credentials:proxyCredentials(route.mode,args.credentials)} : {proxy:route};
@@ -141,7 +142,8 @@
   function serverView(x) {
     if (!record(x) || !id(x.id) || !number(x.authEpoch) || !x.authEpoch || !cleanText(x.name, 96) || typeof x.selected !== 'boolean' || ![null,'logout','remove'].includes(x.cleanup) || !(x.userId === null || cleanText(x.userId, 512))) throw fail('invalidCoreReply');
     // Do not copy the profile, private filesystem paths, tokens or extra host fields into the view.
-    return {id:x.id, name:x.name, url:mount(x.url), userId:x.userId, selected:x.selected, cleanup:x.cleanup, authEpoch:x.authEpoch};
+    const url = mount(x.url);
+    return {id:x.id, name:x.name, url, warnHttp:url.startsWith('http:') && x.warnHttp !== false, userId:x.userId, selected:x.selected, cleanup:x.cleanup, authEpoch:x.authEpoch};
   }
   function paneView(x) {
     if (!record(x) || !id(x.serverId) || !id(x.paneId) || !['left','right'].includes(x.slot) || typeof x.ready !== 'boolean' || (x.detached !== undefined && typeof x.detached !== 'boolean')) throw fail('invalidCoreReply');

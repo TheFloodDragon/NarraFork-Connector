@@ -17,22 +17,22 @@ STANDARD_EDITION = ROOT / "apps/android/app/src/main/java/dev/narrafork/connecto
 BUNDLED_EDITION = ROOT / "apps/android/embedded/src/main/java/dev/narrafork/connector/BundledBrowserEdition.kt"
 CORE = ROOT / "crates/policy/src/lib.rs"
 BACKGROUND_ONLY = {"background", "status", "messages", "chat", "review"}
-ALERTS_ONLY = {"notifyWaiting", "notifyChat", "sound"}
+ALERTS_ONLY = {"notifyDone", "notifyWaiting", "notifyChat", "sound", "allowApprove"}
 FOREGROUND_CONDITIONS = {"pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving"}
-AUTOMATIC_TRACKING = {"autoFollowActive", "hotLimit", "activityLimit"}
+AUTOMATIC_TRACKING = {"autoFollowActive", "autoFollowUnread", "hotLimit", "activityLimit"}
 AVAILABLE_DEVICE = {
     "restoreSelected", "pauseAll", "unmeteredOnly", "chargingOnly", "respectPowerSaving",
     "theme", "language", "reduceMotion", "restoreLayout", "maxPanes", "shortcutMode", "privateBudgetMiB",
     "preloadWebPage", "backgroundWebRendering",
 }
 AVAILABLE_SHARED = {
-    "background", "autoFollowActive", "status", "messages", "chat", "review", "notifyWaiting", "notifyChat", "sound", "cacheMessages",
+    "background", "autoFollowActive", "autoFollowUnread", "status", "messages", "chat", "review", "notifyDone", "notifyWaiting", "notifyChat", "sound", "allowApprove", "cacheMessages",
     "messageBudgetMiB", "retentionDays", "offlineLeaseMinutes", "hotLimit", "activityLimit",
 }
 # Shared across platforms, but retired from presentation only; Rust still reads historical overrides.
 RETIRED = {
     "git", "tasks", "prefetch", "gitLimit", "gitIntervalSeconds", "taskIntervalSeconds", "publicBudgetMiB", "accelerate",
-    "notifyDone", "notifyReview", "allowApprove", "quietEnabled", "quietStart", "quietEnd",
+    "notifyReview", "quietEnabled", "quietStart", "quietEnd",
 }
 # These Rust policies describe desktop windows, hotkeys, and shell audio controls.
 WINDOWS_ONLY = {
@@ -69,7 +69,7 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         rows = re.findall(r'^\s*(device|shared)\s*\(\s*"(\w+)"', android, re.MULTILINE)
         scoped = {key: ("device" if kind == "global" else "shared") for kind, key in entries}
         android_keys = {key for _, key in rows}
-        self.assertEqual(len(android_keys), 29, "Retired quiet policies stay readable but have no presentation entry")
+        self.assertEqual(len(android_keys), 32, "Every implemented cross-platform preference has one Android entry")
         rust_keys = set(scoped)
         self.assertEqual(rust_keys - android_keys, WINDOWS_ONLY | RETIRED, "Classify every hidden or retired policy explicitly")
         self.assertEqual(android_keys - rust_keys, set(), "Android references an undefined Rust policy")
@@ -79,16 +79,16 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         classifications = (AVAILABLE_DEVICE, AVAILABLE_SHARED, WINDOWS_ONLY, RETIRED)
         self.assertEqual(rust_keys, set().union(*classifications), "Every Rust key must be classified")
         self.assertEqual(sum(map(len, classifications)), len(rust_keys), "A key has more than one classification")
-        self.assertEqual(len(RETIRED), 14)
+        self.assertEqual(len(RETIRED), 12)
 
     def test_every_shared_policy_has_an_explicit_harmony_presentation_or_compatibility_class(self):
         rust = RUST.read_text(encoding="utf-8")
         table = re.search(r"^const DEFS\b.*?=\s*&\[(.*?)^\];", rust, re.MULTILINE | re.DOTALL).group(1)
         keys = set(re.findall(r'\b(?:global|both|cap)\s*\(\s*"(\w+)"', table))
-        self.assertEqual(len(keys), 66)
+        self.assertEqual(len(keys), 67)
         harmony = (ROOT / 'apps/harmony/entry/src/main/ets/pages/PreferencePanel.ets').read_text(encoding="utf-8")
         available = {'theme', 'language', 'restoreSelected', 'pauseAll', 'unmeteredOnly', 'privateBudgetMiB',
-                     'autoFollowActive', 'cacheMessages', 'messageBudgetMiB', 'retentionDays', 'offlineLeaseMinutes', 'hotLimit', 'activityLimit'}
+                     'autoFollowActive', 'autoFollowUnread', 'cacheMessages', 'messageBudgetMiB', 'retentionDays', 'offlineLeaseMinutes', 'hotLimit', 'activityLimit'}
         retired_audio = {'soundVolumeDone', 'soundToneDone', 'soundVolumeReview', 'soundToneReview'}
         retired = RETIRED | retired_audio
         compatibility = {'chargingOnly'}
@@ -103,11 +103,12 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         self.assertIn('private legacyCharging(', harmony)
         self.assertIn('private recoverCharging()', harmony)
         self.assertIn("core.patchSettings('',revision,{chargingOnly:null})", harmony)
-        advanced_body = re.search(r"private advanced\(key: string\): boolean\s*\{\s*return \[(.*?)\]\.includes\(key\);", harmony, re.DOTALL)
+        advanced_body = re.search(r"private advanced\(key: string\): boolean\s*\{[^}]*?return \[(.*?)\]\.includes\(key\);", harmony, re.DOTALL)
         self.assertIsNotNone(advanced_body)
+        self.assertIn('settings[key]?.advanced', harmony)
         advanced = set(re.findall(r"'([^']+)'", advanced_body.group(1)))
         self.assertEqual(advanced, {'pauseAll', 'unmeteredOnly', 'hotLimit', 'activityLimit', 'privateBudgetMiB', 'messageBudgetMiB', 'retentionDays'})
-        self.assertEqual(available - advanced, {'theme', 'language', 'restoreSelected', 'autoFollowActive', 'cacheMessages', 'offlineLeaseMinutes'})
+        self.assertEqual(available - advanced, {'theme', 'language', 'restoreSelected', 'autoFollowActive', 'autoFollowUnread', 'cacheMessages', 'offlineLeaseMinutes'})
         self.assertNotIn('policy.reset', harmony)
         self.assertNotIn('rebuild', harmony)
 
@@ -229,7 +230,7 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         activity = ACTIVITY.read_text(encoding="utf-8")
         factory = re.search(r'fun android\(.*?^        \)', android, re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(factory)
-        for fact in ('nativeMessageBackground = false', 'nativeMessageNotifications = false',
+        for fact in ('nativeMessageBackground = true', 'nativeMessageNotifications = true',
                      'keyboardShortcuts = false', 'restoreLayout = !bundledBrowser',
                      'parallelPanes = !bundledBrowser && wideLayout'):
             self.assertIn(fact, factory.group(0))
@@ -241,7 +242,12 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         self.assertIn('const val bundled = false', STANDARD_EDITION.read_text(encoding="utf-8"))
         self.assertIn('const val bundled = true', BUNDLED_EDITION.read_text(encoding="utf-8"))
         facts = kotlin_function(activity, 'facts')
-        self.assertIn('"eligible" to false', facts)
+        self.assertIn('syncFacts(this, foreground, locked(), online,', facts)
+        self.assertIn('backgroundEligible()', facts)
+        scheduler = (ACTIVITY.parent / 'NativeSyncJob.kt').read_text(encoding='utf-8')
+        self.assertIn('"eligible" to eligible', scheduler)
+        self.assertIn('if (locked || !online) return false', scheduler)
+        self.assertIn('isBackgroundRestricted', scheduler)
         self.assertNotIn('settingsCapabilities', facts, "Presentation must not change actual device eligibility")
 
     def test_all_settings_paths_share_the_same_capability_filter(self):
@@ -267,7 +273,10 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         self.assertIn('if (!supported(item, server, capabilities)) return@mapNotNull null', kotlin_function(android, 'keys'))
         matches = kotlin_function(android, 'matches')
         self.assertIn('if (group !in groups(server, rows, capabilities)) return false', matches)
-        self.assertIn('keys(group, server, rows, capabilities).flatMap', matches)
+        self.assertIn('visibleKeys = keys(group, server, rows, capabilities)', matches)
+        self.assertIn('visibleKeys.any { matchesKey(it, term) }', matches)
+        for check in ('row.has("supported")', 'groupFor(item.key, row)', 'row.has("advanced")'):
+            self.assertIn(check, kotlin_function(android, 'keys'))
         self.assertIn('keys(group, server, rows, capabilities).isNotEmpty()', kotlin_function(android, 'groups'))
         self.assertIn('byKey.values.filter { supported(it, server, capabilities) }', kotlin_function(android, 'resetKeys'))
 
@@ -285,11 +294,12 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         for code in ('notSelected', 'pausedAll', 'locked', 'offline', 'metered', 'notCharging',
                      'powerSaving', 'identityUnverified', 'globalCeiling'):
             self.assertIn(f'"{code}"', reasons)
-        for code in ('backgroundOff', 'ineligible', 'quietHours', 'notificationPermissionDenied'):
-            self.assertNotIn(f'"{code}"', reasons)
+        for code in ('backgroundOff', 'ineligible', 'notificationPermissionDenied'):
+            self.assertIn(f'"{code}"', reasons)
+        self.assertNotIn('"quietHours"', reasons)
         self.assertIn('本机已暂停所有服务器的自动跟踪', reasons)
-        self.assertIn('仅限制前台自动发现/跟踪，不阻断人工阅读', native)
-        self.assertIn('These conditions and session limits restrict only foreground automatic discovery/tracking, not manual reading.', native)
+        self.assertIn('不阻断手动阅读', native)
+        self.assertIn('not manual reading.', native)
         for key in FOREGROUND_CONDITIONS:
             self.assertRegex(android, rf'device\("{key}", "[^"]*自动跟踪')
         core = CORE.read_text(encoding="utf-8")
@@ -315,16 +325,18 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         self.assertIn('device("preloadWebPage"', android)
         self.assertIn('device("backgroundWebRendering"', android)
 
-    def test_global_notifications_still_serve_web_tasks_and_legacy_actions_stay_reachable(self):
+    def test_global_notifications_serve_native_events_and_legacy_actions_stay_reachable(self):
         android = ANDROID.read_text(encoding="utf-8")
         native = NATIVE.read_text(encoding="utf-8")
-        self.assertIn('!server && group in setOf(SettingsGroup.CONNECTION, SettingsGroup.NOTIFICATIONS, SettingsGroup.ABOUT)', kotlin_function(android, 'groups'))
+        self.assertIn('!server && group == SettingsGroup.NOTIFICATIONS && capabilities.nativeMessageNotifications', kotlin_function(android, 'groups'))
         actions = kotlin_function(native, 'categoryActions')
         self.assertIn('s == null && category == SettingsGroup.NOTIFICATIONS', actions)
-        self.assertIn('用于网页后台任务，不启用原生消息提醒。', actions)
-        self.assertIn('For web background tasks; does not enable native message alerts.', actions)
+        self.assertNotIn('网页后台任务', actions)
+        self.assertIn('a.notifications.allowed()', actions)
         permission = kotlin_function(native, 'notificationPermission')
-        self.assertIn('允许 Android 显示网页后台任务的系统通知，不会启用原生消息提醒。', permission)
+        self.assertNotIn('网页后台任务', permission)
+        self.assertIn('android.Manifest.permission.POST_NOTIFICATIONS', permission)
+        self.assertNotIn('WebTaskService', permission)
         self.assertIn('a.notifications.requestPermission(a)', permission)
         self.assertIn('Settings.ACTION_APP_NOTIFICATION_SETTINGS', permission)
         self.assertIn('if (category == SettingsGroup.SYNC && server != null) legacyStreaming(p, server)', native)
@@ -449,7 +461,7 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         jvm = JVM_TEST.read_text(encoding="utf-8")
         self.assertIn('for (bundled in listOf(false, true)) for (wide in listOf(false, true))', jvm)
         self.assertIn('SettingsCapabilities.android(bundledBrowser = bundled, wideLayout = wide)', jvm)
-        for name in ('androidCapabilitiesNeverClaimNativeBackgroundAlertsOrShortcuts',
+        for name in ('androidCapabilitiesExposeNativeSyncAndAlertsButNeverKeyboardShortcuts',
                      'androidEditionWidthAndScopeFilterOnlyUnsupportedPolicies',
                      'androidForegroundConditionsAndLimitsStayVisibleWithoutBackgroundEligibility',
                      'androidServerScopeAndEditingPermissionsRemainIndependentOfCapabilities',
@@ -460,8 +472,8 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
                      'androidResetStillRejectsMalformedReturnedHiddenRowsAndInventory'):
             self.assertIn(f'@Test fun {name}()', jvm)
         self.assertIn('for (server in listOf(false, true))', jvm)
-        self.assertIn('assertEquals(if (bundled) 18 else if (wide) 20 else 19', jvm)
-        self.assertIn('assertEquals(7, visible(true, rows, capabilities).size)', jvm)
+        self.assertIn('assertEquals(if (bundled) 29 else if (wide) 31 else 30', jvm)
+        self.assertIn('assertEquals(18, visible(true, rows, capabilities).size)', jvm)
 
 
 
@@ -509,8 +521,8 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         native = NATIVE.read_text(encoding="utf-8")
         search = kotlin_function(android, 'searchRows')
         for check in ('query.trim().lowercase(Locale.ROOT)', 'groups(server, rows, capabilities).flatMap',
-                      'keys(group, server, rows, capabilities).filter', 'matchesKey(key, term)',
-                      'isAdvanced(key)', 'SearchRow(group, key, isAdvanced(key))'):
+                      'keys(group, server, rows, capabilities).mapNotNull', 'matchesKey(key, term)',
+                      'isAdvanced(key, row)', 'SearchRow(group, key, advanced)'):
             self.assertIn(check, search)
         for forbidden in ('override', '.opt("value")', '.put(', 'editable('):
             self.assertNotIn(forbidden, search)

@@ -150,6 +150,7 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
     if ((screen==='server' || screen==='settings' && id!==null) && !state.servers.some(s=>s.id===id)) return;
     if ($('dialog').open) closeDialog(false);
     const from=state.screen;
+    if (screen !== 'server' || tab !== 'reader' || id !== state.selected || noticeNarrator) state.resumeTarget = null;
     state.screen=screen;state.tab=Object.hasOwn(tabs,tab)?tab:'details';state.selected=screen==='server'||screen==='settings'?id:null;
     draw(noticeNarrator);const main=$('workspace');main.scrollTop=0;
     if(from==='server'||screen==='server'){main.classList.remove('changing');void main.offsetWidth;main.classList.add('changing');}
@@ -169,6 +170,8 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
     state.panes=state.panesKnown?pp.value:[];
     state.ratio=geometry.status==='fulfilled' && Number.isInteger(geometry.value?.ratio) && geometry.value.ratio>=20 && geometry.value.ratio<=80 ? geometry.value.ratio : null;
     state.focus=geometry.status==='fulfilled' && state.panes.some(p=>p.paneId===geometry.value?.focusedPane) ? geometry.value.focusedPane : null;
+    const readerOwner=selected();
+    if (!readerOwner?.selected || readerOwner.cleanup || state.resumeTarget?.scope !== settingsScope(readerOwner)) state.resumeTarget=null;
     if(state.selected && !selected()){
       state.selected=null;state.tab='details';
       if(state.screen==='settings'){
@@ -181,8 +184,9 @@ const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], 
   }
   let takingNotice=false, rerunNotice=false;
   async function consumeNotice(){
-    if(!native || !state.known || document.hidden || $('dialog').open)return;
-    if(takingNotice){rerunNotice=true;return;}takingNotice=true;
+    if(!native || !state.known || document.hidden)return;
+    if($('dialog').open){rerunNotice=true;return;}
+    if(takingNotice){rerunNotice=true;return;}takingNotice=true;rerunNotice=false;
     const ticket=state.view, load=state.load;
     try{
       const notice=await call('takeNotice');
@@ -277,7 +281,14 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
       if(s.cleanup){root.append(note(t('本站分区待清理。完成前不会挂载旧页面或显示私有数据。','This site is pending cleanup. Its old partition and private data are unavailable.'),'warning'));return;}
       if(state.tab==='details')drawServer(root,s);
       if(state.tab==='inbox')delegate(globalThis.NFPolicy?.renderInbox,root,s);
-      if(state.tab==='reader')delegate(globalThis.NFReader?.renderReader,root,s,{noticeNarrator});
+      if(state.tab==='reader') {
+        // Only retain the selected ID for this exact live binding, never prior body text or a handle.
+        const scope=settingsScope(s), ticket=state.view;
+        delegate(globalThis.NFReader?.renderReader,root,s,{
+          noticeNarrator, resumeNarrator:state.resumeTarget?.scope===scope ? state.resumeTarget.id : null,
+          onReaderTarget:id=>{if(ticket===state.view && !document.hidden && scope===settingsScope(selected()))state.resumeTarget=id ? {scope,id} : null;}
+        });
+      }
       if(state.tab==='assets')delegate(globalThis.NFReader?.renderAssets,root,s);
     }
   }
@@ -377,7 +388,7 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     details.firstChild.append(button(t('重命名','Rename'),'pencil',()=>serverDialog(s),'icon-btn',true));
     details.append(facts([[t('挂载地址','Mount address'),s.url],[t('绑定身份','Bound account'),account(s)],[t('连接选择','Connection selection'),status(s)]]),
       el('p','subtle',t('已选连接不代表服务器在线或账号已验证。','Selected for connection does not mean online or verified.')));
-    if(s.url.startsWith('http://'))details.append(note(t('HTTP 服务：未加密，仅用于可信网络。','HTTP service: unencrypted; use only on trusted networks.'),'warning'));
+    if(s.warnHttp)details.append(note(t('HTTP 服务：未加密，仅用于可信网络。','HTTP service: unencrypted; use only on trusted networks.'),'warning'));
     grid.append(details);
     const web=section(t('原站工作区','Original site'));web.classList.add('surface-card');
     web.append(el('p','subtle',t('关闭原页不会退出账号或清除网站数据。','Closing the original page keeps its account and site data.')));
@@ -463,7 +474,18 @@ if(state.screen!=='settings'||state.selected!==null)return;
     const [nameLabel,name]=field(s?t('显示名称','Display name'):t('显示名称（可选）','Display name (optional)'),'server-name','text','',192);
     if(!s){
       const http=note(t('HTTP 服务：未加密，仅用于可信网络。','HTTP service: unencrypted; use only on trusted networks.'),'warning');http.id='server-http-warning';http.setAttribute('role','status');http.hidden=true;url.setAttribute('aria-describedby',http.id);
-      url.addEventListener('input',()=>{http.hidden=!/^http:\/\//i.test(url.value.trim());});
+      let pending;
+      url.addEventListener('input',()=>{
+        clearTimeout(pending);http.hidden=true;
+        const draft=url.value.trim();
+        if(!/^http:/i.test(draft))return;
+        if(!native){http.hidden=false;return;}
+        pending=setTimeout(async()=>{
+          if(instance!==modalEpoch)return;
+          const result=await call('network.inspect',{url:draft}).catch(()=>null);
+          if(instance===modalEpoch&&url.value.trim()===draft)http.hidden=result?.warnHttp===false;
+        },150);
+      });
       form.append(urlLabel,http,el('p','subtle',t('保存地址不会连接服务器。','Saving the address does not connect to the server.')));
     }else{name.value=s.name;form.append(el('p','subtle',s.url));}
     form.append(nameLabel);const err=el('p','error');err.hidden=true;err.setAttribute('role','alert');form.append(err);
@@ -534,6 +556,9 @@ if(prefs.shortcutMode!=='disabled'&&e.isTrusted&&!e.isComposing&&e.keyCode!==229
   // A return to visibility re-reads host state; ordinary focus changes do not rebuild the page.
   if(native){
     let readerHidden=false;
+    // Focus can precede the native /me and item checks. The event carries no target.
+    window.addEventListener('connector:notice-ready',consumeNotice);
+    $('dialog').addEventListener('close',()=>{if(rerunNotice)consumeNotice();});
     const refreshVisible=()=>{if(!document.hidden){readerHidden=false;refresh({appearance:true});}};
     window.addEventListener('focus',()=>{
       if(readerHidden || !state.known || !state.panesKnown)refreshVisible();

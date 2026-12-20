@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import call, patch
 
@@ -24,10 +25,33 @@ class DistributionMatrixTests(unittest.TestCase):
         self.assertEqual(data["variants"]["standalone"]["status"], "deferred")
         self.assertEqual(data["variants"]["standalone-baseline"]["status"], "deferred")
         self.assertEqual(data["variants"]["baseline"]["notApplicable"].keys(), {"harmony"})
+        self.assertEqual(data["version"], "0.2.0")
+        self.assertEqual(data["androidVersion"], {"versionCode": 5, "versionName": data["version"]})
+        self.assertEqual(data["harmonyVersionCode"], 2)
+
+    def test_platform_version_drift_is_rejected_before_build_staging(self):
+        data = matrix.validate_matrix()
+        for change in ({"version": "0.3.0"}, {"androidVersion": {"versionCode": 4, "versionName": "0.2.0"}},
+                       {"harmonyVersionCode": 1}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                matrix._validate_product({**data, **change})
+        self.assertEqual({matrix.application_version(platform, data) for platform in ("android", "windows", "harmony")},
+                         {data["version"]})
+
+    def test_stale_version_metadata_and_product_locks_are_rejected(self):
+        original = Path.read_text
+        for source in ("Cargo.toml", "Cargo.lock", "apps/windows/shell/Cargo.toml", "apps/windows/shell/Cargo.lock",
+                       "apps/windows/shell/tauri.conf.json", "apps/harmony/AppScope/app.json5",
+                       "apps/harmony/oh-package.json5", "apps/harmony/entry/oh-package.json5",
+                       "apps/android/gradle.properties"):
+            def stale(path, *args, **kwargs):
+                text = original(path, *args, **kwargs)
+                return text.replace("0.2.0", "0.1.0") if path == matrix.ROOT / source else text
+
+            with self.subTest(source=source), patch.object(Path, "read_text", stale), self.assertRaises(ValueError):
+                matrix.validate_matrix()
 
     def test_duplicate_rows_and_unknown_variants_are_rejected(self):
-        import json
-
         data = matrix.validate_matrix()
         data["ciMatrix"].append(dict(data["ciMatrix"][0]))
         with tempfile.TemporaryDirectory() as temporary:
@@ -71,14 +95,14 @@ class DistributionMatrixTests(unittest.TestCase):
 class ArtifactNamingTests(unittest.TestCase):
     def test_main_test_shell_and_installer_have_distinct_canonical_names(self):
         cases = [
-            (("0.3.0", "android", "standard", "arm64", "app", "debug"),
-             "NarraFork-Connector-0.3.0-android-standard-arm64-app-debug.apk"),
-            (("0.3.0", "android", "standard", "arm64", "test", "debug"),
-             "NarraFork-Connector-0.3.0-android-standard-arm64-test-debug.apk"),
-            (("0.1.0", "windows", "standard", "x64", "shell", "unsigned"),
-             "NarraFork-Connector-0.1.0-windows-standard-x64-shell-unsigned.exe"),
-            (("0.1.0", "windows", "baseline", "x64", "installer", "unsigned"),
-             "NarraFork-Connector-0.1.0-windows-baseline-x64-installer-unsigned.exe"),
+            (("0.2.0", "android", "standard", "arm64", "app", "debug"),
+             "NarraFork-Connector-0.2.0-android-standard-arm64-app-debug.apk"),
+            (("0.2.0", "android", "standard", "arm64", "test", "debug"),
+             "NarraFork-Connector-0.2.0-android-standard-arm64-test-debug.apk"),
+            (("0.2.0", "windows", "standard", "x64", "shell", "unsigned"),
+             "NarraFork-Connector-0.2.0-windows-standard-x64-shell-unsigned.exe"),
+            (("0.2.0", "windows", "baseline", "x64", "installer", "unsigned"),
+             "NarraFork-Connector-0.2.0-windows-baseline-x64-installer-unsigned.exe"),
         ]
         for identity, expected in cases:
             with self.subTest(identity=identity):
@@ -103,8 +127,8 @@ class ArtifactNamingTests(unittest.TestCase):
         self.assertTrue(all(not name.endswith(".zip") for name in names))
 
     def test_invalid_versions_roles_and_unimplemented_variants_are_rejected(self):
-        valid = ("0.3.0", "android", "standard", "arm64", "app", "debug")
-        for index, value in [(0, "../0.3.0"), (0, "0.3.0\n"), (0, True), (0, "x" * 81),
+        valid = ("0.2.0", "android", "standard", "arm64", "app", "debug")
+        for index, value in [(0, "../0.2.0"), (0, "0.2.0\n"), (0, True), (0, "x" * 81),
                              (1, "unknown"), (2, "standalone"), (2, "standalone-baseline"),
                              (3, "arm64-v8a"), (4, "installer"), (5, "signed"), (4, [])]:
             identity = list(valid)
@@ -112,24 +136,14 @@ class ArtifactNamingTests(unittest.TestCase):
             with self.subTest(identity=identity), self.assertRaises(ValueError):
                 matrix.artifact_name(*identity)
         with self.assertRaises(ValueError):
-            matrix.artifact_name("0.1.0", "windows", "baseline", "x64", "shell", "unsigned")
+            matrix.artifact_name("0.2.0", "windows", "baseline", "x64", "shell", "unsigned")
         with self.assertRaises(ValueError):
-            matrix.artifact_name("0.1.0", "harmony", "baseline", "arm64", "app", "unsigned")
+            matrix.artifact_name("0.2.0", "harmony", "baseline", "arm64", "app", "unsigned")
 
-    def test_platform_versions_are_read_without_unifying_them(self):
-        import json
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            windows = root / "apps/windows/shell/tauri.conf.json"
-            harmony = root / "apps/harmony/AppScope/app.json5"
-            windows.parent.mkdir(parents=True)
-            harmony.parent.mkdir(parents=True)
-            windows.write_text(json.dumps({"version": "1.2.3"}), encoding="utf-8")
-            harmony.write_text(json.dumps({"app": {"versionName": "2.3.4"}}), encoding="utf-8")
-            with patch.object(matrix, "ROOT", root):
-                self.assertEqual(matrix.application_version("android", {"androidVersion": {"versionName": "3.4.5"}}), "3.4.5")
-                self.assertEqual(matrix.application_version("windows"), "1.2.3")
-                self.assertEqual(matrix.application_version("harmony"), "2.3.4")
+    def test_platform_artifacts_use_the_single_product_version(self):
+        data = {"version": "1.2.3-beta.1+build.2"}
+        self.assertEqual({matrix.application_version(platform, data) for platform in ("android", "windows", "harmony")},
+                         {"1.2.3-beta.1+build.2"})
         self.assertIn("1.2.3-beta.1+build.2", matrix.artifact_name(
             "1.2.3-beta.1+build.2", "android", "standard", "arm64", "app", "debug"))
 
@@ -141,13 +155,20 @@ class ArtifactInspectionTests(unittest.TestCase):
         self.execution.start()
         self.addCleanup(self.execution.stop)
 
-    def staged(self, root, platform="android", role="app", companion=False):
+    def staged(self, root, platform="android", role="app", companion=False, hap_overrides=None):
         data = matrix.validate_matrix()
         arch = "x64" if platform == "windows" else "arm64"
         flavour = "debug" if platform == "android" else "unsigned"
         identity = (matrix.application_version(platform, data), platform, "standard", arch, role, flavour)
         name = matrix.artifact_name(*identity)
         payload = b"inert artifact inspection fixture"
+        if platform == "harmony":
+            app = {"bundleName": data["packageNames"][platform], "versionName": identity[0],
+                   "versionCode": data["harmonyVersionCode"], **(hap_overrides or {})}
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as archive:
+                archive.writestr("module.json", json.dumps({"app": app}))
+            payload = buffer.getvalue()
         (root / name).write_bytes(payload)
         record = {"schemaVersion": 1, "sourceCommit": "a" * 40, "runId": "123", "runAttempt": "1",
                   "platform": platform, "variant": "standard", "architecture": arch,
@@ -155,6 +176,10 @@ class ArtifactInspectionTests(unittest.TestCase):
                   "applicationId": data["packageNames"][platform] + (".debug" if platform == "android" else ""),
                   "signing": "debug-development" if platform == "android" else "unsigned-ci",
                   "artifact": name, "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+        if platform == "android":
+            record["versionCode"] = data["androidVersion"]["versionCode"]
+        elif platform == "harmony":
+            record["versionCode"] = data["harmonyVersionCode"]
         if companion:
             test = matrix.artifact_name(identity[0], platform, "standard", arch, "test", flavour)
             (root / test).write_bytes(b"inert test fixture")
@@ -178,6 +203,14 @@ class ArtifactInspectionTests(unittest.TestCase):
                 self.assertEqual(outputs["manifest_path"], manifest.as_posix())
                 self.assertEqual(bool(outputs["companion_path"]), companion)
                 self.assertTrue(all(not value.endswith(".zip") for value in outputs.values()))
+
+    def test_compiled_hap_identity_must_match_even_with_a_valid_hash(self):
+        for change in ({"versionName": "0.1.0"}, {"versionCode": 1}, {"bundleName": "org.narrafork.connector.test"}):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                _, _, target = self.staged(root, "harmony", hap_overrides=change)
+                with self.assertRaisesRegex(ValueError, "compiled HAP identity or version"):
+                    matrix.inspect_artifacts(root, target, "standard")
 
     def test_changed_bytes_extra_files_and_other_run_are_rejected(self):
         for change in ["bytes", "extra", "run", "name", "boolean-size"]:
@@ -217,7 +250,8 @@ class ArtifactInspectionTests(unittest.TestCase):
     def test_invalid_schema_identity_and_companion_are_rejected(self):
         for field, value in [("schemaVersion", True), ("applicationId", "wrong.application"),
                              ("architecture", "x64"), ("signing", "verified-release"),
-                             ("version", "999.0.0"), ("testArtifact", "../outside.apk")]:
+                             ("version", "999.0.0"), ("versionCode", 4),
+                             ("testArtifact", "../outside.apk")]:
             with self.subTest(field=field), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 manifest, record, target = self.staged(root)

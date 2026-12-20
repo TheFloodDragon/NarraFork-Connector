@@ -23,8 +23,8 @@ FIXTURE = """(() => {
   const activeProxy={mode:'direct'};
   const prefs={language:'en',theme:'light',reduceMotion:false,shortcutMode:'standard',maxPanes:6,restoreLayout:true};
   let policyRevision=1;
-  const overrides={[A]:{},[B]:{}}, defaults={...prefs,restoreSelected:false,background:false,status:true,messages:false,autoFollowActive:true,notifyDone:true,cacheMessages:true,allowApprove:false};
-  const inherited=new Set(['background','status','messages','autoFollowActive','notifyDone','cacheMessages','allowApprove']);
+  const overrides={[A]:{},[B]:{}}, defaults={...prefs,restoreSelected:false,background:false,status:true,messages:false,autoFollowActive:true,autoFollowUnread:true,notifyDone:true,cacheMessages:true,allowApprove:false};
+  const inherited=new Set(['background','status','messages','autoFollowActive','autoFollowUnread','notifyDone','cacheMessages','allowApprove']);
   const choices={theme:['system','light','dark'],language:['system','zh-CN','en'],shortcutMode:['standard','disabled']};
   function policySnapshot(q){
     if(q.scope!=='global'&&(q.scope!=='server'||!Object.hasOwn(overrides,q.serverId)))throw Error('unexpected policy scope');
@@ -61,6 +61,10 @@ FIXTURE = """(() => {
         if(window.holdDiagnostics)await new Promise(r=>window.finishDiagnostics=r);
         return ok({schema:1,version:'0.1.0',platform:'windows',architecture:'x86_64',capturedAt:1700000100,counts:{servers:2,selected:2,pendingCleanup:0,token:'exclude-me'},signedReleaseVerified:window.badDiagnostics ? true : null,path:'exclude-me',url:'https://private.invalid/'});
       }
+      case 'network.inspect':
+        if(q.url==='http://[fd00::1]/')await new Promise(r=>window.finishInspection=r);
+        window.lastInspected=q.url;
+        return ok({warnHttp:!['http://[fd00::1]/','http://192.168.1.2:8080/team/'].includes(q.url)});
       case 'network.get':return ok({proxy,activeProxy,restartRequired:JSON.stringify(proxy)!==JSON.stringify(activeProxy)});
       case 'network.set':proxy=q.proxy;window.lastProxyRequest=q;return ok({proxy,activeProxy,restartRequired:JSON.stringify(proxy)!==JSON.stringify(activeProxy)});
       case 'policy.get':return ok(policySnapshot(q));
@@ -75,7 +79,7 @@ FIXTURE = """(() => {
       case 'layout.save':if(q.revision!==revision)return {ok:false,error:'layout_revision_conflict'}; saved=q.layout;return ok({revision:++revision,layout:saved,withheld:false});
       case 'service.status':return ok({authEpoch:records.find(s=>s.id===q.serverId).authEpoch,verified:true,legacySocketConsent:streaming[q.serverId]});
       case 'reader.streaming':streaming[q.serverId]=q.allow;return ok({allowed:q.allow});
-      case 'reader.recent':return ok({items:[...recent[q.serverId].values()]});
+      case 'reader.recent':return ok({preparedUnread:['ready-now'],items:[...recent[q.serverId].values()]});
       case 'reader.forget':if(q.narratorId)recent[q.serverId].delete(q.narratorId);else recent[q.serverId].clear();return ok({forgotten:true});
       case 'reader.open':{const paneHandle=++nextHandle;readerPanes.set(paneHandle,{...q});window.lastReaderOpen=q;
         return ok({paneHandle,preview:{status:'firstSync'}});}
@@ -366,6 +370,21 @@ def management_fixture(browser, output):
     expect(page.locator('.slot.right')).to_contain_text('https://fixture.invalid/b/')
     assert set(page.evaluate('fixtureCalls')) == {'list', 'panes', 'paneGeometry', 'policy.get', 'takeNotice'}
     capture(page, output, 'synthetic-pair')
+    page.locator('#add-server').click()
+    draft, warning = page.locator('#server-url'), page.locator('#server-http-warning')
+    draft.fill('http://192.168.1.2:8080/team/')
+    page.wait_for_function("window.lastInspected==='http://192.168.1.2:8080/team/'")
+    expect(warning).to_be_hidden()
+    draft.fill('http://[fd00::1]/')
+    page.wait_for_function("typeof window.finishInspection==='function'")
+    draft.fill('http://localhost.example/')
+    expect(warning).to_be_visible()
+    page.evaluate('window.finishInspection()')
+    page.wait_for_function("window.lastInspected==='http://[fd00::1]/'")
+    expect(warning).to_be_visible()
+    draft.fill('https://fixture.invalid/')
+    expect(warning).to_be_hidden()
+    page.locator('#dialog-cancel').click()
     page.evaluate("window.fakeDownload={id:'e'.repeat(32),serverId:'a'.repeat(32),name:'notes.pdf',kind:'blob',status:'receiving',received:3072,total:null}")
     page.locator('#downloads-top').click()
     expect(page.locator('#page-title')).to_have_text('Download center')
@@ -401,6 +420,8 @@ def management_fixture(browser, output):
     page.locator('.rail-server').filter(has_text='Studio A').click()
     expect(page.locator('#page-body')).to_contain_text('HTTP service: unencrypted; use only on trusted networks.')
     page.locator('#tabs button').filter(has_text='Reader').click()
+    expect(page.get_by_role('button', name='ready-now')).to_be_visible()
+    assert 'reader.open' not in page.evaluate('fixtureCalls')
     page.get_by_label('Narrator ID').fill('demo')
     page.get_by_role('button',name='Read latest page').click()
     expect(page.locator('.reader-list')).to_contain_text('Fixture note for Studio A')
@@ -435,13 +456,16 @@ def management_fixture(browser, output):
     expect(page.locator('#tabs [aria-current=page]')).to_have_text('Inbox')
     expect(page.locator('#page-body')).to_contain_text('Inbox locked')
     page.evaluate("window.fixtureNotice={serverId:'a'.repeat(32),authEpoch:2,status:'open',targetKind:'narrator',targetId:'from_notice'}")
-    page.get_by_role('button', name='Refresh status').click()
+    page.evaluate("window.dispatchEvent(new Event('connector:notice-ready'))")
     expect(page.locator('#tabs [aria-current=page]')).to_have_text('Reader')
     expect(page.get_by_label('Narrator ID')).to_have_value('from_notice')
     expect(page.locator('.reader-list')).to_contain_text('Fixture note for Studio A')
     assert page.evaluate('lastReaderOpen') == {'op':'reader.open','serverId':'a'*32,'narratorId':'from_notice','manual':True}
     page.evaluate("window.dispatchEvent(new Event('connector:reader-inactive'))")
     expect(page.locator('.reader-list')).to_have_count(0)
+    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    expect(page.locator('.reader-list')).to_contain_text('Fixture note for Studio A')
+    assert page.evaluate('lastReaderOpen.manual') is False
     page.set_viewport_size({'width': 360, 'height': 740})
     expect(page.locator('#rail')).not_to_be_visible()
     expect(page.locator('main')).to_be_visible()

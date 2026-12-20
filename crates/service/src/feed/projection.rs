@@ -1,6 +1,6 @@
 //! Small, discardable projections of first-party GETs. Never forward notification previews,
 //! model text, paths, usernames, raw activity payloads or arbitrary links to the host.
-use connector_net::NetError;
+use connector_net::{AttentionId, Cursor, NetError, NotificationFilter, ReadRoute, ResourceId};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,7 +31,7 @@ fn items(v: &Value) -> Result<(&[Value], bool)> {
     let rows = v
         .get("items")
         .and_then(Value::as_array)
-        .filter(|r| r.len() <= PAGE)
+        .filter(|r| r.len() <= PAGE * MAX_PAGES)
         .ok_or(NetError::Protocol)?;
     let more = match v.get("nextCursor") {
         Some(Value::Null) => false,
@@ -41,6 +41,168 @@ fn items(v: &Value) -> Result<(&[Value], bool)> {
     Ok((rows, more))
 }
 
+/// Combine a bounded number of ACL-scoped pages. An incomplete scan never proves
+/// absence. A short or even empty human-attention page can still have a cursor.
+const MAX_PAGES: usize = 3;
+pub(super) async fn pages<F, Fut>(mut read: F, filter: Option<NotificationFilter>) -> Result<Value>
+where
+    F: FnMut(ReadRoute) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let mut cursor = None;
+    let mut seen = BTreeSet::new();
+    let mut all = Vec::new();
+    for _ in 0..MAX_PAGES {
+        let route = match filter {
+            Some(filter) => ReadRoute::Notifications {
+                filter,
+                cursor,
+                limit: PAGE as u16,
+            },
+            None => ReadRoute::HumanAttention {
+                cursor,
+                limit: PAGE as u16,
+            },
+        };
+        let mut v = read(route).await?;
+        let (rows, more) = items(&v)?;
+        if rows.len() > PAGE {
+            return Err(NetError::Protocol);
+        }
+        all.append(v["items"].as_array_mut().ok_or(NetError::Protocol)?);
+        let Some(next) = v["nextCursor"].as_str().filter(|_| more) else {
+            return Ok(json!({"items":all,"nextCursor":null}));
+        };
+        if !seen.insert(next.to_owned()) || (filter.is_some() && next.len() > 512) {
+            break;
+        }
+        cursor = Cursor::parse(next).ok();
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(json!({"items":all,"nextCursor":"truncated"}))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Offer {
+    pub tool: &'static str,
+    pub created: String,
+}
+impl Offer {
+    /// The ordinary pending tool call is itself the one-shot request (not a plan
+    /// revision, reflection, ask, permission rule or extension-defined operation).
+    pub fn parse(row: &Value) -> Option<Self> {
+        const TOOLS: &[&str] = &[
+            "Read",
+            "Glob",
+            "Grep",
+            "Edit",
+            "Write",
+            "Bash",
+            "WebFetch",
+            "StructView",
+            "StructSed",
+        ];
+        let tool = *TOOLS.iter().find(|&&name| row["toolName"] == name)?;
+        let req = field(row, "requestId")?;
+        let created = field(row, "createdAt")?;
+        if row["source"] != "permission"
+            || row["kind"] != "permission"
+            || row["id"] != format!("permission:{req}")
+            || row["toolCallId"] != req
+            || row["canAct"] != true
+            || row["blocking"] != true
+            || ResourceId::parse(req).is_err()
+            || ResourceId::parse(field(row, "narratorId")?).is_err()
+            || !creation_stamp(created)
+            || !plain(row)
+        {
+            return None;
+        }
+        Some(Self {
+            tool,
+            created: created.into(),
+        })
+    }
+}
+// The server's permissionStartedAt is an ISO UTC instant. Do not infer a
+// creation/version fence from arbitrary text containing a 'T' and 'Z'.
+fn creation_stamp(created: &str) -> bool {
+    let template: &[u8] = match created.len() {
+        20 => b"0000-00-00T00:00:00Z",
+        24 => b"0000-00-00T00:00:00.000Z",
+        _ => return false,
+    };
+    created.bytes().zip(template).all(|(actual, &pattern)| {
+        if pattern == b'0' {
+            actual.is_ascii_digit()
+        } else {
+            actual == pattern
+        }
+    })
+}
+// A new input, rule, changed plan or reflection needs its full interactive UI.
+fn plain(v: &Value) -> bool {
+    [
+        "tooLarge",
+        "requiresInput",
+        "requiresAnswer",
+        "requiresReview",
+        "mutable",
+        "backgroundTask",
+        "parked",
+    ]
+    .into_iter()
+    .all(|k| v.get(k).is_none_or(|v| v == false))
+        && [
+            "outline",
+            "plan",
+            "question",
+            "questions",
+            "answers",
+            "reflection",
+            "reflectionDeadline",
+            "updatedPlan",
+            "_planRoot",
+            "_planSeq",
+            "_planBaseSeq",
+            "revision",
+            "version",
+        ]
+        .into_iter()
+        .all(|k| v[k].is_null())
+        && v["mode"] != "outline"
+        && v.get("pending").is_none_or(|value| value == true)
+        && v.get("canAct").is_none_or(|value| value == true)
+        && v.get("status").is_none_or(|value| value == "pending")
+        && v.get("resolved").is_none_or(|value| value == false)
+}
+pub(super) fn exact_permission(v: &Value, n: &Notice) -> bool {
+    let i = &v["item"];
+    let p = &v["permission"];
+    let Some(offer) = n.offer.as_ref() else {
+        return false;
+    };
+    plain(v)
+        && plain(p)
+        && plain(&p["inputJson"])
+        && Offer::parse(i).as_ref() == Some(offer)
+        && i["narratorId"] == n.target
+        && i["requestId"] == n.business
+        && p["ownerNarratorId"] == n.target
+        && p["id"] == n.business
+        && p["toolName"] == offer.tool
+        && field(p, "toolUseId").is_some()
+        && p["inputJson"].is_object()
+        && p.get("subagentNarratorId")
+            .is_none_or(|id| id.is_null() || id == &n.target)
+        && p.get("toolCallId").is_none_or(|id| id == &n.business)
+        && p.get("suggestions")
+            .is_none_or(|list| list.as_array().is_some_and(Vec::is_empty))
+}
+
+#[derive(Clone)]
 pub(super) struct Notice {
     pub kind: &'static str,
     pub detail: &'static str,
@@ -48,62 +210,121 @@ pub(super) struct Notice {
     pub business: String,
     pub target: String,
     pub seq: Option<u64>,
+    pub offer: Option<Offer>,
+}
+impl Notice {
+    pub fn done(target: &str, revision: &str) -> Self {
+        Self {
+            kind: "done",
+            detail: "done",
+            source: "activity",
+            business: revision.into(),
+            target: target.into(),
+            seq: None,
+            offer: None,
+        }
+    }
 }
 pub(super) struct Attention {
-    // Being able to act on a team narrator does not establish that the user was the recipient.
-    rows: Vec<(String, String, String, &'static str)>,
+    // Narrator ACL alone is not recipient evidence. Outline rows, unlike narrator
+    // rows, are already queried by the server for this person's exact inbox.
+    rows: Vec<(Notice, Option<String>)>,
     pub count: u64,
     pub partial: bool,
 }
+fn attention_row(row: &Value) -> Option<(Notice, Option<String>)> {
+    let req = field(row, "requestId")?;
+    let row_id = field(row, "id")?;
+    let source = row["source"].as_str()?;
+    if AttentionId::parse(row_id).is_err() || row_id != format!("{source}:{req}") {
+        return None;
+    }
+    let detail = match (source, row["kind"].as_str()?) {
+        ("permission", "permission") => "permission",
+        ("permission", "blocking_question") | ("question", "async_question") => "question",
+        ("permission", "plan_approval") => "plan",
+        ("permission", "reflection") => "reflection",
+        ("outline", "outline_decision") if req.starts_with("q:") || req.starts_with("p:") => {
+            "outline"
+        }
+        ("outline", "outline_digest") if req == "d:digest" => "outline",
+        _ => return None,
+    };
+    let (target, tool) = if source == "outline" {
+        // The session can be absent, hidden, or just the proposer. Never direct a
+        // person to the proposer as if it were the pending change or question.
+        let what = &row["outline"]["what"];
+        let expected = match &req[..2] {
+            "q:" => "questions",
+            "p:" => "pending",
+            _ => "digest",
+        };
+        if !what.is_null() && what != expected {
+            return None;
+        }
+        (row_id, None)
+    } else {
+        (
+            field(row, "narratorId")?,
+            Some(field(row, "toolCallId")?.to_owned()),
+        )
+    };
+    let business = match source {
+        "permission" => req.to_owned(),
+        // Question groups and digest IDs can recur. Use the server's bounded
+        // creation stamp as part of a notification identity, never as authority.
+        "outline" if !req.starts_with("p:") => match field(row, "createdAt") {
+            Some(created) => format!("{row_id}@{created}"),
+            None => row_id.to_owned(),
+        },
+        _ => row_id.to_owned(),
+    };
+    if !id(&business) {
+        return None;
+    }
+    Some((
+        Notice {
+            kind: "waiting",
+            detail,
+            source: "attention",
+            business,
+            target: target.into(),
+            seq: None,
+            offer: Offer::parse(row),
+        },
+        tool,
+    ))
+}
 pub(super) fn attention(v: &Value) -> Result<Attention> {
     let (rows, mut partial) = items(v)?;
-    let mut pending = BTreeSet::new();
-    let mut candidates = Vec::new();
+    let mut pending = BTreeMap::new();
+    let mut duplicate = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for row in rows {
-        let (Some(narrator), Some(req), Some(tool), Some(row_id), Some(can_act)) = (
-            field(row, "narratorId"),
-            field(row, "requestId"),
-            field(row, "toolCallId"),
-            field(row, "id"),
-            row.get("canAct").and_then(Value::as_bool),
-        ) else {
+        let (Some(row_id), Some(can_act)) = (field(row, "id"), row["canAct"].as_bool()) else {
             partial = true;
             continue;
         };
-        let (prefix, detail) = match (row["source"].as_str(), row["kind"].as_str()) {
-            (Some("permission"), Some("permission")) => ("permission", "permission"),
-            (Some("permission"), Some("blocking_question")) => ("permission", "question"),
-            (Some("question"), Some("async_question")) => ("question", "question"),
-            (Some("permission"), Some("plan_approval")) => ("permission", "plan"),
-            // A reflection is never reinterpreted as a pending approval or a normal wait.
-            (Some("permission"), Some("reflection")) => ("permission", "reflection"),
-            _ => {
-                partial = true;
-                continue;
-            }
+        if !seen.insert(row_id) {
+            partial = true;
+            duplicate.insert(row_id);
+            continue;
+        }
+        let Some(item) = attention_row(row) else {
+            partial = true;
+            continue;
         };
-        if row_id
-            .strip_prefix(prefix)
-            .and_then(|s| s.strip_prefix(':'))
-            != Some(req)
-        {
-            partial = true;
-            continue;
-        }
-        if !can_act {
-            continue;
-        }
-        if !pending.insert(row_id) {
-            partial = true;
-            continue;
-        }
-        if detail != "reflection" {
-            candidates.push((narrator.to_owned(), req.to_owned(), tool.to_owned(), detail));
+        if can_act && row["parked"] != true && row["backgroundTask"] != true {
+            pending.insert(row_id, item);
         }
     }
+    pending.retain(|id, _| !duplicate.contains(id));
     Ok(Attention {
-        rows: candidates,
         count: pending.len() as u64,
+        rows: pending
+            .into_values()
+            .filter(|(n, _)| n.detail != "reflection")
+            .collect(),
         partial,
     })
 }
@@ -111,6 +332,7 @@ pub(super) fn attention(v: &Value) -> Result<Attention> {
 #[derive(Default)]
 pub(super) struct Activities {
     permissions: BTreeSet<(String, String)>, // (decision-owner narrator, exact tool call)
+    deferred: BTreeSet<(String, String)>,    // original recipient when a blocking ask becomes async
     chats: BTreeSet<(String, String)>,       // (DM room, exact source message)
     pub partial: bool,
 }
@@ -136,10 +358,20 @@ pub(super) fn activity_page(v: &Value, unread_only: bool) -> Result<Activities> 
                 continue;
             }
         };
-        if (unread_only && read) || row["sourceState"] != "active" {
+        if unread_only && read {
             continue;
         }
+        let resolved = match row["sourceState"].as_str() {
+            Some("active") => false,
+            Some("resolved") if row["kind"] == "permission_request" => true,
+            Some("resolved" | "gone") => continue,
+            _ => {
+                out.partial = true;
+                continue;
+            }
+        };
         let Some(source) = field(row, "sourceKey") else {
+            out.partial = true;
             continue;
         };
         let link = &row["link"];
@@ -148,42 +380,74 @@ pub(super) fn activity_page(v: &Value, unread_only: bool) -> Result<Activities> 
                 if let Some(n) =
                     field(link, "narratorId").filter(|n| field(row, "narratorId") == Some(*n))
                 {
-                    out.permissions.insert((n.into(), source.into()));
+                    if resolved {
+                        out.deferred.insert((n.into(), source.into()));
+                    } else {
+                        out.permissions.insert((n.into(), source.into()));
+                    }
+                } else {
+                    out.partial = true;
                 }
             }
             (Some("chat_message"), Some("chat_room")) => {
                 if let Some(room) = field(link, "roomId") {
                     out.chats.insert((room.into(), source.into()));
+                } else {
+                    out.partial = true;
                 }
             }
-            _ => {}
+            (Some("subagent_message"), Some("narrator")) => {}
+            _ => out.partial = true,
         }
     }
     Ok(out)
 }
 impl Activities {
+    pub fn permits(&self, target: &str, request: &str) -> bool {
+        let key = (target.to_owned(), request.to_owned());
+        self.permissions.contains(&key) && !self.deferred.contains(&key)
+    }
+    pub fn has_chat(&self, target: &str, msg: &str) -> bool {
+        self.chats.contains(&(target.to_owned(), msg.to_owned()))
+    }
+    pub fn chat_keys(&self) -> Vec<Value> {
+        self.chats
+            .iter()
+            .map(|(r, m)| json!({"targetId":r,"businessId":m}))
+            .collect()
+    }
     pub fn room_candidates(&self) -> impl Iterator<Item = (&str, &str)> {
         self.chats.iter().map(|(r, m)| (r.as_str(), m.as_str()))
     }
 }
 impl Attention {
-    pub fn still_actionable(&self, request: &str, target: &str) -> bool {
+    pub fn keys(&self) -> Vec<Value> {
         self.rows
             .iter()
-            .any(|(n, r, _, _)| r == request && n == target)
+            .map(|(n, _)| json!({"targetId":n.target,"businessId":n.business}))
+            .collect()
     }
-    pub fn targeted(&self, recipient: &Activities) -> Vec<Notice> {
+    pub fn still_actionable(&self, known: &super::Known) -> bool {
+        self.rows.iter().any(|(n, _)| {
+            n.target == known.target
+                && n.business == known.business
+                && n.detail == known.detail
+                && n.offer == known.offer
+        })
+    }
+    pub fn targeted(&self, recipient: &Activities, owns: impl Fn(&str) -> bool) -> Vec<Notice> {
         self.rows
             .iter()
-            .filter(|(n, _, t, _)| recipient.permissions.contains(&(n.clone(), t.clone())))
-            .map(|(n, req, _, detail)| Notice {
-                kind: "waiting",
-                detail,
-                source: "attention",
-                business: req.clone(),
-                target: n.clone(),
-                seq: None,
+            .filter(|(n, tool)| match tool {
+                Some(t) => {
+                    let key = (n.target.clone(), t.clone());
+                    recipient.permits(&n.target, t)
+                        || (n.business.starts_with("question:")
+                            && (recipient.deferred.contains(&key) || owns(&n.target)))
+                }
+                None => n.detail == "outline",
             })
+            .map(|(n, _)| n.clone())
             .collect()
     }
 }
@@ -236,6 +500,7 @@ pub(super) struct ChatPage {
     pub rows: Vec<Value>,
     pub next: Option<u64>,
     pub invalidated: bool,
+    deleted: BTreeSet<String>,
     incoming: BTreeMap<String, u64>,
 }
 pub(super) fn chat_page(
@@ -258,6 +523,7 @@ pub(super) fn chat_page(
     let mut rows = Vec::with_capacity(messages.len());
     let mut last = 0;
     let mut ids = BTreeSet::new();
+    let mut deleted = BTreeSet::new();
     let mut invalidated = false;
     for m in messages {
         let seq = integer(&m["seq"])?;
@@ -273,6 +539,9 @@ pub(super) fn chat_page(
         rows.push(json!({"id":msg,"seq":seq}));
         if m.get("deletedAt") != Some(&Value::Null) {
             invalidated = true;
+            if m["deletedAt"].as_str().is_some_and(creation_stamp) || m["deletedAt"].is_u64() {
+                deleted.insert(msg.into());
+            }
             continue;
         }
         if m["kind"] == "text" && field(&m["sender"], "id").is_some_and(|sender| sender != subject)
@@ -289,10 +558,14 @@ pub(super) fn chat_page(
         rows,
         next,
         invalidated,
+        deleted,
         incoming,
     })
 }
 impl ChatPage {
+    pub fn deleted(&self, id: &str) -> bool {
+        self.deleted.contains(id)
+    }
     pub fn has_incoming(&self) -> bool {
         !self.incoming.is_empty()
     }
@@ -309,6 +582,7 @@ impl ChatPage {
                 business: msg.clone(),
                 target: room.into(),
                 seq: Some(*seq),
+                offer: None,
             })
             .into_iter()
             .collect()

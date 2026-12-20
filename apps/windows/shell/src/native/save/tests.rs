@@ -227,6 +227,7 @@ struct Fixture {
     loaded: Rc<Cell<usize>>,
     starting: Rc<Cell<usize>>,
     requests: Rc<RefCell<Vec<String>>>,
+    download_owner: Rc<Cell<bool>>,
     output: PathBuf,
     root: Directory,
     hwnd: HWND,
@@ -270,10 +271,12 @@ impl Fixture {
                 true
             })
             .unwrap();
+        let download_owner = Rc::new(Cell::new(true));
+        let gate = download_owner.clone();
         pane.bind_downloads(
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             &crate::network::BrowserProxy::direct(),
-            || true,
+            move || gate.get(),
         );
         pane.set_bounds(0, 0, 800, 440).unwrap();
         pump_until(|| {
@@ -309,13 +312,27 @@ impl Fixture {
                 log.borrow_mut().push(uri.clone());
                 let (body, content): (&[u8], _) = if uri == page || uri.starts_with(&format!("{page}?")) {
                     (br#"<!doctype html><meta charset=utf-8><title>Download fixture</title><script src='download.js'></script>"#,
-                     w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; script-src 'self'"))
+                     w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; frame-src 'self'"))
                 } else if uri == format!("{page}download.js") {
                     (br#"addEventListener('load',()=>{const mode=new URLSearchParams(location.search).get('save');
                         if(!mode)return;
-                        if(mode==='reserved'){const b=document.createElement('button');b.onclick=()=>{const tab=window.open('about:blank','_blank');if(!tab)return;setTimeout(()=>{tab.location.replace('api/fs/download?ticket=synthetic_file_12345678');tab.opener=null;},20);};document.body.append(b);return;}
+                        function ticket(){const a=document.createElement('a');
+                          a.href=mode==='frame-source'?'api/fs/download?ticket=synthetic_file_12345678':
+                            'api/storage/export/download?ticket='+(mode==='ticket-malformed'?'short':'synthetic_export_12345678');
+                          if(mode==='frame-source')a.target='_blank';else a.download='export.zip';
+                          a.rel=mode==='ticket-no-referrer'?'noreferrer':'noopener';
+                          if(mode==='ticket-no-referrer')a.referrerPolicy='no-referrer';
+                          document.body.append(a);a.click();a.remove();}
+                        if(window!==window.top){if(mode==='frame-source')setTimeout(()=>{ticket();parent.document.title='ticket:dispatched';},50);return;}
+                        if(mode==='frame-source'||mode==='reserved-frame'){const f=document.createElement('iframe');f.src=location.href;document.body.append(f);}
+                        if(mode==='frame-source')return;
+                        if(mode.startsWith('reserved')){const b=document.createElement('button');b.onclick=()=>{
+                          const tab=window.open('about:blank','_blank');if(!tab)return;
+                          if(mode==='reserved-stale')history.replaceState(null,'','?moved');
+                          setTimeout(()=>{tab.location.replace('api/fs/download?ticket=synthetic_file_12345678');tab.opener=null;document.title='ticket:dispatched';},mode==='reserved-slow'?5500:20);
+                        };document.body.append(b);return;}
+                        if(mode.startsWith('ticket')){setTimeout(()=>{ticket();if(mode==='ticket-duplicate')ticket();document.title='ticket:dispatched';},50);return;}
                         setTimeout(()=>{const bytes=new Uint8Array(mode==='empty'?0:262144);
-                        if(mode==='ticket'){const a=document.createElement('a');a.href='api/storage/export/download?ticket=synthetic_export_12345678';a.download='export.zip';a.rel='noopener';document.body.append(a);a.click();a.remove();return}
                         for(let i=0;i<bytes.length;i++)bytes[i]=i%251;
                         const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
                         a.download='fixture.bin';document.body.append(a);a.click();a.remove();},50)});"#,
@@ -355,6 +372,7 @@ impl Fixture {
             loaded,
             starting,
             requests,
+            download_owner,
             output,
             root,
             hwnd,
@@ -381,6 +399,47 @@ impl Fixture {
             core.Navigate(PCWSTR(url.as_ptr())).unwrap();
         }
         pump_until(|| self.loaded.get() > before);
+    }
+
+    fn core(&self) -> ICoreWebView2 {
+        unsafe {
+            self.pane
+                .as_ref()
+                .unwrap()
+                .0
+                .current()
+                .unwrap()
+                .CoreWebView2()
+                .unwrap()
+        }
+    }
+
+    fn title(&self) -> String {
+        string(|p| unsafe { self.core().DocumentTitle(p) }).unwrap_or_default()
+    }
+
+    fn evaluate(&self, expression: &str, gesture: bool) {
+        // Test-only input for an isolated local fixture, never production download authority.
+        let payload =
+            serde_json::json!({"expression":expression,"userGesture":gesture,"returnByValue":true});
+        let args: Vec<_> = payload.to_string().encode_utf16().chain(Some(0)).collect();
+        let done = Rc::new(Cell::new(false));
+        let reply = done.clone();
+        unsafe {
+            self.core()
+                .CallDevToolsProtocolMethod(
+                    w!("Runtime.evaluate"),
+                    PCWSTR(args.as_ptr()),
+                    &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                        move |_, _| {
+                            reply.set(true);
+                            Ok(())
+                        },
+                    )),
+                )
+                .unwrap();
+        }
+        pump_until(|| done.get());
     }
 
     fn begin(&self, mode: &str, filename: &str) -> PathBuf {
@@ -577,22 +636,73 @@ fn native_writer_rejects_replaced_staging_file_and_last_moment_revocation() {
 #[test]
 #[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
 fn real_http_ticket_anchor_gets_one_attachment_and_no_browser_replay() {
-    verify_ticket(false);
+    verify_ticket("ticket");
 }
 
 #[test]
 #[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
 fn real_nf_reserved_file_tab_becomes_one_download_without_a_popup() {
-    verify_ticket(true);
+    verify_ticket("reserved");
 }
 
-fn verify_ticket(reserved: bool) {
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn real_http_ticket_main_frame_with_an_unrelated_iframe() {
+    verify_ticket("reserved-frame");
+}
+
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn real_http_ticket_reserved_after_transient_activation_expires() {
+    verify_ticket("reserved-slow");
+}
+
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn real_http_ticket_without_referrer_uses_native_frame_identity() {
+    verify_ticket("ticket-no-referrer");
+}
+
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn real_http_ticket_duplicates_and_history_clear_never_redeem_again() {
+    verify_ticket("ticket-duplicate");
+}
+
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn real_http_ticket_download_center_cancel_cleans_and_keeps_a_record() {
+    verify_ticket("ticket-cancel");
+}
+
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn real_http_ticket_subframe_with_the_top_url_is_rejected() {
+    verify_ticket("frame-source");
+}
+
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn real_http_ticket_hidden_stale_and_revoked_sources_are_rejected() {
+    for mode in ["ticket-background", "reserved-stale", "ticket-owner-closed"] {
+        verify_ticket(mode);
+    }
+}
+
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn real_http_ticket_malformed_candidate_is_handled_without_a_job() {
+    verify_ticket("ticket-malformed");
+}
+
+fn verify_ticket(mode: &str) {
     use std::{
         io::{BufRead, BufReader},
         net::TcpListener,
         sync::mpsc,
         thread,
     };
+    queue::forget(None);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let entry = format!("http://{}/test/", listener.local_addr().unwrap());
     let f = Fixture::at(&entry);
@@ -600,6 +710,7 @@ fn verify_ticket(reserved: bool) {
     listener.set_nonblocking(true).unwrap();
     let server = thread::spawn(move || {
         let mut claims = 0;
+        let mut forwarded_credentials = false;
         let start = Instant::now();
         loop {
             match listener.accept() {
@@ -622,12 +733,17 @@ fn verify_ticket(reserved: bool) {
                     }
                     while line != "\r\n" {
                         line.clear();
-                        if reader.read_line(&mut line).unwrap() == 0 {
+                        if !matches!(reader.read_line(&mut line),Ok(n) if n>0) {
                             break;
                         }
+                        let header = line.to_ascii_lowercase();
+                        forwarded_credentials |= ["authorization:", "cookie:", "range:", "referer:"]
+                            .iter()
+                            .any(|name| header.starts_with(name));
                     }
                     drop(reader);
-                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=example.txt\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n").unwrap();
+                    // Cancellation may close the peer before the fixture writes its response.
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=example.txt\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     match stop_rx.recv_timeout(Duration::from_millis(10)) {
@@ -640,68 +756,123 @@ fn verify_ticket(reserved: bool) {
                 Err(e) => panic!("synthetic listener {e}"),
             }
         }
-        claims
+        (claims, forwarded_credentials)
     });
-    let path = f.output.join("user-chosen.txt");
-    SELECTIONS.with(|s| s.borrow_mut().push_back(Some(path.clone())));
-    if reserved {
-        f.visit("?save=reserved");
-        let core = unsafe {
-            f.pane
-                .as_ref()
-                .unwrap()
-                .0
-                .current()
-                .unwrap()
-                .CoreWebView2()
-                .unwrap()
-        };
-        // A test-only Chromium gesture drives the real button in our isolated local fixture.
-        let payload = serde_json::json!({"expression":"document.querySelector('button').click()","userGesture":true,"returnByValue":true});
-        let args: Vec<_> = payload.to_string().encode_utf16().chain(Some(0)).collect();
-        unsafe {
-            core.CallDevToolsProtocolMethod(
-                w!("Runtime.evaluate"),
-                PCWSTR(args.as_ptr()),
-                &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
-                    |_, _| Ok(()),
-                )),
-            )
-            .unwrap();
-        }
-    } else {
-        f.visit("?save=ticket");
-    }
-    let start = Instant::now();
-    pump_until(|| {
-        f.completed() > 0 || !f.failures().is_empty() || start.elapsed() >= Duration::from_secs(12)
-    });
-    let _ = stop_tx.send(());
-    let claims = server.join().unwrap();
-    assert_eq!(
-        f.completed(),
-        1,
-        "claims={claims} intercepted={} failures={:?} queue={}",
-        f.starting.get(),
-        f.failures(),
-        list()
+    let rejected = matches!(
+        mode,
+        "frame-source"
+            | "ticket-background"
+            | "reserved-stale"
+            | "ticket-owner-closed"
+            | "ticket-malformed"
     );
-    assert_eq!(claims, 1);
+    let canceling = mode == "ticket-cancel";
+    let path = f.output.join("user-chosen.txt");
+    if !rejected {
+        SELECTIONS.with(|s| {
+            s.borrow_mut().push_back((!canceling).then(|| path.clone()));
+        });
+    }
+    f.visit(&format!("?save={mode}"));
+    if mode == "ticket-background" {
+        f.pane.as_ref().unwrap().set_bounds(0, 0, 0, 0).unwrap();
+    }
+    if mode == "ticket-owner-closed" {
+        f.download_owner.set(false);
+    }
+    if mode == "reserved-frame" {
+        pump_until(|| f.pane.as_ref().unwrap().0.download_frames.get() > 0);
+    }
+    if mode.starts_with("reserved") {
+        f.evaluate("document.querySelector('button').click()", true);
+    }
+    if rejected {
+        pump_until(|| f.title() == "ticket:dispatched");
+        // Drain the native window request posted by the actual child/hidden document.
+        let at = Instant::now();
+        pump_until(|| at.elapsed() >= Duration::from_millis(250));
+        assert!(list()["items"].as_array().unwrap().is_empty());
+        assert!(!has_active());
+        f.pane.as_ref().unwrap().set_bounds(0, 0, 800, 440).unwrap();
+        f.download_owner.set(true);
+    } else if canceling {
+        pump_until(|| {
+            f.events
+                .borrow()
+                .iter()
+                .any(|e| matches!(e, NativeEvent::DownloadStarted))
+        });
+        let view = list();
+        assert_eq!(view["items"].as_array().unwrap().len(), 1);
+        assert_eq!(view["items"][0]["status"], "choosing");
+        let id = view["items"][0]["id"].as_str().unwrap().to_owned();
+        clear();
+        assert_eq!(list()["items"][0]["id"], id);
+        cancel_task(&id).unwrap();
+        cancel_task(&id).unwrap();
+        // A cancellation before headers never consumes the test-only picker selection.
+        SELECTIONS.with(|s| s.borrow_mut().clear());
+        f.done();
+        let view = list();
+        assert_eq!(view["items"][0]["status"], "canceled");
+        assert_eq!(view["items"][0]["canReveal"], false);
+        assert_eq!(f.completed(), 0);
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(&f.output).unwrap().count(), 0);
+    } else {
+        let start = Instant::now();
+        pump_until(|| {
+            f.completed() > 0 || !f.failures().is_empty() || start.elapsed() >= Duration::from_secs(12)
+        });
+        assert_eq!(f.completed(), 1, "mode={mode} queue={}", list());
+        f.done();
+        assert_eq!(fs::read(&path).unwrap(), b"hello");
+        let view = list();
+        assert_eq!(view["items"].as_array().unwrap().len(), 1);
+        assert_eq!(view["items"][0]["name"], "user-chosen.txt");
+        assert_eq!(view["items"][0]["status"], "completed");
+        assert_eq!(view["items"][0]["received"], 5);
+        assert!(view["items"][0]["total"].is_null());
+        assert_eq!(view["items"][0]["canReveal"], true);
+        for secret in ["synthetic_export", "synthetic_file", "http://", "downloads\\"] {
+            assert!(!view.to_string().contains(secret));
+        }
+        if mode == "ticket-duplicate" {
+            clear();
+            f.evaluate(
+                "const a=document.createElement('a');a.href='api/storage/export/download?ticket=synthetic_export_12345678';a.download='export.zip';document.body.append(a);a.click();a.remove();",
+                false,
+            );
+            let at = Instant::now();
+            pump_until(|| at.elapsed() >= Duration::from_millis(250));
+            assert!(!has_active());
+            assert!(list()["items"].as_array().unwrap().is_empty());
+        }
+    }
+    f.done();
+    let _ = stop_tx.send(());
+    let (claims, forwarded_credentials) = server.join().unwrap();
+    if rejected {
+        assert_eq!(claims, 0, "mode={mode}");
+    } else if canceling {
+        assert!(claims <= 1, "canceling must never retry");
+    } else {
+        assert_eq!(claims, 1, "mode={mode}");
+    }
+    assert!(!forwarded_credentials);
+    assert_eq!(
+        f.starting.get(),
+        0,
+        "ticket handoffs do not start a browser download"
+    );
+    assert!(f.failures().is_empty(), "{:?}", f.failures());
+    assert!(!f.pane.as_ref().unwrap().0.closed.get());
     assert!(
         !f.events
             .borrow()
             .iter()
             .any(|e| matches!(e, NativeEvent::PopupRequested(_)))
     );
-    f.done();
-    assert_eq!(fs::read(&path).unwrap(), b"hello");
-    let view = list();
-    assert_eq!(view["items"][0]["name"], "user-chosen.txt");
-    assert_eq!(view["items"][0]["status"], "completed");
-    assert_eq!(view["items"][0]["received"], 5);
-    assert!(view["items"][0]["total"].is_null());
-    assert_eq!(view["items"][0]["canReveal"], true);
-    for secret in ["synthetic_export", "http://", "downloads\\\\"] {
-        assert!(!view.to_string().contains(secret));
-    }
+    clear();
+    assert!(list()["items"].as_array().unwrap().is_empty());
 }

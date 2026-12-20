@@ -19,9 +19,17 @@ pub(super) struct Schedule {
     last: [Option<Instant>; 3],
     queued_loud: u8,
     loud_rooms: BTreeSet<String>,
+    checkpoint_rooms: Option<BTreeSet<String>>,
+    reconciled: u8,
 }
 enum Evidence {
-    Status(projection::Attention, projection::Activities, u64, bool),
+    Status(
+        projection::Attention,
+        projection::Activities,
+        Vec<(projection::Notice, bool)>,
+        u64,
+        bool,
+    ),
     Unread(projection::Unread),
     Room(projection::ChatPage),
     Review(u64, bool),
@@ -64,26 +72,21 @@ impl Job {
     async fn fetch(&self) -> Result<Evidence> {
         match self.kind {
             "inboxCounts" => {
-                let a = projection::attention(
-                    &self
-                        .read(ReadRoute::HumanAttention {
-                            cursor: None,
-                            limit: LIMIT,
-                        })
-                        .await?,
-                )?;
+                let a = projection::attention(&projection::pages(|r| self.read(r), None).await?)?;
                 let n = projection::activities(
-                    &self
-                        .read(ReadRoute::Notifications {
-                            filter: NotificationFilter::Unread,
-                            cursor: None,
-                            limit: LIMIT,
-                        })
-                        .await?,
+                    &projection::pages(|r| self.read(r), Some(NotificationFilter::Unread)).await?,
                 )?;
                 let (count, cap) =
                     projection::counts(&self.read(ReadRoute::NotificationCounts).await?)?;
-                Ok(Evidence::Status(a, n, count, cap))
+                let notices = a
+                    .targeted(&n, |target| self.b.owns(target))
+                    .into_iter()
+                    .map(|notice| {
+                        let visible = self.b.viewing(notice.detail, &notice.target);
+                        (notice, visible)
+                    })
+                    .collect();
+                Ok(Evidence::Status(a, n, notices, count, cap))
             }
             "chatUnread" => Ok(Evidence::Unread(projection::unread(
                 &self.read(ReadRoute::ChatUnread).await?,
@@ -146,6 +149,13 @@ fn event(b: &Binding, p: &mut PolicyStore, name: &str) -> Result<Value> {
     b.native(p, json!({"op":"work.event","event":name}))
 }
 
+fn checkpoint(b: &Binding, p: &mut PolicyStore, domain: &str, record: bool) -> Result<bool> {
+    let v = b.native(
+        p,
+        json!({"op":"inbox.baseline", "domain":domain, "record":record}),
+    )?;
+    Ok(v["ready"] == true)
+}
 fn prepare(b: &Arc<Binding>, s: &mut Schedule, now: Instant) -> Result<Vec<Job>> {
     b.live()?;
     let mut p = b.policy()?;
@@ -167,6 +177,19 @@ fn prepare(b: &Arc<Binding>, s: &mut Schedule, now: Instant) -> Result<Vec<Job>>
     s.baseline &= enabled & !fresh;
     s.pending = (s.pending | signals | (fresh & (STATUS | CHAT))) & enabled;
     s.quiet = (s.quiet | fresh) & enabled;
+    // A fresh process must not eat every first batch (e.g. OS scheduled jobs).
+    // Restore only the *completed* initial scan, never an in-flight hint, and
+    // never reuse another account, settings revision, or authentication epoch.
+    for (i, (bit, domain)) in DOMAINS.into_iter().enumerate() {
+        if bit != REVIEW
+            && fresh & bit != 0
+            && s.last[i].is_none()
+            && checkpoint(b, &mut p, domain, false)?
+        {
+            s.baseline |= bit;
+            s.quiet &= !bit;
+        }
+    }
     if changed != 0 || recovered {
         let mut l = b.local();
         l.claims.retain(|(_, d)| {
@@ -334,25 +357,43 @@ pub(super) async fn run(b: Arc<Binding>) {
 
 fn commit(b: &Binding, p: &mut PolicyStore, j: &Job, s: &mut Schedule, ev: Evidence) -> Result<()> {
     match ev {
-        Evidence::Status(att, recipients, activity, cap) => {
-            let notices = att.targeted(&recipients);
+        Evidence::Status(att, recipients, notices, activity, cap) => {
             let partial = att.partial || recipients.partial || cap;
-            if !att.partial {
-                let obsolete = b
-                    .local()
-                    .known
-                    .iter()
-                    .filter(|(_, n)| {
-                        // Reading an activity in the Web UI is not a decision.
-                        // Only loss from the complete actionable source withdraws it.
-                        n.domain == "status" && !att.still_actionable(&n.business, &n.target)
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect::<Vec<_>>();
-                b.withdraw(p, &obsolete);
+            if !att.partial && s.reconciled & STATUS == 0 {
+                b.reconcile_notices(p, "waiting", att.keys())?;
+                s.reconciled |= STATUS;
             }
-            for n in &notices {
-                b.stage(p, "status", n, s.queued_loud & STATUS != 0);
+            if !recipients.partial
+                && !cap
+                && s.reconciled & CHAT == 0
+                && p.allowed(&b.server, "chat")
+            {
+                b.reconcile_notices(p, "chat", recipients.chat_keys())?;
+                s.reconciled |= CHAT;
+            }
+            let obsolete = b
+                .local()
+                .known
+                .iter()
+                .filter(|(_, n)| match n.domain {
+                    // Reading an activity in the Web UI is not a decision. Only a
+                    // complete actionable source can prove that a wait is gone.
+                    "status" => !att.partial && n.detail != "done" && !att.still_actionable(n),
+                    // Room activity is the current unread representative; a read,
+                    // deletion or a replacement message can supersede it.
+                    "chat" => {
+                        !recipients.partial && !cap && !recipients.has_chat(&n.target, &n.business)
+                    }
+                    _ => false,
+                })
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            b.withdraw(p, &obsolete);
+            for (n, viewing) in &notices {
+                b.stage(p, "status", n, s.queued_loud & STATUS != 0, *viewing);
+            }
+            if !partial {
+                checkpoint(b, p, "status", true)?;
             }
             let st = state(partial);
             summary(
@@ -371,6 +412,17 @@ fn commit(b: &Binding, p: &mut PolicyStore, j: &Job, s: &mut Schedule, ev: Evide
             s.baseline |= STATUS;
         }
         Evidence::Unread(u) => {
+            // Do not infer a read from a truncated room list or capped counts.
+            if !u.partial {
+                let obsolete = b
+                    .local()
+                    .known
+                    .iter()
+                    .filter(|(_, n)| n.domain == "chat" && !u.rooms.contains(&n.target))
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>();
+                b.withdraw(p, &obsolete);
+            }
             s.loud_rooms.clear();
             let mut partial = u.partial;
             for room in &u.rooms {
@@ -391,6 +443,10 @@ fn commit(b: &Binding, p: &mut PolicyStore, j: &Job, s: &mut Schedule, ev: Evide
                     s.loud_rooms.insert(room.clone());
                 }
             }
+            s.checkpoint_rooms = (!partial).then(|| u.rooms.iter().cloned().collect());
+            if !partial && u.rooms.is_empty() {
+                checkpoint(b, p, "chat", true)?;
+            }
             let st = state(partial);
             summary(b, p, &j.key, json!({"state":st,"roomUnread":u.total}))?;
             b.local().classes.insert("chat", st);
@@ -398,6 +454,18 @@ fn commit(b: &Binding, p: &mut PolicyStore, j: &Job, s: &mut Schedule, ev: Evide
         }
         Evidence::Room(page) => {
             let room = j.target.as_deref().ok_or(NetError::Protocol)?;
+            // A room page can already show a deleted message before the activity
+            // projection catches up. Absence from this page alone proves nothing.
+            let deleted = b
+                .local()
+                .known
+                .iter()
+                .filter(|(_, n)| {
+                    n.domain == "chat" && n.target == room && page.deleted(&n.business)
+                })
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            b.withdraw(p, &deleted);
             let notices = if p.allowed(&b.server, "status") && page.has_incoming() {
                 let l = b.local();
                 l.chat_proof
@@ -414,7 +482,20 @@ fn commit(b: &Binding, p: &mut PolicyStore, j: &Job, s: &mut Schedule, ev: Evide
                     "chat",
                     n,
                     j.before.is_none() && s.loud_rooms.contains(room),
+                    false,
                 );
+            }
+            if j.before.is_none()
+                && b.local()
+                    .chat_proof
+                    .as_ref()
+                    .is_some_and(|(t, _)| t.elapsed() <= PROOF_TTL)
+            {
+                if let Some(rooms) = s.checkpoint_rooms.as_mut() {
+                    if rooms.remove(room) && rooms.is_empty() {
+                        checkpoint(b, p, "chat", true)?;
+                    }
+                }
             }
             let result=b.native(p,json!({"op":"work.chatPage","jobId":j.key,"rows":page.rows,"nextBeforeSeq":page.next,"invalidated":page.invalidated}))?;
             if result["needsRebuild"] == true {

@@ -79,6 +79,7 @@
     ['sync', '后台同步', 'Background sync', [
       ['background', '允许后台同步', 'Allow background sync'], ['status', '状态与提醒', 'Status and alerts'],
       ['autoFollowActive', '自动跟踪活跃叙述者', 'Automatically follow active narrators'],
+      ['autoFollowUnread', '同步已完成但未读的叙述者', 'Sync completed unread narrators'],
       ['messages', '叙述者消息正文', 'Narrator messages'], ['chat', '聊天室', 'Chat rooms'],
       ['review', '知识审核摘要', 'Knowledge review summaries']
     ]],
@@ -89,6 +90,8 @@
       ['respectPowerSaving', '省电时暂停同步', 'Pause sync in power saving mode']
     ]],
     ['notifications', '通知与声音', 'Notifications and sound', [
+      ['notifyDone', '任务完成提醒', 'Completion alerts'],
+      ['allowApprove', '在通知中同意或拒绝普通权限请求', 'Allow permission decisions from notifications'],
       ['notifyWaiting', '等待提醒', 'Waiting alerts'], ['notifyChat', '聊天提醒', 'Chat alerts'],
       ['sound', '通知声音', 'Notification sound']
     ]],
@@ -101,7 +104,7 @@
     ]],
     ['sounds', '提醒音效', 'Alert sounds', [
       ['soundMasterMuted','全部提醒静音','Mute all alerts'], ['soundMasterVolume','主音量','Master volume'],
-      ...[['Waiting','叙述者等待','Waiting'],['Chat','聊天','Chat'],['Error','错误','Error'],['Download','下载完成','Download']].flatMap(([id, zh, en]) => [
+      ...[['Done','叙述者完成','Completion'],['Waiting','叙述者等待','Waiting'],['Chat','聊天','Chat'],['Error','错误','Error'],['Download','下载完成','Download']].flatMap(([id, zh, en]) => [
         ['soundVolume'+id, zh+'音量', en+' volume'], ['soundTone'+id, zh+'音色', en+' tone']
       ])
     ]],
@@ -113,8 +116,8 @@
   // They have no executable UI path and must not be erased by a visible-settings reset.
   const retiredKeys = new Set([
     'git', 'tasks', 'prefetch', 'gitLimit', 'gitIntervalSeconds', 'taskIntervalSeconds',
-    'accelerate', 'publicBudgetMiB', 'notifyDone', 'notifyReview', 'allowApprove',
-    'soundVolumeDone', 'soundToneDone', 'soundVolumeReview', 'soundToneReview', 'restoreLayout',
+    'accelerate', 'publicBudgetMiB', 'notifyReview',
+    'soundVolumeReview', 'soundToneReview', 'restoreLayout',
     'quietEnabled', 'quietStart', 'quietEnd'
   ]);
   const labels = new Map(groups.flatMap(group => group[3].map(([key, zh, en]) => [key, [zh, en]])));
@@ -178,6 +181,9 @@
       if (retiredKeys.has(key)) continue;
       if (!labels.has(key)) { unknown = true; continue; }
       if (!record(r) || !['globalOnly', 'both'].includes(r.scope)) throw invalidReply();
+      if (own(r,'supported') && r.supported !== true) continue;
+      if (own(r,'category') && r.category !== categoryOf(key)?.id) throw invalidReply();
+      if (own(r,'advanced') && typeof r.advanced !== 'boolean') throw invalidReply();
       if (webLoadingKeys.has(key) && r.scope !== 'globalOnly') throw invalidReply();
       if (scope.scope === 'server' && r.scope === 'globalOnly') continue;
       if (typeof r.source !== 'string' || !own(sources, r.source) || typeof r.active !== 'boolean' || !validReasons(r.blockedReasons)) throw invalidReply();
@@ -186,7 +192,7 @@
           (rule.type === 'integer' && (r.value < rule.min || r.value > rule.max)) ||
           (r.override !== null && !validValue(rule, r.override)) ||
           (r.override !== null) !== (r.source === scope.scope) || (scope.scope === 'global' && r.source === 'server')) throw invalidReply();
-      rows.set(key, { value: r.value, parentValue: r.parentValue, override: r.override, source: r.source, scope:r.scope,
+      rows.set(key, { advanced: r.advanced ?? advanced.has(key), value: r.value, parentValue: r.parentValue, override: r.override, source: r.source, scope:r.scope,
         editable:[data,r].every(v=>(!own(v,'editable')||v.editable===true)&&(!own(v,'readOnly')||v.readOnly===false)),
         active: r.active, blockedReasons: r.blockedReasons, rule });
     }
@@ -479,7 +485,7 @@
     function focusResult(category,key) {
       if(!current()||busy||!model||!visibleKeys(category,queryText()).includes(key))return;
       view.directoryTop=directory.scrollTop??0;view.returnKey=key;view.group=category.id;view.mobileDetail=true;
-      if(advanced.has(key))view.advancedOpen=advancedOpen=true;
+      if(model.rows.get(key)?.advanced)view.advancedOpen=advancedOpen=true;
       editing=null;draw(key);settingsMotion(detail,'navigation');rendered.get(key)?.scrollIntoView?.({block:'nearest',behavior:'auto'});
     }
     function returnToDirectory() {
@@ -541,7 +547,7 @@
           t('当前范围没有匹配的可用设置。','No available settings match in this scope.');
         entries.push(message(summary+(view.onlyOverrides?t(' 当前仅显示已自定义项。',' Only modified settings are shown.') : '')));
         for(const {category,key}of hits) {
-          const caption=t(...labels.get(key)), hint=t(...category.name)+(advanced.has(key)?t(' · 高级',' · Advanced'):'');
+          const caption=t(...labels.get(key)), hint=t(...category.name)+(model.rows.get(key)?.advanced?t(' · 高级',' · Advanced'):'');
           const result=button(`${caption} · ${hint}`,()=>focusResult(category,key),'search');
           result.setAttribute('class','settings-result');result.setAttribute('data-setting-result',key);
           result.setAttribute('data-setting-result-category',category.id);
@@ -680,6 +686,8 @@
       if(['messageBudgetMiB','retentionDays','offlineLeaseMinutes'].includes(key)&&model.rows.get('cacheMessages')?.value===false) info.append(node('p','subtle',t('正文缓存已关闭；这些配置保留，缓存仍按当前策略管理，不会自动开启缓存。','Message caching is off. These preferences are kept and caching follows the current policy; editing them does not enable caching.')));
       if (key==='background') info.append(node('p','subtle',t('允许不表示已经在同步；还需要连接、有效授权和本机运行条件。','Permission does not mean syncing has started. A connection, valid access and device conditions are still required.')));
       if (key==='autoFollowActive') info.append(node('p','subtle',t('只控制是否自动发现活跃叙述者，不会开启后台同步或正文同步，也不影响手动查看。','Controls automatic discovery of active narrators. It does not enable background sync or message sync, or affect manual viewing.')));
+      if (key==='autoFollowUnread') info.append(node('p','subtle',t('在同步预算内提前加载未读会话的最近消息。预取不会标记已读，也不会自动开启后台同步。','Prepare recent messages within the tracking budget. Prefetching does not mark them read or enable background sync.')));
+      if (key==='allowApprove') info.append(node('p','subtle',t('仅限解锁后已核验的单条普通权限请求。问题、计划和大纲变更仍需查看详情。','Only verified individual permission requests on an unlocked device. Open questions, plans and outline changes to review them.')));
       const actions=node('div','actions');item.append(info,actions);wrap.append(item);
       if (key.startsWith('soundTone')) {
         const kind=key.slice('soundTone'.length).toLowerCase();
@@ -775,7 +783,7 @@
           if(selected.id==='sync'){restrictionNote=message(model.blockedReasons.length?t('当前后台限制：','Current background restrictions: ')+reasonText(t,model.blockedReasons):'');restrictionNote.hidden=!restrictionNote.textContent;content.push(restrictionNote);}
           const fields=visibleKeys(selected,query), primary=node('div','settings-section'), more=node('details','settings-advanced');
           const summary=node('summary','',t('高级设置','Advanced settings'));more.append(summary);let explicitToggle=false;
-          if (advanced.has(editing)||advanced.has(focusKey)||query) advancedOpen=true;
+          if (model.rows.get(editing)?.advanced||model.rows.get(focusKey)?.advanced||query) advancedOpen=true;
           summary.addEventListener('click',()=>{if(current()&&!busy)explicitToggle=true;});
           summary.addEventListener('keydown',e=>{if(current()&&!busy&&['Enter',' '].includes(e.key))explicitToggle=true;});
           more.open=advancedOpen;more.addEventListener('toggle',()=>{if(current()&&body.contains(more)){
@@ -786,7 +794,7 @@
           for (const key of fields) {
             const row=rowControl(key,focusKey);
             rendered.set(key,row.wrap);
-            if (advanced.has(key)) {more.append(row.wrap);advancedCount++;}
+            if (model.rows.get(key)?.advanced) {more.append(row.wrap);advancedCount++;}
             else {primary.append(row.wrap);primaryCount++;}
             focus=row.focus||focus;
           }
@@ -875,6 +883,10 @@
   }
 
   const kinds = { done: ['完成提醒', 'Completion alert'], waiting: ['等待提醒', 'Waiting alert'], chat: ['聊天提醒', 'Chat alert'], review: ['审核提醒', 'Review alert'] };
+  const waitingTypes = {
+    permission:['权限请求','Permission request'], question:['待回答的问题','Question waiting for input'],
+    plan:['待审批计划','Plan awaiting approval'], outline:['待处理大纲','Outline awaiting review']
+  };
   async function renderInbox(ctx) {
     const p = mount(ctx);
     if (!p) return;
@@ -933,7 +945,8 @@
         }
         const items = data.items.map(r => {
           if (!record(r) || !opaque(r.actionId) || typeof r.kind !== 'string' || !own(kinds, r.kind) || typeof r.read !== 'boolean' || typeof r.resolved !== 'boolean') throw invalidReply();
-          return { actionId: r.actionId, kind: r.kind, read: r.read, resolved: r.resolved, uncertain: r.writeState === 'uncertain' || r.writeState === 'unknown' };
+          const label = r.kind === 'waiting' && typeof r.detail === 'string' && own(waitingTypes, r.detail) ? waitingTypes[r.detail] : kinds[r.kind];
+          return { actionId: r.actionId, kind: r.kind, label, read: r.read, resolved: r.resolved, uncertain: r.writeState === 'uncertain' || r.writeState === 'unknown' };
         });
         if (new Set(items.map(r => r.actionId)).size !== items.length) throw invalidReply();
         const nodes = [];
@@ -946,7 +959,7 @@
           nodes.push(node('h3', 'section-title', resolved ? t('已处理历史', 'Resolved history') : t('未标为已处理', 'Not marked resolved')));
           for (const item of group) {
             const row = node('div', 'setting-row'), info = node('div', 'setting-info'), slot = node('div', 'actions');
-            info.append(node('strong', '', t(...kinds[item.kind])), node('span', 'tag', item.read ? t('已读', 'Read') : t('未读', 'Unread')));
+            info.append(node('strong', '', t(...item.label)), node('span', 'tag', item.read ? t('已读', 'Read') : t('未读', 'Unread')));
             if (item.uncertain) info.append(node('p', 'subtle', t('操作回执未确认，请到原站核对。', 'The action receipt is unconfirmed. Check the original site.')));
             const check = button(t('查看', 'View'), () => {
               if (!current() || busy) return;
@@ -954,7 +967,7 @@
               previous = slot;
               return view(item, slot);
             }, 'book-open');
-            check.setAttribute('aria-label', t(`查看${kinds[item.kind][0]}`, `View ${kinds[item.kind][1]}`));
+            check.setAttribute('aria-label', t(`查看${item.label[0]}`, `View ${item.label[1]}`));
             row.append(info, check);
             nodes.push(row, slot);
           }

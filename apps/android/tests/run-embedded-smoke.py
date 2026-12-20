@@ -91,6 +91,10 @@ def wire_evidence(fields):
             return 0 < values[0] and all(a < b for a, b in zip(values, values[1:]))
 
         if name in POSITIVE_CASES:
+            if name == 'home_resume':
+                require(ordered('start', 'openSiteClick', 'documentAt'))
+            else:
+                require(number('openSiteClick') == 0)
             require(item.get('trustedTap') is True and ordered('start', 'documentAt', 'firstRequest', 'firstRelease',
                                                                 'firstReport', 'secondRelease', 'tap', 'secondReport'))
             if version == 1:
@@ -150,17 +154,17 @@ def wire_evidence(fields):
                     item.get('exit') == ('killed' if name == 'process_loss' else 'shutdown'))
             if version == 2:
                 current = name in CURRENT_MODE_CASES
-                require(item.get('noWebTask') is (not current))
+                require(item.get('noWebTask') is True and 'notificationAt' not in item)
                 if current:
-                    require(ordered('shown', 'notificationAt', 'home') and number('preShowQuietMs') >= 750)
+                    require(ordered('shown', 'silentCheckAt', 'home') and number('preShowQuietMs') >= 750)
                     if name == 'pending_cancel':
                         require(ordered('priorRequest', 'shown'))
                 else:
-                    require(number('notificationAt') == number('preShowQuietMs') == 0)
+                    require(number('silentCheckAt') == number('preShowQuietMs') == 0)
                 loss = item.get('permissionLoss')
                 if name == 'background_close':
                     require(isinstance(loss, dict))
-                    require(ordered('lost', 'enabled', 'return', 'shown', 'notificationAt', 'home', record=loss)
+                    require(ordered('lost', 'enabled', 'return', 'shown', 'silentCheckAt', 'home', record=loss)
                             and number('priorRequest') < number('lost', loss) < number('home', loss) < number('stop')
                             and number('deniedQuietMs', loss) >= 1500 and number('unpresentedQuietMs', loss) >= 1500
                             and number('pid', loss) == pid and number('documents', loss) == 1)
@@ -169,13 +173,31 @@ def wire_evidence(fields):
         elif name in TAB_CASES:
             pid = number('ownerPid')
             if version == 2:
-                require(ordered('start', 'shown', 'notificationAt', 'firstLoaded') and number('preShowQuietMs') >= 750)
+                require(item.get('noWebTask') is True and ordered('start', 'shown', 'silentCheckAt', 'firstLoaded') and number('preShowQuietMs') >= 750)
             require(item.get('exit') == 'shutdown' and number('firstDocuments') == number('secondDocuments') == 1 and
                     item.get('firstLoadingProgress') is True and item.get('firstLoadedProgress') is True and
                     item.get('secondLoadingProgress') is True and item.get('secondLoadedProgress') is True)
             first_memory, second_memory = item.get('firstMemory'), item.get('secondMemory')
-            require(isinstance(first_memory, str) and re.fullmatch(r'[0-9a-f]{32}', first_memory) and
-                    isinstance(second_memory, str) and re.fullmatch(r'[0-9a-f]{32}', second_memory) and first_memory != second_memory)
+            for memory in (first_memory, second_memory):
+                require(isinstance(memory, str) and re.fullmatch(r'[0-9a-f]{32}', memory) and memory not in nonces)
+                nonces.add(memory)
+            resume = item.get('launcherReturn')
+            require(isinstance(resume, dict))
+            require(number('secondLoaded') < number('request', resume) < number('firstReturned') and
+                    number('secondReturned') < number('recentsHome', resume) and
+                    ordered('recentsHome', 'recentsShown', 'home', 'stopped', 'return', 'shown', 'release', 'tap', 'report', record=resume) and
+                    number('report', resume) < number('returnedAgain') and number('homeQuietMs', resume) >= 1500)
+            # elapsedRealtime is rounded to whole ms, while the timestamps use nanoTime.
+            require(number('stopped', resume) - number('home', resume) >= (number('homeQuietMs', resume) - 1) * 1_000_000)
+            # MAIN/LAUNCHER with NEW_TASK | RESET_TASK_IF_NEEDED, never a stack-clearing launch.
+            require(number('flags', resume) == 0x10200000 and resume.get('sameActivity') is True and
+                    resume.get('sameRecord') is True and number('taskBefore', resume) > 0 and
+                    number('taskBefore', resume) == number('taskAtHome', resume) == number('taskAfter', resume) and
+                    number('pidBefore', resume) == number('pidAtHome', resume) == number('pidAfter', resume) == pid)
+            require(number('selectedBefore', resume) == number('selectedAfter', resume) == number('overviewSelected', resume) == 2 and
+                    resume.get('trustedTap') is True and resume.get('visibility') == 'visible' and
+                    resume.get('memory') == second_memory and number('rootDocuments', resume) == 2 and
+                    number('firstDocuments', resume) == number('secondDocuments', resume) == 1)
             if name == 'multi_tab_close':
                 require(ordered('start', 'firstLoaded', 'secondLoaded', 'firstReturned', 'secondReturned',
                                 'returnedAgain', 'closeB', 'finalClose', 'gone') and
@@ -249,8 +271,12 @@ def wire_evidence(fields):
             require(request_sum > 0)
         if name in TAB_CASES:
             first_counts, second_counts = stage_records[1]['counts'], stage_records[2]['counts']
-            require(stage_records[1]['boundRequests'] > 0 and stage_records[2]['boundRequests'] > 0 and
+            require(resume.get('bindingId') == stage_records[2]['bindingId'] and
+                    stage_records[0]['counts'].get('document') == (3 if name == 'multi_tab_close' else 2) and
+                    stage_records[1]['boundRequests'] > 0 and stage_records[2]['boundRequests'] > 0 and
                     first_counts.get('document') == second_counts.get('document') == 1 and
+                    first_counts.get('script') == second_counts.get('script') == 1 and
+                    first_counts.get('subresource') == second_counts.get('subresource') == 1 and
                     first_counts.get('challenge') == second_counts.get('challenge') == 2 and
                     first_counts.get('report') == second_counts.get('report') == 2 and
                     first_counts.get('blocked', 0) == second_counts.get('blocked', 0) == 0)

@@ -71,7 +71,7 @@ internal object EmbeddedBrowserHost {
             if (!EmbeddedProfiles.presentable(activity, token)) return false
             activity.startActivity(Intent(activity, EmbeddedBrowserActivity::class.java)
                 .setAction(activity.packageName + ".embedded.PRESENT").putExtra(EmbeddedLaunch.TOKEN, token)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
             true
         } catch (_: Exception) { false }
     }
@@ -79,10 +79,11 @@ internal object EmbeddedBrowserHost {
     fun stopTask(context: Context, token: String) {
         if (!opaqueId.matches(token) || EmbeddedProfiles.inBrowserProcess(context)) return
         val app = context.applicationContext
-        runCatching {
-            EmbeddedProfiles.closeTarget(app, null)?.takeIf { it.nonce == token }?.let { sendClose(app, it) }
-        }
-        // Also covers the gap between binding the page owner and publishing a STAGE reservation.
+        // Managed pages already have a generation-specific Binder. A manifest CLOSE broadcast
+        // here could start a fresh browser process from the previous one's death callback.
+        // Invalidate an unclaimed STAGE first. A claimed owner holds the profile lock until
+        // exit and is closed by END or by the service's onUnbind for this exact binding.
+        runCatching { EmbeddedProfiles.cancelPending(app, nonce = token) }
         EmbeddedPageBinding.end(app, token)
     }
 
@@ -289,7 +290,7 @@ internal data class EmbeddedLaunch(
     fun encode(): String = JSONObject()
         .put("version", 1)
         .put("server", JSONObject().put("id", server.id).put("name", server.name)
-            .put("url", server.url).put("profile", server.profile).put("epoch", server.epoch))
+            .put("url", server.url).put("profile", server.profile).put("epoch", server.epoch).put("warnHttp", server.warnHttp))
         .put("mounts", JSONArray(mounts)).put("proxy", proxy.json())
         .put("nonce", nonce).put("theme", theme).put("language", language).toString()
 
@@ -330,7 +331,8 @@ internal data class EmbeddedLaunch(
             exactKeys(root, setOf("version", "server", "mounts", "proxy", "nonce", "theme", "language"))
             require(root.get("version") == 1)
             val row = root.getJSONObject("server")
-            exactKeys(row, setOf("id", "name", "url", "profile", "epoch"))
+            val fields = setOf("id", "name", "url", "profile", "epoch")
+            exactKeys(row, if (row.has("warnHttp")) fields + "warnHttp" else fields)
             val id = strictString(row, "id")
             val profile = strictString(row, "profile")
             val name = strictString(row, "name")
@@ -354,7 +356,7 @@ internal data class EmbeddedLaunch(
             require(opaqueId.matches(nonce) && theme in setOf("system", "light", "dark"))
             require(language.length <= 64 && languages.matches(language))
             return EmbeddedLaunch(
-                Server(id, name, url, profile, true, epoch.toLong(), null, null), mounts,
+                Server(id, name, url, profile, true, epoch.toLong(), null, null, showHttpWarning(url, row)), mounts,
                 HostProxy.parse(root.getJSONObject("proxy")), nonce, theme, language,
             )
         }
@@ -680,7 +682,7 @@ internal object EmbeddedProfiles {
                         !record.getBoolean("claimed") && !record.optBoolean("cancelled") && !EmbeddedPageBinding.isLive(stoppedToken)) {
                         atomicWrite(state(app), record.put("cancelled", true).toString())
                     }
-                    if (EmbeddedPageBinding.hasHandoffs() || WebTaskService.hasLiveTask()) return@runCatching null
+                    if (EmbeddedPageBinding.hasHandoffs()) return@runCatching null
                     if (pending(record)) return@runCatching (requireNotNull(record).getLong("issuedAt") +
                         RESERVATION_MILLIS + 1 - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
                     EmbeddedBrowserProcess.lease = lease

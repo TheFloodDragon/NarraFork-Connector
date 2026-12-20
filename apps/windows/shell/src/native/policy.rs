@@ -180,6 +180,20 @@ impl Mount {
         self.matches(raw, socket).is_some()
     }
 
+    /// Match read acknowledgements at the configured mount, independent of query,
+    /// trailing slash, identifier encoding and optional reverse proxy prefix.
+    pub(super) fn marks_read(&self, raw: &str) -> bool {
+        self.matches(raw, false).is_some_and(|url| {
+            let path = &url.path()[self.0.path().len()..];
+            let path = path.trim_end_matches('/').to_ascii_lowercase();
+            path.starts_with("api/")
+                && matches!(
+                    path.rsplit('/').next(),
+                    Some("mark-read" | "read" | "mark-all-read" | "read-receipt" | "seen")
+                )
+        })
+    }
+
     pub(super) fn blob(&self, raw: &str) -> bool {
         // Chromium object URLs use a UUID in the serialized creator origin. No networking.
         let Some(s) = raw.strip_prefix("blob:") else {
@@ -640,6 +654,20 @@ mod tests {
             assert!(!m.blob(&format!(
                 "blob:{other}://fixture.invalid:8080/ab342e61-5395-47b3-84c9-ef1234567890"
             )));
+        }
+    }
+
+    #[test]
+    fn read_acknowledgements_are_classified_only_for_the_exact_mount() {
+        let mount = Mount::new(&Url::parse("https://fixture.invalid/nf/").unwrap()).unwrap();
+        for resource in ["api/narrators/story/mark-read", "api/narrators/story/mark-read/?x=1",
+            "api/narrators/story/MARK-READ", "api/chat/room/read", "api/activities/mark-all-read"] {
+            assert!(mount.marks_read(&format!("https://fixture.invalid/nf/{resource}")), "{resource}");
+        }
+        for resource in ["https://fixture.invalid/nf/api/narrators/story/messages?request=mark-read",
+            "https://fixture.invalid/nf/api/narrators/story/edit", "https://other.invalid/nf/api/narrators/n/mark-read",
+            "https://fixture.invalid/api/narrators/n/mark-read"] {
+            assert!(!mount.marks_read(resource), "{resource}");
         }
     }
 

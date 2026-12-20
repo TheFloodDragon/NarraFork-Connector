@@ -417,6 +417,42 @@ fn warm_document_is_muted_before_navigation_and_promotes_without_reloading() {
             .unwrap();
         assert!(flag.as_bool());
     }
+    // A previously opened controller keeps a layout for virtualized bubbles, but
+    // stays hidden and muted, and cannot mark read. Re-show uses the same document.
+    pane.set_bounds(0, 0, 0, 0).unwrap();
+    pane.set_background_running(true);
+    assert!(!pane.0.interactive());
+    unsafe {
+        controller.IsVisible(&mut flag).unwrap();
+        assert!(!flag.as_bool());
+        core.cast::<ICoreWebView2_8>().unwrap().IsMuted(&mut flag).unwrap();
+        assert!(flag.as_bool());
+        let mut bounds = RECT::default();
+        controller.Bounds(&mut bounds).unwrap();
+        assert_eq!((bounds.right, bounds.bottom), (700, 400));
+    }
+    let receipt = format!("{ENTRY}api/narrators/test/mark-read");
+    platform::evaluate_without_gesture(&core, r#"(() => {
+        Promise.all([fetch('api/narrators/test/messages'),
+                     fetch('api/narrators/test/mark-read', {method:'PATCH'})]).then(([messages, read]) => {
+            const bubble = document.createElement('p');
+            bubble.textContent = 'background message';
+            document.body.append(bubble);
+            document.title = messages.ok && read.status === 403 && document.hidden
+                && document.visibilityState === 'hidden' && bubble.offsetHeight > 0
+                ? 'warm:rendered' : 'warm:failed';
+        });
+        return 1;
+    })()"#, |_| {}).unwrap();
+    pump_until(|| matches!(title().as_str(), "warm:rendered" | "warm:failed"));
+    assert_eq!(title(), "warm:rendered");
+    assert!(fixture.denied.borrow().contains(&receipt));
+    pane.set_bounds(0, 0, 700, 400).unwrap();
+    assert_eq!(fixture.loaded.borrow().len(), loads);
+    unsafe {
+        core.cast::<ICoreWebView2_8>().unwrap().IsMuted(&mut flag).unwrap();
+        assert!(!flag.as_bool());
+    }
     fixture_gesture(&core, &format!("fetch({CLAIMED_TICKET:?}); 1"));
     pump_until(|| fixture.denied.borrow().contains(CLAIMED_TICKET));
     assert!(!save::has_active());

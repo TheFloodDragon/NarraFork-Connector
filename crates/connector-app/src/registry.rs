@@ -19,6 +19,7 @@ pub struct Server {
     pub id: String,
     pub name: String,
     pub url: String,
+    pub warn_http: bool,
     pub profile: String,
     pub selected: bool,
     pub auth_epoch: u64,
@@ -54,10 +55,13 @@ fn db(_: rusqlite::Error) -> String {
 const FIELDS: &str = "SELECT id,name,url,profile,auth_epoch,user_id,cleanup,EXISTS(SELECT 1 FROM selected s WHERE s.server_id=servers.id) FROM servers";
 
 fn record(row: &Row<'_>) -> rusqlite::Result<Server> {
+    let url: String = row.get(2)?;
+    let endpoint = Endpoint::parse(&url).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let item = Server {
         id: row.get(0)?,
         name: row.get(1)?,
-        url: row.get(2)?,
+        url,
+        warn_http: endpoint.warn_http(),
         profile: row.get(3)?,
         auth_epoch: row
             .get::<_, i64>(4)?
@@ -75,7 +79,7 @@ fn record(row: &Row<'_>) -> rusqlite::Result<Server> {
             .cleanup
             .as_deref()
             .is_some_and(|v| !matches!(v, "logout" | "remove"))
-        || !Endpoint::parse(&item.url).is_ok_and(|e| e.canonical() == item.url)
+        || endpoint.canonical() != item.url
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -440,5 +444,35 @@ impl Registry {
         };
         tx.commit().map_err(db)?;
         Ok(result)
+    }
+}
+
+#[test]
+fn http_inspection_is_read_only_and_matches_server_records() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = crate::Engine::open(dir.path()).unwrap();
+    let call = |q: Value| serde_json::from_str::<Value>(&engine.call(&q.to_string())).unwrap();
+    for (url, warn) in [
+        ("HTTP://LOCALHOST:8080/nf", false),
+        ("http://[fd00::1]/", false),
+        ("http://localhost.example/", true),
+        ("https://example.org/", false),
+    ] {
+        let before = call(json!({"op":"list"}));
+        let inspection = call(json!({"op":"network.inspect","url":url}));
+        assert_eq!(inspection, json!({"ok":true,"data":{"warnHttp":warn}}));
+        assert_eq!(call(json!({"op":"list"})), before);
+        let saved = call(json!({"op":"add","url":url}));
+        assert_eq!(saved["data"]["warnHttp"], warn);
+        assert_eq!(saved["data"]["selected"], false);
+    }
+    for request in [
+        json!({"op":"network.inspect"}),
+        json!({"op":"network.inspect","url":false}),
+        json!({"op":"network.inspect","url":"a".repeat(2049)}),
+        json!({"op":"network.inspect","url":"http://example.org","warnHttp":false}),
+    ] {
+        assert_eq!(call(request)["error"], "invalidRequest");
     }
 }

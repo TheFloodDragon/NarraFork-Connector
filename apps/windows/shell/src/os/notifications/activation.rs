@@ -1,4 +1,8 @@
-use super::{AUMID, CLSID, READY, RtApartment, denied, elevated, identity, valid_action};
+use super::{
+    AUMID, CLSID, READY, RtApartment,
+    card::{Activation, MAX_ARGUMENT},
+    denied, elevated, identity,
+};
 use std::{
     ffi::c_void,
     io,
@@ -25,7 +29,7 @@ use windows::Win32::UI::Notifications::{
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::core::{BOOL, Error, GUID, IUnknown, Interface, PCWSTR, Ref, implement};
 
-type OnOpen = Arc<dyn Fn(String) + Send + Sync>;
+type OnOpen = Arc<dyn Fn(Activation) + Send + Sync>;
 
 // Both input strings are COM-marshalled LPCWSTR. Stop on the first terminator;
 // never allocate or scan an unbounded payload supplied by another local client.
@@ -36,7 +40,10 @@ fn ascii(value: PCWSTR, count: usize) -> Option<String> {
     let mut out = String::with_capacity(count);
     for i in 0..count {
         let c = unsafe { *value.0.add(i) };
-        if c == 0 || c > 127 {
+        if c == 0 {
+            return Some(out);
+        }
+        if c > 127 {
             return None;
         }
         out.push(c as u8 as char);
@@ -63,12 +70,12 @@ impl INotificationActivationCallback_Impl for Activator_Impl {
         {
             return Err(Error::from_hresult(E_ACCESSDENIED));
         }
-        let id = ascii(*args, 32)
-            .filter(|v| valid_action(v))
+        let activation = ascii(*args, MAX_ARGUMENT)
+            .and_then(|value| Activation::parse(&value))
             .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
-        // A COM caller is not proof of an authorized action. The host only opens
-        // its local inbox, then resolves the ID against a fresh identity/epoch.
-        catch_unwind(AssertUnwindSafe(|| (self.on_open)(id)))
+        // COM is not proof of intent. Only a fresh host-issued button handle can
+        // select a verb, and the service revalidates the exact outstanding request.
+        catch_unwind(AssertUnwindSafe(|| (self.on_open)(activation)))
             .map_err(|_| Error::from_hresult(E_FAIL))
     }
 }
@@ -113,7 +120,7 @@ pub struct NotificationRuntime {
     thread: Option<JoinHandle<()>>,
 }
 impl NotificationRuntime {
-    pub fn start(on_open: impl Fn(String) + Send + Sync + 'static) -> io::Result<Self> {
+    pub(crate) fn start(on_open: impl Fn(Activation) + Send + Sync + 'static) -> io::Result<Self> {
         let (ready, result) = mpsc::channel();
         let (stop, rx) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -196,7 +203,7 @@ mod tests {
     use windows::Win32::System::Com::{CoCreateGuid, CoCreateInstance};
     use windows::core::HSTRING;
     #[test]
-    fn real_com_factory_dispatches_only_valid_view_hints() {
+    fn real_com_factory_accepts_only_bounded_opaque_handles_and_no_user_input() {
         let _rt = RtApartment::enter().unwrap();
         let (tx, rx) = mpsc::channel();
         let live = Arc::new(AtomicBool::new(true));
@@ -234,6 +241,9 @@ mod tests {
                     a.Activate(&HSTRING::from(app), &HSTRING::from(v), &[])
                 };
                 assert!(activate(AUMID, t1).is_ok());
+                assert!(activate(AUMID, &format!("{t1}:{}", "a".repeat(32))).is_ok());
+                assert!(activate(AUMID, &format!("{t1}:approve")).is_err());
+                assert!(activate(AUMID, &format!("{t1}:{}", "a".repeat(33))).is_err());
                 assert!(activate("other.app", t1).is_err());
                 assert!(activate(AUMID, t2).is_err());
                 assert!(activate(AUMID, "https://example.org/").is_err());
@@ -253,6 +263,9 @@ mod tests {
             .join()
             .unwrap()
         });
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [t1]);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [Activation::parse(t1).unwrap(), Activation::parse(&format!("{t1}:{}", "a".repeat(32))).unwrap()]
+        );
     }
 }

@@ -25,6 +25,19 @@ def execute(args, *, timeout=60, env=None, check=True, input=None):
     return result
 
 
+def verify_result(output):
+    """Require the registered runner's own final API, service and success results."""
+    lines = output.splitlines()
+    for prefix, expected in [('INSTRUMENTATION_CODE: ', '-1'),
+                             ('INSTRUMENTATION_RESULT: nf_api=', '28'),
+                             ('INSTRUMENTATION_RESULT: nf_target_package=', PACKAGE),
+                             ('INSTRUMENTATION_RESULT: nf_native_sync=', 'passed')]:
+        if [line[len(prefix):].strip() for line in lines if line.startswith(prefix)] != [expected]:
+            raise RuntimeError('Missing or inconsistent instrumentation result: ' + prefix)
+    if 'NF_API28_SMOKE_OK' not in output or 'NF_API28_SMOKE_FAILED' in output:
+        raise RuntimeError('Real-core/API28 instrumentation did not pass')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sdk', required=True, type=Path)
@@ -131,8 +144,7 @@ def main():
                                  'x86_64', RUNNER, timeout=150)
             output = instrumented.stdout + instrumented.stderr
             (out / 'instrumentation.txt').write_text(output)
-            if 'NF_API28_SMOKE_OK' not in output or 'INSTRUMENTATION_CODE: -1' not in output:
-                raise RuntimeError('Real-core/API28 instrumentation did not pass')
+            verify_result(output)
             # A second install with the same certificate must not report a signature mismatch.
             reinstalled = shell('install', '--no-incremental', '-r', str(apk), timeout=120)
             (out / 'reinstall.txt').write_text(reinstalled.stdout + reinstalled.stderr)
@@ -142,9 +154,9 @@ def main():
             (out / 'crash.txt').write_text(crashes)
             if f'Process: {PACKAGE}' in crashes or f'>>> {PACKAGE} <<<' in crashes:
                 raise RuntimeError('Application crash found in the API28 crash buffer')
-            receipt.update(result='passed', install=True, activityAndRealJni=True,
+            receipt.update(result='passed', install=True, activityAndRealJni=True, nativeSync=True,
                            sameSignerReinstall=True, appCrashObserved=False)
-            print('API28 install, Activity, verifier, Rust/JNI and same-signer reinstall passed.', flush=True)
+            print('API28 install, Activity, verifier, Rust/JNI, native sync job, inbox cards and same-signer reinstall passed.', flush=True)
     except Exception as error:
         receipt['error'] = str(error)
         raise

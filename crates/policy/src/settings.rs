@@ -103,6 +103,7 @@ const DEFS: &[Def] = &[
     global("publicBudgetMiB", Int(1024, 0, 1024)),
     global("privateBudgetMiB", Int(500, 0, 500)),
     both("autoFollowActive", Bool(true)),
+    both("autoFollowUnread", Bool(true)),
     both("background", Bool(false)),
     both("status", Bool(true)),
     both("messages", Bool(false)),
@@ -135,6 +136,92 @@ fn def(k: &str) -> PResult<&'static Def> {
     DEFS.iter()
         .find(|d| d.key == k)
         .ok_or_else(|| bad("unknownSetting"))
+}
+// Presentation is independent of the stored preference, system permissions and
+// current runtime eligibility. A missing adapter must not erase a saved override.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Host {
+    Desktop,
+    Android,
+    Harmony,
+}
+const HOST: Host = if cfg!(target_os = "android") {
+    Host::Android
+} else if cfg!(target_env = "ohos") {
+    Host::Harmony
+} else {
+    Host::Desktop
+};
+
+fn presentation(key: &str, host: Host) -> (&'static str, bool, bool) {
+    let desktop = host == Host::Desktop;
+    let android = host == Host::Android;
+    let web = desktop || android;
+    // Category, advanced, supported. Unknown keys are never silently enabled.
+    match key {
+        "theme" | "language" => ("appearance", false, true),
+        "reduceMotion" => ("appearance", false, web),
+        "restoreSelected" => ("network", false, true),
+        "keepRunningOnClose" | "askOnClose" | "openMode" | "shortcutMode" => {
+            ("workspace", false, desktop)
+        }
+        "keySave" | "keySearch" | "keyNextTab" | "keyPrevTab" | "keyCloseTab" | "keyDownloads" => {
+            ("workspace", true, desktop)
+        }
+        "preloadWebPage" | "backgroundWebRendering" => ("workspace", false, web),
+        "restoreLayout" => ("workspace", false, android),
+        "maxPanes" => ("workspace", true, web),
+        "autoFollowActive" | "autoFollowUnread" => ("sync", false, true),
+        "background" | "status" | "messages" | "chat" | "review" => ("sync", false, web),
+        "pauseAll" | "unmeteredOnly" | "hotLimit" | "activityLimit" => ("sync", true, true),
+        "chargingOnly" | "respectPowerSaving" => ("sync", true, web),
+        "notifyDone" | "notifyWaiting" | "notifyChat" | "sound" | "allowApprove" => {
+            ("notifications", false, web)
+        }
+        "soundMasterMuted" | "soundMasterVolume" => ("notifications", false, desktop),
+        "soundVolumeDone"
+        | "soundVolumeWaiting"
+        | "soundVolumeChat"
+        | "soundVolumeError"
+        | "soundVolumeDownload"
+        | "soundToneDone"
+        | "soundToneWaiting"
+        | "soundToneChat"
+        | "soundToneError"
+        | "soundToneDownload" => ("notifications", true, desktop),
+        "cacheMessages" | "offlineLeaseMinutes" => ("storage", false, true),
+        "privateBudgetMiB" | "messageBudgetMiB" | "retentionDays" => ("storage", true, true),
+        "quietEnabled"
+        | "quietStart"
+        | "quietEnd"
+        | "git"
+        | "tasks"
+        | "prefetch"
+        | "gitLimit"
+        | "gitIntervalSeconds"
+        | "taskIntervalSeconds"
+        | "accelerate"
+        | "publicBudgetMiB"
+        | "notifyReview"
+        | "soundToneReview"
+        | "soundVolumeReview" => ("legacy", false, false),
+        _ => ("unknown", false, false),
+    }
+}
+
+#[test]
+fn every_policy_has_an_explicit_adapter_contract() {
+    for def in DEFS {
+        let (category, advanced, _) = presentation(def.key, HOST);
+        assert_ne!(category, "unknown", "unclassified policy: {}", def.key);
+        let mut any = false;
+        for host in [Host::Desktop, Host::Android, Host::Harmony] {
+            let (c, a, supported) = presentation(def.key, host);
+            assert_eq!((c, a), (category, advanced));
+            any |= supported;
+        }
+        assert_eq!(any, category != "legacy", "{}", def.key);
+    }
 }
 impl Def {
     fn default_value(&self) -> Value {
@@ -275,7 +362,13 @@ impl Config {
             } else {
                 effective.as_bool().unwrap_or(true)
             };
-            let mut row = json!({"value":effective,"source":source,"override":local,"parentValue":parent,"scope":if d.global_only{"globalOnly"}else{"both"},"active":active,"blockedReasons":reasons});
+            let (category, advanced, supported) = presentation(k, HOST);
+            let mut row = json!({
+                "value":effective, "source":source, "override":local, "parentValue":parent,
+                "scope":if d.global_only {"globalOnly"} else {"both"},
+                "active":active, "blockedReasons":reasons,
+                "category":category, "advanced":advanced, "supported":supported
+            });
             match d.typ {
                 Bool(_) => row["type"] = json!("boolean"),
                 Shortcut(_) => row["type"] = json!("shortcut"),

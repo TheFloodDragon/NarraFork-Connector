@@ -3,5 +3,5 @@
   { "name": "ink", "value": "#EFF3FA" }, { "name": "muted", "value": "#BFCAE0" },
   { "name": "signal", "value": "#ADC2FF" }, { "name": "on_signal", "value": "#17274C" },
   { "name": "tint", "value": "#243A68" }, { "name": "rule", "value": "#3B485D" },
-  { "name": "caution", "value": "#F3B78F" }
+  { "name": "caution", "value": "#FFD1A0" }
 ] }

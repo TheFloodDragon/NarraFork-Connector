@@ -135,14 +135,29 @@
       if (e.isTrusted) return load();
     });
     actions.append(clear, reload);
+    const ready = node(doc, "section", "stack surface-card"), shortcuts = node(doc,"div","actions");
+    ready.hidden = true;
+    ready.append(node(doc,"h3","section-title",t("已完成未读", "Completed unread")),
+      node(doc,"p","subtle",t("已准备好最近消息，预取不改变未读状态。", "Recent messages are ready. Prefetching does not mark them read.")), shortcuts);
+    frame.append(ready);
     section.append(node(doc, "h3", "section-title", t("最近查看", "Recent views")), note, list, actions);
     frame.append(section);
     let items = [], revision = 0, busy = false;
+    let prepared = [];
     const format = new Intl.DateTimeFormat(t("zh-CN", "en-US"), {dateStyle: "medium", timeStyle: "short"});
     function draw() {
       clear.disabled = busy || !items.length;
       reload.disabled = busy;
       list.replaceChildren();
+      shortcuts.replaceChildren();
+      ready.hidden = prepared.length === 0;
+      for (const id of prepared) {
+        const link = button(doc, id, "book-open", event => {
+          if (event.isTrusted && link.parentNode === shortcuts && live()) return choose(id);
+        });
+        link.disabled = busy;
+        shortcuts.append(link);
+      }
       for (const {narratorId: id, lastViewedAt, trackingUntil} of items) {
         const row = node(doc, "li", "reader-recent-row setting-row"), info = node(doc, "div", "setting-info");
         const open = button(doc, id, "book-open", e => { if (e.isTrusted && row.parentNode === list) return choose(id); });
@@ -165,6 +180,9 @@
         if (!live() || ticket !== revision) return;
         const stamp = n => whole(n) && n <= 253402300799;
         if (!Array.isArray(data?.items) || data.items.length > 256) throw fault();
+        const unread = data.preparedUnread ?? [];
+        if (!Array.isArray(unread) || unread.length > 50 || !unread.every(narratorId)) throw fault();
+        prepared = Array.from(new Set(unread));
         items = data.items.map(item => {
           if (!narratorId(item?.narratorId) || !stamp(item.lastViewedAt) || !stamp(item.trackingUntil)) throw fault();
           return {narratorId: item.narratorId, lastViewedAt: item.lastViewedAt, trackingUntil: item.trackingUntil};
@@ -173,7 +191,7 @@
         note.textContent = items.length ? "" : t("尚无最近查看。", "No recent views.");
       } catch (e) {
         if (!live() || ticket !== revision) return;
-        items = []; note.textContent = ctx.error(e);
+        items = []; prepared = []; note.textContent = ctx.error(e);
       }
       draw();
     }
@@ -348,6 +366,7 @@
       const pane = owned; owned = null; free(pane);
     }
     function conceal(value) {
+      ctx.onReaderTarget?.(null);
       sequence++; busy = false; clearRows(); release();
       status(value); message(""); controls();
     }
@@ -368,6 +387,7 @@
     }
     function rowElement(r) {
       const li = node(doc, "li", "reader-row"), meta = node(doc, "div", "reader-meta");
+      li.setAttribute('data-role', r.role === 'user' ? 'user' : 'response');
       const labels = {user: ["用户", "User"], assistant: ["助手", "Assistant"], system: ["系统", "System"]};
       const role = Object.hasOwn(labels, r.role) ? labels[r.role] : ["其他角色", "Other role"];
       meta.append(node(doc, "strong", "", t(...role)));
@@ -412,10 +432,10 @@
       if (!live() || busy || !narratorId(id) || (earlier && (!owned || before === null || id !== source || !validLease()))) return;
       // Every entry point is a real selection, but refreshing the same target (even after
       // expiry) doesn't re-record it or extend the recent-view tracking lease.
-      const manual = source !== id;
+      const manual = source !== id && mode !== 'resume';
       const edge = earlier ? before : null, seq = ++sequence;
       const current = () => live() && sequence === seq && input.value.trim() === id;
-      if (manual) { release(); clearRows(); }
+      if (source !== id) { release(); clearRows(); }
       source = id; busy = true;
       if (!panes.length) status("pending");
       message(earlier ? t("正在读取更早一页…", "Reading an earlier page…") : "");
@@ -431,6 +451,7 @@
           owned = pane;
           const preview = project(opened.preview, Date.now());
           display(preview, null, null);
+          if (readable(preview.status)) ctx.onReaderTarget?.(localOnly ? null : id);
           if (manual && (localOnly || readable(preview.status))) { recentLoaded = true; void loadRecent(); }
           if (preview.status === "lostAccess" || preview.status === "unavailable") { release(); return; }
           if (!owned || localOnly) return;
@@ -442,6 +463,7 @@
         // Capture on delivery: the user may have scrolled while a page was loading.
         const p = project(data, Date.now());
         display(p, edge, nodes.size ? anchor(list, nodes) : null);
+        if (!earlier) ctx.onReaderTarget?.(!localOnly && readable(p.status) ? id : null);
         if (!readable(p.status) && (!localOnly || p.status === "lostAccess" || p.status === "unavailable")) release();
       } catch (e) {
         if (!current()) return;
@@ -473,6 +495,39 @@
     const loadRecent = recentViews(ctx, v, choose);
     const loadStreaming = legacyConsent(ctx, v, stopLiveLabel);
     const notice = ctx.noticeNarrator;
+    // Reopening a same-identity reader is not a new manual view. Use a fresh
+    // native handle, never retained plaintext, and keep manual tracking unchanged.
+    const resume = ctx.resumeNarrator;
+    if (!narratorId(notice) && narratorId(resume)) {
+      // Restoring an existing native session cannot fall back to saved passwords.
+      // A toast may already be revalidating the same scope. Join it without retrying the write.
+      const serverId = scope.id;
+      const valid = value => value?.authEpoch === scope.authEpoch && typeof value.verified === 'boolean';
+      try {
+        const first = await ctx.call('service.status', {serverId});
+        if (!live() || sequence !== 0) return;
+        if (valid(first) && !first.verified) {
+          try {
+            await ctx.call('nativeRestore', {serverId});
+          } catch (e) {
+            if (e?.code === 'busy') {
+              for (let i = 0; i < 12 && live() && sequence === 0; i++) {
+                await new Promise(done => setTimeout(done, 150));
+                if (!live() || sequence !== 0) return;
+                const current = await ctx.call('service.status', {serverId});
+                if (!valid(current) || current.verified) break;
+              }
+            }
+          }
+        }
+        if (!valid(first)) { v.dispose(); return; }
+      } catch { /* The core still enforces display leases, including when offline. */ }
+      if (!live() || sequence !== 0) return;
+      if (!input.value) input.value = resume;
+      if (input.value === resume) await Promise.all([loadRecent(), loadStreaming(), read(resume, 'resume')]);
+      else await Promise.all([loadRecent(), loadStreaming()]);
+      return;
+    }
     await Promise.all([loadRecent(), loadStreaming(), narratorId(notice) ? choose(notice) : null]);
   }
 

@@ -153,8 +153,7 @@ def stage(target, variant, output):
     row = build_row(matrix, target, variant)
     must(row["platform"] == "android", "expected an Android build row")
     abi, arch = row["arch"], row["artifactArch"]
-    release = matrix["androidVersion"]
-    version, code = release["versionName"], release["versionCode"]
+    version, code = matrix["version"], matrix["androidVersion"]["versionCode"]
     package = matrix["packageNames"]["android"] + ".debug"
     source, run_id, attempt = (os.environ[key] for key in ("GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
     must(SOURCE.fullmatch(source) and run_id.isdecimal() and attempt.isdecimal(), "invalid CI build identity")
@@ -182,8 +181,7 @@ def stage(target, variant, output):
         evidence["badging"] = run(tools / "aapt", "dump", "badging", apk)
         badging_path.write_text(evidence["badging"], encoding="utf-8")
         audit = load_package_audit()
-        actual_package, actual_version, actual_code = audit.verify_badging(
-            badging_path, abi, "debug", require_baseline_label=variant == "baseline")
+        actual_package, actual_version, actual_code = audit.verify_badging(badging_path, abi, "debug")
         must((actual_package, actual_version, actual_code) == (package, version, code), "unexpected Android app identity")
         if variant == "baseline":
             lock = json.loads((EMBEDDED / "engine-lock.json").read_text(encoding="utf-8"))

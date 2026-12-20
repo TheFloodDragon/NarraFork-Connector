@@ -21,8 +21,10 @@ use TicketError as NetError;
 const LIMIT: u64 = 1 << 30;
 pub struct Ticket {
     endpoint: Endpoint,
-    route: &'static str,
-    token: Zeroizing<String>,
+    path: Zeroizing<String>,
+    // None is the original ticket-only wire contract. Static GETs have a separately checked
+    // relative path and expected media type; never infer one mode from a failed response.
+    static_mime: Option<&'static str>,
 }
 
 impl Ticket {
@@ -44,8 +46,46 @@ impl Ticket {
         }
         Some(Self {
             endpoint,
-            route,
-            token: Zeroizing::new(token.to_owned()),
+            path: Zeroizing::new(format!("{route}?ticket={token}")),
+            static_mime: None,
+        })
+    }
+
+    /// Host-confirmed public files use the same single-request transport on older Android too.
+    /// This is not a fallback for failed tickets: no escaping, query, fragment or arbitrary URL.
+    #[cfg(any(target_os = "android", test))]
+    pub fn public_file(mount: &str, raw: &str) -> Option<Self> {
+        let endpoint = Endpoint::parse(mount).ok()?;
+        let path = raw.strip_prefix(endpoint.canonical())?;
+        if raw.len() > 2048
+            || !path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._~/-".contains(&b))
+            || path.split('/').any(|s| matches!(s, "" | "." | ".."))
+        {
+            return None;
+        }
+        let leaf = path.rsplit('/').next()?;
+        if leaf.len() > 96 || !leaf.as_bytes().first()?.is_ascii_alphanumeric() {
+            return None;
+        }
+        let mime = match leaf.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+            "txt" => "text/plain",
+            "md" => "text/markdown",
+            "pdf" => "application/pdf",
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "zip" => "application/zip",
+            "json" => "application/json",
+            "csv" => "text/csv",
+            "bin" => "application/octet-stream",
+            _ => return None,
+        };
+        Some(Self {
+            endpoint,
+            path: Zeroizing::new(path.to_owned()),
+            static_mime: Some(mime),
         })
     }
 
@@ -98,12 +138,7 @@ impl Ticket {
         } else {
             &base[Position::BeforePath..]
         };
-        let target = Zeroizing::new(format!(
-            "{}{}?ticket={}",
-            prefix,
-            self.route,
-            self.token.as_str()
-        ));
+        let target = Zeroizing::new(format!("{prefix}{}", self.path.as_str()));
         let mut request = Request::get(target.as_str())
             .header(
                 header::HOST,
@@ -135,7 +170,7 @@ impl Ticket {
             .await
             .map_err(|_| NetError::Offline)?
             .into_parts();
-        let meta = metadata(parts.status.as_u16(), &parts.headers)?;
+        let meta = metadata(parts.status.as_u16(), &parts.headers, self.static_mime)?;
         let total = meta.total;
         let (start, gate) = oneshot::channel();
         events
@@ -201,6 +236,15 @@ impl TicketReader {
             Err(_) => Err(NetError::Offline),
         }
     }
+    /// Off-UI host adapters can wait in bounded slices to recheck their revocation token.
+    #[cfg(target_os = "android")]
+    pub fn wait(&self, timeout: Duration) -> Result<Option<TicketEvent>, NetError> {
+        match self.receiver.recv_timeout(timeout) {
+            Ok(event) => Ok(Some(event)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(NetError::Offline),
+        }
+    }
     pub fn cancel(&self) {
         let _ = self.cancel.send(true);
     }
@@ -224,7 +268,11 @@ fn one<'a>(h: &'a HeaderMap, name: &'static str) -> Result<Option<&'a str>, NetE
     }
 }
 
-fn metadata(status: u16, h: &HeaderMap) -> Result<TicketMetadata, NetError> {
+fn metadata(
+    status: u16,
+    h: &HeaderMap,
+    static_mime: Option<&str>,
+) -> Result<TicketMetadata, NetError> {
     if (300..400).contains(&status) {
         return Err(NetError::Redirect);
     }
@@ -243,17 +291,33 @@ fn metadata(status: u16, h: &HeaderMap) -> Result<TicketMetadata, NetError> {
         .next()
         .unwrap_or("")
         .trim();
-    if ![
-        "application/octet-stream",
-        "application/zip",
-        "application/x-zip-compressed",
-    ]
-    .iter()
-    .any(|v| v.eq_ignore_ascii_case(mime))
-    {
-        return Err(NetError::WrongContentType);
-    }
-    let disposition = one(h, "content-disposition")?.ok_or(NetError::WrongContentType)?;
+    let filename = if let Some(expected) = static_mime {
+        let markdown = expected == "text/markdown"
+            && ["text/plain", "application/octet-stream"]
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case(mime));
+        if !mime.eq_ignore_ascii_case(expected) && !markdown {
+            return Err(NetError::WrongContentType);
+        }
+        None // Only the approved static path may supply a name, never the response header.
+    } else {
+        if ![
+            "application/octet-stream",
+            "application/zip",
+            "application/x-zip-compressed",
+        ]
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case(mime))
+        {
+            return Err(NetError::WrongContentType);
+        }
+        attachment_name(one(h, "content-disposition")?.ok_or(NetError::WrongContentType)?)?
+    };
+    let total = response_length(h)?;
+    Ok(TicketMetadata { filename, total })
+}
+
+fn attachment_name(disposition: &str) -> Result<Option<String>, NetError> {
     let mut parts = disposition.split(';');
     if disposition.len() > 2048
         || !parts
@@ -284,6 +348,10 @@ fn metadata(status: u16, h: &HeaderMap) -> Result<TicketMetadata, NetError> {
             );
         }
     }
+    Ok(utf8.or(ascii))
+}
+
+fn response_length(h: &HeaderMap) -> Result<Option<u64>, NetError> {
     let total = one(h, "content-length")?
         .map(|s| s.parse::<u64>().map_err(|_| NetError::Protocol))
         .transpose()?;
@@ -298,10 +366,7 @@ fn metadata(status: u16, h: &HeaderMap) -> Result<TicketMetadata, NetError> {
     if total.is_some_and(|t| t > LIMIT) {
         return Err(NetError::Limit);
     }
-    Ok(TicketMetadata {
-        filename: utf8.or(ascii),
-        total,
-    })
+    Ok(total)
 }
 
 fn decode_name(raw: &str) -> Option<String> {
@@ -518,6 +583,45 @@ mod tests {
             let (meta,bytes,r)=run(format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 3\r\n\r\nbad"),false);
             assert!(meta.is_none() && bytes.is_empty() && r.is_err());
         }
+    }
+
+    #[test]
+    fn public_files_are_a_separate_closed_contract() {
+        let mount = "https://nf.invalid/base/";
+        let file = Ticket::public_file(mount, &format!("{mount}public/test.MD")).unwrap();
+        assert_eq!(file.path.as_str(), "public/test.MD");
+        assert_eq!(file.static_mime, Some("text/markdown"));
+        for route in [
+            "../test.md",
+            "a//test.md",
+            "x%2ftest.md",
+            "test.md?ticket=123",
+            "test.md#f",
+            "index.html",
+            "api/auth/me",
+            ".hidden.pdf",
+        ] {
+            assert!(Ticket::public_file(mount, &format!("{mount}{route}")).is_none());
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        headers.insert(header::CONTENT_LENGTH, "3".parse().unwrap());
+        assert_eq!(
+            metadata(200, &headers, file.static_mime).unwrap().total,
+            Some(3)
+        );
+        assert!(metadata(200, &headers, None).is_err());
+        assert!(metadata(302, &headers, file.static_mime).is_err());
+        headers.insert(header::CONTENT_TYPE, "text/html".parse().unwrap());
+        assert!(metadata(200, &headers, file.static_mime).is_err());
+        headers.insert(
+            header::CONTENT_TYPE,
+            "application/octet-stream".parse().unwrap(),
+        );
+        assert!(metadata(200, &headers, None).is_err());
+        assert!(metadata(200, &headers, file.static_mime).is_ok());
+        headers.insert(header::CONTENT_RANGE, "bytes 1-3/4".parse().unwrap());
+        assert!(metadata(200, &headers, file.static_mime).is_err());
     }
 
     #[test]

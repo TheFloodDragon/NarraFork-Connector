@@ -70,7 +70,7 @@ fn valid_type(k: &str, d: &str) -> bool {
         ("done", "done")
             | (
                 "waiting",
-                "waiting" | "permission" | "question" | "plan" | "reflection"
+                "waiting" | "permission" | "question" | "plan" | "outline" | "reflection"
             )
             | ("chat", "chat")
             | ("review", "review")
@@ -92,8 +92,16 @@ impl PolicyStore {
         })
     }
     fn matched(&self, n: &Notice, user: &str, b: &str, target: &str) -> bool {
-        n.business == self.digest(&["business", &n.server, user, b])
+        n.business == self.business_key(&n.server, user, &n.kind, target, b)
             && n.target == self.digest(&["target", &n.server, user, target])
+    }
+    fn business_key(&self, s: &str, user: &str, kind: &str, target: &str, b: &str) -> Vec<u8> {
+        // A completion revision is only unique *within* its narrator.
+        if kind == "done" {
+            self.digest(&["done", s, user, target, b])
+        } else {
+            self.digest(&["business", s, user, b])
+        }
     }
     fn can_present(&self, s: &str, u: &str, kind: &str, detail: &str, target: &str) -> bool {
         let key = match kind {
@@ -118,11 +126,11 @@ impl PolicyStore {
             return Ok(json!({"items":[],"locked":true,"truncated":false}));
         };
         let h = self.digest(&["subject", s, u]);
-        let mut stmt=self.db.prepare("SELECT aid,kind,seen,resolved,presented,write_state FROM notices WHERE server=?1 AND subject=?2 AND epoch=?3 ORDER BY row_id DESC LIMIT 129").map_err(db_err)?;
+        let mut stmt=self.db.prepare("SELECT aid,kind,seen,resolved,presented,write_state,detail FROM notices WHERE server=?1 AND subject=?2 AND epoch=?3 AND write_state!='withdrawn' ORDER BY row_id DESC LIMIT 129").map_err(db_err)?;
         let mut q = stmt.query(params![s, h, e]).map_err(db_err)?;
         let mut items = vec![];
         while let Some(r) = q.next().map_err(db_err)? {
-            items.push(json!({"actionId":r.get::<_,String>(0).map_err(db_err)?,"kind":r.get::<_,String>(1).map_err(db_err)?,"read":r.get::<_,bool>(2).map_err(db_err)?,"resolved":r.get::<_,bool>(3).map_err(db_err)?,"presentationClaimed":r.get::<_,bool>(4).map_err(db_err)?,"writeState":r.get::<_,String>(5).map_err(db_err)?}));
+            items.push(json!({"actionId":r.get::<_,String>(0).map_err(db_err)?,"kind":r.get::<_,String>(1).map_err(db_err)?,"read":r.get::<_,bool>(2).map_err(db_err)?,"resolved":r.get::<_,bool>(3).map_err(db_err)?,"presentationClaimed":r.get::<_,bool>(4).map_err(db_err)?,"writeState":r.get::<_,String>(5).map_err(db_err)?,"detail":r.get::<_,String>(6).map_err(db_err)?}));
         }
         let truncated = items.len() > 128;
         items.truncate(128);
@@ -133,7 +141,7 @@ impl PolicyStore {
         let Some(n) = notice(&self.db, aid)? else {
             return Ok(disabled());
         };
-        if !self.belongs(&n) {
+        if !self.belongs(&n) || n.write == "withdrawn" {
             return Ok(disabled());
         }
         if self.actions.challenges.len() >= 64 {
@@ -150,7 +158,7 @@ impl PolicyStore {
             },
         );
         Ok(
-            json!({"status":"revalidate","actionId":aid,"serverId":n.server,"authEpoch":n.epoch,"kind":n.kind,"challengeId":challenge}),
+            json!({"status":"revalidate","actionId":aid,"serverId":n.server,"authEpoch":n.epoch,"kind":n.kind,"detail":n.detail,"challengeId":challenge}),
         )
     }
     pub(super) fn inbox_op(&mut self, r: &Value) -> PResult<Value> {
@@ -182,16 +190,100 @@ impl PolicyStore {
                 let matched = notice(&self.db, aid)?.is_some_and(|n| {
                     n.server == s
                         && n.kind == kind
+                        && n.write != "withdrawn"
                         && self.belongs(&n)
                         && self.matched(&n, user, b, target)
                 });
                 Ok(json!({"matched":matched}))
             }
+            "inbox.baseline" => {
+                keys(
+                    r,
+                    &["op", "serverId", "userId", "authEpoch", "domain", "record"],
+                )?;
+                let domain = text(r, "domain")?;
+                if !matches!(domain, "status" | "chat") || !self.allowed(&s, domain) {
+                    return Err(bad("invalidNotificationDomain"));
+                }
+                let subject = self.digest(&["subject", &s, text(r, "userId")?]);
+                let args = params![s, subject, num(r, "authEpoch")?, domain, self.cfg.revision];
+                if flag(r, "record")? {
+                    self.db.execute("INSERT INTO notice_baselines(server,subject,epoch,domain,revision)
+                        VALUES(?1,?2,?3,?4,?5) ON CONFLICT(server,subject,domain) DO UPDATE SET
+                        epoch=excluded.epoch,revision=excluded.revision WHERE epoch!=excluded.epoch OR revision!=excluded.revision", args).map_err(db_err)?;
+                }
+                let ready: bool = self
+                    .db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM notice_baselines
+                    WHERE server=?1 AND subject=?2 AND epoch=?3 AND domain=?4 AND revision=?5)",
+                        args,
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                Ok(json!({"ready":ready}))
+            }
+            "inbox.reconcile" => self.reconcile_notices(&s, r),
             "inbox.ingest" => self.ingest(&s, r),
             "inbox.presentable" => self.present(&s, r),
             "inbox.revalidate" => self.revalidate(&s, r),
             "inbox.confirm" => self.confirm(&s, r),
             "inbox.receipt" => self.receipt(&s, r),
+            // A system gesture is foreground interaction, not a Web pane. Re-check
+            // the exact claimed, unread row and current settings even after dialing.
+            "inbox.decisionState" => {
+                keys(
+                    r,
+                    &[
+                        "op",
+                        "serverId",
+                        "userId",
+                        "authEpoch",
+                        "actionId",
+                        "receiptId",
+                        "businessId",
+                        "targetId",
+                    ],
+                )?;
+                let aid = opaque(text(r, "actionId")?)?;
+                let user = text(r, "userId")?;
+                let b = id(text(r, "businessId")?)?;
+                let target = id(text(r, "targetId")?)?;
+                let receipt = r.get("receiptId").filter(|v| !v.is_null());
+                let allowed = self.device.foreground
+                    && self.device.notification_permission
+                    && self.cfg.b(&s, "allowApprove")
+                    && self.cfg.b(&s, "notifyWaiting")
+                    && self.cfg.b(&s, "status")
+                    && self.cfg.b(&s, "background")
+                    && !self.cfg.b("", "pauseAll")
+                    && !self.has_interest(&s, user, "mute", target)
+                    && notice(&self.db, aid)?.is_some_and(|n| {
+                        n.server == s
+                            && n.kind == "waiting"
+                            && n.detail == "permission"
+                            && self.belongs(&n)
+                            && self.matched(&n, user, b, target)
+                            && n.presented
+                            && !n.read
+                            && !n.resolved
+                            && match receipt {
+                                None => n.write.is_empty(),
+                                Some(v) => {
+                                    n.write == "uncertain"
+                                        && v.as_str()
+                                            .and_then(|k| self.actions.receipts.get(k))
+                                            .is_some_and(|c| {
+                                                c.ticket.server == s
+                                                    && c.ticket.aid == aid
+                                                    && c.business == b
+                                                    && c.target == target
+                                            })
+                                }
+                            }
+                    });
+                Ok(json!({"allowed":allowed,"revision":self.cfg.revision}))
+            }
             "inbox.invalidate" => {
                 keys(r, &["op", "serverId", "userId", "authEpoch", "actionId"])?;
                 let aid = opaque(text(r, "actionId")?)?;
@@ -206,6 +298,66 @@ impl PolicyStore {
             }
             _ => Err(bad("unsupportedNativeOperation")),
         }
+    }
+    // Reconcile hashed indexes after a process restart. No target or business
+    // identifier is restored from disk and the service only calls this with a
+    // complete, freshly authorized authoritative page set.
+    fn reconcile_notices(&mut self, s: &str, r: &Value) -> PResult<Value> {
+        keys(
+            r,
+            &["op", "serverId", "userId", "authEpoch", "kind", "present"],
+        )?;
+        let kind = text(r, "kind")?;
+        let user = text(r, "userId")?;
+        if !matches!(kind, "waiting" | "chat")
+            || !self.allowed(s, "status")
+            || (kind == "chat" && !self.allowed(s, "chat"))
+        {
+            return Err(bad("invalidNotificationDomain"));
+        }
+        let rows = r["present"]
+            .as_array()
+            .filter(|a| a.len() <= 256)
+            .ok_or_else(|| bad("invalidNotification"))?;
+        let mut keep = std::collections::BTreeSet::new();
+        for row in rows {
+            keys(row, &["targetId", "businessId"])?;
+            let target = id(text(row, "targetId")?)?;
+            let business = id(text(row, "businessId")?)?;
+            keep.insert((
+                self.digest(&["target", s, user, target]),
+                self.business_key(s, user, kind, target, business),
+            ));
+        }
+        let subject = self.digest(&["subject", s, user]);
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let mut ids = Vec::new();
+        {
+            let mut q = tx.prepare("SELECT aid,target,business FROM notices WHERE server=?1 AND subject=?2 AND epoch=?3 AND kind=?4 AND resolved=0 LIMIT 2048").map_err(db_err)?;
+            let mut old = q
+                .query(params![s, subject, num(r, "authEpoch")?, kind])
+                .map_err(db_err)?;
+            while let Some(row) = old.next().map_err(db_err)? {
+                if !keep.contains(&(row.get(1).map_err(db_err)?, row.get(2).map_err(db_err)?)) {
+                    ids.push(row.get::<_, String>(0).map_err(db_err)?);
+                }
+            }
+        }
+        for aid in &ids {
+            tx.execute(
+                "UPDATE notices SET resolved=1,write_state='withdrawn' WHERE aid=?",
+                [aid],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        for aid in &ids {
+            self.actions.drop_aid(aid);
+        }
+        Ok(json!({"withdrawnActionIds":ids}))
     }
     fn ingest(&mut self, s: &str, r: &Value) -> PResult<Value> {
         keys(
@@ -224,6 +376,7 @@ impl PolicyStore {
                 "resolved",
                 "visible",
                 "backgroundTask",
+                "baseline",
                 "parked",
                 "watermark",
             ],
@@ -243,6 +396,11 @@ impl PolicyStore {
         let mine = flag(r, "belongsToMe")?;
         let resolved = flag(r, "resolved")?;
         let visible = flag(r, "visible")?;
+        let baseline = r
+            .get("baseline")
+            .map(|_| flag(r, "baseline"))
+            .transpose()?
+            .unwrap_or(false);
         let unrelated = r
             .get("backgroundTask")
             .map(|_| flag(r, "backgroundTask"))
@@ -257,7 +415,7 @@ impl PolicyStore {
             return Err(bad("unexpectedWatermark"));
         }
         let h = self.digest(&["subject", s, user]);
-        let business = self.digest(&["business", s, user, b]);
+        let business = self.business_key(s, user, kind, target, b);
         let th = self.digest(&["target", s, user, target]);
         let tx = self
             .db
@@ -267,8 +425,11 @@ impl PolicyStore {
         if !mine {
             let withdrawn = old.as_ref().map(|v| v.0.clone());
             if let Some(a) = &withdrawn {
-                tx.execute("DELETE FROM notices WHERE aid=?", [a])
-                    .map_err(db_err)?;
+                tx.execute(
+                    "UPDATE notices SET resolved=1,write_state='withdrawn' WHERE aid=?",
+                    [a],
+                )
+                .map_err(db_err)?;
             }
             tx.commit().map_err(db_err)?;
             if let Some(a) = &withdrawn {
@@ -315,8 +476,11 @@ impl PolicyStore {
         if let Some(a) = &withdrawn {
             self.actions.drop_aid(a);
         }
-        let silent =
-            visible || done || unrelated || !self.can_present(s, user, kind, detail, target);
+        let silent = baseline
+            || visible
+            || done
+            || unrelated
+            || !self.can_present(s, user, kind, detail, target);
         if silent {
             self.actions.candidates.remove(&aid);
         }
@@ -383,23 +547,35 @@ impl PolicyStore {
         }
         // kind is local delivery metadata, not part of the OS activation payload.
         Ok(
-            json!({"presentable":true,"sound":self.cfg.b(s,"sound"),"kind":n.kind,
+            json!({"presentable":true,"sound":self.cfg.b(s,"sound"),"kind":n.kind,"detail":n.detail,
+            "canDecide":self.permits_verb(s,&n,"approve"),"revision":self.cfg.revision,
             "notification":{"actionId":aid}}),
         )
     }
     fn withdraw(&mut self, aid: &str) -> PResult<()> {
+        // Keep only the keyed tombstone: deleting it would re-arm an already
+        // claimed or uncertain write when another client replays an old page.
         self.db
-            .execute("DELETE FROM notices WHERE aid=?", [aid])
+            .execute(
+                "UPDATE notices SET resolved=1,write_state='withdrawn' WHERE aid=?",
+                [aid],
+            )
             .map_err(db_err)?;
         self.actions.drop_aid(aid);
         Ok(())
+    }
+    fn gesture_foreground(&self, s: &str, verb: &str) -> bool {
+        // A foreground native notification gesture need not open a Web pane.
+        // check_actor already enforced the verified, online, unlocked binding.
+        self.foreground(s) || (self.device.foreground && matches!(verb, "approve" | "deny"))
     }
     fn permits_verb(&self, s: &str, n: &Notice, verb: &str) -> bool {
         n.write.is_empty()
             && !n.resolved
             && match verb {
-                "deny" => n.detail == "permission",
-                "approve" => n.detail == "permission" && self.cfg.b(s, "allowApprove"),
+                "approve" | "deny" => {
+                    n.kind == "waiting" && n.detail == "permission" && self.cfg.b(s, "allowApprove")
+                }
                 "reply" | "markRead" => n.kind == "chat" && n.watermark.is_some(),
                 _ => false,
             }
@@ -478,7 +654,11 @@ impl PolicyStore {
                 json!({"status":"open","serverId":s,"authEpoch":n.epoch,"kind":n.kind,"targetId":target,"businessId":b}),
             );
         }
-        if !pending || !can_act || !self.foreground(s) || !self.permits_verb(s, &n, verb) {
+        if !pending
+            || !can_act
+            || !self.gesture_foreground(s, verb)
+            || !self.permits_verb(s, &n, verb)
+        {
             return Ok(disabled());
         }
         if self.actions.confirmations.len() >= 32 {
@@ -531,7 +711,7 @@ impl PolicyStore {
         };
         let user = text(r, "userId")?;
         if c.ticket.server != s
-            || !self.foreground(s)
+            || !self.gesture_foreground(s, &c.verb)
             || !flag(r, "confirmed")?
             || !flag(r, "accessible")?
             || !flag(r, "canAct")?
@@ -616,8 +796,11 @@ impl PolicyStore {
             tx.execute("INSERT INTO read_watermarks VALUES(?1,?2,?3,?4) ON CONFLICT(server,subject,target) DO UPDATE SET watermark=max(watermark,excluded.watermark)",params![s,n.subject,n.target,c.watermark]).map_err(db_err)?;
         }
         if matches!(outcome, "gone" | "denied") {
-            tx.execute("DELETE FROM notices WHERE aid=?", [aid])
-                .map_err(db_err)?;
+            tx.execute(
+                "UPDATE notices SET resolved=1,write_state='withdrawn' WHERE aid=?",
+                [aid],
+            )
+            .map_err(db_err)?;
         } else {
             tx.execute(
                 "UPDATE notices SET write_state=?1,resolved=max(resolved,?2) WHERE aid=?3",

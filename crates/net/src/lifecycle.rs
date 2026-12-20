@@ -319,6 +319,22 @@ impl Drop for Inner {
 
 #[derive(Clone)]
 pub struct Server(pub(super) Arc<Inner>);
+
+/// A single existing tool permission. There is intentionally no caller-supplied URL,
+/// body, answer, rule, plan edit, bulk mode, or retry option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecision {
+    Approve,
+    Deny,
+}
+impl PermissionDecision {
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Deny => "deny",
+        }
+    }
+}
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyWsPolicy {
     #[default]
@@ -339,7 +355,7 @@ impl Server {
         let s = lock(&self.0.state);
         !self.is_disconnected() && s.authorized.is_some() && s.subject.as_deref() == Some(id)
     }
-    fn access(&self) -> Result<(Arc<SessionToken>, Lifetime), NetError> {
+    pub(super) fn access(&self) -> Result<(Arc<SessionToken>, Lifetime), NetError> {
         let s = lock(&self.0.state);
         self.0.life.check()?;
         Ok((
@@ -359,7 +375,7 @@ impl Server {
         s.challenge = None;
         s.ws_probe = None;
     }
-    fn invalidate_current(&self, life: &Lifetime) {
+    pub(super) fn invalidate_current(&self, life: &Lifetime) {
         let mut s = lock(&self.0.state);
         if s.authorized
             .as_ref()
@@ -432,7 +448,7 @@ impl Server {
     pub(super) async fn call(&self, spec: Call<'_>) -> Result<http::Reply, NetError> {
         self.call_with_life(spec, &self.0.life).await
     }
-    async fn call_with_life(
+    pub(super) async fn call_with_life(
         &self,
         spec: Call<'_>,
         scope: &Lifetime,

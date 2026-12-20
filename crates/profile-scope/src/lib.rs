@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use url::Url;
+use url::{Host, Url};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -66,12 +66,48 @@ impl Endpoint {
         self.0.as_str()
     }
 
+    /// Presentation only. Never use this as a trust, TLS, login or routing decision.
+    pub fn warn_http(&self) -> bool {
+        self.0.scheme() == "http"
+            && !match self.0.host() {
+                Some(Host::Domain("localhost")) => true,
+                Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+                Some(Host::Ipv6(ip)) => {
+                    ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+                }
+                _ => false,
+            }
+    }
+
     // M0 allows only the exact synthetic top-level entry, not arbitrary same-origin routes.
     fn allows_entry(&self, observed: &str) -> bool {
         !observed.ends_with("//")
             && Self::parse(observed).is_ok_and(|e| e == *self)
             && (observed.ends_with('/') || self.0.path() == "/")
     }
+}
+
+/// Local preview for an unsaved address. An invalid HTTP draft never earns an exemption.
+pub fn warn_http(input: &str) -> bool {
+    let input = input.trim();
+    let Some((scheme, rest)) = input.split_once(':') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let Ok(endpoint) = Endpoint::parse(input) else {
+        return true;
+    };
+    // WHATWG accepts e.g. 127.1, octal, hex and Unicode lookalikes. Only exempt
+    // literal ASCII names and dotted decimal IPv4, before those normalizations.
+    if !matches!(endpoint.0.host(), Some(Host::Ipv6(_))) {
+        let host = rest[2..].split(['/', ':']).next().unwrap_or_default();
+        if !host.eq_ignore_ascii_case(endpoint.0.host_str().unwrap_or_default()) {
+            return true;
+        }
+    }
+    endpoint.warn_http()
 }
 
 // In-process opaque handles only. Never use these as authentication tokens or durable IDs.
@@ -279,6 +315,81 @@ mod tests {
             Endpoint::parse("http://probe.invalid/a").unwrap(),
             Endpoint::parse(A).unwrap()
         );
+    }
+    #[test]
+    fn only_known_local_http_hosts_skip_the_warning() {
+        for host in [
+            "LOCALHOST",
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.0.1",
+            "169.254.1.2",
+            "[::1]",
+            "[0:0:0:0:0:0:0:1]",
+            "[fc00::1]",
+            "[FDFF:1::2]",
+            "[fe80::1234]",
+            "[febf::1]",
+        ] {
+            let draft = format!("HTTP://{host}:8080/mount");
+            assert!(!warn_http(&format!(" {draft} ")), "{draft}");
+            assert!(!Endpoint::parse(&draft).unwrap().warn_http(), "{draft}");
+        }
+        for host in [
+            "localhost.example",
+            "sub.localhost",
+            "localhost.",
+            "router.local",
+            "lan",
+            "192.168.0.1.example",
+            "127.0.0.1@public.example",
+            "user@localhost",
+            "@localhost",
+            "localhost:0",
+            "[::1]:65536",
+            "127.1",
+            "127.000.0.1",
+            "0177.0.0.1",
+            "0x7f000001",
+            "2130706433",
+            "１２７.０.０.１",
+            "localhoſt",
+            "0.0.0.0",
+            "100.64.0.1",
+            "172.15.255.255",
+            "172.32.0.0",
+            "192.169.1.1",
+            "8.8.8.8",
+            "[::]",
+            "[::ffff:127.0.0.1]",
+            "[fe7f::1]",
+            "[fec0::1]",
+            "[2001:db8::1]",
+            "[fe80::1%25eth0]",
+            "[::1]suffix",
+            "::1",
+            "",
+        ] {
+            assert!(warn_http(&format!("http://{host}/")), "{host}");
+        }
+        for input in [
+            "http:",
+            "http://localhost?user",
+            "http://localhost\\@evil.example/",
+        ] {
+            assert!(warn_http(input), "{input}");
+        }
+        for input in [
+            "",
+            "https://example.org/",
+            "HTTPS://LOCALHOST/",
+            "ftp://example.org/",
+        ] {
+            assert!(!warn_http(input), "{input}");
+        }
     }
     #[test]
     fn endpoint_refuses_ambiguous_or_secret_input_before_url_normalization() {

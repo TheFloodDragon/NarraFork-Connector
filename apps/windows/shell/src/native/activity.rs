@@ -1,16 +1,38 @@
 //! Best-effort renderer activity for an already opened pane, independent of HWND visibility.
-use super::{NativePane, State};
+use super::{NativePane, State, WARM_VIEWPORT};
 use std::{cell::Cell, rc::Rc};
 use webview2_com::{Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler};
-use windows::core::{BOOL, Interface};
+use windows::{Win32::Foundation::RECT, core::{BOOL, Interface}};
+
+/// Only safe methods may reach read-receipt endpoints from a hidden renderer.
+/// In particular PATCH .../mark-read must never follow a background bubble update.
+pub(super) fn background_method(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD" | "OPTIONS")
+}
 
 #[derive(Default)]
 pub(super) struct Background {
+    viewport: Cell<RECT>,
     want_suspended: Cell<bool>,
     revision: Cell<u64>,
     pending: Cell<Option<u64>>,
 }
 impl Background {
+    // A zero-sized WebView collapses virtualized message lists. Retain the last
+    // layout viewport, never the logical hit-test bounds or IsVisible state.
+    pub(super) fn viewport(&self, bounds: RECT) -> RECT {
+        if bounds.right > bounds.left && bounds.bottom > bounds.top {
+            self.viewport.set(RECT {
+                left: 0,
+                top: 0,
+                right: bounds.right - bounds.left,
+                bottom: bounds.bottom - bounds.top,
+            });
+            return bounds;
+        }
+        let last = self.viewport.get();
+        if last.right > 0 && last.bottom > 0 { last } else { WARM_VIEWPORT }
+    }
     pub(super) fn set_running(&self, keep: bool) -> bool {
         if self.want_suspended.replace(!keep) == !keep {
             return false;
@@ -109,6 +131,24 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_rendering_has_a_layout_but_never_a_read_receipt() {
+        let activity = Background::default();
+        let empty = RECT::default();
+        assert_eq!(activity.viewport(empty), WARM_VIEWPORT);
+        let visible = RECT { left: 10, top: 20, right: 730, bottom: 500 };
+        assert_eq!(activity.viewport(visible), visible);
+        activity.set_running(false);
+        activity.set_running(true);
+        assert_eq!(activity.viewport(empty), RECT { left: 0, top: 0, right: 720, bottom: 480 });
+        for method in ["GET", "HEAD", "OPTIONS"] {
+            assert!(background_method(method));
+        }
+        for method in ["PATCH", "POST", "PUT", "DELETE", "CONNECT", "", "get", "GET "] {
+            assert!(!background_method(method));
+        }
+    }
 
     #[test]
     fn late_suspend_completion_reconciles_latest_running_intent() {

@@ -1,7 +1,7 @@
 use crate::{
     http::{Call, Purpose, Reply},
     lifecycle::lock,
-    Endpoint, NetError, Server,
+    Endpoint, NetError, PermissionDecision, Server,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -252,12 +252,18 @@ fn as_verified(outcome: AuthOutcome) -> Result<Verified, NetError> {
         Err(NetError::Protocol)
     }
 }
+#[derive(Serialize)]
+struct EmptyDecision {}
+#[derive(Deserialize)]
+struct DecisionReply {
+    ok: bool,
+}
 
 impl Server {
     async fn fixed_call(
         &self,
         rel: &'static str,
-        purpose: Purpose,
+        purpose: Purpose<'_>,
         token: Option<&SessionToken>,
         body: Option<Zeroizing<Vec<u8>>>,
     ) -> Result<Reply, NetError> {
@@ -269,6 +275,48 @@ impl Server {
             limit: AUTH_LIMIT,
         })
         .await
+    }
+    pub fn permits_permission_decisions(&self) -> bool {
+        self.0.ep.canonical().starts_with("https://")
+    }
+    /// Send one existing permission decision through a fixed first-party route.
+    /// No caller-provided URL or body is accepted, and this operation is never retried.
+    pub async fn decide_permission(
+        &self,
+        request: &crate::ResourceId,
+        decision: PermissionDecision,
+        still_allowed: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), NetError> {
+        if !self.permits_permission_decisions() || !still_allowed() {
+            return Err(NetError::PolicyDenied);
+        }
+        let mut url = fixed(&self.0.ep, "api/narrators/permissions/")?;
+        url.path_segments_mut()
+            .map_err(|_| NetError::InvalidInput)?
+            .pop_if_empty()
+            .push(request.as_str())
+            .push(decision.verb());
+        let (token, life) = self.access()?;
+        let result = life
+            .run(self.call_with_life(
+                Call {
+                    url,
+                    purpose: Purpose::PermissionDecision(still_allowed),
+                    token: Some(token.wire()),
+                    body: Some(wire(&EmptyDecision {})?),
+                    limit: AUTH_LIMIT,
+                },
+                &life,
+            ))
+            .await;
+        if matches!(result, Err(NetError::Unauthorized(_))) {
+            self.invalidate_current(&life);
+        }
+        let reply = result?;
+        if !decode::<DecisionReply>(reply.data.body())?.ok {
+            return Err(NetError::Protocol);
+        }
+        Ok(())
     }
     /// No cookies, token or client cert. Both checks must succeed on this exact selected mount.
     pub async fn probe(&self) -> Result<Probe, NetError> {

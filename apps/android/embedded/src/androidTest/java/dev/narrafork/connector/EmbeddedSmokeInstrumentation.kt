@@ -460,7 +460,9 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
             val intent = EmbeddedBrowserHost.intent(targetContext, actual, all, proxy)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             currentLaunch = EmbeddedLaunch.decode(requireNotNull(intent.getStringExtra(EmbeddedLaunch.EXTRA)))
-            allowedPreferenceNames = EmbeddedGeckoPreferences.expected(requireNotNull(currentLaunch)).keys.toSet()
+            val expected = EmbeddedGeckoPreferences.expected(requireNotNull(currentLaunch))
+            requireSmoke(expected["telemetry.fog.init_on_shutdown"] == false, "shutdown_telemetry_not_disabled")
+            allowedPreferenceNames = expected.keys.toSet()
             targetContext.startActivity(intent)
         }
         val deadline = SystemClock.elapsedRealtime() + 60_000

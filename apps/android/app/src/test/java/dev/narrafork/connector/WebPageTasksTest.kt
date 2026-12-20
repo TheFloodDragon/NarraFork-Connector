@@ -67,17 +67,16 @@ class WebPageTasksTest {
 
     @Test fun onlyVisibleOrAuthorizedRenderingRunsAndThePickerAlwaysPauses() {
         fun render(ready: Boolean, visible: Boolean = false, warm: Boolean = false,
-                   selected: Boolean = false, lease: Boolean = false, picker: Boolean = false) =
-            shouldRunWebDocument(ready, visible, warm, selected, lease, picker)
+                   selected: Boolean = false, picker: Boolean = false) =
+            shouldRunWebDocument(ready, visible, warm, selected, picker)
         assertTrue(render(true, visible = true))
         assertTrue(render(true, warm = true))
         assertTrue(render(true, selected = true))
         assertFalse(render(true)) // An ordinary hidden tab is parked in off mode.
-        assertFalse(render(false, warm = true, lease = true)) // Service eligibility never warms a hidden site.
-        assertFalse(render(false, selected = true)) // Missing/revoked service eligibility does not render in the background.
-        assertTrue(render(false, selected = true, lease = true))
-        assertFalse(render(false, lease = true))
-        assertFalse(render(true, visible = true, selected = true, lease = true, picker = true))
+        assertFalse(render(false, warm = true)) // A background visit cannot start warming a hidden site.
+        assertTrue(render(false, selected = true)) // Bound and muted, independent of notification permission.
+        assertFalse(render(false, visible = true))
+        assertFalse(render(true, visible = true, selected = true, picker = true))
     }
     @Test fun retainingAPageIgnoresRenamesButRequiresTheOriginalAccountMountAndProfile() {
         val s = Server("1".repeat(32), "test", "https://example.test/a/", "2".repeat(32), true, 3, null, null)

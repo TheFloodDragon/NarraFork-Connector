@@ -10,7 +10,7 @@ use super::{
     platform::{folder, string},
 };
 pub(super) use http::guard_requests;
-pub(super) use http::ticket_navigation;
+pub(super) use http::{ticket_navigation, ticket_window};
 pub(crate) use protection::reveal;
 use queue::{Item, Status};
 use std::{

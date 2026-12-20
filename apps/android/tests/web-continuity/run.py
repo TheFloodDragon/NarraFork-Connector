@@ -1,4 +1,4 @@
-"""Offline API 28 ordinary-edition web task regression; no SDK, engine traffic or real FGS.
+"""Offline API 28 ordinary-edition web continuity regression; no SDK or engine traffic.
 
 Usage: python apps/android/tests/web-continuity/run.py --jdk JDK17 --libs COMPILE_ONLY --robo-libs ROBO_LIBS
 Defaults use the local app/build/compile-only and app/build/ui-sandbox/libs caches. --libs is

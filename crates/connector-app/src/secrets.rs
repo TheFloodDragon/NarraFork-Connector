@@ -252,16 +252,17 @@ impl Engine {
 
     pub(crate) fn service_native(&self, req: &Value) -> Result<Value, String> {
         match req.get("op").and_then(Value::as_str) {
-            Some("service.streaming") => {
+            Some("service.streaming" | "service.actions") => {
                 self.service_scope_selected(req)?;
                 self.services.native(req)
             }
-            Some("service.actions") => self.services.native(req),
-            Some("service.notice") => {
+            Some("service.notice" | "service.decision") => {
+                let deciding = req["op"] == "service.decision";
                 let fields = req.as_object().ok_or("invalidRequest")?;
-                if fields
-                    .keys()
-                    .any(|k| !matches!(k.as_str(), "op" | "serverId" | "authEpoch" | "actionId"))
+                if fields.keys().any(|k| {
+                    !matches!(k.as_str(), "op" | "serverId" | "authEpoch" | "actionId")
+                        && !(deciding && k == "verb")
+                }) || (deciding && !matches!(req["verb"].as_str(), Some("approve" | "deny")))
                 {
                     return Err("invalidRequestFields".into());
                 }
@@ -276,7 +277,13 @@ impl Engine {
                 if !req["actionId"].as_str().is_some_and(valid_id) {
                     return Err("invalidActionId".into());
                 }
-                let fallback = || serde_json::json!({"status":"unavailable","fallback":"inbox"});
+                let fallback = || {
+                    if deciding {
+                        serde_json::json!({"status":"unavailable","fallback":"inbox","retry":false})
+                    } else {
+                        serde_json::json!({"status":"unavailable","fallback":"inbox"})
+                    }
+                };
                 let current =
                     || self.secret_scope(id, epoch).is_ok() && self.services.is_verified(id, epoch);
                 if !current() {

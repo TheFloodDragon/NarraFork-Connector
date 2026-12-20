@@ -6,10 +6,12 @@
     "windows": "app.narrafork.connector",
     "harmony": "org.narrafork.connector"
   },
+  "version": "0.2.0",
   "androidVersion": {
-    "versionCode": 4,
-    "versionName": "0.3.0"
+    "versionCode": 5,
+    "versionName": "0.2.0"
   },
+  "harmonyVersionCode": 2,
   "variants": {
     "standard": {
       "status": "available",

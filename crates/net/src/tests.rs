@@ -61,6 +61,76 @@ async fn online(extra: Vec<R>) -> (Network, Server) {
 }
 
 #[tokio::test]
+async fn permission_decisions_use_exact_tls_mount_empty_payload_and_verified_lease_once() {
+    use PermissionDecision::{Approve, Deny};
+    let id = ResourceId::parse("req_1").unwrap();
+    let (_net, server) = online(vec![
+        post("narrators/permissions/req_1/approve", 200, r#"{"ok":true}"#),
+        post("narrators/permissions/req_1/deny", 200, r#"{"ok":false}"#),
+        post("narrators/permissions/req_1/deny", 409, "{}"),
+        post("narrators/permissions/req_1/approve", 401, "{}"),
+    ])
+    .await;
+    assert_eq!(
+        server.decide_permission(&id, Deny, &|| false).await,
+        Err(NetError::PolicyDenied)
+    );
+    assert_eq!(
+        server.decide_permission(&id, Approve, &|| true).await,
+        Ok(())
+    );
+    assert_eq!(
+        server.decide_permission(&id, Deny, &|| true).await,
+        Err(NetError::Protocol)
+    );
+    assert_eq!(
+        server.decide_permission(&id, Deny, &|| true).await,
+        Err(NetError::Conflict)
+    );
+    assert!(matches!(
+        server.decide_permission(&id, Approve, &|| true).await,
+        Err(NetError::Unauthorized(_))
+    ));
+    assert_eq!(
+        server.decide_permission(&id, Deny, &|| true).await,
+        Err(NetError::NotVerified)
+    );
+    let net = Network::scripted_fixture(vec![]).unwrap();
+    let plain = net
+        .select(Endpoint::parse("http://127.0.0.1/team/").unwrap(), None)
+        .unwrap();
+    assert!(!plain.permits_permission_decisions());
+    assert_eq!(
+        plain.decide_permission(&id, Approve, &|| true).await,
+        Err(NetError::PolicyDenied)
+    );
+}
+#[tokio::test]
+async fn permission_decision_fails_closed_when_authority_is_lost_during_dial() {
+    let sent = Arc::new(tokio::sync::Notify::new());
+    let (_net, server) = online(vec![post(
+        "narrators/permissions/req/deny",
+        200,
+        r#"{"ok":true}"#,
+    )
+    .notify_started(sent.clone())])
+    .await;
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let allowed = || first.swap(false, std::sync::atomic::Ordering::SeqCst);
+    let id = ResourceId::parse("req").unwrap();
+    assert_eq!(
+        server
+            .decide_permission(&id, PermissionDecision::Deny, &allowed)
+            .await,
+        Err(NetError::PolicyDenied)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), sent.notified())
+            .await
+            .is_err()
+    );
+}
+#[tokio::test]
 async fn selection_reuses_mount_without_traffic_but_cannot_change_bound_account() {
     let n = Network::scripted_fixture(vec![]).unwrap();
     let a = n.select(ep(), Some("a")).unwrap();

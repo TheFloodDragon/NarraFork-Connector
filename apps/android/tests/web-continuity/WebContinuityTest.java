@@ -54,8 +54,9 @@ import static org.junit.Assert.*;
 
 /** Tests ordinary Kotlin activity/manager/pane with Robolectric's offline framework WebView, not an engine load. */
 @RunWith(RobolectricTestRunner.class)
+@org.robolectric.annotation.ConscryptMode(org.robolectric.annotation.ConscryptMode.Mode.OFF) // No TLS in this offline fixture.
 @Config(sdk=28, manifest=Config.NONE, qualifiers="en-rUS-w390dp-h850dp-mdpi", shadows={
-        Core.class, ServiceLease.class, Features.class, Profiles.class, Route.class, NavigationSpy.class})
+        Core.class, Features.class, Profiles.class, Route.class, NavigationSpy.class})
 public class WebContinuityTest {
     private ActivityController<MainActivity> controller;
     private MainActivity activity;
@@ -64,6 +65,7 @@ public class WebContinuityTest {
     @Before public void launch() {
         reset();
         Context app=RuntimeEnvironment.getApplication();
+        Shadows.shadowOf(app.getSystemService(android.os.UserManager.class)).setUserUnlocked(true);
         ConnectivityManager cm=app.getSystemService(ConnectivityManager.class);
         ShadowConnectivityManager net=Shadows.shadowOf(cm);
         NetworkInfo info=ShadowNetworkInfo.newInstance(NetworkInfo.DetailedState.CONNECTED, ConnectivityManager.TYPE_WIFI, 0, true, true);
@@ -72,7 +74,10 @@ public class WebContinuityTest {
         NetworkCapabilities caps=ShadowNetworkCapabilities.newInstance();
         Shadows.shadowOf(caps).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
         net.setNetworkCapabilities(network,caps);
-        controller=Robolectric.buildActivity(MainActivity.class);
+        launchActivity(new Intent(app,MainActivity.class));
+    }
+    private void launchActivity(Intent intent) {
+        controller=Robolectric.buildActivity(MainActivity.class,intent);
         activity=controller.get(); activity.setTheme(android.R.style.Theme_Material_Light_NoActionBar);
         controller.setup().windowFocusChanged(true); idle();
         assertTrue("fixture did not establish the foreground route: "+operations,activity.getCanRequestWeb$main());
@@ -188,28 +193,27 @@ public class WebContinuityTest {
     }
     private void begin(boolean preload) {
         if(preload){menuItem("Preload site");confirm();}else button("Open site");
-        assertEquals("request the core grant without waiting for FGS",1,opens);
+        assertEquals("request the core grant before creating a web view",1,opens);
         assertNotNull(pendingOpen);assertTrue(loads.isEmpty());assertNoServiceRequests();
     }
     private static void assertNoServiceRequests() {
-        assertEquals(0,begins);assertTrue(requestedTokens.isEmpty());assertTrue(grantedTokens.isEmpty());
-    }
-    private static void assertOneRenderingRequest() {
-        assertEquals(1,begins);
-        assertEquals("acquire the rendering lease only after showing a page",List.of(true),renderingRequestsWithAttachedPage);
-        assertEquals(1,requestedTokens.size());assertTrue(grantedTokens.isEmpty());
+        android.app.Application app=RuntimeEnvironment.getApplication();
+        assertNull(Shadows.shadowOf(app).getNextStartedService());
+        assertEquals(0,app.getSystemService(android.app.NotificationManager.class).getActiveNotifications().length);
     }
     private void leave() {
         controller.windowFocusChanged(false).userLeaving().pause().stop();background=true;idle();
         assertFalse(activity.getReady$main()); assertFalse(activity.getCanRequestWeb$main());
-        assertNull("WebView attached while behind Home",find(root(),v->v instanceof WebView));
+        assertNoServiceRequests();
+        assertFalse(devices.get(devices.size()-1).optBoolean("foreground",true));
     }
     private void resume() { controller.restart().start().resume().postResume().visible().windowFocusChanged(true);background=false;idle(); }
-    private static void deliverReady() { assertNotNull(ready);ready.invoke();idle(); }
     private int liveDialogs(){int count=0;for(android.app.Dialog d:ShadowDialog.getShownDialogs())if(d.isShowing())count++;return count;}
 
     private void assertNoHiddenUi(WebView web) {
-        assertFalse(web.isAttachedToWindow());assertFalse(web.isFocusable());
+        if(background && "web".equals(activity.getScreen$main())) assertSame(web,find(root(),v->v==web));
+        else assertFalse(web.isAttachedToWindow());
+        assertFalse(web.isFocusable());assertEquals(Boolean.TRUE,audioMuted.get(web));
         assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,web.getImportantForAccessibility());
         assertNull(web.onCreateInputConnection(new EditorInfo()));assertFalse(web.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK,null));
         String toastBefore=ShadowToast.getTextOfLatestToast();assertEquals(0,liveDialogs());
@@ -225,7 +229,7 @@ public class WebContinuityTest {
             public String getFilenameHint(){return null;} public android.content.Intent createIntent(){return new android.content.Intent(android.content.Intent.ACTION_GET_CONTENT);}
         }));assertEquals(1,files.get());
         assertEquals("hidden page callback showed a Toast",toastBefore,ShadowToast.getTextOfLatestToast());assertEquals(0,liveDialogs());
-        assertNoBackgroundViewOrLaunch();
+        assertNull(Shadows.shadowOf(activity.getApplication()).peekNextStartedActivity());
     }
     private void assertNoBackgroundViewOrLaunch(){assertNull(find(root(),v->v instanceof WebView));assertNull(Shadows.shadowOf(activity.getApplication()).peekNextStartedActivity());}
     private void assertShown(WebView web) {
@@ -245,9 +249,220 @@ public class WebContinuityTest {
         assertEquals("unmute at first presentation",Boolean.FALSE,audioMuted.get(web));assertSingleNavigation(web);
     }
     private void setBackgroundMode(String mode) {
-        backgroundMode=mode;activity.policyChanged$main(false);idle();
+        backgroundMode=mode;activity.policyChanged$main(false,activity.getPolicyGeneration$main());idle();
     }
 
+    private View entry(String label) {
+        return find(root(),v->v.isClickable() && v.getContentDescription()!=null &&
+                v.getContentDescription().toString().startsWith(label+", "));
+    }
+    private void coldLaunchWithLayout(int epoch) {
+        controller.pause().stop().destroy();idle();reset();
+        Context app=RuntimeEnvironment.getApplication();
+        // Robolectric reuses the sandbox process. Reset only the cold-start marker, not eligibility.
+        WebStartupGate gate=org.robolectric.util.ReflectionHelpers.getStaticField(MainActivity.class,"startup");
+        org.robolectric.util.ReflectionHelpers.setField(gate,"created",false);
+        restoreLayout=true;
+        app.getSharedPreferences("pane-layout-v1",Context.MODE_PRIVATE).edit().putString("layout",
+                "{\"version\":1,\"panes\":[{\"id\":\""+ID+"\",\"epoch\":"+epoch+"}]}").apply();
+        launchActivity(new Intent(app,MainActivity.class).setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER));
+    }
+    @Test public void coldLayoutRestoresExistingWebBindingOnlyOnce() throws Exception {
+        coldLaunchWithLayout(7);
+        assertEquals(1,opens);assertTrue(operations.contains("openExistingWeb"));assertFalse(operations.contains("open"));
+        releaseOpen();idle();assertShown(loads.get(0));
+        click(findDescription(root(),"Servers and sources"),"return to Connections");
+        leave();resume();assertEquals("home",activity.getScreen$main());assertEquals(1,opens);
+    }
+    @Test public void coldLayoutCannotChooseWebSignInWhenTheCoreDeclines() throws Exception {
+        coldLaunchWithLayout(7);
+        assertNotNull(pendingOpen);
+        pendingOpen.invoke(new org.json.JSONObject().put("ok",false).put("error","webModeNotSelected"));
+        pendingOpen=null;idle();
+        assertEquals("home",activity.getScreen$main());assertEquals(1,opens);assertTrue(loads.isEmpty());
+        assertFalse(operations.contains("open"));assertNoServiceRequests();
+    }
+    @Test public void coldLayoutSkipsStaleEpoch() {
+        coldLaunchWithLayout(6);
+        assertEquals("home",activity.getScreen$main());assertEquals(0,opens);assertTrue(loads.isEmpty());
+    }
+    @Test @Config(sdk=28, manifest=Config.NONE, qualifiers="en-rUS-w840dp-h1050dp-mdpi", shadows={
+            Core.class, Features.class, Profiles.class, Route.class, NavigationSpy.class})
+    public void reducingPaneLimitRetainsTheCurrentServer() throws Exception {
+        addSecondServer();loadFirstTab();openBesideSecondServer();
+        paneLimit=1;activity.policyChanged$main(false,activity.getPolicyGeneration$main());idle();
+        assertShown(loads.get(1));assertEquals(ID2,activity.getCurrent$main());assertEquals(2,loads.size());
+    }
+    @Test public void offlineSettingsSurviveHomeWithoutResettingTheRoute() {
+        click(findDescription(root(),"Global settings"),"global settings");
+        click(entry("Appearance"),"appearance");
+        ConnectivityManager cm=activity.getSystemService(ConnectivityManager.class);
+        Shadows.shadowOf(cm).setNetworkCapabilities(cm.getActiveNetwork(),ShadowNetworkCapabilities.newInstance());idle();
+        leave();resume();
+        assertEquals("settingsCategory",activity.getScreen$main());
+        assertNotNull(findDescription(root(),"Theme"));
+    }
+    @Test public void ordinaryHomeDoesNotReplaceThePageWithAHiddenNotice() throws Exception {
+        loadFirstTab();WebView first=loads.get(0);
+        openNewTabFromOverview("New tab on "+NAME);WebView active=loads.get(1);
+        String selection=activity.getSelectedTabId$main();
+        for(int visit=0;visit<2;visit++) {
+            leave();
+            assertNull(find(root(),v->v instanceof TextView && "Site hidden.".contentEquals(((TextView)v).getText())));
+            assertNoHiddenUi(active);
+            assertEquals(0, activity.getWindow().getAttributes().flags & android.view.WindowManager.LayoutParams.FLAG_SECURE);
+            deferList=deferNetwork=true;
+            if(visit==1)controller.newIntent(Intent.makeMainActivity(activity.getComponentName()));
+            resume();assertShown(active);assertFalse(active.isFocusable());
+            releaseList();idle();assertShown(active);assertFalse(active.isFocusable());
+            releaseNetwork();idle();assertShown(active);assertEquals(selection,activity.getSelectedTabId$main());
+            assertFalse(first.isAttachedToWindow());assertEquals(List.of(first,active),loads);assertEquals(2,opens);
+            assertEquals(0,Shadows.shadowOf(active).getReloadInvocations());
+        }
+    }
+    @Test public void losingOneRendererWhileAwayRecoversTheOtherLiveTab() throws Exception {
+        loadFirstTab();WebView first=loads.get(0);String original=activity.getSelectedTabId$main();
+        openNewTabFromOverview("New tab on "+NAME);WebView active=loads.get(1);
+        leave();
+        assertTrue(Shadows.shadowOf(active).getWebViewClient().onRenderProcessGone(active,new android.webkit.RenderProcessGoneDetail(){
+            @Override public boolean didCrash(){return false;}
+            @Override public int rendererPriorityAtExit(){return WebView.RENDERER_PRIORITY_WAIVED;}
+        }));
+        idle();assertTrue(Shadows.shadowOf(active).wasDestroyCalled());assertNoBackgroundViewOrLaunch();
+        resume();assertShown(first);assertEquals(original,activity.getSelectedTabId$main());assertEquals(2,opens);
+        assertEquals(List.of(first,active),loads);assertEquals(0,Shadows.shadowOf(first).getReloadInvocations());
+    }
+    @Test public void phonePopupGetsANewTabAndBackRestoresItsOpener() throws Exception {
+        loadFirstTab(); WebView parent=loads.get(0); String id=activity.getSelectedTabId$main();
+        Shadows.shadowOf(parent).getWebViewClient().onPageCommitVisible(parent,URL);idle();
+        WebChromeClient chrome=Shadows.shadowOf(parent).getWebChromeClient();
+        WebView.WebViewTransport tx=parent.new WebViewTransport();
+        Message result=Message.obtain(new android.os.Handler(Looper.getMainLooper()),1,tx);
+        assertFalse(chrome.onCreateWindow(parent,false,false,result));
+        assertTrue(chrome.onCreateWindow(parent,false,true,result));idle();
+        WebView child=tx.getWebView();assertNotNull(child);assertShown(child);
+        assertNotEquals(id,activity.getSelectedTabId$main());assertEquals(PROFILE,profiles.get(child).getName());
+        assertFalse(Shadows.shadowOf(parent).wasDestroyCalled());assertTrue(audioMuted.get(parent));
+        activity.close((SitePane)callRegistry(pageProperty(activity,"pageTasks"),"tabPane",activity.getSelectedTabId$main()));idle();
+        assertShown(parent);assertEquals(id,activity.getSelectedTabId$main());assertSingleNavigation(parent);
+        assertTrue(Shadows.shadowOf(child).wasDestroyCalled());
+    }
+    @Test public void disconnectedServerHasADirectSiteAction() throws Exception {
+        menuItem("Disconnect");assertFalse(selected);
+        button("Open site");assertTrue(selected);assertEquals(1,opens);
+        releaseOpen();idle();assertShown(loads.get(0));assertSingleNavigation(loads.get(0));
+    }
+    @Test public void duplicateLauncherAboveTheBrowserDoesNotReplaceTheLiveManager() throws Exception {
+        loadFirstTab();WebView web=loads.get(0);leave();
+        int commands=operations.size();
+        ActivityController<MainActivity> duplicate=Robolectric.buildActivity(MainActivity.class,
+                Intent.makeMainActivity(activity.getComponentName()));
+        MainActivity extra=duplicate.get();
+        Shadows.shadowOf(extra).setIsTaskRoot(false);
+        duplicate.create();assertEquals(activity.getTaskId(),extra.getTaskId());
+        assertTrue(extra.isFinishing());duplicate.destroy();idle();
+        assertEquals("duplicate launcher opened a second core",commands,operations.size());
+        resume();assertShown(web);assertSingleNavigation(web);
+    }
+    @Test public void connectOnlyDoesNotChooseWebsiteSignIn() {
+        menuItem("Disconnect");button("Connect only");
+        assertTrue(selected);assertEquals(0,opens);assertTrue(loads.isEmpty());
+        assertNotNull(findDescription(root(),"Open site, "+NAME));
+    }
+    @Test public void connectionResponseAfterLeavingHomeCannotOpenASite() throws Exception {
+        menuItem("Disconnect");deferList=true;button("Open site");
+        assertNotNull(pendingList);assertEquals(0,opens);
+        click(findDescription(root(),"Global settings"),"leave the server list");
+        releaseList();idle();assertEquals("settings",activity.getScreen$main());
+        assertNoBackgroundViewOrLaunch();assertEquals(0,opens);
+    }
+    @Test public void losingConnectivityStillRevokesTheSiteAndFileAccess() throws Exception {
+        loadFirstTab();WebView first=loads.get(0);
+        ConnectivityManager cm=activity.getSystemService(ConnectivityManager.class);
+        Shadows.shadowOf(cm).setNetworkCapabilities(cm.getActiveNetwork(),ShadowNetworkCapabilities.newInstance());idle();
+        leave();resume();assertNoBackgroundViewOrLaunch();
+        assertTrue(Shadows.shadowOf(first).wasDestroyCalled());assertEquals("home",activity.getScreen$main());
+        assertSingleNavigation(first);
+    }
+    private void checkPhoneActions(int width,float fontScale,boolean dark,boolean chinese) throws Exception {
+        menuItem("Disconnect");
+        Configuration config=new Configuration(activity.getResources().getConfiguration());
+        config.fontScale=fontScale;
+        activity.getUi$main().setLanguage(chinese?"zh":"en");
+        activity.getUi$main().setTheme(dark?"dark":"light");
+        applyConfiguration(config);
+        assertEquals(width,draw(root()).getWidth());noHorizontalOverflow(root());
+        String open=chinese?"打开网页":"Open site";
+        Button primary=root().findViewWithTag(ID);
+        assertNotNull(primary);assertEquals(open,primary.getText().toString());assertTrue(primary.isShown());
+        assertEquals(open+", "+NAME,primary.getContentDescription().toString());
+        assertTrue(primary.getHeight()>=48 && primary.getWidth()>=100);
+        android.graphics.Rect visible=new android.graphics.Rect();assertTrue(primary.getGlobalVisibleRect(visible));
+        assertEquals(primary.getWidth(),visible.width());assertEquals(primary.getHeight(),visible.height());
+        View secondary=find(root(),v->v instanceof Button && (chinese?"仅连接":"Connect only").contentEquals(((Button)v).getText()));
+        assertNotNull(secondary);assertTrue(secondary.isEnabled() && secondary.getHeight()>=48);
+        if(width<360 || fontScale>1.15f)assertTrue(secondary.getTop()>=primary.getBottom());
+        else assertTrue(secondary.getLeft()>=primary.getRight());
+        click(primary,"direct web action");assertEquals(1,opens);releaseOpen();idle();
+        assertShown(loads.get(0));draw(root());noHorizontalOverflow(root());
+        View actions=findDescription(root(),chinese?"网页操作":"Page actions");
+        assertNotNull(actions);assertTrue(actions.getWidth()>=48 && actions.getHeight()>=48);
+        AlertDialog overview=showOverview();draw(dialogRoot(overview));noHorizontalOverflow(dialogRoot(overview));
+        assertNotNull(findDescription(dialogRoot(overview),(chinese?"关闭标签 ":"Close tab ")+NAME));
+        overview.dismiss();assertSingleNavigation(loads.get(0));
+    }
+    @Test @Config(qualifiers="en-rUS-w320dp-h640dp-mdpi")
+    public void narrowDarkChinesePhoneShowsBothActionsAtLargeScale() throws Exception { checkPhoneActions(320,1.65f,true,true); }
+    @Test @Config(qualifiers="en-rUS-w360dp-h720dp-mdpi")
+    public void lightPhoneFitsBothActionsSideBySide() throws Exception { checkPhoneActions(360,1f,false,false); }
+    @Test @Config(qualifiers="en-rUS-w393dp-h810dp-mdpi")
+    public void englishLargeTextUsesSeparateActionRows() throws Exception { checkPhoneActions(393,1.5f,false,false); }
+    @Test @Config(qualifiers="en-rUS-w640dp-h360dp-land-mdpi")
+    public void landscapePhoneKeepsRoomForTheWebView() throws Exception {
+        loadFirstTab();draw(root());noHorizontalOverflow(root());
+        // ShadowWebView has no layout provider. Measure the actual content slot with the same
+        // LayoutParams on a framework View so LinearLayout distributes the remaining height.
+        WebView pane=loads.get(0);assertShown(pane);
+        ViewGroup parent=(ViewGroup)pane.getParent();int index=parent.indexOfChild(pane);
+        View slot=new View(activity);ViewGroup.LayoutParams params=pane.getLayoutParams();
+        parent.removeViewAt(index);
+        try {
+            parent.addView(slot,index,params);draw(root());
+            assertTrue("landscape content height="+slot.getHeight(),slot.getHeight()>=200);
+            assertEquals(640,slot.getWidth());
+        } finally {parent.removeView(slot);parent.addView(pane,index,params);}
+        assertNotNull(findDescription(root(),"Page actions"));
+    }
+    @Test public void settingsKeepTheCurrentCategoryAcrossHomeAndRespectTheBackStack() {
+        click(findDescription(root(),"Global settings"),"global settings");
+        click(entry("Appearance"),"appearance");
+        assertNotNull(findDescription(root(),"Theme"));assertNotNull(findDescription(root(),"Interface language"));
+        leave();resume();assertEquals("settingsCategory",activity.getScreen$main());
+        assertNotNull(findDescription(root(),"Theme"));assertNull(entry("System notification permission"));
+        activity.onBackPressed();idle();assertEquals("settings",activity.getScreen$main());
+        click(entry("Notifications and sound"),"notifications");
+        assertNotNull(entry("System notification permission"));assertNull(findDescription(root(),"Quiet hours start"));
+        activity.onBackPressed();idle();click(entry("Connections and proxy"),"connections");
+        click(entry("Configure proxy"),"proxy form");
+        assertEquals("network",activity.getScreen$main());
+        View save=find(root(),v->v instanceof Button && "Save for next app start".contentEquals(((Button)v).getText()));
+        assertNotNull(save); assertTrue("loaded network form",activity.getPages$main().canResumeNetwork());
+        leave(); assertSame(save,find(root(),v->v==save));
+        resume(); assertEquals("network",activity.getScreen$main());
+        assertSame(save,find(root(),v->v==save));
+        activity.onBackPressed();idle();assertNotNull(entry("Configure proxy"));
+        activity.onBackPressed();idle();assertNotNull(entry("Appearance"));
+        activity.onBackPressed();idle();assertEquals("home",activity.getScreen$main());
+    }
+    @Test public void settingSearchReopensTheRightRowWithoutWritingOnNavigation() {
+        click(findDescription(root(),"Global settings"),"global settings");
+        android.widget.EditText search=(android.widget.EditText)find(root(),v->v instanceof android.widget.EditText);
+        search.setText("Theme");idle();click(entry("Theme"),"theme search result");
+        assertNotNull(findDescription(root(),"Theme"));
+        activity.onBackPressed();idle();
+        assertEquals("Theme",((android.widget.EditText)find(root(),v->v instanceof android.widget.EditText)).getText().toString());
+        assertNull(entry("Notifications and sound"));assertFalse(operations.contains("policy.set"));
+    }
     @Test public void defaultOffWaitsForForegroundRevalidationAndReattachesSameWebView() throws Exception {
         begin(false);leave();releaseOpen();idle();
         assertTrue("a grant delivered behind Home must not navigate",loads.isEmpty());assertTrue(profiles.isEmpty());
@@ -263,44 +478,85 @@ public class WebContinuityTest {
         assertSingleNavigation(web);assertNoServiceRequests();
     }
     @Test public void confirmedPreloadIsMutedAndWaitsForExplicitPresentation() throws Exception {
-        setBackgroundMode("current");begin(true);releaseOpen();idle();showPreloadedSite();assertOneRenderingRequest();
+        setBackgroundMode("current");begin(true);releaseOpen();idle();showPreloadedSite();assertNoServiceRequests();
     }
-    @Test public void automaticPreloadDoesNotRequestAllModeLeaseUntilShown() throws Exception {
-        setBackgroundMode("all");preloadEnabled=true;activity.policyChanged$main(true);idle();
+    @Test public void automaticPreloadIsSilentEvenWithAllMode() throws Exception {
+        setBackgroundMode("all");preloadEnabled=true;activity.policyChanged$main(true,activity.getPolicyGeneration$main());idle();
         assertEquals(1,opens);assertTrue(operations.contains("openExistingWeb"));assertNoServiceRequests();
-        releaseOpen();idle();showPreloadedSite();assertOneRenderingRequest();
+        releaseOpen();idle();showPreloadedSite();assertNoServiceRequests();
     }
-    @Test public void currentModeLosingNotificationEligibilityPausesButRetainsPage() throws Exception {
-        setBackgroundMode("current");loadFirstTab();WebView web=loads.get(0);assertShown(web);
-        assertOneRenderingRequest();deliverReady();assertEquals(1,grantedTokens.size());
-        leave();assertFalse("a live rendering grant keeps the current page running",renderingPaused.contains(web));
-        assertNoHiddenUi(web);
-        assertNotNull(stopped);stopped.invoke();idle();assertTrue(grantedTokens.isEmpty());
-        assertTrue(renderingPaused.contains(web));assertFalse(Shadows.shadowOf(web).wasDestroyCalled());
-        resume();assertShown(web);assertFalse(renderingPaused.contains(web));assertSingleNavigation(web);
+    @Test public void currentModeWithoutNotificationPermissionKeepsOnlyTheSelectedDocumentRunning() throws Exception {
+        Shadows.shadowOf(activity.getSystemService(android.app.NotificationManager.class)).setNotificationsEnabled(false);
+        setBackgroundMode("current");loadFirstTab();WebView first=loads.get(0);
+        openNewTabFromOverview("New tab on "+NAME);WebView second=loads.get(1);
+        leave();assertTrue(renderingPaused.contains(first));assertFalse(renderingPaused.contains(second));
+        assertNoHiddenUi(second);assertNoServiceRequests();
+        assertFalse(devices.get(devices.size()-1).getBoolean("notificationPermission"));
+        assertTrue(devices.get(devices.size()-1).getBoolean("eligible"));
+        resume();assertShown(second);assertEquals(2,opens);
     }
-    @Test public void deniedRenderingLeaseDoesNotChangeDocumentLifetime() throws Exception {
-        setBackgroundMode("current");loadFirstTab();WebView web=loads.get(0);assertShown(web);
-        assertOneRenderingRequest();assertNotNull(denied);denied.invoke();idle();deliverReady();
-        assertEquals("do not retry within the same foreground visit",1,begins);assertTrue(grantedTokens.isEmpty());
-        assertShown(web);leave();assertTrue(renderingPaused.contains(web));
+    @Test public void disablingBackgroundPolicyParksWithoutDestroyingPage() throws Exception {
+        setBackgroundMode("current");loadFirstTab();WebView web=loads.get(0);
+        leave();assertFalse(renderingPaused.contains(web));resume();setBackgroundMode("off");
+        leave();assertTrue(renderingPaused.contains(web));assertNoServiceRequests();
         resume();assertShown(web);assertSingleNavigation(web);
     }
-    @Test public void notificationCloseRevokesBothPagesBehindHome() throws Exception {
-        setBackgroundMode("all");loadFirstTab();assertOneRenderingRequest();deliverReady();
+    @Test public void allModeKeepsBothPagesSilentAndLockRevokesBoth() throws Exception {
+        setBackgroundMode("all");loadFirstTab();
         openNewTabFromOverview("New tab on "+NAME);assertEquals(2,loads.size());
-        assertEquals("all opened tabs share one lease",1,begins);assertEquals(1,grantedTokens.size());
-        leave();assertTrue("a live all-mode grant keeps both opened pages running",renderingPaused.isEmpty());
-        assertNotNull(userClose);userClose.invoke();idle();assertTrue(grantedTokens.isEmpty());
+        leave();assertTrue(renderingPaused.isEmpty());assertNoServiceRequests();
+        for(WebView web:loads)assertEquals(Boolean.TRUE,audioMuted.get(web));
+        activity.sendBroadcast(new Intent(Intent.ACTION_SCREEN_OFF));idle();
         for(WebView web:loads)assertTrue(Shadows.shadowOf(web).wasDestroyCalled());
-        deliverReady();resume();assertEquals("home",activity.getScreen$main());assertNoBackgroundViewOrLaunch();
-        assertEquals(2,loads.size());assertEquals(2,opens);assertEquals(1,begins);
+        assertFalse(devices.get(devices.size()-1).getBoolean("eligible"));
+        resume();assertEquals("home",activity.getScreen$main());assertNoBackgroundViewOrLaunch();
+        assertEquals(2,loads.size());assertEquals(2,opens);
+    }
+    private void tapPermissionCard(boolean approve, boolean enabled) throws Exception {
+        nativeAccount = true; allowApprove = enabled;
+        leave();
+        Server server = Server.Companion.parse(record());
+        HostNotifications host = activity.getNotifications$main();
+        org.json.JSONObject item = new org.json.JSONObject().put("actionId",ID2).put("kind","waiting")
+            .put("detail","permission").put("requestLabel","Read #11234567").put("canDecide",true);
+        assertTrue(host.post$main(server,item));
+        android.app.Notification card = activity.getSystemService(android.app.NotificationManager.class)
+            .getActiveNotifications()[0].getNotification();
+        String action = Shadows.shadowOf(card.actions[approve?0:1].actionIntent).getSavedIntent().getAction();
+        assertTrue(host.recordOpen$main(action));
+        assertFalse(host.recordOpen$main(action));
+        controller.newIntent(Intent.makeMainActivity(activity.getComponentName()));
+        resume();
+    }
+    @Test public void buttonRestoresExactNativeAccountAndSubmitsOnlyOneDecision() throws Exception {
+        tapPermissionCard(false,true);
+        assertEquals(1,decisions.size());
+        org.json.JSONObject command = decisions.get(0);
+        assertEquals(5,command.length());
+        assertEquals("deny",command.getString("verb")); assertEquals(ID2,command.getString("actionId"));
+        assertEquals(ID,command.getString("serverId"));assertEquals(7L,command.getLong("authEpoch"));
+        assertTrue(operations.indexOf("service.status")<operations.indexOf("service.decision"));
+        controller.newIntent(Intent.makeMainActivity(activity.getComponentName()).putExtra("verb","approve")
+                .putExtra("actionId",ID2));idle();
+        assertEquals(1,decisions.size());assertFalse(operations.contains("inbox.view"));
+    }
+    @Test public void approveIsAlsoSingleUseAndNeverAnAlwaysAllowRule() throws Exception {
+        tapPermissionCard(true,true);
+        assertEquals(1,decisions.size());assertEquals("approve",decisions.get(0).getString("verb"));
+        assertEquals(5,decisions.get(0).length());
+        leave();resume();assertEquals(1,decisions.size());
+    }
+    @Test public void disabledServerOverrideFallsBackToInboxWithoutSending() throws Exception {
+        tapPermissionCard(true,false);
+        assertEquals("inbox",activity.getScreen$main());assertEquals(ID,activity.getCurrent$main());
+        assertTrue(decisions.isEmpty());assertTrue(operations.contains("inbox.list"));
     }
     @Test public void lockScreenRevokesRetainedWebView() throws Exception {
         loadFirstTab();WebView web=loads.get(0);leave();
         activity.sendBroadcast(new Intent(Intent.ACTION_SCREEN_OFF));idle();
-        assertTrue(Shadows.shadowOf(web).wasDestroyCalled());resume();
-        assertEquals("home",activity.getScreen$main());assertNoBackgroundViewOrLaunch();assertSingleNavigation(web);
+        assertTrue(Shadows.shadowOf(web).wasDestroyCalled());
+        assertNotEquals(0,activity.getWindow().getAttributes().flags & android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        resume();assertEquals("home",activity.getScreen$main());assertNoBackgroundViewOrLaunch();assertSingleNavigation(web);
     }
     @Test public void disconnectInvalidatesAnAlreadyRequestedGrant() throws Exception {
         begin(false);menuItem("Disconnect");assertEquals(1,disconnects);
@@ -384,7 +640,22 @@ public class WebContinuityTest {
         assertNotNull(findDescription(overviewRoot,"Close tab "+NAME));
     }
     @Test @Config(sdk=28, manifest=Config.NONE, qualifiers="en-rUS-w840dp-h1050dp-mdpi", shadows={
-            Core.class, ServiceLease.class, Features.class, Profiles.class, Route.class, NavigationSpy.class})
+            Core.class, Features.class, Profiles.class, Route.class, NavigationSpy.class})
+    public void narrowingSplitViewKeepsTheActiveDocumentAndItsServer() throws Exception {
+        addSecondServer();loadFirstTab();openBesideSecondServer();
+        WebView left=loads.get(0), right=loads.get(1);
+        String selected=activity.getSelectedTabId$main();
+        assertTrue(left.isAttachedToWindow() && right.isAttachedToWindow());
+        assertEquals(ID2,activity.getCurrent$main());
+        Configuration phone=new Configuration(activity.getResources().getConfiguration());
+        phone.screenWidthDp=390;phone.smallestScreenWidthDp=390;applyConfiguration(phone);
+        assertShown(right);
+        assertFalse(left.isAttachedToWindow());assertFalse(Shadows.shadowOf(left).wasDestroyCalled());
+        assertEquals(selected,activity.getSelectedTabId$main());assertEquals(ID2,activity.getCurrent$main());
+        assertEquals(2,loads.size());
+    }
+    @Test @Config(sdk=28, manifest=Config.NONE, qualifiers="en-rUS-w840dp-h1050dp-mdpi", shadows={
+            Core.class, Features.class, Profiles.class, Route.class, NavigationSpy.class})
     public void tabletShowsScrollableSelectedTabsAndPreloadStatus() throws Exception {
         Server second=addSecondServer();loadFirstTab();Configuration tablet=new Configuration(activity.getResources().getConfiguration());
         assertTrue("tablet qualifier supplies a wide layout",tablet.screenWidthDp>=720);
@@ -428,6 +699,46 @@ public class WebContinuityTest {
         Button selected=(Button)find(strip,v->v instanceof Button && v.isSelected());assertNotNull("active tab has clear selection",selected);
         assertEquals(8,((ViewGroup)find(strip,v->v instanceof Button).getParent()).getChildCount());
         assertNoServiceRequests();
+    }
+    @Test @Config(sdk=28, manifest=Config.NONE, qualifiers="en-rUS-w840dp-h1050dp-mdpi", shadows={
+            Core.class, Features.class, Profiles.class, Route.class, NavigationSpy.class})
+    public void toolbarFollowsTouchedPaneWithoutRebuildingEitherDocument() throws Exception {
+        addSecondServer();loadFirstTab();openBesideSecondServer();
+        WebView left=loads.get(0), right=loads.get(1);
+        View shell=((ViewGroup)root()).getChildAt(0);draw(root());
+        android.view.MotionEvent down=android.view.MotionEvent.obtain(1,1,android.view.MotionEvent.ACTION_DOWN,5,5,0);
+        try { left.dispatchTouchEvent(down); } finally { down.recycle(); }
+        idle();assertEquals(ID,activity.getCurrent$main());
+        View actions=findDescription(root(),"Page actions");
+        click(actions,"top page menu");
+        AlertDialog menu=(AlertDialog)ShadowDialog.getLatestDialog();
+        ListView list=menu.getListView();
+        for(int i=0;i<list.getCount();i++) if("Reload site".equals(list.getItemAtPosition(i).toString())) {
+            assertTrue(list.performItemClick(list.getChildAt(i-list.getFirstVisiblePosition()),i,list.getItemIdAtPosition(i)));
+            idle();break;
+        }
+        assertEquals(1,Shadows.shadowOf(left).getReloadInvocations());
+        assertEquals(0,Shadows.shadowOf(right).getReloadInvocations());
+        assertSame(shell,((ViewGroup)root()).getChildAt(0));
+        assertNotNull(find((View)actions.getParent(),v->v instanceof TextView && NAME.contentEquals(((TextView)v).getText())));
+        applyConfiguration(new Configuration(activity.getResources().getConfiguration()));
+        assertEquals(ID,activity.getCurrent$main());assertEquals(2,loads.size());
+    }
+    @Test public void lostRendererInHiddenTabIsDiscardedWithoutClosingTheVisibleOne() throws Exception {
+        loadFirstTab();WebView hidden=loads.get(0);
+        openNewTabFromOverview("New tab on "+NAME);WebView active=loads.get(1);
+        assertShown(active);assertFalse(hidden.isAttachedToWindow());
+        String selection=activity.getSelectedTabId$main();
+        WebViewClient client=Shadows.shadowOf(hidden).getWebViewClient();
+        assertTrue(client.onRenderProcessGone(hidden,new android.webkit.RenderProcessGoneDetail() {
+            @Override public boolean didCrash(){return false;}
+            @Override public int rendererPriorityAtExit(){return WebView.RENDERER_PRIORITY_WAIVED;}
+        }));
+        idle();assertTrue("lost renderer was retained for reattachment",Shadows.shadowOf(hidden).wasDestroyCalled());
+        assertShown(active);assertEquals(selection,activity.getSelectedTabId$main());
+        Button count=(Button)find(root(),v->v instanceof Button && v.getContentDescription()!=null &&
+                v.getContentDescription().toString().contains("overview"));
+        assertNotNull(count);assertEquals("1",count.getText().toString());assertEquals(2,loads.size());
     }
     @Test public void closedWebViewCallbacksCannotChangeTheReplacementTab() throws Exception {
         loadFirstTab();WebView old=loads.get(0);WebChromeClient staleChrome=Shadows.shadowOf(old).getWebChromeClient();

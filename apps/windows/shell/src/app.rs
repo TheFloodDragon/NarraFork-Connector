@@ -68,6 +68,8 @@ pub struct Host {
     pending_close: Arc<Mutex<std::collections::BTreeSet<String>>>,
     visibility_queued: Arc<AtomicBool>,
     device_write: Arc<Mutex<()>>,
+    pub(crate) auth_gate: Arc<Mutex<()>>,
+    pub(crate) auth_busy: Arc<AtomicBool>,
     inflight: Arc<AtomicUsize>,
     preloads: Arc<Mutex<Reservations>>,
 }
@@ -204,6 +206,7 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
         | "downloads.clear" => &[],
         "downloads.cancel" | "downloads.reveal" => &["id"],
         "sound.preview" => &["kind", "serverId"],
+        "network.inspect" if q["url"].as_str().is_some_and(|url| url.len() <= 2048) => &["url"],
         "network.set" => &["proxy", "credentials"],
         "layout.reset" | "restoreLayout" => &["revision"],
         "layout.save" => &["revision", "layout"],
@@ -380,6 +383,34 @@ fn conceal_manager_reader(app: &AppHandle) {
     }
 }
 pub(crate) fn show_manager(app: &AppHandle, host: &Host, downloads: bool) -> bool {
+    reveal_manager(app, host, downloads, false)
+}
+/// A toast must reveal the trusted manager, not a remote tab left selected on tray hide.
+pub(crate) fn show_notice_manager(app: &AppHandle, host: &Host) -> bool {
+    if !reveal_manager(app, host, false, true) {
+        return false;
+    }
+    // Ask the lifecycle worker to remeasure the real windows. Focus and unminimize
+    // can complete asynchronously; no synthetic foreground state is published.
+    host.visibility();
+    true
+}
+pub(crate) fn notice_manager_focused(app: &AppHandle) -> bool {
+    app.get_webview_window("manager").is_some_and(|w| {
+        w.url().is_ok_and(|url| trusted(&url))
+            && w.is_visible().unwrap_or(false)
+            && !w.is_minimized().unwrap_or(true)
+            && w.is_focused().unwrap_or(false)
+    })
+}
+pub(crate) fn notice_ready(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("manager").filter(|w| w.url().is_ok_and(|u| trusted(&u))) {
+        // Focus may have arrived before the online verification finished. Never
+        // inject an ID, target, decision result or any other data into the page.
+        let _ = w.eval("window.dispatchEvent(new Event('connector:notice-ready'))");
+    }
+}
+fn reveal_manager(app: &AppHandle, host: &Host, downloads: bool, notice: bool) -> bool {
     let generation = host.generation.load(Ordering::SeqCst);
     if !host.manager_ready.load(Ordering::Acquire) || !host.active(generation) {
         return false;
@@ -392,7 +423,7 @@ pub(crate) fn show_manager(app: &AppHandle, host: &Host, downloads: bool) -> boo
     };
     // Returning from the tray is a reveal, not a request to deselect the open page.
     let returning = host.resident.load(Ordering::Acquire);
-    if ((downloads || !returning) && workspace::focus_manager().is_err())
+    if ((downloads || notice || !returning) && workspace::focus_manager().is_err())
         || !host.active(generation)
     {
         return false;
@@ -443,8 +474,6 @@ struct Worker {
     network: crate::network::BrowserProxy,
     parts: Partitions,
     notices: Option<crate::notices::NoticePump>,
-    auth_gate: Arc<Mutex<()>>,
-    auth_busy: Arc<AtomicBool>,
 }
 fn preload_setting(policy: &Value) -> Option<bool> {
     policy["settings"]["preloadWebPage"]["value"].as_bool()
@@ -1058,7 +1087,7 @@ impl Worker {
                 {
                     self.confirm(action, Some(srv))?;
                 }
-                let _guard = self.auth_gate.lock().map_err(|_| "hostUnavailable")?;
+                let _guard = self.host.auth_gate.lock().map_err(|_| "hostUnavailable")?;
                 // Revoke before mutating the binding, including if core fails after deselecting.
                 if let Ok(mut p) = self.host.preloads.lock() {
                     p.cancel(id);
@@ -1105,6 +1134,10 @@ impl Worker {
                     None
                 };
                 let saved = core(&self.engine, q.clone(), false);
+                if let Some(notices) = &self.notices {
+                    // Revocation must not wait for another outbox poll or device event.
+                    notices.refresh();
+                }
                 if global {
                     // Core can report a reconcile error after persisting settings; only a successful
                     // enable arms work, but an already-persisted disable must still revoke work.
@@ -1612,10 +1645,11 @@ impl Worker {
                 }
             }
             NativeEvent::Failed(why) => {
+                let host = self.host.clone();
                 let _ = ui(&self.app, move || {
                     let owner = workspace::list()
                         .into_iter()
-                        .find(|p| p.pane_id == id && p.error.is_none());
+                        .find(|p| p.pane_id == id && p.error.is_none() && workspace::source_visible(&host, &id));
                     workspace::fail(&id, why);
                     owner
                 })
@@ -1631,9 +1665,10 @@ impl Worker {
                 self.lifecycle();
             }
             NativeEvent::DownloadFailed(why) => {
+                let host = self.host.clone();
                 let owner = ui(&self.app, move || {
                     workspace::download_failed(&id, why);
-                    workspace::list().into_iter().find(|p| p.pane_id == id)
+                    workspace::list().into_iter().find(|p| p.pane_id == id && workspace::source_visible(&host, &id))
                 })
                 .ok()
                 .flatten();
@@ -1642,9 +1677,10 @@ impl Worker {
                 }
             }
             NativeEvent::DownloadCompleted => {
+                let host = self.host.clone();
                 let owner = ui(&self.app, move || {
                     workspace::download_completed(&id);
-                    workspace::list().into_iter().find(|p| p.pane_id == id)
+                    workspace::list().into_iter().find(|p| p.pane_id == id && workspace::source_visible(&host, &id))
                 })
                 .ok()
                 .flatten();
@@ -1724,9 +1760,8 @@ impl Worker {
                             self.app.clone(),
                             self.host.clone(),
                             self.engine.clone(),
-                            self.auth_gate.clone(),
-                            self.auth_busy.clone(),
                             q,
+                            None,
                             move |r| {
                                 let _ = reply.send(envelope(r));
                             },
@@ -2061,8 +2096,6 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
         network,
         parts,
         notices,
-        auth_gate: Arc::new(Mutex::new(())),
-        auth_busy: Arc::new(AtomicBool::new(false)),
     };
     let code = worker.pump(rx, startup_generation);
     drop(worker);
@@ -2083,6 +2116,8 @@ pub fn run() -> Result<(), StartupFailure> {
         pending_close: Default::default(),
         visibility_queued: Default::default(),
         device_write: Default::default(),
+        auth_gate: Default::default(),
+        auth_busy: Default::default(),
         inflight: Arc::new(AtomicUsize::new(0)),
         preloads: Default::default(),
     };
@@ -2231,8 +2266,20 @@ mod tests {
         }
     }
     #[test]
-    fn manager_network_commands_accept_only_shared_proxy_configuration() {
+    fn manager_network_commands_accept_only_inspection_or_shared_proxy_configuration() {
         assert_eq!(validate(&json!({"op":"network.get"})), Ok("network.get"));
+        assert_eq!(
+            validate(&json!({"op":"network.inspect","url":"http://[::1]/nf/"})),
+            Ok("network.inspect")
+        );
+        for q in [
+            json!({"op":"network.inspect"}),
+            json!({"op":"network.inspect","url":true}),
+            json!({"op":"network.inspect","url":"x".repeat(2049)}),
+            json!({"op":"network.inspect","url":"http://public.example/","warnHttp":false}),
+        ] {
+            assert!(validate(&q).is_err());
+        }
         assert_eq!(
             validate(&json!({"op":"network.set","proxy":{"mode":"direct"}})),
             Ok("network.set")
@@ -2340,6 +2387,11 @@ mod tests {
         for q in [
             json!({"op":"cleaned"}),
             json!({"op":"device.update"}),
+            json!({"op":"service.actions","serverId":"a".repeat(32),"authEpoch":1}),
+            json!({"op":"service.notice","serverId":"a".repeat(32),"authEpoch":1,"actionId":"b".repeat(32)}),
+            json!({"op":"service.decision","serverId":"a".repeat(32),"authEpoch":1,"actionId":"b".repeat(32),"verb":"approve"}),
+            json!({"op":"takeNotice","verb":"deny"}),
+            json!({"op":"inbox.view","actionId":"a".repeat(32),"verb":"approve"}),
             json!({"op":"openExistingWeb","serverId":"0123456789abcdef0123456789abcdef","authEpoch":1}),
             json!({"op":"open","profile":"a"}),
             json!({"op":"nativeLogin","password":"example"}),

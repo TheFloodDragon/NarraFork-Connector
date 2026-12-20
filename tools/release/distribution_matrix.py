@@ -6,7 +6,10 @@ import os
 import re
 import stat
 import sys
+import tomllib
+import zipfile
 from pathlib import Path
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[2]
 MATRIX = ROOT / "distribution-matrix.json"
@@ -31,8 +34,76 @@ def _unique_object(pairs):
     return result
 
 
+def _json(path):
+    return json.loads((ROOT / path).read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+
+
+def _toml(path):
+    return tomllib.loads((ROOT / path).read_text(encoding="utf-8"))
+
+
+def _validate_product(data):
+    """The matrix version is authoritative; reject stale platform metadata before staging any build."""
+    version = _artifact_version(data["version"])
+    android = data["androidVersion"]
+    # The previous Android preview used 0.3.0 (code 4). Upgrades depend on the code, not the name.
+    if type(android["versionCode"]) is not int or not 4 < android["versionCode"] <= 2_100_000_000:
+        raise ValueError("Android versionCode must allow upgrades from code 4")
+    props = {}
+    for line in (ROOT / "apps/android/gradle.properties").read_text(encoding="utf-8").splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            key, value = line.split("=", 1)
+            props[key.strip()] = value.strip()
+    if data["packageNames"]["android"] != props.get("nfApplicationId"):
+        raise ValueError("Android package identity differs from shared Gradle properties")
+    if str(android["versionCode"]) != props.get("nfVersionCode"):
+        raise ValueError("Android versionCode differs from shared Gradle properties")
+
+    tauri = _json("apps/windows/shell/tauri.conf.json")
+    harmony = _json("apps/harmony/AppScope/app.json5")["app"]
+    if data["packageNames"]["windows"] != tauri["identifier"] or data["product"] != tauri["productName"]:
+        raise ValueError("Windows identity differs from Tauri configuration")
+    if data["packageNames"]["harmony"] != harmony["bundleName"]:
+        raise ValueError("Harmony identity differs from AppScope configuration")
+    if (type(data["harmonyVersionCode"]) is not int or not 1 < data["harmonyVersionCode"] <= 2_147_483_647
+            or type(harmony["versionCode"]) is not int or harmony["versionCode"] != data["harmonyVersionCode"]):
+        raise ValueError("Harmony versionCode must match the matrix and allow upgrades from code 1")
+    try:
+        resources = ElementTree.parse(ROOT / "apps/android/app/src/main/res/values/resources.xml")
+    except ElementTree.ParseError as error:
+        raise ValueError("invalid Android application resources") from error
+    labels = resources.findall("string[@name='app_name']")
+    if len(labels) != 1 or labels[0].text != data["product"] or labels[0].get("translatable") != "false":
+        raise ValueError("Android editions must share one non-translatable Connector launcher name")
+
+    binding = _toml("crates/connector-app/Cargo.toml")["package"]
+    shell = _toml("apps/windows/shell/Cargo.toml")["package"]
+    if binding["name"] != "connector-app" or binding["version"] != {"workspace": True} or shell["name"] != "connector-windows":
+        raise ValueError("unexpected Connector Cargo package identity or version inheritance")
+    versions = {
+        "Cargo.toml": _toml("Cargo.toml")["workspace"]["package"]["version"],
+        "apps/windows/shell/Cargo.toml": shell["version"],
+        "tauri.conf.json": tauri["version"],
+        "androidVersion": android["versionName"],
+        "gradle.properties": props.get("nfVersionName"),
+        "AppScope": harmony["versionName"],
+        "apps/harmony/oh-package.json5": _json("apps/harmony/oh-package.json5")["version"],
+        "apps/harmony/entry/oh-package.json5": _json("apps/harmony/entry/oh-package.json5")["version"],
+    }
+    for source, actual in versions.items():
+        if actual != version:
+            raise ValueError(f"{source} version differs from Connector {version}")
+    # Only the product crates have to track the release. Libraries and probes version independently.
+    for lock, names in (("Cargo.lock", ("connector-app",)),
+                        ("apps/windows/shell/Cargo.lock", ("connector-app", "connector-windows"))):
+        packages = _toml(lock)["package"]
+        for name in names:
+            if [p["version"] for p in packages if p["name"] == name and "source" not in p] != [version]:
+                raise ValueError(f"{lock} must pin {name} to Connector {version}")
+
+
 def validate_matrix(path=MATRIX):
-    data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+    data = _json(Path(path))
     if data.get("schemaVersion") != 1:
         raise ValueError("unsupported distribution matrix schema")
     if set(data.get("variants", {})) != EXPECTED_VARIANTS:
@@ -55,6 +126,7 @@ def validate_matrix(path=MATRIX):
             raise ValueError(f"variant platform/artifact mismatch: {variant}")
     if len({(ci_target(row), row["variant"]) for row in rows}) != len(rows):
         raise ValueError("duplicate CI build target")
+    _validate_product(data)
     for row in rows:
         runner = row.get("runner")
         if not isinstance(runner, (str, list)) or not runner:
@@ -71,23 +143,6 @@ def validate_matrix(path=MATRIX):
                     or not row.get("policyVariable")):
                 raise ValueError("Harmony builds must use the isolated licensed SDK runner and pinned input policy")
 
-    props = {}
-    for line in (ROOT / "apps/android/gradle.properties").read_text(encoding="utf-8").splitlines():
-        if "=" in line and not line.lstrip().startswith("#"):
-            key, value = line.split("=", 1)
-            props[key.strip()] = value.strip()
-    if data["packageNames"]["android"] != props.get("nfApplicationId"):
-        raise ValueError("Android package identity differs from shared Gradle properties")
-    version = data["androidVersion"]
-    if str(version["versionCode"]) != props.get("nfVersionCode") or version["versionName"] != props.get("nfVersionName"):
-        raise ValueError("Android version differs from shared Gradle properties")
-
-    tauri = json.loads((ROOT / "apps/windows/shell/tauri.conf.json").read_text(encoding="utf-8"))
-    harmony = json.loads((ROOT / "apps/harmony/AppScope/app.json5").read_text(encoding="utf-8"))
-    if data["packageNames"]["windows"] != tauri["identifier"]:
-        raise ValueError("Windows identity differs from Tauri configuration")
-    if data["packageNames"]["harmony"] != harmony["app"]["bundleName"]:
-        raise ValueError("Harmony identity differs from AppScope configuration")
     return data
 
 
@@ -110,20 +165,11 @@ def _artifact_version(version):
 
 
 def application_version(platform, data=None):
-    """Read the real platform version; naming never changes application identity."""
-    if platform == "android":
-        version = (validate_matrix() if data is None else data)["androidVersion"]["versionName"]
-    elif platform == "windows":
-        config = json.loads((ROOT / "apps/windows/shell/tauri.conf.json").read_text(encoding="utf-8"),
-                            object_pairs_hook=_unique_object)
-        version = config["version"]
-    elif platform == "harmony":
-        config = json.loads((ROOT / "apps/harmony/AppScope/app.json5").read_text(encoding="utf-8"),
-                            object_pairs_hook=_unique_object)
-        version = config["app"]["versionName"]
-    else:
+    """Use the distribution matrix's product version for every platform artifact."""
+    if platform not in {"android", "windows", "harmony"}:
         raise ValueError("unsupported artifact platform")
-    return _artifact_version(version)
+    data = validate_matrix() if data is None else data
+    return _artifact_version(data["version"])
 
 
 def artifact_name(version, platform, variant, arch, role, flavour):
@@ -169,6 +215,23 @@ def _artifact_digest(path):
     return value.hexdigest()
 
 
+def _check_hap_identity(path, record):
+    # The CI receipt is based on AppScope. Verify the built HAP rather than just its filename.
+    try:
+        with zipfile.ZipFile(path) as archive:
+            manifests = [entry for entry in archive.infolist() if entry.filename == "module.json"]
+            if len(manifests) != 1 or not 0 < manifests[0].file_size <= 1024 * 1024:
+                raise ValueError("missing or invalid compiled HAP manifest")
+            module = json.loads(archive.read(manifests[0]), object_pairs_hook=_unique_object)
+    except (zipfile.BadZipFile, RuntimeError) as error:
+        raise ValueError("cannot read compiled HAP manifest") from error
+    app = module.get("app") if isinstance(module, dict) else None
+    if (not isinstance(app, dict) or app.get("bundleName") != record["applicationId"]
+            or app.get("versionName") != record["version"] or type(app.get("versionCode")) is not int
+            or app["versionCode"] != record["versionCode"]):
+        raise ValueError("compiled HAP identity or version differs from the build manifest")
+
+
 def inspect_artifacts(directory, target, variant, data=None):
     """Bind exactly the staged files to their provenance before raw uploads."""
     data = validate_matrix() if data is None else data
@@ -195,6 +258,10 @@ def inspect_artifacts(directory, target, variant, data=None):
     package = data["packageNames"][platform] + (".debug" if platform == "android" else "")
     if record.get("applicationId") != package:
         raise ValueError("artifact application identity differs")
+    if platform in {"android", "harmony"}:
+        code = data["androidVersion"]["versionCode"] if platform == "android" else data["harmonyVersionCode"]
+        if type(record.get("versionCode")) is not int or record["versionCode"] != code:
+            raise ValueError(f"artifact {platform} versionCode differs from the shared product configuration")
     role, flavour = record["role"], record["flavour"]
     identity = (record["version"], platform, variant, arch, role, flavour)
     primary = artifact_name(*identity)
@@ -234,6 +301,8 @@ def inspect_artifacts(directory, target, variant, data=None):
         path = directory / name
         if _regular_artifact(path) != size or _artifact_digest(path) != digest:
             raise ValueError("staged artifact differs from the audited bytes")
+    if platform == "harmony":
+        _check_hap_identity(directory / primary, record)
     if any("\n" in value or "\r" in value for value in outputs.values()):
         raise ValueError("invalid artifact output path")
     return outputs, record

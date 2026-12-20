@@ -46,6 +46,31 @@ fn candidate(t: &State, raw: &str) -> bool {
         })
 }
 
+// Only this private source, constructed after WebView2 proves the real initiating main
+// frame, may bypass the conservative whole-page iframe guard. URL/referrer evidence cannot.
+enum TicketSource {
+    UnknownFrame,
+    VerifiedMainFrame,
+}
+
+// popup::request has already marked every candidate handled, before any browser GET.
+// A ticket issued asynchronously need not retain the original click's user activation.
+pub(in crate::native) fn ticket_window(
+    t: &Rc<State>,
+    sender: &ICoreWebView2,
+    args: &ICoreWebView2NewWindowRequestedEventArgs,
+) -> Result<bool> {
+    let raw = zeroize::Zeroizing::new(string(|p| unsafe { args.Uri(p) })?);
+    if !candidate(t, &raw) {
+        return Ok(false);
+    }
+    if super::super::popup::top_source(t, sender, args).is_ok_and(|source| source.is_some()) {
+        begin(t, &raw, TicketSource::VerifiedMainFrame);
+    }
+    // Malformed tickets, child frames and missing provenance APIs stay handled too.
+    Ok(true)
+}
+
 pub(in crate::native) fn ticket_navigation(
     t: &Rc<State>,
     sender: Option<&ICoreWebView2>,
@@ -71,7 +96,7 @@ pub(in crate::native) fn ticket_navigation(
         && gesture.as_bool()
         && source.as_deref().is_some_and(|s| t.mount.document(s))
     {
-        begin(t, &raw);
+        begin(t, &raw, TicketSource::UnknownFrame);
     }
     Ok(true)
 }
@@ -149,6 +174,10 @@ pub(in crate::native) fn resource(
     args: &ICoreWebView2WebResourceRequestedEventArgs,
     raw: &str,
 ) -> Result<()> {
+    // URL/referrer evidence cannot prove the initiating frame, even for direct callers.
+    if !t.interactive() || !no_frames(t) {
+        return Ok(());
+    }
     let req = unsafe { args.Request()? };
     let mut kind = COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS::default();
     unsafe {
@@ -169,14 +198,18 @@ pub(in crate::native) fn resource(
         && t.mount.document(&referrer)
         && now.split('#').next() == referrer.split('#').next()
     {
-        begin(t, raw);
+        begin(t, raw, TicketSource::UnknownFrame);
     }
     Ok(())
 }
 
-fn begin(t: &Rc<State>, raw: &str) {
+fn begin(t: &Rc<State>, raw: &str, source: TicketSource) {
     let epoch = t.doc.get();
-    if !t.interactive() || !no_frames(t) || !current(t, epoch) || !t.mount.resource(raw, false) {
+    if !t.interactive()
+        || matches!(source, TicketSource::UnknownFrame) && !no_frames(t)
+        || !current(t, epoch)
+        || !t.mount.resource(raw, false)
+    {
         return;
     }
     let Some(ticket) = Ticket::parse(t.mount.entry(), raw) else {

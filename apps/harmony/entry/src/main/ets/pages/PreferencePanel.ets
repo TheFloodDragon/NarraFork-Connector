@@ -15,6 +15,7 @@ const GENERAL: Option[] = [new Option('restoreSelected','启动时恢复所选�
   new Option('privateBudgetMiB','本机私有缓存总上限（MiB）','Device private cache limit (MiB)'),
   new Option('language','界面语言','Interface language',['system','zh-CN','en']),new Option('theme','界面主题','Theme',['system','light','dark'])];
 const SERVICE: Option[] = [new Option('autoFollowActive','自动跟踪活跃叙述者','Auto-follow active narrators'),
+  new Option('autoFollowUnread','同步已完成但未读的叙述者','Sync completed unread narrators'),
   new Option('cacheMessages','允许缓存正文','Cache message text'),new Option('messageBudgetMiB','正文限额（MiB）','Messages cap (MiB)'),
   new Option('retentionDays','正文保留天数','Retention (days)'),new Option('offlineLeaseMinutes','离线阅读时限（分钟）','Offline reading limit (minutes)'),
   new Option('hotLimit','正文跟踪预算','Message tracking budget'),new Option('activityLimit','总跟踪预算','Total tracking budget')];
@@ -45,7 +46,7 @@ class PreferenceTarget {
 const CATEGORIES: PreferenceCategory[] = [
   new PreferenceCategory('appearance','外观','Appearance','主题与语言','Theme and language',['theme','language'],true),
   new PreferenceCategory('connection','连接与代理','Connections and proxy','代理与启动时恢复','Proxy and startup',['restoreSelected'],true),
-  new PreferenceCategory('sync','同步与跟踪','Sync and tracking','前台自动发现、条件与跟踪预算','Foreground automatic discovery, conditions and tracking budgets',['autoFollowActive','pauseAll','unmeteredOnly','hotLimit','activityLimit']),
+  new PreferenceCategory('sync','同步与跟踪','Sync and tracking','前台自动发现、条件与跟踪预算','Foreground automatic discovery, conditions and tracking budgets',['autoFollowActive','autoFollowUnread','pauseAll','unmeteredOnly','hotLimit','activityLimit']),
   new PreferenceCategory('storage','隐私与存储','Privacy and storage','缓存正文、离线时限、配额与清理','Cached messages, offline time limits, quotas and cleanup',['cacheMessages','privateBudgetMiB','messageBudgetMiB','retentionDays','offlineLeaseMinutes']),
   new PreferenceCategory('about','关于与维护','About and maintenance','开源组件和第三方许可','Open-source components and third-party notices',[],true)
 ];
@@ -519,6 +520,7 @@ export struct PreferencePanel {
   }
   private editable(opt: Option, setting: Setting, values: Policy | null = this.values): boolean {
     if (!values || !this.scopeMatches(values) || !this.policyEditable(values)) return false;
+    if (setting.supported !== undefined && setting.supported !== true) return false;
     if ((setting.editable !== undefined && setting.editable !== true) ||
       (setting.readOnly !== undefined && setting.readOnly !== false) || (this.serverId && setting.scope === 'globalOnly')) return false;
     if (setting.scope !== undefined && setting.scope !== 'both' && setting.scope !== 'globalOnly') return false;
@@ -532,6 +534,8 @@ export struct PreferencePanel {
     if (values && !this.scopeMatches(values)) return result;
     for (const key of group.keys) {
       const option = known.find((entry: Option) => entry.key === key), setting = values?.settings[key];
+      if (setting && ((setting.supported !== undefined && setting.supported !== true) ||
+          (setting.category !== undefined && setting.category !== (group.id === 'connection' ? 'network' : group.id)))) continue;
       if (option && (!values || (setting && (!this.serverId || setting.scope !== 'globalOnly')))) result.push(option);
     }
     return result;
@@ -611,6 +615,8 @@ export struct PreferencePanel {
     this.clearCharging(); this.run(()=>core.patchSettings('',revision,{chargingOnly:null}));
   }
   private advanced(key: string): boolean {
+    const advanced = this.values?.settings[key]?.advanced;
+    if (typeof advanced === 'boolean') return advanced;
     return ['pauseAll','unmeteredOnly','hotLimit','activityLimit','privateBudgetMiB','messageBudgetMiB','retentionDays'].includes(key);
   }
   private visibleOptions(group: PreferenceCategory): Option[] {
@@ -673,7 +679,7 @@ export struct PreferencePanel {
   }
   @Builder
   small(label: string, click: () => void) {
-    Button(label,{ type: ButtonType.Normal }).height(40).borderRadius(4).fontSize(14).backgroundColor($r('app.color.tint')).fontColor($r('app.color.signal')).enabled(!this.busy).onClick(click)
+    Button(label,{ type: ButtonType.Normal }).height(44).borderRadius(7).fontSize(14).backgroundColor($r('app.color.tint')).fontColor($r('app.color.signal')).enabled(!this.busy).onClick(click)
   }
   @Builder
   locationTitle(target: PreferenceTarget, size: number, strong: boolean = false) {

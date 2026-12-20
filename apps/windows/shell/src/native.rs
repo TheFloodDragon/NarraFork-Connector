@@ -345,7 +345,7 @@ impl State {
         platform::profile(&core, &self.expected)?;
         guard::install(self, c, &core, env).map_err(|_| "RUNTIME_SECURITY_UNSUPPORTED")?;
         if self.is_warm() {
-            platform::set_warm_mute(&core, true)?;
+            platform::set_renderer_mute(&core, true)?;
             guard::suppress_warm_dialogs(&core)?;
         }
         // The host can move this pane while asynchronous controller creation is in flight.
@@ -369,6 +369,11 @@ impl State {
             return Err("BROWSER_OWNER_REJECTED");
         }
         self.live()?;
+        // This includes a normal controller claimed before creation finished. A
+        // hidden first navigation must already be inaudible before loading starts.
+        if self.is_warm() || !self.visible_bounds() {
+            platform::set_renderer_mute(&core, true)?;
+        }
         self.navigated.set(true);
         let popup = self.popup.borrow().clone();
         if let Some(request) = popup {
@@ -399,9 +404,8 @@ impl NativePane {
             let core = unsafe { state.current().ok_or("NATIVE_NOT_READY")?.CoreWebView2() }
                 .map_err(|_| "NATIVE_NOT_READY")?;
             guard::restore_script_dialogs(&core)?;
-            // Reserve the old page's sound policy before making the renderer audible.
+            // A claim is not visibility. Stay muted until the host places this tab.
             state.sound.register(&state.expected);
-            platform::set_warm_mute(&core, false)?;
             Ok(Some(core))
         };
         let core = match restore() {
@@ -457,15 +461,12 @@ impl NativePane {
         self.0.live()?;
         let parent = platform::parent(window)?;
         save::cancel(&self.0);
+        self.0.bounds.set(RECT::default());
+        self.0.apply_bounds()?;
         if let Some(c) = self.0.current() {
-            unsafe {
-                c.SetIsVisible(false)
-                    .and_then(|_| c.SetParentWindow(parent))
-            }
-            .map_err(|_| "NATIVE_REPARENT_FAILED")?;
+            unsafe { c.SetParentWindow(parent) }.map_err(|_| "NATIVE_REPARENT_FAILED")?;
         }
         self.0.parent.set(parent);
-        self.0.bounds.set(RECT::default());
         self.parent_moved()
     }
     pub fn parent_moved(&self) -> Result<()> {
@@ -536,19 +537,28 @@ impl State {
             self.refresh_background();
         }
         if let Some(c) = self.current() {
-            let bounds = if self.is_warm() {
-                WARM_VIEWPORT
-            } else {
-                self.bounds.get()
+            let bounds = self.activity.viewport(self.bounds.get());
+            let mute = |value| {
+                let core = unsafe { c.CoreWebView2() }.map_err(|_| "NATIVE_NOT_READY")?;
+                platform::set_renderer_mute(&core, value)
             };
-            unsafe {
-                if show {
-                    c.SetBounds(bounds).and_then(|_| c.SetIsVisible(true))
-                } else {
-                    c.SetIsVisible(false).and_then(|_| c.SetBounds(bounds))
+            if show {
+                unsafe { c.SetBounds(bounds).and_then(|_| c.SetIsVisible(true)) }
+                    .map_err(|_| "NATIVE_BOUNDS_FAILED")?;
+                mute(false)?;
+            } else {
+                // Never leave a live hidden renderer audible or reporting visible, even
+                // if a caller ignores a failed hide during a tab or tray transition.
+                if self.navigated.get() && let Err(reason) = mute(true) {
+                    self.fail(reason);
+                    return Err(reason);
                 }
+                if unsafe { c.SetIsVisible(false) }.is_err() {
+                    self.fail("NATIVE_BOUNDS_FAILED");
+                    return Err("NATIVE_BOUNDS_FAILED");
+                }
+                unsafe { c.SetBounds(bounds) }.map_err(|_| "NATIVE_BOUNDS_FAILED")?;
             }
-            .map_err(|_| "NATIVE_BOUNDS_FAILED")?;
         }
         if !show && self.activity.wants_suspend() {
             self.refresh_background();
@@ -573,6 +583,7 @@ impl State {
             unsafe {
                 let _ = controller.SetIsVisible(false);
                 if let Ok(view) = controller.CoreWebView2() {
+                    let _ = platform::set_renderer_mute(&view, true);
                     let _ = view.Stop();
                 }
                 if controller.Close().is_ok() {

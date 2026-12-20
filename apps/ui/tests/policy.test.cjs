@@ -130,10 +130,10 @@ test('the desktop catalogue explicitly separates available and retired native po
   const rust=readFileSync(path.resolve(__dirname,'../../../crates/policy/src/settings.rs'),'utf8');
   const defs=rust.match(/const DEFS: &\[Def\] = &\[([\s\S]+?)\];/)[1];
   const keys=[...defs.matchAll(/\b(global|both|cap)\(\s*"([A-Za-z]+)"/g)];
-  assert.equal(keys.length,66,'Every shared policy stays classified when the catalogue changes');
+  assert.equal(keys.length,67,'Every shared policy stays classified when the catalogue changes');
   const retired=new Set(['git','tasks','prefetch','gitLimit','gitIntervalSeconds','taskIntervalSeconds',
-    'accelerate','publicBudgetMiB','notifyDone','notifyReview','allowApprove',
-    'soundVolumeDone','soundToneDone','soundVolumeReview','soundToneReview','restoreLayout','quietEnabled','quietStart','quietEnd']);
+    'accelerate','publicBudgetMiB','notifyReview',
+    'soundVolumeReview','soundToneReview','restoreLayout','quietEnabled','quietStart','quietEnd']);
   const rows=Object.fromEntries(keys.map(([,scope,key])=>[key,row(false,{scope:scope==='global'?'globalOnly':'both'})]));
   assert.ok([...retired].every(key=>Object.hasOwn(rows,key)), 'Retired keys stay readable on the native wire');
   const h=fixture([model(null,1,rows)],{server:null});
@@ -154,6 +154,16 @@ test('the desktop catalogue explicitly separates available and retired native po
   assert.ok(placed.every(key=>!retired.has(key)));
 });
 
+test('the core selects supported settings and advanced placement independently of live permissions', async () => {
+  const rows={autoFollowUnread:row(true,{supported:true,category:'sync',advanced:true}),
+    background:row(false,{supported:true,category:'sync',advanced:false,active:false,blockedReasons:['ineligible']}),
+    messages:row(true,{supported:false,override:true,source:'server'}),
+    status:row(true,{supported:'yes',override:true,source:'server'})};
+  const h=fixture([model(a,1,rows)],{settingsView:{group:'sync'}});await renderSettings(h.ctx);
+  assert.ok(isAdvanced(settingNode(h,'autoFollowUnread')));
+  assert.ok(settingNode(h,'background'));assert.ok(!settingNode(h,'messages'));assert.ok(!settingNode(h,'status'));
+  assert.equal(element(h.root,'BUTTON','Reset available server overrides').disabled,true);
+});
 const closeRows=(ask,keep,explicit=true,rest={})=>({
   askOnClose:deviceRow(ask,{parentValue:true,override:explicit?ask:null,source:explicit?'global':'builtin',...rest.ask}),
   keepRunningOnClose:deviceRow(keep,{parentValue:false,override:explicit?keep:null,source:explicit?'global':'builtin',...rest.keep})
@@ -621,12 +631,12 @@ test("retired and read-only overrides remain untouched by a single available-set
     chat: row(true, { override: true, source: "server" }),
     status: row(true, { override: true, source: "server", readOnly: true }),
     git: row(true, { override: true, source: "server" }),
-    allowApprove: row(true, { override: true, source: "server" })
+    notifyReview: row(true, { override: true, source: "server" })
   };
   const h = fixture([model(a, 8, rows), model(a, 9, { ...rows, messages: row(false), chat: row(true) })]);
   await renderSettings(h.ctx);
   assert.equal(instant(h, 'Status and alerts').disabled, true);
-  assert.ok(!all(h.root).some(n=>['git','allowApprove'].includes(n.getAttribute('data-setting-key'))));
+  assert.ok(!all(h.root).some(n=>['git','notifyReview'].includes(n.getAttribute('data-setting-key'))));
   await element(h.root, "BUTTON", "Reset available server overrides").fire("click");
   assert.deepEqual(h.calls[1], ["policy.set", { ...sid(a), expectedRevision: 8, patch: { messages: null, chat: null } }]);
   assert.doesNotMatch(h.confirmations[0][1], /Git summaries|approval|Status and alerts/);
@@ -738,6 +748,15 @@ test("a locked or malformed inbox never renders rows or an empty-success message
   assert.match(empty.root.textContent, /No confirmed alerts/);
 });
 
+test('the inbox distinguishes local waiting categories without exposing arbitrary payloads or sending decisions',async()=>{
+  for(const [detail,label] of [['permission','Permission request'],['question','Question waiting for input'],['plan','Plan awaiting approval'],['outline','Outline awaiting review'],['__proto__','Waiting alert']]) {
+    const h=fixture([list({...entry,detail,canDecide:true,requestLabel:'private-server-text'})]);
+    await renderInbox(h.ctx);
+    assert.ok(element(h.root,'BUTTON','View '+label));
+    assert.doesNotMatch(h.root.textContent,/private-server-text|__proto__/);
+    assert.deepEqual(h.calls,[['inbox.list',{serverId:a.id}]]);
+  }
+});
 test("view requests only a local action ID; it cannot mark read, approve, claim delivery or open a target", async () => {
   const summary = { ...list({ ...entry, presentationClaimed: true, writeState: "uncertain", secret: "private-body" }, { ...entry, kind: "chat", actionId: other, read: false, resolved: true }), truncated: true };
   const h = fixture([summary, { ...verified, challengeId: "challenge-do-not-display", token: "credential-do-not-send", targetUrl: "https://wrong.invalid/" }]);

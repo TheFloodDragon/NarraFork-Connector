@@ -26,6 +26,7 @@ mod tests;
 type Result<T> = std::result::Result<T, String>;
 type Hint = Arc<dyn Fn(&'static str) + Send + Sync>;
 type AccessLost = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+type Completed = Arc<dyn Fn(&str, &str) + Send + Sync>;
 type WindowId = (String, PageKey);
 const MAX_PANES: usize = 64;
 const MAX_FLIGHTS: usize = 32;
@@ -83,6 +84,7 @@ enum Tracking {
 struct Demand {
     pane: Pane,
     retry_tail: Option<Instant>,
+    refresh_tail: bool,
     tail: Option<(Protocol, Instant)>,
     tracking: Tracking,
     denied: bool,
@@ -126,11 +128,20 @@ impl RecentVisit {
         )
     }
 }
+/// Automatic document access and completion metadata are separate policy decisions.
+#[derive(Default, Clone, Copy, Eq, PartialEq)]
+pub(crate) struct Follow {
+    pub active: bool,
+    pub unread: bool,
+    pub notify_done: bool,
+}
 #[derive(Default)]
 struct FollowPlan {
     priorities: BTreeMap<String, Priority>,
     desired: Vec<String>,
-    limits: Option<(Option<Protocol>, usize, usize)>,
+    // Learning the protocol must not rotate away a just-fetched window when the
+    // effective capacity did not change (e.g. a one-slot or legacy deployment).
+    limits: Option<usize>,
     planned_at: Option<Instant>,
 }
 struct Inner {
@@ -141,19 +152,20 @@ struct Inner {
     views: BTreeMap<u64, Viewport>,
     legacy: BTreeSet<String>,
     recent: BTreeMap<String, RecentVisit>,
-    active_ids: BTreeMap<String, Instant>,
+    active: discovery::Scan,
+    unread: discovery::Scan,
     flights: BTreeMap<WindowId, Arc<Flight>>,
     history: VecDeque<Instant>,
     scheduler: Scheduler,
     plan: FollowPlan,
+    follow: Follow,
     streaming: bool,
-    discovery: bool,
     coordinator: Option<Arc<SocketRun>>,
     next_scan: Option<Instant>,
-    scan_blocked: bool,
-    scan_stale: bool,
     unsupported: bool,
-    coverage: Option<(usize, bool)>,
+    completed: Option<Completed>,
+    // ID-only withdrawal ledger: survives a same-binding pause, never a revocation.
+    notified: BTreeMap<String, Instant>,
     suppressed: BTreeSet<String>,
     family: Option<Protocol>,
     hot: usize,
@@ -178,19 +190,19 @@ impl Inner {
             views: BTreeMap::new(),
             legacy: BTreeSet::new(),
             recent: BTreeMap::new(),
-            active_ids: BTreeMap::new(),
+            active: discovery::Scan::default(),
+            unread: discovery::Scan::default(),
             flights: BTreeMap::new(),
             history: VecDeque::new(),
             scheduler: Scheduler::default(),
             plan: FollowPlan::default(),
+            follow: Follow::default(),
             streaming: false,
-            discovery: false,
             coordinator: None,
             next_scan: None,
-            scan_blocked: false,
-            scan_stale: false,
             unsupported: false,
-            coverage: None,
+            completed: None,
+            notified: BTreeMap::new(),
             suppressed: BTreeSet::new(),
             family: None,
             hot: if MOBILE { 6 } else { 12 },
@@ -223,6 +235,7 @@ impl Inner {
             Demand {
                 pane: pane.clone(),
                 retry_tail: None,
+                refresh_tail: false,
                 tail: None,
                 tracking: Tracking::None,
                 denied: false,
@@ -274,9 +287,17 @@ impl Inner {
                 desired.insert(n.clone(), Priority::Recent);
             }
         }
-        for (n, &seen) in &self.active_ids {
-            if mono.saturating_duration_since(seen) < ACTIVE_EVIDENCE {
-                desired.insert(n.clone(), Priority::RunningOrWaiting);
+        for (warm, scan, priority) in [
+            (self.follow.unread, &self.unread, Priority::CompletedUnread),
+            (self.follow.active, &self.active, Priority::RunningOrWaiting),
+        ] {
+            if !warm {
+                continue;
+            }
+            for (n, evidence) in &scan.ids {
+                if mono.saturating_duration_since(evidence.at) < ACTIVE_EVIDENCE {
+                    desired.insert(n.clone(), priority);
+                }
             }
         }
         for n in self
@@ -295,18 +316,18 @@ impl Inner {
         }
     }
     fn replan(&mut self, wall: i64, mono: Instant) {
-        self.active_ids
-            .retain(|_, seen| mono.saturating_duration_since(*seen) < ACTIVE_EVIDENCE);
+        self.active.expire(mono);
+        self.unread.expire(mono);
         let demand = self.priorities(wall, mono);
-        let limits = (self.family, self.hot, self.total);
         let limit = match self.family {
             Some(Protocol::Blocks) => self.hot.min(self.total),
             _ => self.hot.min(self.total).min(5),
         };
         let ready: BTreeMap<_, _> = demand
             .iter()
-            .filter(|(n, _)| {
-                !self.suppressed.contains(*n)
+            .filter(|(n, p)| {
+                (self.streaming || **p != Priority::Recent)
+                    && !self.suppressed.contains(*n)
                     && self
                         .panes
                         .get(*n)
@@ -315,19 +336,21 @@ impl Inner {
             .map(|(n, &p)| (n.clone(), p))
             .collect();
         if self.plan.priorities != ready
-            || self.plan.limits != Some(limits)
+            || self.plan.limits != Some(limit)
             || self
                 .plan
                 .planned_at
                 .is_none_or(|at| mono.saturating_duration_since(at) >= QUANTUM)
         {
-            self.plan.desired = if self.streaming {
+            // HTTP warm-up and WS share one hot budget. The HTTP-only path does not
+            // turn MRU history into network demand or grant permission to open a socket.
+            self.plan.desired = if self.streaming || self.follow.active || self.follow.unread {
                 self.scheduler.messages(&ready, limit)
             } else {
                 vec![]
             };
             self.plan.priorities = ready;
-            self.plan.limits = Some(limits);
+            self.plan.limits = Some(limit);
             self.plan.planned_at = Some(mono);
         }
         let cold: Vec<_> = self
@@ -357,9 +380,11 @@ impl Inner {
                 (!span.is_zero()).then(|| mono + span)
             })
             .chain(
-                self.active_ids
+                self.active
+                    .ids
                     .values()
-                    .map(|&t| t + ACTIVE_EVIDENCE)
+                    .chain(self.unread.ids.values())
+                    .map(|e| e.at + ACTIVE_EVIDENCE)
                     .filter(|&t| t > mono),
             )
             .min()
@@ -406,16 +431,15 @@ impl Inner {
         for d in self.panes.values_mut() {
             d.tail = None;
             d.retry_tail = None;
+            d.refresh_tail = false;
             d.tracking = Tracking::None;
             d.last_success = None;
         }
     }
     fn clear_discovery(&mut self) {
-        self.active_ids.clear();
-        self.coverage = None;
+        self.active.clear();
+        self.unread.clear();
         self.next_scan = None;
-        self.scan_stale = false;
-        self.scan_blocked = false;
     }
     fn pause(&mut self) {
         if self.phase == Phase::Cancelled {
@@ -435,13 +459,16 @@ impl Inner {
         self.views.clear();
         self.legacy.clear();
         self.recent.clear();
+        self.notified.clear();
         let _ = self.session.lock(now());
         self.bound = None;
     }
     fn deny(&mut self, id: &str) {
         self.forget_flights(Some(id));
         self.recent.remove(id);
-        self.active_ids.remove(id);
+        self.active.remove(id);
+        self.unread.remove(id);
+        self.notified.remove(id);
         if self.suppressed.len() < MAX_CANDIDATES {
             self.suppressed.insert(id.to_owned());
         }
@@ -477,6 +504,7 @@ impl Inner {
         self.family = Some(family);
         if let Some(d) = self.panes.get_mut(pane.narrator_id()) {
             d.tail = Some((family, Instant::now()));
+            d.refresh_tail = false;
             d.retry_tail = None;
             self.suppressed.remove(pane.narrator_id());
         }
@@ -487,19 +515,6 @@ impl Inner {
             .server_id()
             .bytes()
             .fold(0_u64, |v, b| (v * 31 + u64::from(b)) % 4)
-    }
-    fn discovery_status(&self) -> Value {
-        let state = match () {
-            _ if self.unsupported || self.scan_blocked => "unavailable",
-            _ if !self.discovery => "disabled",
-            _ if self.scan_stale => "stale",
-            _ if self.coverage.is_some() => "checked",
-            _ => "notChecked",
-        };
-        let observed = self
-            .coverage
-            .map(|(remaining, truncated)| (remaining, truncated || self.scan_stale));
-        json!({"state":state,"remaining":observed.map(|v|v.0),"truncated":observed.map(|v|v.1),"candidates":self.active_ids.len()})
     }
     fn project(&mut self, pane: &Pane, key: PageKey, online: bool) -> Result<Value> {
         if self.phase == Phase::Cancelled {
@@ -516,6 +531,14 @@ impl Inner {
             return Ok(hidden(ReaderStatus::LostAccess, self.session.revision()));
         }
         let online = online && self.phase == Phase::Active;
+        if online
+            && !self
+                .bound
+                .as_ref()
+                .is_some_and(|net| self.check_net(net).is_ok())
+        {
+            return Ok(hidden(ReaderStatus::Locked, self.session.revision()));
+        }
         let when = now();
         let mut view: ReaderView = match self.session.view(pane, key, when, online) {
             Ok(view) => view,
@@ -561,7 +584,9 @@ impl Inner {
             json!([])
         };
         result["untracked"] = self.untracked.into();
-        result["discovery"] = self.discovery_status();
+        result["readOnly"] = true.into();
+        result["discovery"] = self.active.status(self.unsupported);
+        result["unreadDiscovery"] = self.unread.status(self.unsupported);
         Ok(result)
     }
     fn check_net(&self, net: &Server) -> Result<()> {
@@ -699,6 +724,11 @@ impl Reader {
     pub fn set_hint(&self, f: Hint) {
         self.inner().hint = Some(f);
     }
+    /// A stable revision signals a completed turn. An empty revision retracts a prior
+    /// notification after explicit contrary evidence, never just a missing page.
+    pub fn set_completed(&self, f: Completed) {
+        self.inner().completed = Some(f);
+    }
     pub fn set_access_lost(&self, f: AccessLost) {
         self.inner().access_lost = Some(f);
     }
@@ -712,8 +742,16 @@ impl Reader {
         if s.hot == 0 {
             s.stop_socket();
         }
+        s.replan(now(), Instant::now());
         self.changed.send_replace(());
         Ok(())
+    }
+    /// A background demand, legacy read or prefetched tail is not a visible reader.
+    /// Notification delivery can hold the policy lock: never wait for a reader here.
+    pub(crate) fn is_viewing(&self, target: &str) -> bool {
+        self.state.try_lock().is_ok_and(|s| {
+            s.phase == Phase::Active && s.views.values().any(|view| view.narrator == target)
+        })
     }
     pub fn hide_views(&self) {
         let mut s = self.inner();
@@ -756,7 +794,10 @@ impl Reader {
     }
     pub fn tracking_status(&self) -> Value {
         let s = self.inner();
-        json!({"discovery":s.discovery_status(),"untracked":s.untracked,"streamingAllowed":s.streaming})
+        json!({"discovery":s.active.status(s.unsupported), "unreadDiscovery":s.unread.status(s.unsupported),
+            "warmingActive":s.follow.active, "warmingUnread":s.follow.unread,
+            "completionMetadata":s.follow.notify_done,
+            "untracked":s.untracked,"streamingAllowed":s.streaming})
     }
     pub fn pause(&self) {
         self.inner().pause();
@@ -791,12 +832,18 @@ impl Reader {
         }
         self.changed.send_replace(());
     }
-    pub fn recent(&self) -> Value {
-        let s = self.inner();
+    pub fn recent(&self, online: bool) -> Value {
+        let mut s = self.inner();
         let wall = now();
+        let prepared = if online {
+            s.prepared_unread(wall, Instant::now())
+        } else {
+            Vec::new()
+        };
         let mut items: Vec<_> = s.recent.iter().filter(|(_, r)| wall >= r.at).collect();
         items.sort_by(|(n1, a), (n2, b)| b.mono.cmp(&a.mono).then_with(|| n1.cmp(n2)));
-        json!({"items": items.into_iter().map(|(n, r)| json!({"narratorId":n,"lastViewedAt":r.at,"trackingUntil":r.until()})).collect::<Vec<_>>()})
+        json!({"items": items.into_iter().map(|(n, r)| json!({"narratorId":n,"lastViewedAt":r.at,"trackingUntil":r.until()})).collect::<Vec<_>>(),
+            "preparedUnread": prepared})
     }
     pub fn forget_recent(&self, narrator: Option<&str>) {
         let mut s = self.inner();
@@ -840,8 +887,16 @@ impl Reader {
         if s.unsupported {
             return Ok(hidden(ReaderStatus::Unavailable, s.session.revision()));
         }
-        if s.panes.get(narrator).is_some_and(|d| d.denied) {
-            return Ok(hidden(ReaderStatus::LostAccess, s.session.revision()));
+        if let Some(d) = s.panes.get(narrator) {
+            if d.denied {
+                return Ok(hidden(ReaderStatus::LostAccess, s.session.revision()));
+            }
+            if online && s.phase == Phase::Active && d.tail.is_some() {
+                // An online-only pane is not an offline cache entry. Project the current
+                // authorized window under the same ACL and expiry gates as reader.preview.
+                let pane = d.pane.clone();
+                return s.project(&pane, PageKey::Tail, true);
+            }
         }
         let view = s.session.cached_tail(narrator, now()).map_err(sync_error)?;
         if matches!(view.status, ReaderStatus::Offline) {
@@ -970,9 +1025,10 @@ impl Reader {
             s.session
                 .set_anchor(&pane, key, None, before.is_some(), false)
                 .map_err(sync_error)?;
-            if s.panes[narrator]
-                .last_success
-                .is_some_and(|(k, t)| k == key && t.elapsed() < COALESCE)
+            if (key != PageKey::Tail || !s.panes[narrator].refresh_tail)
+                && s.panes[narrator]
+                    .last_success
+                    .is_some_and(|(k, t)| k == key && t.elapsed() < COALESCE)
             {
                 return s.project(&pane, key, true);
             }

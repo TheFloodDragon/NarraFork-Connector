@@ -11,7 +11,7 @@ import android.widget.ScrollView
 /** Manager-only adapter. Gecko lives in the separate, non-exported browser process. */
 internal object BrowserEdition {
     const val bundled = true
-    const val label = "NarraFork 兼容版"
+    const val label = "NarraFork Connector"
     private var nextOwner = 0L
     private var owner = 0L
     private var prepared: HostProxy? = null
@@ -54,20 +54,6 @@ internal object BrowserEdition {
         visible(activity) && EmbeddedBrowserHost.present(activity, token)
 
     fun stopTask(context: Context, token: String) = EmbeddedBrowserHost.stopTask(context, token)
-
-    /** A rendering lease is allowed only for an already presented, independently bound page. */
-    fun canStartTask(context: Context, token: String): Boolean {
-        if (!opaqueId.matches(token) || !EmbeddedProfiles.inBrowserProcess(context) || !EmbeddedPageOwner.unlocked(context)) return false
-        val current = EmbeddedBrowserProcess.owner ?: return false
-        return current.requestsRendering() && current.token == token && EmbeddedPageBinding.isLive(token)
-    }
-
-    /** Losing system background eligibility parks the session; the manager binding still owns it. */
-    fun ownerStopped(context: Context, token: String) {
-        if (!opaqueId.matches(token) || !EmbeddedProfiles.inBrowserProcess(context)) return
-        val current = EmbeddedBrowserProcess.owner
-        if (current?.bound == true && current.token == token && !current.closing) current.renderPolicyChanged()
-    }
 
     /** One post-navigation notification, then one terminal notification, both for this nonce only. */
     fun observeTask(context: Context, token: String, listener: (Boolean) -> Unit): () -> Unit {
@@ -126,8 +112,8 @@ internal object BrowserEdition {
         )))
         ui.gap(body, 8)
         body.addView(ui.note(ui.t(
-            "此版本一次打开一台服务器。弹窗、外部身份提供者和网页文件选择/下载暂不支持；Android 权限、证书校验及系统资源限制仍然有效。",
-            "One site window at a time. Popups, external identity providers and browser file selection/downloads are not supported yet. Android permissions, certificate verification and resource limits still apply.",
+            "一次打开一台服务器。支持手势新标签、独立临时分享、确认后在外部打开 HTTPS 链接；可保存符合条件的原始响应（最多 64 MiB），选择本机文件（最多 8 个，共 16 MiB）。不接管跨站认证跳转、脚本弹窗、拍摄或文件夹。",
+            "One server at a time. Open a new tab by gesture, use isolated temporary shares or confirm an external HTTPS link. Save eligible responses up to 64 MiB and pick up to 8 local files (16 MiB total). Cross-site sign-in redirects, scripted popups, camera capture and folders are not supported.",
         )))
         ui.gap(body, 12)
         body.addView(ui.button(ui.t("引擎来源与更新说明", "Engine source and updates")) {

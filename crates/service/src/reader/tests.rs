@@ -7,7 +7,7 @@ const EARLIER: &str = "/api/narrators/n1/pretext-document?beforeSeq=4&limit=40";
 fn reply(path: &str, code: u16, body: Value) -> SyntheticReply {
     SyntheticReply::json("GET", path, code, &body.to_string()).unwrap()
 }
-fn doc(n: &str, id: &str, seq: i64, older: bool) -> Value {
+pub(super) fn doc(n: &str, id: &str, seq: i64, older: bool) -> Value {
     json!({"narratorId":n,"messages":[{"narratorId":n,"id":id,"seq":seq,"role":"user","contentJson":[{"type":"text","text":"synthetic reader row"}],"parentToolUseId":null}],
         "minSeq":seq,"maxSeq":seq,"hasNext":older,"hasPrev":!older,"messageVersion":7})
 }
@@ -206,9 +206,15 @@ async fn policy_changes_and_cache_clear_drop_tickets_not_login_or_denial() {
         let p = s.open("n1").unwrap();
         Reader::flight(&mut s, id, p).unwrap().0
     };
-    r.configure_work(true, false);
+    r.configure_work(
+        Follow {
+            active: true,
+            ..Follow::default()
+        },
+        false,
+    );
     assert!(*f.signal.borrow() == FlightState::Waiting);
-    r.configure_work(false, false);
+    r.configure_work(Follow::default(), false);
     r.apply_cache_limits(Limits {
         lease_secs: 60,
         ..Limits::default()
@@ -250,7 +256,15 @@ fn recent_deadline_and_reasons_are_independent_of_cache_and_socket() {
             manual: true,
         },
     );
-    s.active_ids.insert("story".into(), t);
+    s.follow.active = true;
+    s.active.ids.insert(
+        "story".into(),
+        discovery::Evidence {
+            at: t,
+            revision: None,
+            owned: false,
+        },
+    );
     s.note_view("story", 7, &page, wall, t);
     s.note_view("story", 7, &page, wall + 30, t + Duration::from_secs(30));
     assert_eq!(s.recent["story"].at, wall);
@@ -267,4 +281,21 @@ fn recent_deadline_and_reasons_are_independent_of_cache_and_socket() {
         .contains_key("story"));
     assert!(s.recent.contains_key("story"));
     assert!(!s.priorities(wall - 1, t).contains_key("story"));
+}
+
+#[test]
+fn viewing_is_exact_and_stops_before_background_tracking() {
+    let reader = Reader::new(identity());
+    assert!(!reader.is_viewing("n1"));
+    let first = reader.open_view("n1", true, false).unwrap();
+    assert!(reader.is_viewing("n1"));
+    assert!(!reader.is_viewing("n2"));
+    reader.release("n1", first["paneHandle"].as_u64());
+    assert!(!reader.is_viewing("n1"));
+    reader.open_view("n2", false, false).unwrap();
+    assert!(reader.is_viewing("n2"));
+    reader.hide_views();
+    assert!(!reader.is_viewing("n2"));
+    let _busy = reader.inner();
+    assert!(!reader.is_viewing("n2"));
 }
