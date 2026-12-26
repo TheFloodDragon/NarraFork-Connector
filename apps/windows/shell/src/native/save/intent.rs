@@ -1,8 +1,6 @@
 //! Only WebView2's real main-frame identity may authorize a Blob with child frames present.
 //! A page acknowledgement is not authority; it just resumes the original Blob operation.
 use super::*;
-use webview2_com::DOMContentLoadedEventHandler;
-use windows::core::Interface;
 use zeroize::Zeroizing;
 
 const PERMIT_TIME: Duration = Duration::from_secs(10);
@@ -149,28 +147,7 @@ impl Drop for BlobPin {
     }
 }
 
-pub(in crate::native) fn install(owner: &Rc<State>, core: &ICoreWebView2) -> Result<()> {
-    let weak = Rc::downgrade(owner);
-    unsafe {
-        core.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(
-            &DOMContentLoadedEventHandler::create(Box::new(move |view, _| {
-                if let (Some(t), Some(view)) = (weak.upgrade(), view)
-                    && t.allowed.get()
-                    && t.secured.get()
-                    && t.navigated.get()
-                    && !t.closed.get()
-                    && string(|p| view.Source(p)).is_ok_and(|s| t.mount.document(&s))
-                {
-                    install_document(&t, &view);
-                }
-                Ok(())
-            })),
-            &mut 0,
-        )
-    }
-}
-
-fn install_document(t: &Rc<State>, view: &ICoreWebView2) {
+pub(in crate::native) fn install(t: &Rc<State>, view: &ICoreWebView2) {
     let epoch = t.doc.get();
     let key = format!("__nfDownload_{}", uuid::Uuid::new_v4().simple());
     let script = format!(
