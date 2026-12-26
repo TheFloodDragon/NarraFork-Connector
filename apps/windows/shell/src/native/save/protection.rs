@@ -1,7 +1,7 @@
 use super::*;
 use windows::{
     Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, S_OK},
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, S_FALSE, S_OK},
         Storage::FileSystem::GetDriveTypeW,
         System::Registry::*,
         UI::WindowsAndMessaging::SW_SHOWNORMAL,
@@ -47,23 +47,82 @@ pub(super) fn local_disk(path: &Path) -> bool {
         .is_some_and(|root| matches!(unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }, 2 | 3))
 }
 
-pub(super) fn scan(staged: &Staged, origin: &str) -> Result<()> {
-    let name = wide(staged.destination.file_name().ok_or(E_FAIL)?.as_ref());
-    let file = browser_path(&staged.temporary)?;
-    // Mark the file with the real server's zone, never a bearer URL, private route or query.
-    let origin: Vec<_> = origin.encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        let a: IAttachmentExecute =
-            CoCreateInstance(&AttachmentServices, None, CLSCTX_INPROC_SERVER)?;
-        a.SetLocalPath(PCWSTR(file.as_ptr()))?;
-        a.SetFileName(PCWSTR(name.as_ptr()))?;
-        a.SetSource(PCWSTR(origin.as_ptr()))?;
-        // CheckPolicy returns S_FALSE when a prompt is mandatory. The ordinary projection
-        // erases S_FALSE; never treat a prompt or a policy failure as automatic approval.
-        if (a.vtable().CheckPolicy)(a.as_raw()) != S_OK {
+// SetLocalPath takes precedence over SetFileName in the Windows prompt. Keep the
+// user-selected name separate so the prompt never describes a random .part file.
+pub(super) struct Attachment {
+    pub(super) staged: Staged,
+    target: IAttachmentExecute,
+    file: IAttachmentExecute,
+    confirmed: bool,
+}
+
+fn needs_prompt(target: HRESULT, file: HRESULT) -> Result<bool> {
+    match (target, file) {
+        (S_OK, S_OK) => Ok(false),
+        (S_OK | S_FALSE, S_OK | S_FALSE) => Ok(true),
+        _ => Err(E_FAIL.into()),
+    }
+}
+
+fn save_choice(choice: Result<ATTACHMENT_ACTION>) -> Result<bool> {
+    match choice {
+        Ok(ATTACHMENT_ACTION_SAVE) => Ok(true),
+        Ok(ATTACHMENT_ACTION_CANCEL) => Ok(false),
+        Err(e) if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => Ok(false),
+        _ => Err(E_FAIL.into()),
+    }
+}
+
+impl Attachment {
+    pub(super) fn prepare(
+        staged: Staged,
+        origin: &str,
+        prompt: impl FnOnce(&IAttachmentExecute) -> Result<ATTACHMENT_ACTION>,
+    ) -> Result<Option<Self>> {
+        let name = wide(staged.destination.file_name().ok_or(E_FAIL)?.as_ref());
+        let path = browser_path(&staged.temporary)?;
+        // Only the real server's origin, never a bearer URL, private route or query.
+        let origin: Vec<_> = origin.encode_utf16().chain(Some(0)).collect();
+        let (target, file) = unsafe {
+            let target: IAttachmentExecute =
+                CoCreateInstance(&AttachmentServices, None, CLSCTX_INPROC_SERVER)?;
+            target.SetFileName(PCWSTR(name.as_ptr()))?;
+            target.SetSource(PCWSTR(origin.as_ptr()))?;
+            let file: IAttachmentExecute =
+                CoCreateInstance(&AttachmentServices, None, CLSCTX_INPROC_SERVER)?;
+            file.SetLocalPath(PCWSTR(path.as_ptr()))?;
+            file.SetFileName(PCWSTR(name.as_ptr()))?;
+            file.SetSource(PCWSTR(origin.as_ptr()))?;
+            (target, file)
+        };
+        let mut attachment = Self {
+            staged,
+            target,
+            file,
+            confirmed: false,
+        };
+        if attachment.requires_confirmation()? {
+            if !save_choice(prompt(&attachment.target))? {
+                return Ok(None);
+            }
+            attachment.confirmed = true;
+        }
+        Ok(Some(attachment))
+    }
+
+    fn requires_confirmation(&self) -> Result<bool> {
+        // The normal projection discards S_FALSE (prompt), which is not a denial.
+        let policy = |a: &IAttachmentExecute| unsafe { (a.vtable().CheckPolicy)(a.as_raw()) };
+        needs_prompt(policy(&self.target), policy(&self.file))
+    }
+
+    pub(super) fn scan(&self) -> Result<()> {
+        // The source window may be gone after handoff. Never infer consent if
+        // policy changed during the transfer, and always run Save on the actual bytes.
+        if self.requires_confirmation()? && !self.confirmed {
             return Err(E_FAIL.into());
         }
-        a.Save()
+        unsafe { self.file.Save() }
     }
 }
 
@@ -133,4 +192,31 @@ pub(crate) fn reveal(id: &str) -> std::result::Result<(), &'static str> {
         item.can_reveal.set(false);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_is_not_a_denial_and_never_overrides_one() {
+        assert!(!needs_prompt(S_OK, S_OK).unwrap());
+        assert!(needs_prompt(S_FALSE, S_OK).unwrap());
+        assert!(needs_prompt(S_OK, S_FALSE).unwrap());
+        assert!(needs_prompt(S_FALSE, S_FALSE).unwrap());
+        for blocked in [E_FAIL, HRESULT(2)] {
+            assert!(needs_prompt(blocked, S_FALSE).is_err());
+            assert!(needs_prompt(S_OK, blocked).is_err());
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_save_accepts_the_attachment_prompt() {
+        assert!(save_choice(Ok(ATTACHMENT_ACTION_SAVE)).unwrap());
+        assert!(!save_choice(Ok(ATTACHMENT_ACTION_CANCEL)).unwrap());
+        let closed = HRESULT::from_win32(ERROR_CANCELLED.0);
+        assert!(!save_choice(Err(closed.into())).unwrap());
+        assert!(save_choice(Ok(ATTACHMENT_ACTION_EXEC)).is_err());
+        assert!(save_choice(Err(E_FAIL.into())).is_err());
+    }
 }

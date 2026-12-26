@@ -38,7 +38,7 @@ struct Job {
     selecting: Cell<bool>,
     done: Cell<bool>,
     stop: Cell<Option<(Status, &'static str)>>,
-    staged: RefCell<Option<Staged>>,
+    attachment: RefCell<Option<protection::Attachment>>,
     created: Instant,
 }
 
@@ -286,7 +286,7 @@ fn begin(t: &Rc<State>, raw: &str, source: TicketSource) {
         selecting: Cell::new(false),
         done: Cell::new(false),
         stop: Cell::new(None),
-        staged: RefCell::default(),
+        attachment: RefCell::default(),
         created: Instant::now(),
     });
     JOBS.with(|j| {
@@ -346,6 +346,42 @@ impl Job {
         }
     }
 
+    // Keep both native dialogs inside the same visible, cancelable selection. Once
+    // the writer is handed off there may no longer be a source window to prompt on.
+    fn select(
+        &self,
+        t: &State,
+        hint: &str,
+    ) -> std::result::Result<protection::Attachment, (Status, &'static str)> {
+        let canceled = (Status::Canceled, "DOWNLOAD_USER_CANCELED");
+        let failed = (Status::Failed, "DOWNLOAD_SAVE_FAILED");
+        let blocked = (Status::Failed, "DOWNLOAD_POLICY_BLOCKED");
+        #[cfg(test)]
+        let (selection, synthetic_picker) = match tests::selection() {
+            Some(path) => (Ok(path), true),
+            None => (pick_file(t, hint), false),
+        };
+        #[cfg(not(test))]
+        let selection = pick_file(t, hint);
+        let path = selection.map_err(|_| failed)?.ok_or(canceled)?;
+        if !current(t, self.epoch) || !t.visible_bounds() || self.stop.get().is_some() {
+            return Err((Status::Canceled, "DOWNLOAD_SOURCE_CLOSED"));
+        }
+        let staged = stage(t, &path).map_err(|_| failed)?;
+        if !protection::allowed() {
+            return Err(blocked);
+        }
+        protection::Attachment::prepare(staged, &self.origin, |target| {
+            #[cfg(test)]
+            if synthetic_picker {
+                return Ok(ATTACHMENT_ACTION_SAVE);
+            }
+            unsafe { target.Prompt(GetAncestor(t.parent.get(), GA_ROOT), ATTACHMENT_PROMPT_SAVE) }
+        })
+        .map_err(|_| blocked)?
+        .ok_or(canceled)
+    }
+
     fn poll(&self) {
         if self.done.get() {
             return;
@@ -401,42 +437,35 @@ impl Job {
                     return;
                 }
                 self.selecting.set(true);
-                #[cfg(test)]
-                let selection = tests::selection()
-                    .map(Ok)
-                    .unwrap_or_else(|| pick_file(&t, hint));
-                #[cfg(not(test))]
-                let selection = pick_file(&t, hint);
+                let selection = self.select(&t, hint);
                 self.selecting.set(false);
                 t.picking.set(false);
                 if self.stop.get().is_some() {
                     return;
                 }
-                let path = match selection {
-                    Ok(Some(p)) => p,
-                    Ok(None) => {
-                        self.stop(Status::Canceled, "DOWNLOAD_USER_CANCELED");
-                        return;
-                    }
-                    Err(_) => {
-                        self.stop(Status::Failed, "DOWNLOAD_SAVE_FAILED");
+                let mut attachment = match selection {
+                    Ok(attachment) => attachment,
+                    Err((status, reason)) => {
+                        self.stop(status, reason);
                         return;
                     }
                 };
-                if !current(&t, self.epoch) || !t.visible_bounds() {
+                if !current(&t, self.epoch) || !t.visible_bounds() || self.stop.get().is_some() {
                     self.stop(Status::Canceled, "DOWNLOAD_SOURCE_CLOSED");
                     return;
                 }
                 let result = (|| -> Result<()> {
-                    let mut staged = stage(&t, &path)?;
-                    let writer = staged.writer()?;
+                    let writer = attachment.staged.writer()?;
                     self.item.name.replace(
-                        path.file_name()
+                        attachment
+                            .staged
+                            .destination
+                            .file_name()
                             .and_then(|n| n.to_str())
                             .ok_or(E_FAIL)?
                             .to_owned(),
                     );
-                    self.staged.replace(Some(staged));
+                    self.attachment.replace(Some(attachment));
                     ready.accept(writer).map_err(|_| E_FAIL)?;
                     Ok(())
                 })();
@@ -461,12 +490,12 @@ impl Job {
                     return;
                 }
                 self.item.status.set(Status::Checking);
-                let Some(mut staged) = self.staged.borrow_mut().take() else {
+                let Some(mut attachment) = self.attachment.borrow_mut().take() else {
                     self.end(Status::Failed, Some("DOWNLOAD_SAVE_FAILED"));
                     return;
                 };
-                let checked =
-                    protection::allowed() && protection::scan(&staged, &self.origin).is_ok();
+                let checked = protection::allowed() && attachment.scan().is_ok();
+                let staged = &mut attachment.staged;
                 let outcome = if let Some(stop) = self.stop.get() {
                     (stop.0, Some(stop.1))
                 } else if !(self.authority)() {
@@ -481,10 +510,10 @@ impl Job {
                 {
                     (Status::Failed, Some("DOWNLOAD_SAVE_FAILED"))
                 } else {
-                    self.item.remember_folder(&staged);
+                    self.item.remember_folder(staged);
                     (Status::Completed, None)
                 };
-                self.staged.replace(Some(staged));
+                self.attachment.replace(Some(attachment));
                 self.end(outcome.0, outcome.1);
             }
             Err(e) => {
@@ -503,8 +532,8 @@ impl Job {
         }
         let removed = JOBS.with(|j| j.borrow_mut().remove(&timer));
         drop(removed);
-        if let Some(mut stage) = self.staged.borrow_mut().take()
-            && stage.cleanup().is_err()
+        if let Some(mut attachment) = self.attachment.borrow_mut().take()
+            && attachment.staged.cleanup().is_err()
         {
             status = Status::Failed;
             why = Some("DOWNLOAD_CLEANUP_FAILED");

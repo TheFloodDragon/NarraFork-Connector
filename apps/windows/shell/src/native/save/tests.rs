@@ -117,6 +117,32 @@ fn file_names_are_portable_save_only_hints_not_paths_or_devices() {
 }
 
 #[test]
+fn native_attachment_checks_the_selected_name_and_scans_before_commit() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+    let dir = Directory::new();
+    let target = dir.0.join("report.txt");
+    let staged = Staged::new(&target).unwrap();
+    let mut attachment = protection::Attachment::prepare(staged, "https://fixture.invalid", |_| {
+        Ok(ATTACHMENT_ACTION_SAVE)
+    })
+    .unwrap()
+    .unwrap();
+    attachment
+        .staged
+        .writer()
+        .unwrap()
+        .write_all(b"hello")
+        .unwrap();
+    attachment.scan().unwrap();
+    assert!(!target.exists());
+    attachment.staged.commit(5).unwrap();
+    drop(attachment);
+    assert_eq!(fs::read(target).unwrap(), b"hello");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    unsafe { CoUninitialize() };
+}
+
+#[test]
 fn staged_file_commits_only_complete_bytes_once() {
     let root = Directory::new();
     let target = root.0.join("result.bin");
