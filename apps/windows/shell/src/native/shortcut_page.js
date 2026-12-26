@@ -25,7 +25,7 @@
     if (el?.localName !== 'input') return false;
     // Only Save may operate in a plain settings field. Never look at its value, label or placeholder.
     return !(action === 0 && saveRoute(path) &&
-      !/^settings\/(?:security|authentication|oauth-apps|connected-apps)(?:\/|$)/.test(path) && el.closest(mainSelector) &&
+      !/^settings\/(?:account|security|authentication|oauth-apps|connected-apps)(?:\/|$)/.test(path) && el.closest(mainSelector) &&
       ['text','number','email','url','tel'].includes(el.type) && !el.readOnly && !el.disabled && !el.hasAttribute('list') &&
       ['','off','on','name','nickname','organization','url','language'].includes(el.autocomplete) &&
       !el.closest('[data-sensitive],[data-private],[aria-autocomplete]') && !el.form?.querySelector('input[type="password"]'));
@@ -63,8 +63,10 @@
       const declared = controls('button[data-nf-shortcut="settings-save"],button[aria-keyshortcuts~="Control+S"]', main, true);
       if (declared.length) return one(declared);
       const root = '.mantine-Affix-root';
-      if (path === 'settings/providers') return one(controls(root+' > .mantine-Group-root > button.mantine-Button-root[data-variant="subtle"]:first-child + button.mantine-Button-root:last-child:not([data-variant="subtle"])', main, true));
-      const generic = root+' > button.mantine-Button-root:only-child';
+      // NF 0.11 wraps the instance discard/save pair in Paper; providers keep their own bar.
+      const pair = ' > .mantine-Group-root > button.mantine-Button-root[data-variant="subtle"]:first-child + button.mantine-Button-root:last-child:not([data-variant="subtle"])';
+      if (path === 'settings/providers') return one(controls(root+pair, main, true));
+      const generic = root+' > button.mantine-Button-root:only-child, '+root+' > .mantine-Paper-root:only-child'+pair;
       const gateway = mainSelector.split(',').map(root => root+' button.mantine-Button-root:has(> .mantine-Button-inner > [data-position="left"] > svg.tabler-icon-device-floppy)').join(',');
       return one(controls(path === 'settings/gateway' ? generic+', '+gateway : generic, main, true));
     }

@@ -44,10 +44,10 @@ ENTRIES = (
 REMOTE_ENTRIES = ('frontend/remote/index.html', 'frontend/vite.remote.config.ts')
 # Only reviewed, non-identifying vocabulary may be emitted. Unknown names are counted,
 # not printed, hashed as individual diagnostic IDs or treated as a successful scan.
-SEGMENTS = frozenset('''about add admin agent appearance archived authentication authorize callback
-    changelog chapters commits connected-apps containers dev-vlist-harness devices digest edit
-    execution-log gateway git grammars history integrations knowledge learn levels licenses login
-    messages mine models narrators new notifications oauth oauth-apps outline outline-import panel
+SEGMENTS = frozenset('''about account add address admin agent appearance archived artifacts authentication authorize callback
+    changelog chapters commits connected-apps containers conversation data dev-vlist-harness devices digest edit
+    environment execution-log gateway general git grammars history integrations knowledge learn levels licenses login
+    maintenance messages mine models narrators new notifications oauth oauth-apps outline outline-import panel
     personal plugins profile projects providers proxy ref remote-access requests review routines
     runtime scheduled-tasks search security server settings shared storage tags teams terminals test
     tokendance tool-permissions tutorial usage usage-history users windows workspace workspaces'''.split())
