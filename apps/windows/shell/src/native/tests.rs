@@ -182,6 +182,14 @@ pub(super) fn ready(panes: &[(&NativePane, &Events)]) {
     });
 }
 
+pub(super) fn assert_drop_target(pane: &NativePane, expected: bool) {
+    let controller = pane.0.current().unwrap();
+    let target = controller.cast::<ICoreWebView2Controller4>().unwrap();
+    let mut enabled = BOOL::default();
+    unsafe { target.AllowExternalDrop(&mut enabled).unwrap() };
+    assert_eq!(enabled.as_bool(), expected);
+}
+
 pub(super) fn exited(events: &Events) -> bool {
     events
         .borrow()
@@ -303,6 +311,8 @@ fn real_controllers_stay_blank_and_exit_independently() {
     left.set_bounds(0, 20, 400, 400).unwrap();
     right.set_bounds(400, 20, 400, 400).unwrap();
     ready(&[(&left, &a), (&right, &b)]);
+    assert_drop_target(&left, false);
+    assert_drop_target(&right, false);
     for (pane, x) in [(&left, 0), (&right, 400)] {
         assert!(!pane.0.navigated.get());
         let c = pane.0.current().unwrap();
@@ -324,6 +334,7 @@ fn real_controllers_stay_blank_and_exit_independently() {
         right.0.browser.borrow().as_ref().unwrap().pid
     );
     verify_authorized_navigation(&left);
+    assert_drop_target(&left, true);
     assert!(!right.0.navigated.get());
     drop(left);
     pump_until(|| exited(&a));

@@ -7,6 +7,15 @@ use windows::{
 };
 use zeroize::Zeroizing;
 
+// WebView2 uses the same drop target for external input and HTML5 drags within NF,
+// including Dockview tabs. Only interactive panes may accept drops.
+pub(super) fn set_drop_target(c: &ICoreWebView2Controller, enabled: bool) -> Result<()> {
+    unsafe {
+        c.cast::<ICoreWebView2Controller4>()?
+            .SetAllowExternalDrop(enabled)
+    }
+}
+
 pub(super) fn install(
     owner: &Rc<State>,
     c: &ICoreWebView2Controller,
@@ -19,8 +28,7 @@ pub(super) fn install(
         let layout = c.cast::<ICoreWebView2Controller3>()?;
         layout.SetBoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS)?;
         layout.SetShouldDetectMonitorScaleChanges(true)?;
-        c.cast::<ICoreWebView2Controller4>()?
-            .SetAllowExternalDrop(false)?;
+        set_drop_target(c, false)?;
         let st = core.Settings()?;
         st.SetIsWebMessageEnabled(false)?;
         st.SetAreHostObjectsAllowed(false)?;

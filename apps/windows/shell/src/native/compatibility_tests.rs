@@ -1,5 +1,7 @@
 //! Real WebView2 regression fixtures; all responses are generated locally and deny outbound access.
-use super::tests::{exited, open, pump_until, ready, run_directory, test_window};
+use super::tests::{
+    assert_drop_target, exited, open, pump_until, ready, run_directory, test_window,
+};
 use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -368,6 +370,7 @@ fn warm_document_is_muted_before_navigation_and_promotes_without_reloading() {
     pane.set_background_running(false);
     assert!(!pane.0.activity.wants_suspend());
     assert!(!pane.0.interactive());
+    assert_drop_target(&pane, false);
 
     fixture_gesture(&core, "window.open('/test/outline','_blank'); 1");
     fixture_gesture(
@@ -398,6 +401,7 @@ fn warm_document_is_muted_before_navigation_and_promotes_without_reloading() {
     pump_until(|| pane.0.download_frames.get() != 0);
     let loads = fixture.loaded.borrow().len();
     pane.promote_warm().unwrap();
+    assert_drop_target(&pane, false);
     pane.bind_downloads(&profile_id, &proxy, || true);
     pane.set_bounds(0, 0, 700, 400).unwrap();
     pump_until(|| title() == "warm:claimed" && sound_owner::may_play(&profile_id, Waiting));
@@ -405,6 +409,7 @@ fn warm_document_is_muted_before_navigation_and_promotes_without_reloading() {
     assert_eq!(fixture.loaded.borrow().len(), loads);
     assert!(pane.0.download_frames.get() > 0);
     assert_eq!(pane.0.current().as_ref(), Some(&controller));
+    assert_drop_target(&pane, true);
     unsafe {
         core.cast::<ICoreWebView2_8>()
             .unwrap()
@@ -422,10 +427,14 @@ fn warm_document_is_muted_before_navigation_and_promotes_without_reloading() {
     pane.set_bounds(0, 0, 0, 0).unwrap();
     pane.set_background_running(true);
     assert!(!pane.0.interactive());
+    assert_drop_target(&pane, false);
     unsafe {
         controller.IsVisible(&mut flag).unwrap();
         assert!(!flag.as_bool());
-        core.cast::<ICoreWebView2_8>().unwrap().IsMuted(&mut flag).unwrap();
+        core.cast::<ICoreWebView2_8>()
+            .unwrap()
+            .IsMuted(&mut flag)
+            .unwrap();
         assert!(flag.as_bool());
         let mut bounds = RECT::default();
         controller.Bounds(&mut bounds).unwrap();
@@ -448,9 +457,13 @@ fn warm_document_is_muted_before_navigation_and_promotes_without_reloading() {
     assert_eq!(title(), "warm:rendered");
     assert!(fixture.denied.borrow().contains(&receipt));
     pane.set_bounds(0, 0, 700, 400).unwrap();
+    assert_drop_target(&pane, true);
     assert_eq!(fixture.loaded.borrow().len(), loads);
     unsafe {
-        core.cast::<ICoreWebView2_8>().unwrap().IsMuted(&mut flag).unwrap();
+        core.cast::<ICoreWebView2_8>()
+            .unwrap()
+            .IsMuted(&mut flag)
+            .unwrap();
         assert!(!flag.as_bool());
     }
     fixture_gesture(&core, &format!("fetch({CLAIMED_TICKET:?}); 1"));

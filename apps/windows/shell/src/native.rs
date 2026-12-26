@@ -95,6 +95,7 @@ struct State {
     parent: Cell<HWND>,
     bounds: Cell<RECT>,
     closed: Cell<bool>,
+    drop_target_enabled: Cell<bool>,
     allowed: Cell<bool>,
     secured: Cell<bool>,
     navigated: Cell<bool>,
@@ -240,6 +241,7 @@ impl State {
             parent: Cell::new(parent),
             bounds: Cell::default(),
             closed: Cell::new(false),
+            drop_target_enabled: Cell::new(false),
             allowed: Cell::new(false),
             secured: Cell::new(false),
             navigated: Cell::new(false),
@@ -537,6 +539,13 @@ impl State {
             self.refresh_background();
         }
         if let Some(c) = self.current() {
+            if self.drop_target_enabled.get() != show {
+                if guard::set_drop_target(&c, show).is_err() {
+                    self.fail("RUNTIME_SECURITY_UNSUPPORTED");
+                    return Err("RUNTIME_SECURITY_UNSUPPORTED");
+                }
+                self.drop_target_enabled.set(show);
+            }
             let bounds = self.activity.viewport(self.bounds.get());
             let mute = |value| {
                 let core = unsafe { c.CoreWebView2() }.map_err(|_| "NATIVE_NOT_READY")?;
@@ -549,7 +558,9 @@ impl State {
             } else {
                 // Never leave a live hidden renderer audible or reporting visible, even
                 // if a caller ignores a failed hide during a tab or tray transition.
-                if self.navigated.get() && let Err(reason) = mute(true) {
+                if self.navigated.get()
+                    && let Err(reason) = mute(true)
+                {
                     self.fail(reason);
                     return Err(reason);
                 }
@@ -580,6 +591,9 @@ impl State {
         }
         let controller = self.controller.borrow_mut().take();
         if let Some(controller) = controller {
+            if guard::set_drop_target(&controller, false).is_ok() {
+                self.drop_target_enabled.set(false);
+            }
             unsafe {
                 let _ = controller.SetIsVisible(false);
                 if let Ok(view) = controller.CoreWebView2() {
