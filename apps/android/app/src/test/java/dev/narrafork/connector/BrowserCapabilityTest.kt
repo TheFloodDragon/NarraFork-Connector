@@ -50,7 +50,7 @@ class BrowserCapabilityTest {
         assertEquals("日志.md", named("attachment; filename*=UTF-8''%E6%97%A5%E5%BF%97.md"))
         assertEquals("notes.md", named("attachment; filename=\"notes.md\""))
         assertEquals("download.md", named("attachment; filename=\"../../bad.md\""))
-        assertEquals("document.md", named("attachment; filename=\"document.apk\""))
+        assertEquals("document.apk", named("attachment; filename=\"document.apk\""))
     }
 
     @Test fun ticketsNeverBecomeNamesOrGrantASecondRequest() {
@@ -61,7 +61,7 @@ class BrowserCapabilityTest {
         assertFalse(links.claim("synthetic-ticket-3")) // full is fail-closed, never eviction
         assertEquals("download.bin", FileRules.attachmentName("../name.apk"))
         assertEquals("download.bin", FileRules.attachmentName(".md"))
-        assertEquals("下载.md", FileRules.attachmentName("下载.MD"))
+        assertEquals("下载.MD", FileRules.attachmentName("下载.MD"))
         assertEquals("report.zip", FileRules.attachmentName("report.zip"))
     }
 

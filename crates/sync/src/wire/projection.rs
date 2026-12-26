@@ -99,6 +99,8 @@ pub(super) fn literal(text: &str, user_input: bool) -> Result<Atom> {
         "access_token=",
         "token=",
         "ticket=",
+        // Share byte routes are capabilities even when written without an origin or Markdown.
+        "api/shares/",
         "signature=",
         "authorization:",
         "<form",

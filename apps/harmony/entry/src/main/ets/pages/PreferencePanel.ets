@@ -1,10 +1,11 @@
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
-import { Assets, Connector, NetworkSettings, NOTIFICATION_KEYS, Policy, ProxyConfig, ProxyCredentials, ProxyStatus, Scalar, Server, Setting,
+import { AccountStatus, Assets, Connector, NetworkSettings, NOTIFICATION_KEYS, Policy, ProxyConfig, ProxyCredentials, ProxyStatus, Scalar, Server, Setting,
   notificationPolicyReply, notificationSettingAvailable, notificationSwitch, proxyCredentialInput, proxyInput } from '../host/Connector';
 import { host } from '../host/SessionHost';
 import { applyAppearance, text } from '../host/Appearance';
 import { NotificationPermissionState, notificationPermission, requestNotificationPermission } from '../platform/NativePlatform';
+import { ExportPanel } from './ExportPanel';
 
 class Option {
   key: string; zh: string; en: string; choices: string[];
@@ -61,6 +62,8 @@ export struct PreferencePanel {
   @Prop @Watch('reload') serverId: string = '';
   @Prop @Watch('invalidateLayout') serverName: string = '';
   @Prop @Watch('reload') profile: string = '';
+  @Prop @Watch('reload') mount: string = '';
+  @Prop warnHttp: boolean = true;
   @Prop @Watch('reload') authEpoch: number = 0;
   @Prop @Watch('reload') selected: boolean = false;
   @Prop @Watch('invalidateLayout') wide: boolean = false;
@@ -119,6 +122,9 @@ export struct PreferencePanel {
   @State private legacy: boolean | null = null;
   @State private confirmLegacy: boolean = false;
   private legacyOwner: Server | null = null;
+  @State private account: AccountStatus | null = null;
+  @State private accountMessage: string = '';
+  private accountOwner: Server | null = null;
   private generation: number = 0;
   private t(zh: string, en: string): string { return text(this.locale, zh, en); }
   aboutToAppear(): void { this.navigationVisible=true; this.reload(); }
@@ -130,6 +136,7 @@ export struct PreferencePanel {
   private conceal(): void {
     this.confirmLegacy = false; this.legacy = null; this.legacyOwner = null; this.clearCharging();
     if (!this.reveal) {
+      this.account = null; this.accountOwner = null; this.accountMessage = '';
       this.generation++; this.busy=false; this.values=null; this.assets=null; this.editKey=''; this.input=''; this.confirm=''; this.clearResetDraft();
       this.permissionSerial++; this.permissionBusy=false; this.permissionMessage=''; this.noticePermission='unavailable';
       this.clearProxyCredentialsDraft(); this.query=''; this.advancedOpen=false; this.policyDrafts={}; this.policyStatus=''; this.clearNavigation();
@@ -146,7 +153,30 @@ export struct PreferencePanel {
     this.confirmLegacy = false; this.legacy = null; this.legacyOwner = null;
     this.network = null; this.proxyMode = 'direct'; this.proxyHost = ''; this.proxyPort = ''; this.networkMessage = '';
     this.clearProxyCredentialsDraft();
+    this.account = null; this.accountOwner = null; this.accountMessage = '';
+    this.loadAccount(generation).catch(() => { if (generation === this.generation) this.accountMessage = this.t('账号设置暂不可用。','Account settings are unavailable.'); });
     this.load(generation).catch(() => { if (generation === this.generation) this.message = this.t('设置暂不可用。','Settings are unavailable.'); });
+  }
+  private async loadAccount(gen: number): Promise<void> {
+    const core = host.core, id = this.serverId, profile = this.profile, epoch = this.authEpoch;
+    if (!core || !id || !this.reveal) return;
+    const live = (): boolean => this.reveal && gen === this.generation && host.core === core && this.serverId === id && this.profile === profile && this.authEpoch === epoch;
+    const row = (await core.list()).find((value: Server) => value.id === id && value.profile === profile && value.authEpoch === epoch && !value.cleanup);
+    if (!row || !live()) return;
+    const account = await core.account(id);
+    if (live() && account.profile === profile && account.authEpoch === epoch) { this.account = account; this.accountOwner = row; }
+  }
+  private async setStartup(enabled: boolean): Promise<void> {
+    const core = host.core, row = this.accountOwner, gen = this.generation;
+    if (!core || !row || !this.reveal || this.busy || this.serverId !== row.id || this.profile !== row.profile || this.authEpoch !== row.authEpoch) return;
+    this.busy = true; this.accountMessage = '';
+    const live = (): boolean => this.reveal && gen === this.generation && host.core === core && this.accountOwner === row;
+    try {
+      const account = await core.configureAccount(row,enabled);
+      if (live()) { this.account = account; this.accountMessage = enabled ? this.t('已开启。仅下次启动且完整凭证已保存时尝试，不影响当前登录。','Enabled for the next launch when complete credentials are saved; the current sign-in is unchanged.') :
+        this.t('已关闭启动自动登录。已保存凭证不会被删除，也不会在后续保存时自动重新开启。','Startup sign-in disabled. Saved credentials remain stored, and later saves will not turn this on again.'); }
+    } catch { if (live()) this.accountMessage = this.t('启动登录偏好未保存，请重新读取后重试。','Startup preference was not saved. Reload and retry.'); }
+    finally { if (live()) this.busy = false; }
   }
   private async load(gen: number): Promise<void> {
     const core = host.core; if (!core) return;
@@ -564,7 +594,7 @@ export struct PreferencePanel {
       if (this.serverId && group.device) return false;
       if (!this.values) return true;
       if (!this.scopeMatches(this.values)) return !this.serverId && (group.id==='connection'||group.id==='about');
-      return group.id==='connection'||group.id==='about'||(!this.serverId&&group.id==='notifications')||this.options(group).length>0||(!this.serverId&&group.id==='sync'&&this.legacyCharging()!==null);
+      return group.id==='connection'||group.id==='about'||(!!this.serverId&&group.id==='storage')||(!this.serverId&&group.id==='notifications')||this.options(group).length>0||(!this.serverId&&group.id==='sync'&&this.legacyCharging()!==null);
     });
   }
   private activeGroup(): PreferenceCategory | undefined {
@@ -958,12 +988,34 @@ export struct PreferencePanel {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
   @Builder
+  accountControls() {
+    Column({space:10}) {
+      Text(this.t('本服账号与启动登录','Server account and startup sign-in')).fontSize(19).fontColor($r('app.color.ink'))
+      Text(this.t('启动自动登录默认开启，但只有你明确保存完整用户名和密码后才生效；前台、解锁、在线时每次启动只尝试一次，与“恢复所选服务器”独立。不会自动绕过二次验证。','Startup sign-in defaults on, but only explicit saving of a complete username and password makes it eligible. It runs once per launch while foreground, unlocked and online, independently of restoring selected servers. It never bypasses a second factor.')).fontSize(13).fontColor($r('app.color.muted'))
+      if (this.account && this.reveal) {
+        Row({space:8}) {
+          Toggle({type:ToggleType.Switch,isOn:this.account.startupAutoLogin}).enabled(!this.busy).onChange((value: boolean) => this.setStartup(value))
+          Text(this.t('启动时自动登录此服','Sign in to this server at startup')).fontColor($r('app.color.ink')).layoutWeight(1)
+        }
+        Text(this.account.credentialsSaved ? this.t('本机已保存完整凭证。','Complete credentials are saved on this device.') : this.t('尚未保存完整凭证，请在本服原生登录时显式选择保存。','Complete credentials are not saved. Choose this explicitly during native sign-in.')).fontSize(13).fontColor($r('app.color.muted'))
+      } else {
+        this.small(this.t('读取账号偏好','Load account preferences'),() => this.loadAccount(this.generation).catch(() => {}))
+      }
+      if (this.accountMessage) { Text(this.accountMessage).fontSize(13).fontColor($r('app.color.muted')) }
+      Text(this.t('网页登录凭证同步 unavailable：此端没有合格网页隔离分区。保留完整手输登录，不采集网页候选。','Web credential synchronization is unavailable: this host has no qualified web partition. Full manual native sign-in remains available; web candidates are not collected.')).fontSize(13).fontColor($r('app.color.muted'))
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+  @Builder
   categoryDetail(group: PreferenceCategory) {
     Column({space:11}) {
       this.locationTitle(this.target(group.id,'',group.zh,group.en),21,true)
       Text(this.t(group.hintZh,group.hintEn)).fontSize(13).fontColor($r('app.color.muted')).width('100%')
       if (group.id === 'connection' && !this.serverId) { this.networkOptions() }
       if (group.id === 'notifications') { this.notificationControls() }
+      if (group.id === 'storage' && this.serverId) {
+        this.accountControls()
+        ExportPanel({serverId:this.serverId,profile:this.profile,authEpoch:this.authEpoch,selected:this.selected,mount:this.mount,warnHttp:this.warnHttp})
+      }
       if (group.id === 'sync') {
         Text(this.t('此版本只在前台自动发现与跟踪，不运行原生消息后台同步；已授权的系统提醒也只在前台接收。运行条件不阻断手动阅读，网页和旧版连接许可保持独立。','This edition discovers and tracks in the foreground only, without native background message sync. Authorized system alerts are also received only in the foreground. Run conditions do not block manual reading. Web and legacy connection consent remain separate.')).fontSize(14).fontColor($r('app.color.muted'))
         if (this.foregroundReasons().length>0) {

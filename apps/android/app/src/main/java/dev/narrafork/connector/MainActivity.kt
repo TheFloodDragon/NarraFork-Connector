@@ -49,6 +49,7 @@ internal class MainActivity : Activity(), SitePane.Events {
     private var rememberedWeb = mutableSetOf<Pair<String, Long>>()
     private companion object {
         val startup = WebStartupGate()
+        val nativeStartup = NativeStartupGate()
         var taskRoot: java.lang.ref.WeakReference<MainActivity>? = null
     }
     internal val canRequestWeb get() = ready && !blockedUntilReload
@@ -106,6 +107,7 @@ internal class MainActivity : Activity(), SitePane.Events {
 
     private var lastError: String? = null
     private val sentFacts = ChangedPayloads()
+    private val nativeBrowserForeground = NativeBrowserForeground()
     private val sentScopes = ChangedPayloads()
     private var proxyOwner = 0L
     @Volatile
@@ -220,6 +222,13 @@ if (foreground || sync.hasWork) main.postDelayed(this, if(NativeSyncJob.inWindow
                     webNetworkReady && FileRules.permitsNativeDownload(networkState?.activeProxy, network.defaultProxy != null)
                 },
                 ui = ui,
+                // A transferred native download outlives its document, but never its account/mount binding.
+                isBindingCurrent = { scope ->
+                    webNetworkReady && webTransportUsable() && servers[scope.serverId]?.let {
+                        it.selected && it.cleanup == null && it.epoch == scope.authEpoch && it.url == scope.mountUrl &&
+                            (scope.publicPage || it.profile == scope.profileName)
+                    } == true
+                },
             )
         pages = NativePages(this)
         auth = NativeAuth(this)
@@ -336,10 +345,66 @@ if (foreground || sync.hasWork) main.postDelayed(this, if(NativeSyncJob.inWindow
     private fun backgroundEligible() = !isDestroyed && !isFinishing && taskRoot?.get() === this &&
         syncEligible(this, foreground, NativeSyncJob.inWindow, locked(), online && hasNetwork())
 
+    private fun browserScopeCurrent(key: NativeBrowserForeground.Key): Boolean {
+        val row = servers[key.serverId] ?: return false
+        return webTransportUsable() && row.selected && row.cleanup == null && row.epoch == key.epoch &&
+            row.profile == key.profile && row.url == key.mount
+    }
+
+    // This runs on the manager Looper. Only the native Binder adapter can present evidence
+    // from the foreground browser. Neither ready nor the manager's foreground bit is changed.
+    private val browserExpiry = Runnable {
+        if (!isDestroyed && !isFinishing) facts()
+    }
+    private fun scheduleBrowserExpiry() {
+        main.removeCallbacks(browserExpiry)
+        main.postDelayed(browserExpiry, NativeBrowserForeground.TTL)
+    }
+    internal fun nativeBrowserCurrent(key: NativeBrowserForeground.Key) = browserScopeCurrent(key) &&
+        nativeBrowserForeground.holds(key, android.os.SystemClock.elapsedRealtime())
+
+    internal fun nativeBrowserClaim(key: NativeBrowserForeground.Key, callback: (Boolean) -> Unit) {
+        if (!browserScopeCurrent(key) || !nativeBrowserForeground.claim(key, android.os.SystemClock.elapsedRealtime())) {
+            callback(false); return
+        }
+        scheduleBrowserExpiry()
+        // Force an acknowledged, ordered update even when another activity sent matching facts.
+        // Keep the deduplication cache in sync so revocation always sends the inverse transition.
+        val payload = deviceFacts()
+        val value = payload.toString()
+        sentFacts.changed("device", value)
+        core.nativeRequest(payload) { reply ->
+            val accepted = reply.opt("ok") == true && nativeBrowserCurrent(key)
+            if (!accepted) {
+                sentFacts.failed("device", value)
+                nativeBrowserRevoke(key)
+            }
+            callback(accepted)
+        }
+    }
+
+    internal fun nativeBrowserRenew(key: NativeBrowserForeground.Key): Boolean {
+        if (!browserScopeCurrent(key) || !nativeBrowserForeground.renew(key, android.os.SystemClock.elapsedRealtime())) return false
+        scheduleBrowserExpiry()
+        return true
+    }
+    internal fun nativeBrowserRevoke(key: NativeBrowserForeground.Key) {
+        if (nativeBrowserForeground.revoke(key) || nativeBrowserForeground.key(android.os.SystemClock.elapsedRealtime()) == null) {
+            main.removeCallbacks(browserExpiry)
+            if (!isDestroyed && !isFinishing) facts()
+        }
+    }
+
+    private fun deviceFacts(): JSONObject {
+        val key = nativeBrowserForeground.key(android.os.SystemClock.elapsedRealtime())
+        val browserVisible = key != null && browserScopeCurrent(key)
+        if (key != null && !browserVisible) nativeBrowserForeground.revoke(key)
+        return syncFacts(this, foreground || browserVisible, locked(), online, backgroundEligible(), notifications)
+    }
     private fun facts() {
         notifications.setPostingAllowed(ready && online && systemNotificationsEnabled)
         if (locked() || !online || !notifications.permissionGranted()) notifications.withdrawAll()
-        sendChanged(sentFacts, "device", syncFacts(this, foreground, locked(), online, backgroundEligible(), notifications))
+        sendChanged(sentFacts, "device", deviceFacts())
     }
     internal fun syncWindowChanged() {
         if (!::sync.isInitialized || isDestroyed || isFinishing) return
@@ -422,6 +487,7 @@ if (foreground || sync.hasWork) main.postDelayed(this, if(NativeSyncJob.inWindow
                 restoring = false
                 blockedUntilReload = false
                 scopes()
+                auth.startup(online, nativeStartup)
                 val continuingReader = retainedContent && screen == "reader" && !pages.needsDisplay()
                 val continuingNetwork = retainedContent && screen == "network" && pages.canResumeNetwork()
                 val continuingWeb = retainedContent && screen == "web" && !paneLayoutDirty &&
@@ -485,7 +551,7 @@ pageTasks.advance();maybeAutomaticPreload()
             allOrdinaryPanes().forEach { it.setPresented(false) }
             pageTasks.hide()
             panes.toList().filter { !it.canKeepInBackground && !pickerShield }.forEach(::discard)
-            if (pickerShield) allOrdinaryPanes().forEach { it.pickerPause(true) } else files.cancel()
+            if (pickerShield) allOrdinaryPanes().forEach { it.pickerPause(true) } else files.cancelDocument()
             pages.pausePrompts()
             auth.abort(); verified.clear(); attempted.clear(); generation++
             retainedContent = screen != "auth" && !isFinishing
@@ -534,6 +600,7 @@ pageTasks.advance();maybeAutomaticPreload()
     }
 
     private fun protectionReset() {
+        nativeBrowserForeground.clear()
 notifications.setPostingAllowed(false);notifications.withdrawAll()
 retainedContent=false;notifications.revokeChoices();sync.resume()
         startup.cancel()
@@ -562,6 +629,7 @@ retainedContent=false;notifications.revokeChoices();sync.resume()
     override fun onDestroy() {
         if (!::core.isInitialized) { super.onDestroy(); return }
         if (taskRoot?.get() === this) taskRoot = null
+        nativeBrowserForeground.clear()
         foreground = false
         main.removeCallbacksAndMessages(null)
         auth.abort()
@@ -746,6 +814,7 @@ if(decision!=null)decideNotice(decision) else handleNotification(notification!!)
                 .forEach { preloadPreference.forget(it.id); rememberedWeb.remove(it.id to it.epoch) }
             servers.clear()
             values.forEach { servers[it.id] = it }
+            auth.reconcile()
             val mountsChanged = oldMounts != servers.mapValues { it.value.url }
             pageTasks.reconcile()
             panes
@@ -1204,12 +1273,21 @@ val mark=when(loginState) {
                 addView(connectOnly.also(ui::stretch))
             })
         }
+        if (s.cleanup == null) card.addView(ui.button(
+            if (!s.selected) t("连接并原生登录", "Connect and sign in natively")
+            else if (loginState == "verified") t("账号与自动登录", "Account and startup sign-in")
+            else t("原生登录", "Native sign-in")) { openAccount(s) })
 card.addView(ui.text(LoginStatus.source(s.loginMode,chinese)+" · "+LoginStatus.checkedAt(s.verifiedAt,chinese),14,muted=true))
 card.addView(ui.text(notificationState(s),14,muted=true))
 pageTasks.status(s.id)?.let { card.addView(ui.text(it,14,muted=true)) }
     }
 
-    private fun connect(s: Server, openAfter: Boolean = false) {
+    internal fun openAccount(s: Server) {
+        if (!canRequestWeb || s.cleanup != null || !sameAccountScope(s, servers[s.id])) return
+        if (s.selected) navigate("auth", s.id) else connect(s, authAfter = true)
+    }
+
+    private fun connect(s: Server, openAfter: Boolean = false, authAfter: Boolean = false) {
         if (!canRequestWeb || s.cleanup != null || servers[s.id] != s || s.selected) return
         val visit = generation
         if (openAfter) {
@@ -1222,7 +1300,8 @@ pageTasks.status(s.id)?.let { card.addView(ui.text(it,14,muted=true)) }
                 val current = servers[s.id] ?: return@reload
                 if (visit != generation || !canRequestWeb || connected == null || !webBinding(s, current) ||
                     !webBinding(connected, current)) return@reload
-                if (openAfter) open(current)
+                if (authAfter) navigate("auth", current.id)
+                else if (openAfter) open(current)
                 else if (!pageTasks.hasPage(current.id)) {
                     preloadPreference.offer(current)
                     maybeAutomaticPreload()
@@ -1310,12 +1389,12 @@ pageTasks.status(s.id)?.let { card.addView(ui.text(it,14,muted=true)) }
                 options[t("预加载网页", "Preload site")] = {
                     if (s.id to s.epoch in rememberedWeb) preload(s)
                     else ui.confirm(t("预加载网页？", "Preload this site?"), t(
-                        "将使用这台服务器的网页分区。首次使用会选定网页登录；改用原生验证须先退出账号。",
-                        "The site will use its own storage. The first load chooses website sign-in. To switch to native sign-in, sign out first."),
+                        "将使用这台服务器的独立网页分区。网页会话需单独核验，可与原生登录并用。",
+                        "The site will use its own isolated storage. Website sessions require independent verification and may coexist with native sign-in."),
                         t("预加载网页", "Preload site")) { preload(s) }
                 }
             }
-            options[t("原生身份验证", "Verify native identity")] = { navigate("auth", s.id) }
+            options[t("原生登录与自动登录", "Native and startup sign-in")] = { openAccount(s) }
             options[t("只读历史", "Read-only history")] = { pages.chooseReader(s) }
             options[t("断开连接", "Disconnect")] = {
                 generation++ // Invalidate an earlier asynchronous open before revoking this server.
@@ -1330,6 +1409,7 @@ pageTasks.status(s.id)?.let { card.addView(ui.text(it,14,muted=true)) }
                 }
             }
         }
+        if (!s.selected) options[t("连接并原生登录", "Connect and sign in natively")] = { openAccount(s) }
         options[t("刷新登录状态", "Refresh sign-in status")] = { reload { serviceActions() } }
         options[t("此服务器提醒", "Server alerts")] = { navigate("settingsCategory", s.id, SettingsGroup.NOTIFICATIONS.key) }
         options[t("此服务器设置", "Server settings")] = { navigate("settings", s.id) }
@@ -1784,6 +1864,7 @@ pageTasks.status(s.id)?.let { card.addView(ui.text(it,14,muted=true)) }
             Unit
         }
         options[t("刷新原页", "Reload site")] = { p.web.reload() }
+        if (!p.publicPage) options[t("同步网页登录", "Sync website sign-in")] = { p.retryWebSessionSync() }
         if (!p.publicPage)
             options[t("保存公开文件", "Save public file")] = {
                 ui.prompt(t("保存公开文件", "Save public file"), p.server.url, max = 2048) {

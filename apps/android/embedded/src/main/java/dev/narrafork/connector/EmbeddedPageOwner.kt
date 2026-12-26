@@ -68,6 +68,7 @@ internal class EmbeddedPageOwner private constructor(
     val launch: EmbeddedLaunch,
     val managed: Boolean,
     private var proxySource: IBinder?,
+    credentialSource: IBinder?,
 ) {
     val token get() = launch.nonce
     val bound get() = managed
@@ -83,6 +84,8 @@ internal class EmbeddedPageOwner private constructor(
     private var lastWindow: WeakReference<EmbeddedBrowserActivity>? = null
     private var status = "正在验证网页网络配置…" to "Verifying browser network settings…"
     private var runtime: GeckoRuntime? = null
+    private var guardExtension: WebExtension? = null
+    private val credentials = credentialSource?.let { EmbeddedCredentials(app, launch, it, ::credentialScope, ::notice) }
     private data class OwnedTab(
         val id: String,
         val session: GeckoSession,
@@ -96,13 +99,18 @@ internal class EmbeddedPageOwner private constructor(
         var pendingWindow: WindowGrant? = null,
         var reservation: WindowGrant? = null,
         var attachment: WindowGrant? = null,
+        // An API attachment opened from a normal tab gets its own temporary jar. The
+        // initiating document stays visible until the already-returned body is handed off.
+        var publicDownload: WindowGrant? = null,
         var media: org.mozilla.geckoview.MediaSession? = null,
         var canGoBack: Boolean = false,
         var message: Pair<String, String>? = null,
     )
     private data class WindowGrant(val uri: String, val document: Long, val expires: Long)
     private val ownedTabs = linkedMapOf<String, OwnedTab>()
-    val tabs: List<EmbeddedTabInfo> get() = ownedTabs.values.map { EmbeddedTabInfo(it.id, it.state, it.progress, it.publicPage) }
+    private val responseBindings = mutableMapOf<FileScope, Int>() // Native response ownership, not document permission.
+    val tabs: List<EmbeddedTabInfo> get() = ownedTabs.values.filter { it.publicDownload == null }
+        .map { EmbeddedTabInfo(it.id, it.state, it.progress, it.publicPage) }
     var currentTabId: String? = null
         private set
     val currentPublicPage get() = ownedTabs[currentTabId]?.publicPage == true
@@ -306,6 +314,7 @@ internal class EmbeddedPageOwner private constructor(
                         // No private session is created if this engine cannot guard private requests.
                         privateGuardReady = enabled.metaData.allowedInPrivateBrowsing
                         enabled.setMessageDelegate(guardMessages, NATIVE_APP)
+                        guardExtension = enabled
                         guardConnectionsAllowed = true
                         emitState("guard-enabled")
                     }, { if (!closing) fail(EmbeddedFailure.GUARD_ENABLE, "请求过滤器无法启用。", "Request guard could not be enabled.") })
@@ -389,11 +398,13 @@ internal class EmbeddedPageOwner private constructor(
                 fail(EmbeddedFailure.GUARD_CONFIG_SEND, "请求过滤器无法配置。", "Request guard configuration failed.")
             }
         }
-        // No sendNativeMessage handler or content-message delegate is exposed to remote pages.
+        // This background control channel has no sendNativeMessage or content delegate.
+        // Credentials use a different native-app name and a per-session delegate only.
     }
 
     fun renderPolicyChanged() {
         if (!enforceAdmission()) return
+        credentials?.scopeChanged()
         if (ownedTabs.isEmpty()) { maybeOpenSession(); return }
         val activity = window
         val mode = if (bound) EmbeddedPageBinding.mode(token) else WebBackgroundMode.OFF
@@ -437,9 +448,10 @@ internal class EmbeddedPageOwner private constructor(
         check(!publicPage || privateGuardReady)
         val id = UUID.randomUUID().toString().replace("-", "")
         val settings = GeckoSessionSettings.Builder().usePrivateMode(publicPage)
-            .contextId(if (publicPage) id else null).suspendMediaWhenInactive(true).build()
+            .contextId(if (publicPage) "nf_share_$id" else null).suspendMediaWhenInactive(true).build()
         val next = GeckoSession(settings)
         val tab = OwnedTab(id, next, publicPage = publicPage, opener = opener)
+        if (!publicPage) guardExtension?.let { credentials?.register(next, it) }
         next.navigationDelegate = navigationFor(id)
         next.progressDelegate = progressFor(id)
         next.contentDelegate = contentFor(id)
@@ -493,7 +505,7 @@ internal class EmbeddedPageOwner private constructor(
 
     fun selectTab(tabId: String): Boolean {
         if (window == null || closing || !prefsReady || !guardReady || !enforceAdmission()) return false
-        val tab = ownedTabs[tabId]?.takeIf { it.id == tabId } ?: return false
+        val tab = ownedTabs[tabId]?.takeIf { it.id == tabId && it.publicDownload == null } ?: return false
         if (!tab.session.isOpen) return false
         if (currentTabId != tabId) { leaveTab(); currentTabId = tabId }
         window?.display(tab.session)
@@ -517,19 +529,19 @@ internal class EmbeddedPageOwner private constructor(
 
     private fun removeTab(tabId: String): Boolean {
         val tab = ownedTabs[tabId]?.takeIf { it.id == tabId } ?: return false
-        if (ownedTabs.size == 1) {
+        if (tab.publicDownload == null && ownedTabs.values.count { it.publicDownload == null } == 1) {
             closeBrowser()
             return true
         }
-        val ids = ownedTabs.keys.toList()
+        val ids = ownedTabs.values.filter { it.publicDownload == null }.map { it.id }
         val index = ids.indexOf(tabId)
         val wasSelected = currentTabId == tabId
         if (wasSelected) leaveTab()
         ownedTabs.remove(tabId)
         if (wasSelected) {
-            val nextId = tab.opener?.takeIf { ownedTabs[it]?.session?.isOpen == true }
+            val nextId = tab.opener?.takeIf { ownedTabs[it]?.let { next -> next.publicDownload == null && next.session.isOpen } == true }
                 ?: ids.getOrNull(index - 1)?.takeIf { ownedTabs[it]?.session?.isOpen == true }
-                ?: ownedTabs.values.firstOrNull { it.session.isOpen }?.id
+                ?: ownedTabs.values.firstOrNull { it.publicDownload == null && it.session.isOpen }?.id
             currentTabId = nextId
             nextId?.let { ownedTabs[it]?.session?.let { next -> window?.display(next) } }
         }
@@ -551,16 +563,66 @@ internal class EmbeddedPageOwner private constructor(
     private fun owns(tab: OwnedTab, url: String) = mount.classify(url, neighbours) ==
         (if (tab.publicPage) LinkKind.PUBLIC else LinkKind.OWN)
 
+    private fun credentialScope(): EmbeddedCredentials.Scope? {
+        val tab = ownedTabs[currentTabId] ?: return null
+        val location = tab.location ?: return null
+        if (tab.publicPage || tab.document <= 0 || tab.state != EmbeddedTabState.LOADED ||
+            !owns(tab, location) || !interactive(tab)) return null
+        return EmbeddedCredentials.Scope(tab.session, tab.document, location)
+    }
+
+    internal fun syncCredentials(activity: EmbeddedBrowserActivity) {
+        val bridge = credentials
+        val scope = credentialScope()
+        val tab = ownedTabs[currentTabId]
+        if (window !== activity || bridge == null || scope == null || tab == null) {
+            notice("请在当前服务器的已载入登录页面同步，公开分享不可用。", "Use the loaded sign-in page for this server. Public shares cannot synchronize accounts.")
+            return
+        }
+        val file = fileScope(tab) ?: return
+        activity.confirmCredentials(launch.server.url) {
+            if (ownsFile(activity, file) && tab.document == scope.document && tab.session === scope.session && !tab.publicPage)
+                bridge.authorize(scope)
+        }
+    }
+
+    private fun ownsDownload(tab: OwnedTab, url: String): Boolean {
+        if (FileRules.blob(launch.server.url, url)) return tab.document > 0 && owns(tab, tab.location.orEmpty())
+        val kind = FileRules.downloadKind(launch.server.url, url) ?: return false
+        val route = mount.classify(url, neighbours)
+        return when (kind) {
+            DownloadKind.Share -> tab.publicPage && route == LinkKind.OWN
+            DownloadKind.FsTicket, DownloadKind.ExportTicket -> !tab.publicPage && route == LinkKind.OWN
+            DownloadKind.PublicFile -> route == (if (tab.publicPage) LinkKind.PUBLIC else LinkKind.OWN)
+        }
+    }
+
     private fun fileScope(tab: OwnedTab): FileScope? {
-        if (tab.publicPage || tab.document == 0L || !owns(tab, tab.location.orEmpty()) ||
+        if (tab.document == 0L || !owns(tab, tab.location.orEmpty()) ||
             tab.id != currentTabId || !prefsReady || !guardReady || !enforceAdmission()) return null
-        return with(launch.server) { FileScope(id, epoch, profile, url, tab.document) }
+        return with(launch.server) {
+            FileScope(id, epoch, if (tab.publicPage) "nf_share_${tab.id}" else profile, url, tab.document, tab.publicPage)
+        }
+    }
+
+    private fun publicDownloadScope(tab: OwnedTab, source: OwnedTab): FileScope? {
+        val grant = tab.publicDownload ?: return null
+        if (!tab.publicPage || tab.document != 0L || tab.opener != source.id ||
+            grant.document != source.document || SystemClock.elapsedRealtime() > grant.expires) return null
+        return fileScope(source)?.copy(profileName = "nf_share_${tab.id}", publicPage = true)
     }
 
     internal fun ownsFile(activity: EmbeddedBrowserActivity, scope: FileScope): Boolean {
         val tab = ownedTabs[currentTabId] ?: return false
-        return window === activity && activity.showingPage() && fileScope(tab) == scope
+        if (window !== activity || !activity.showingPage()) return false
+        if (fileScope(tab) == scope) return true
+        return scope.publicPage && ownedTabs.values.any { child -> publicDownloadScope(child, tab) == scope }
     }
+
+    internal fun ownsFileBinding(scope: FileScope): Boolean = !closing && EmbeddedBrowserProcess.owner === this &&
+        responseBindings.containsKey(scope) && scope.serverId == launch.server.id && scope.authEpoch == launch.server.epoch &&
+        scope.mountUrl == launch.server.url && (if (scope.publicPage) FileRules.publicProfile(scope.profileName)
+            else scope.profileName == launch.server.profile) && unlocked(app) && enforceAdmission()
 
     internal fun recordGesture(activity: EmbeddedBrowserActivity, session: GeckoSession?) {
         val tab = ownedTabs[currentTabId] ?: return
@@ -584,6 +646,7 @@ internal class EmbeddedPageOwner private constructor(
     }
 
     private fun leaveTab() {
+        credentials?.revoke()
         expireGestures()
         lastWindow?.get()?.cancelFiles()
     }
@@ -607,8 +670,32 @@ internal class EmbeddedPageOwner private constructor(
         val deadline = SystemClock.elapsedRealtime() + 30_000L
         activity.confirmLink(share, target) {
             if (SystemClock.elapsedRealtime() > deadline || !ownsFile(activity, scope)) return@confirmLink
-            if (share) openTab(url, share = true, opener = tab.id)
+            if (share && FileRules.downloadKind(launch.server.url, url) in setOf(DownloadKind.Share, DownloadKind.PublicFile)) openPublicDownload(tab, url)
+            else if (share) openTab(url, share = true, opener = tab.id)
             else if (!openBrowserLink(activity, target)) notice("没有可打开此链接的应用。", "No app could open this link.")
+        }
+    }
+
+    private fun openPublicDownload(source: OwnedTab, url: String) {
+        val kind = FileRules.downloadKind(launch.server.url, url)
+        val route = mount.classify(url, neighbours)
+        val allowed = kind == DownloadKind.Share && route == LinkKind.OWN || kind == DownloadKind.PublicFile && route == LinkKind.PUBLIC
+        if (!interactive(source) || fileScope(source) == null || !privateGuardReady || !allowed || ownedTabs.size >= MAX_TABS) return
+        val child = newTab(publicPage = true, opener = source.id)
+        val grant = WindowGrant(url, source.document, SystemClock.elapsedRealtime() + 60_000L)
+        child.publicDownload = grant
+        child.attachment = grant
+        try {
+            child.session.open(requireNotNull(runtime))
+            // This fresh private session, not a replay through a URL loader, performs the first
+            // request. The parent's private cookie jar and credentials never enter that request.
+            child.session.loadUri(url)
+            main.postDelayed({
+                if (liveTab(child.id, child.session) === child && child.attachment != null) removeTab(child.id)
+            }, 60_000L)
+        } catch (_: Exception) {
+            removeTab(child.id)
+            notice("无法安全打开此分享附件。", "This shared attachment could not open safely.")
         }
     }
 
@@ -624,6 +711,8 @@ internal class EmbeddedPageOwner private constructor(
             val blank = url.isEmpty() || url == "about:blank"
             val now = SystemClock.elapsedRealtime()
             val ticket = owns(tab, url) && !tab.publicPage && FileRules.ticket(launch.server.url, url) != null
+            val share = mount.classify(url, neighbours) == LinkKind.OWN && FileRules.share(launch.server.url, url) != null
+            val blob = FileRules.blob(launch.server.url, url) && ownsDownload(tab, url)
             val reserved = tab.reservation ?: tab.attachment?.takeIf { tab.opener != null && tab.document == 0L }
             if (reserved != null) {
                 if (blank && !newWindow) return GeckoResult.fromValue(AllowOrDeny.ALLOW)
@@ -632,16 +721,22 @@ internal class EmbeddedPageOwner private constructor(
                 val parent = ownedTabs[tab.opener]
                 if (newWindow || request.isRedirect || parent == null || !interactive(parent) ||
                     parent.document != reserved.document || now > reserved.expires ||
-                    (if (wasBlank) !ticket else reserved.uri != url) || !owns(tab, url)) {
+                    (if (wasBlank) !ticket else reserved.uri != url) ||
+                    !(owns(tab, url) || tab.publicDownload != null && share && ownsDownload(tab, url))) {
                     main.post { if (liveTab(tabId, session) === tab && tab.document == 0L) removeTab(tabId) }
                     return deny
                 }
                 tab.attachment = WindowGrant(url, reserved.document, reserved.expires)
                 return GeckoResult.fromValue(AllowOrDeny.ALLOW)
             }
-            if (!newWindow && ticket) {
+            if (share && !tab.publicPage) {
+                if (!request.isRedirect && request.hasUserGesture && interactive(tab) && fileScope(tab) != null &&
+                    tab.gesture.consume(tab.document, now)) offerLink(tab, url, share = true)
+                return deny
+            }
+            if (!newWindow && (ticket || blob || share && tab.publicPage)) {
                 if (request.isRedirect || !interactive(tab) || fileScope(tab) == null ||
-                    !tab.gesture.consume(tab.document, now, exactTicket = true)) return deny
+                    !tab.gesture.consume(tab.document, now, exactTicket = ticket)) return deny
                 tab.attachment = WindowGrant(url, tab.document, now + 60_000L)
                 return GeckoResult.fromValue(AllowOrDeny.ALLOW)
             }
@@ -675,7 +770,8 @@ internal class EmbeddedPageOwner private constructor(
             perms: List<GeckoSession.PermissionDelegate.ContentPermission>, hasUserGesture: Boolean) {
             val tab = liveTab(tabId, session) ?: return
             if (url == "about:blank" && tab.location == null) return
-            if (url == null || !owns(tab, url)) { removeTab(tabId); return }
+            // A download-only public session must never display an HTML or login fallback.
+            if (tab.publicDownload != null || url == null || !owns(tab, url)) { removeTab(tabId); return }
             val opener = ownedTabs[tab.opener]
             val initialChild = tab.document == 0L && !tab.publicPage && opener != null && tab.attachment?.let {
                 it.document == opener.document && it.expires >= SystemClock.elapsedRealtime() && interactive(opener)
@@ -728,7 +824,8 @@ internal class EmbeddedPageOwner private constructor(
     private fun progressFor(tabId: String) = object : GeckoSession.ProgressDelegate {
         override fun onPageStart(session: GeckoSession, url: String) {
             val tab = liveTab(tabId, session) ?: return
-            if (tab.document == 0L && tab.opener != null && !tab.publicPage && tab.location == null) {
+            if (tab.id == currentTabId) credentials?.revoke()
+            if (tab.document == 0L && tab.opener != null && tab.location == null) {
                 // Keep the opener selected until we know this is a real document rather than a
                 // download-only child. The latter must never steal input or replace its opener.
                 if (tab.reservation != null || tab.attachment != null) return
@@ -775,7 +872,7 @@ internal class EmbeddedPageOwner private constructor(
             tab?.attachment = null
             val child = tab?.takeIf { it.opener != null && it.document == 0L }
             val source = if (child == null) tab else ownedTabs[child.opener]
-            val scope = source?.let(::fileScope)
+            val scope = source?.let { if (child?.publicDownload != null) publicDownloadScope(child, it) else fileScope(it) }
             val now = SystemClock.elapsedRealtime()
             val approved = if (grant != null) grant.document == source?.document && grant.uri == response.uri && now <= grant.expires
                 else child == null && tab != null && tab.gesture.consume(tab.document, now)
@@ -785,14 +882,31 @@ internal class EmbeddedPageOwner private constructor(
                 }
             }
             val body = response.body
-            if (body == null || source == null || scope == null || activity == null || !interactive(source) ||
-                !owns(source, response.uri) || !approved) {
+            if (body == null || source == null || tab == null || scope == null || activity == null || !interactive(source) ||
+                !ownsDownload(tab, response.uri) || !approved) {
                 runCatching { body?.close() }
                 finishChild()
                 if (source != null && interactive(source)) notice("仅能保存当前页面点选的站内文件。", "Select a file in the current server page to save it.")
                 return
             }
-            activity.hostFiles().saveResponse(scope, response.uri, response.statusCode, response.headers, response.redirected, body, ::finishChild)
+            responseBindings[scope] = (responseBindings[scope] ?: 0) + 1
+            var released = false
+            val finished: () -> Unit = {
+                main.post {
+                    if (!released) {
+                        released = true
+                        val count = responseBindings[scope] ?: 0
+                        if (count <= 1) responseBindings.remove(scope) else responseBindings[scope] = count - 1
+                        finishChild()
+                    }
+                }
+            }
+            try {
+                activity.hostFiles().saveResponse(scope, response.uri, response.statusCode, response.headers, response.redirected, body, finished)
+            } catch (_: Exception) {
+                runCatching { body.close() }
+                finished()
+            }
         }
         override fun onCloseRequest(session: GeckoSession) {
             if (liveTab(tabId, session) != null) removeTab(tabId)
@@ -808,7 +922,7 @@ internal class EmbeddedPageOwner private constructor(
             val activity = window
             val scope = tab?.let(::fileScope)
             val multiple = prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE
-            if (tab == null || scope == null || activity == null || !interactive(tab) ||
+            if (tab == null || tab.publicPage || scope == null || activity == null || !interactive(tab) ||
                 !tab.gesture.consume(tab.document, SystemClock.elapsedRealtime()) ||
                 prompt.capture != GeckoSession.PromptDelegate.FilePrompt.Capture.NONE ||
                 (!multiple && prompt.type != GeckoSession.PromptDelegate.FilePrompt.Type.SINGLE)) {
@@ -905,6 +1019,7 @@ internal class EmbeddedPageOwner private constructor(
     fun closeBrowser() {
         if (closing || EmbeddedBrowserProcess.owner !== this) return
         closing = true
+        credentials?.close()
         main.removeCallbacksAndMessages(null)
         val activeGuard = port?.takeIf { guardReady && ownedTabs.isNotEmpty() }
         guardReady = false
@@ -978,6 +1093,7 @@ internal class EmbeddedPageOwner private constructor(
 
     fun detach(activity: EmbeddedBrowserActivity) {
         if (window !== activity) return
+        credentials?.revoke()
         window = null
         try {
             expireGestures()
@@ -1033,13 +1149,13 @@ internal class EmbeddedPageOwner private constructor(
                 context.getSystemService(PowerManager::class.java)?.isInteractive == true
         }.getOrDefault(false)
 
-        fun stage(context: Context, launch: EmbeddedLaunch, source: IBinder?): Boolean =
-            EmbeddedPageBinding.isLive(launch.nonce) && obtain(context, launch, managed = true, source) != null
+        fun stage(context: Context, launch: EmbeddedLaunch, source: IBinder?, credentials: IBinder? = null): Boolean =
+            EmbeddedPageBinding.isLive(launch.nonce) && obtain(context, launch, managed = true, source, credentials) != null
 
-        fun legacy(context: Context, launch: EmbeddedLaunch, source: IBinder?): EmbeddedPageOwner? =
-            obtain(context, launch, managed = false, source)
+        fun legacy(context: Context, launch: EmbeddedLaunch, source: IBinder?, credentials: IBinder? = null): EmbeddedPageOwner? =
+            obtain(context, launch, managed = false, source, credentials)
 
-        private fun obtain(context: Context, launch: EmbeddedLaunch, managed: Boolean, source: IBinder?): EmbeddedPageOwner? {
+        private fun obtain(context: Context, launch: EmbeddedLaunch, managed: Boolean, source: IBinder?, credentials: IBinder?): EmbeddedPageOwner? {
             check(Looper.myLooper() == Looper.getMainLooper())
             if (!EmbeddedProfiles.inBrowserProcess(context) || !unlocked(context)) return null
             val previous = EmbeddedBrowserProcess.owner
@@ -1047,7 +1163,7 @@ internal class EmbeddedPageOwner private constructor(
             if (EmbeddedBrowserProcess.claimed || (!managed && (EmbeddedPageBinding.hasHandoffs() ||
                     !runCatching { EmbeddedProfiles.isReserved(context, launch) }.getOrDefault(false)))) return null
             if (launch.proxy.hasCredentials != (source != null)) return null
-            val owner = EmbeddedPageOwner(context.applicationContext, launch, managed, source)
+            val owner = EmbeddedPageOwner(context.applicationContext, launch, managed, source, credentials)
             EmbeddedBrowserProcess.owner = owner
             owner.start()
             return owner.takeUnless { it.closing }

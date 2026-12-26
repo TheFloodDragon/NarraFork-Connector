@@ -60,9 +60,11 @@ class AndroidNotificationContractTest(unittest.TestCase):
     def test_notification_capability_preserves_system_scheduled_background_without_enabling_it(self):
         self.assertIn("nativeMessageNotifications = true", self.catalog)
         self.assertIn("nativeMessageBackground = true", self.catalog)
-        facts = function(self.main, "facts")
-        self.assertIn("backgroundEligible()", facts)
+        self.assertIn('sendChanged(sentFacts, "device", deviceFacts())', function(self.main, "facts"))
+        facts = function(self.main, "deviceFacts")
+        self.assertIn("locked(), online, backgroundEligible(), notifications)", facts)
         self.assertNotIn('"eligible" to true', facts)
+        self.assertIn('val payload = deviceFacts()', function(self.main, "nativeBrowserClaim"))
         self.assertIn("Android schedules and may pause background sync", function(self.main, "notificationState"))
         self.assertIn("sync.tick(foreground, owner)", function(self.main, "serviceActions"))
         self.assertIn('if (!server && item.key in setOf("quickOutline", "quickPlan")) return false', self.catalog)

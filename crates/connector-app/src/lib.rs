@@ -1,6 +1,10 @@
 //! Trusted application entry point. Never expose this dispatcher to a remote document.
+mod account;
 #[cfg(target_os = "android")]
 mod android_download;
+mod download_ffi;
+mod downloads;
+mod exports;
 mod ffi;
 mod host;
 mod proxy_settings;
@@ -8,9 +12,9 @@ mod registry;
 mod secrets;
 use connector_policy::PolicyStore;
 pub use connector_profile_scope::warn_http;
-#[cfg(windows)]
 pub use connector_service::download;
 pub use connector_service::{LoginState, ProxyConfig, ProxyCredentials};
+pub use downloads::{DownloadSnapshot, DownloadState, MAX_DOWNLOAD_BYTES};
 pub use proxy_settings::validate_proxy_request;
 use proxy_settings::{ProxyKey, ProxySetting};
 pub use registry::Server;
@@ -57,6 +61,8 @@ pub struct Engine {
     assets: Mutex<Option<connector_assets::AssetStore>>,
     layout: Mutex<Option<connector_layout::LayoutStore>>,
     services: connector_service::Services,
+    downloads: downloads::DownloadJobs,
+    accounts: Mutex<account::Runtime>,
     active_proxy: ProxySetting,
     active_proxy_credentials: Result<Option<ProxyCredentials>>,
     proxy_key: Option<ProxyKey>,
@@ -121,10 +127,13 @@ impl Engine {
                 policy.clone(),
             ),
         }?;
+        let accounts = account::Runtime::new(&registry.list()?);
         let engine = Self {
             root: dir.to_owned(),
             policy,
             services,
+            downloads: downloads::DownloadJobs::default(),
+            accounts: Mutex::new(accounts),
             active_proxy,
             active_proxy_credentials,
             proxy_key,
@@ -185,6 +194,8 @@ impl Engine {
         }
         match (native, op) {
             (false, "list") => self.list_servers(),
+            (false, "account.get" | "account.configure") => self.account_request(&r),
+            (true, "account.startup") => self.account_native(&r),
             (false, "add") => Ok(json!(lock(&self.registry)?
                 .add(text(&r, "url")?, r.get("name").and_then(Value::as_str))?)),
             (false, "diagnostics.export") => self.diagnostic_counts(&r),
@@ -261,6 +272,8 @@ impl Engine {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.downloads.cancel_all();
+        self.account_shutdown();
         if let Ok(_gate) = lock(&self.mutations) {
             if let Ok(rows) = self.registry.lock().map(|r| r.list()) {
                 for s in rows.unwrap_or_default() {

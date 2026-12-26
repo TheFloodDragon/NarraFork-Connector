@@ -171,13 +171,16 @@ internal class NativeSync(context: Context, private val core: CoreClient, privat
     }
 
     private fun restore(server: Server, active: () -> Boolean, done: (Boolean) -> Unit) {
+        // Capture before the vault task: cancellation while it is queued must not acquire a new fence.
+        val expectedFence = core.authFence(server.id, server.epoch)
+        if (expectedFence == 0L || !active()) { done(false); return }
         noticeIo.execute {
             val token = secrets.loadSession(server.id, server.epoch)
             // CoreClient takes and wipes the token immediately. Do not capture it in a second
             // JSON callback: owner destruction is allowed to discard those callbacks.
             if (!main.post {
                 if (token == null || !active()) { token?.fill(0); done(false) }
-                else core.restore(server.id, server.epoch, token, true) { done(it == 0 && active()) }
+                else core.restore(server.id, server.epoch, token, true, expectedFence = expectedFence) { done(it == 0 && active()) }
             }) token?.fill(0)
         }
     }

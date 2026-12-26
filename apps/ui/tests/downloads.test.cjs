@@ -21,6 +21,41 @@ test('closing a download view never cancels a transfer or renders a late reply',
   const pending=mount({root,native:true,servers:[],t:(_,en)=>en,current:()=>live,onDispose:f=>{callback=f;},call:op=>{ops.push(op);return new Promise(r=>{finish=r;});}});
   live=false;callback();finish({items:[item]});await pending;assert.deepEqual(ops,['downloads.list']);assert.ok(root.children[0].removed);
 });
+test('adapter and provenance failures are fixed reasons, never misreported as user cancellation',async()=>{
+  const source=require('node:fs').readFileSync(require.resolve('../downloads.js'),'utf8'),sandbox={setTimeout:()=>1,clearTimeout:()=>{}};
+  require('node:vm').runInNewContext(source,sandbox);
+  for(const [reason,expected] of [['DOWNLOAD_ADAPTER_UNAVAILABLE',/adapter could not initialize.*Reopen the source page/],['DOWNLOAD_UNVERIFIED_SOURCE',/top-level source page could not be verified.*Saving was refused/]]){
+    class Element {
+      constructor(doc,tag){Object.assign(this,{ownerDocument:doc,tag,children:[],parentNode:null,text:'',attributes:{},dataset:{}});}
+      set innerHTML(_){assert.fail('downloads never parse markup');}
+      set textContent(v){this.children.forEach(n=>{n.parentNode=null;});this.children=[];this.text=String(v);}
+      get textContent(){return this.text+this.children.map(n=>n.textContent).join('');}
+      get firstChild(){return this.children[0];}
+      setAttribute(k,v){this.attributes[k]=String(v);}
+      removeAttribute(k){delete this.attributes[k];}
+      addEventListener(){}
+      remove(){if(this.parentNode)this.parentNode.children=this.parentNode.children.filter(n=>n!==this);this.parentNode=null;}
+      append(...nodes){for(const n of nodes){n.remove();n.parentNode=this;this.children.push(n);}}
+      insertBefore(n,before){n.remove();n.parentNode=this;const at=this.children.indexOf(before);if(at<0)this.children.push(n);else this.children.splice(at,0,n);}
+    }
+    const doc={hidden:false,createElement(tag){return new Element(this,tag);}},root=doc.createElement('main'),calls=[];
+    await sandbox.NFDownloads.mount({root,native:true,servers:[],current:()=>true,t:(_,en)=>en,error:()=>assert.fail('unexpected error'),call:async op=>{
+      calls.push(op);return {items:[{...item,status:'failed',reason,url:'https://private.invalid/?token=secret',path:'C:/private/file'}]};}});
+    assert.match(root.textContent,expected);assert.doesNotMatch(root.textContent,/Canceled|canceled|cancelled|private.invalid|C:\/private|token=secret/);
+    assert.deepEqual(calls,['downloads.list']);assert.equal(snapshot({items:[{...item,status:'failed',reason}]})[0].reason,reason);
+  }
+});
+test('actual download-failed event opens the ledger with a fixed notice and ignores event payloads',async()=>{
+  const source=require('node:fs').readFileSync(require.resolve('../workbench.js'),'utf8');
+  const binding=source.split('\n').find(line=>line.includes("window.addEventListener('connector:download-failed'"));assert.ok(binding);
+  for(const native of [true,false]){
+    const handlers=new Map(),notices=[];let opened=0;
+    require('node:vm').runInNewContext(binding,{native,document:{hidden:false},window:{addEventListener:(name,fn)=>handlers.set(name,fn)},openDownloads:async()=>{opened++;},notify:(...text)=>notices.push(text)});
+    await handlers.get('connector:download-failed')({get detail(){assert.fail('Do not display native event payloads');}});
+    assert.equal(opened,native?1:0);assert.equal(notices.length,native?1:0);
+    if(native){assert.match(notices[0][1],/not saved.*Download center.*retry/);assert.doesNotMatch(notices[0][1],/cancel/i);}
+  }
+});
 // VM-only adapter tests: handoffs below are synthetic links, not WebView2 events.
 const vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
 const intent=fs.readFileSync(path.resolve(__dirname,'../../windows/shell/src/native/download_intent.js'),'utf8');

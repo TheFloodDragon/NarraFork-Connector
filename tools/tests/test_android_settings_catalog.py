@@ -131,7 +131,7 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         native = NATIVE.read_text(encoding="utf-8")
         for dead in ('assets.rebuild', '重建公共索引', 'Rebuild public index', 'rebuild the index'):
             self.assertNotIn(dead, native)
-        for action in ('assets.usage', 'assets.clear', 'reader.clear', '忘记此账号的密码', 'a.secrets.forgetPassword',
+        for action in ('assets.usage', 'assets.clear', 'reader.clear', '忘记保存的账号与密码', 'a.auth.forgetCredentials(s)',
                        'notificationPermission()', 'service.streaming', 'legacyStreaming(p, server)', 'BrowserEdition.showInfo(a)'):
             self.assertIn(action, native)
         for key in ('preloadWebPage', 'backgroundWebRendering', 'shortcutMode'):
@@ -245,9 +245,13 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         self.assertIn('resources.configuration.screenWidthDp >= 720', activity)
         self.assertIn('const val bundled = false', STANDARD_EDITION.read_text(encoding="utf-8"))
         self.assertIn('const val bundled = true', BUNDLED_EDITION.read_text(encoding="utf-8"))
-        facts = kotlin_function(activity, 'facts')
-        self.assertIn('syncFacts(this, foreground, locked(), online,', facts)
-        self.assertIn('backgroundEligible()', facts)
+        self.assertIn('sendChanged(sentFacts, "device", deviceFacts())', kotlin_function(activity, 'facts'))
+        facts = kotlin_function(activity, 'deviceFacts')
+        self.assertIn('nativeBrowserForeground.key(android.os.SystemClock.elapsedRealtime())', facts)
+        self.assertIn('key != null && browserScopeCurrent(key)', facts)
+        self.assertIn('syncFacts(this, foreground || browserVisible, locked(), online, backgroundEligible(), notifications)', facts)
+        self.assertIn('syncEligible(this, foreground, NativeSyncJob.inWindow, locked(), online && hasNetwork())',
+                      kotlin_function(activity, 'backgroundEligible'))
         scheduler = (ACTIVITY.parent / 'NativeSyncJob.kt').read_text(encoding='utf-8')
         self.assertIn('"eligible" to eligible', scheduler)
         self.assertIn('if (locked || !online) return false', scheduler)
@@ -345,7 +349,7 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         self.assertIn('a.notifications.requestPermission(a)', permission)
         self.assertIn('Settings.ACTION_APP_NOTIFICATION_SETTINGS', permission)
         self.assertIn('if (category == SettingsGroup.SYNC && server != null) legacyStreaming(p, server)', native)
-        for action in ('assets.usage', 'assets.clear', 'reader.clear', 'a.secrets.forgetPassword', 'BrowserEdition.showInfo(a)'):
+        for action in ('assets.usage', 'assets.clear', 'reader.clear', 'a.auth.forgetCredentials(s)', 'BrowserEdition.showInfo(a)'):
             self.assertIn(action, native)
 
     def test_old_category_routes_can_return_safely_even_when_now_hidden(self):
@@ -378,10 +382,22 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
                               ['restoreLayout', 'maxPanes', 'shortcutMode', 'preloadWebPage', 'backgroundWebRendering'])
         actions = kotlin_function(NATIVE.read_text(encoding="utf-8"), 'categoryActions')
         storage = actions[actions.index('s != null && category == SettingsGroup.STORAGE'):]
-        for action in ('storage(s)', 'a.secrets.forgetPassword(s.id, s.epoch)', 'if (current())'):
+        for action in ('storage(s)', 'a.auth.forgetCredentials(s)', 'if (current())'):
             self.assertIn(action, storage)
         for old in ('SettingsGroup.ACCOUNT', 'SettingsGroup.WEB_LOADING'):
             self.assertNotIn(old, NATIVE.read_text(encoding="utf-8"))
+
+    def test_forget_credentials_clears_both_vault_records_before_reporting_success(self):
+        auth = kotlin_function(NATIVE.with_name('NativeAuth.kt').read_text(encoding='utf-8'), 'forgetCredentials')
+        vault = kotlin_function(NATIVE.with_name('PlatformSecrets.kt').read_text(encoding='utf-8'), 'forgetCredentials')
+        self.assertIn('sameAccountScope(s, a.servers[s.id])', auth)
+        self.assertIn('a.secrets.forgetCredentials(s.id, s.epoch)', auth)
+        self.assertIn('if (!deleted) done(false, false)', auth)
+        self.assertIn('else a.core.credentialsSaved(s.id, s.epoch, false, false, true)', auth)
+        for field in ('SecretKind.CREDENTIALS', 'SecretKind.PASSWORD', '.remove(pair).remove(legacy)',
+                      'CREDENTIAL_REVISION, revision + 1', '.putLong(FORGOT', '.commit()'):
+            self.assertIn(field, vault)
+        self.assertNotIn('SecretKind.SESSION', vault)
 
     def test_advanced_search_uses_supported_keys_and_inputs_are_view_local(self):
         android = ANDROID.read_text(encoding="utf-8")

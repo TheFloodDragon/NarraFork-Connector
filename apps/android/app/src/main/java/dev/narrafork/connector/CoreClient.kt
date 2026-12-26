@@ -10,6 +10,7 @@ import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -27,6 +28,21 @@ internal object CoreBindings {
     external fun authenticate(h: Long, id: ByteArray, epoch: Long, user: ByteArray, pass: ByteArray, consent: Boolean): Int
     external fun mfa(h: Long, id: ByteArray, epoch: Long, method: Int, code: ByteArray, consent: Boolean): Int
     external fun restore(h: Long, id: ByteArray, epoch: Long, token: ByteArray, consent: Boolean): Int
+    external fun webviewSession(h: Long, id: ByteArray, epoch: Long, profile: ByteArray, mount: ByteArray,
+                               token: ByteArray, consent: Boolean): Int
+    external fun startupRestore(h: Long, id: ByteArray, epoch: Long, attempt: Long, token: ByteArray): Int
+    external fun startupAuthenticate(h: Long, id: ByteArray, epoch: Long, attempt: Long,
+                                     user: ByteArray, pass: ByteArray): Int
+    external fun credentialsSaved(h: Long, id: ByteArray, epoch: Long, hasUsername: Boolean,
+                                 hasPassword: Boolean, consent: Boolean): Int
+    external fun cancelAuth(h: Long, id: ByteArray, epoch: Long): Int
+    external fun retireWebSession(h: Long, id: ByteArray, epoch: Long, digest: ByteArray): Int
+    external fun authFence(h: Long, id: ByteArray, epoch: Long): Long
+    external fun authenticateGuarded(h: Long, id: ByteArray, epoch: Long, fence: Long, user: ByteArray,
+                                     pass: ByteArray, consent: Boolean): Int
+    external fun restoreGuarded(h: Long, id: ByteArray, epoch: Long, fence: Long, token: ByteArray, consent: Boolean): Int
+    external fun webviewSessionGuarded(h: Long, id: ByteArray, epoch: Long, fence: Long, profile: ByteArray,
+                                      mount: ByteArray, token: ByteArray, consent: Boolean): Int
     external fun cacheKey(h: Long, id: ByteArray, epoch: Long, key: ByteArray, consent: Boolean): Int
     external fun copySession(h: Long, id: ByteArray, epoch: Long, consent: Boolean): ByteArray?
     external fun copyProxyCredentials(h: Long): ByteArray?
@@ -153,7 +169,8 @@ internal class CoreClient(context: Context) : Closeable {
     private val app = context.applicationContext
     private val queue = CoreQueue(worker, main, io)
     @Volatile private var handle = 0L // Writes are serialized by the core worker.
-    private val restoring = mutableMapOf<Pair<String, Long>, MutableList<(Int) -> Unit>>() // main Looper
+    @Volatile private var closing = false
+    private val restoring = mutableMapOf<Triple<String, Long, Long>, MutableList<(Int) -> Unit>>() // main Looper
     private var inForeground = false
 
     private companion object {
@@ -161,6 +178,10 @@ internal class CoreClient(context: Context) : Closeable {
         // No queue of passwords waiting behind slow networks. Saturation is an explicit failure.
         val io: Executor = ThreadPoolExecutor(0, 4, 30L, TimeUnit.SECONDS, SynchronousQueue(),
             { r -> Thread(r, "connector-io").apply { isDaemon = true } }, ThreadPoolExecutor.AbortPolicy())
+        // Pure revocation must not wait behind the network operation it is retiring.
+        // This queue is bounded and carries only scope identifiers and optional digests.
+        val revocations: Executor = ThreadPoolExecutor(2, 2, 30L, TimeUnit.SECONDS, ArrayBlockingQueue(64),
+            { r -> Thread(r, "connector-revoke").apply { isDaemon = true } }, ThreadPoolExecutor.AbortPolicy())
         val handler = Handler(Looper.getMainLooper())
         val main = Executor { r -> if (!handler.post(r)) throw RejectedExecutionException() }
         var loaded = false
@@ -268,21 +289,38 @@ if (trusted && op in setOf("service.notice", "service.decision", "service.decide
             callback, discardInput = wipe, scope = id, onCancelled = cancelled)
     }
 
-    fun authenticate(id: String, epoch: Long, user: ByteArray, password: ByteArray, consent: Boolean,
-                     callback: (Int) -> Unit) = credentials(id, epoch, consent, user, password, callback = callback) { h, s, v ->
-        if (!tlsInitialized) FAILED else CoreBindings.authenticate(h, s, epoch, v[0], v[1], consent)
+    /** A local, non-secret generation capture. Never open a replacement core or read this on an IO worker. */
+    fun authFence(id: String, epoch: Long): Long {
+        val active = handle
+        if (closing || active == 0L || epoch !in 1L..9007199254740991L || !opaqueId.matches(id)) return 0L
+        val server = CoreUtf8.encode(id)
+        return try {
+            CoreBindings.authFence(active, server, epoch).takeIf {
+                active == handle && it in 1L..9007199254740991L
+            } ?: 0L
+        } catch (_: Exception) { 0L } catch (_: LinkageError) { 0L }
+        finally { server.fill(0) }
     }
+
+    fun authenticate(id: String, epoch: Long, user: ByteArray, password: ByteArray, consent: Boolean,
+                     expectedFence: Long = authFence(id, epoch), callback: (Int) -> Unit) =
+        credentials(id, epoch, consent, user, password, callback = callback, cancelled = { callback(FAILED) }) { h, s, v ->
+            if (!tlsInitialized || expectedFence !in 1L..9007199254740991L) FAILED
+            else CoreBindings.authenticateGuarded(h, s, epoch, expectedFence, v[0], v[1], consent)
+        }
 
     fun mfa(id: String, epoch: Long, method: Int, code: ByteArray, consent: Boolean,
             callback: (Int) -> Unit) = credentials(id, epoch, consent, code, callback = callback) { h, s, v ->
         if (method !in 0..255 || !tlsInitialized) FAILED else CoreBindings.mfa(h, s, epoch, method, v[0], consent)
     }
 
-    fun restore(id: String, epoch: Long, token: ByteArray, consent: Boolean, callback: (Int) -> Unit) {
+    fun restore(id: String, epoch: Long, token: ByteArray, consent: Boolean,
+                expectedFence: Long = authFence(id, epoch), callback: (Int) -> Unit) {
         if (!consent) { token.fill(0); callback(-4); return }
-        // A notification and a visible reader can request the same revalidation concurrently.
-        // A second Rust restore would tear down the feed and any freshly opened reader.
-        val key = id to epoch
+        if (expectedFence !in 1L..9007199254740991L) { token.fill(0); callback(-2); return }
+        // Coalesce only the same admitted generation. Cancellation must not attach a newer
+        // operation to a stale restore even when serverId/authEpoch have not changed.
+        val key = Triple(id, epoch, expectedFence)
         restoring[key]?.let { token.fill(0); it += callback; return }
         val listeners = mutableListOf(callback)
         restoring[key] = listeners
@@ -292,7 +330,7 @@ if (trusted && op in setOf("service.notice", "service.decision", "service.decide
             listeners.forEach { it(rc) }
         }
         credentials(id, epoch, true, token, callback = ::finish, cancelled = { finish(FAILED) }) { h, s, v ->
-            if (!tlsInitialized) FAILED else {
+            if (!tlsInitialized || CoreBindings.authFence(h, s, epoch) != expectedFence) -2 else {
                 // A reader or a notification visit may have finished revalidation while the
                 // vault was open. Never replace a freshly established, same-binding feed.
                 val query = cmd("service.status", "serverId" to id)
@@ -301,10 +339,80 @@ if (trusted && op in setOf("service.notice", "service.decision", "service.decide
                 when {
                     state.opt("ok") != true || data == null || wireInteger(data.opt("authEpoch")) != epoch -> FAILED
                     data.opt("verified") == true -> 0
-                    data.opt("verified") == false -> CoreBindings.restore(h, s, epoch, v[0], true)
+                    data.opt("verified") == false -> CoreBindings.restoreGuarded(h, s, epoch, expectedFence, v[0], true)
                     else -> FAILED
                 }
             }
+        }
+    }
+
+    /** A new webpage candidate always has its own /me verification. Never use restore's
+     * coalescing or already-verified shortcut for a candidate from another document. */
+    fun webviewSession(id: String, epoch: Long, profile: String, mount: String, token: ByteArray,
+                       consent: Boolean, maySubmit: (() -> Boolean)? = null,
+                       expectedFence: Long = authFence(id, epoch), admission: CandidateAdmission? = null,
+                       callback: (Int) -> Unit) =
+        credentials(id, epoch, consent, CoreUtf8.encode(profile), CoreUtf8.encode(mount), token,
+            callback = callback, cancelled = { callback(FAILED) }) { h, s, v ->
+            if (!tlsInitialized || expectedFence !in 1L..9007199254740991L || maySubmit?.invoke() == false ||
+                admission?.begin() == false) -2
+            else CoreBindings.webviewSessionGuarded(h, s, epoch, expectedFence, v[0], v[1], v[2], consent)
+        }
+
+    fun startupRestore(id: String, epoch: Long, attempt: Long, token: ByteArray, callback: (Int) -> Unit) =
+        credentials(id, epoch, true, token, callback = callback, cancelled = { callback(FAILED) }) { h, s, v ->
+            if (attempt !in 1L..9007199254740991L || !tlsInitialized) FAILED
+            else CoreBindings.startupRestore(h, s, epoch, attempt, v[0])
+        }
+
+    fun startupAuthenticate(id: String, epoch: Long, attempt: Long, username: ByteArray, password: ByteArray,
+                            callback: (Int) -> Unit) =
+        credentials(id, epoch, true, username, password, callback = callback, cancelled = { callback(FAILED) }) { h, s, v ->
+            if (attempt !in 1L..9007199254740991L || !tlsInitialized) FAILED
+            else CoreBindings.startupAuthenticate(h, s, epoch, attempt, v[0], v[1])
+        }
+
+    fun credentialsSaved(id: String, epoch: Long, hasUsername: Boolean, hasPassword: Boolean,
+                         consent: Boolean, callback: (Int) -> Unit = {}) =
+        credentials(id, epoch, consent, remote = false, callback = callback,
+            cancelled = { callback(FAILED) }) { h, s, _ ->
+            CoreBindings.credentialsSaved(h, s, epoch, hasUsername, hasPassword, consent)
+        }
+
+    /** Revoke host leases immediately, then shrink Rust authority off the blocked IO queue. */
+    fun cancelAuth(id: String, epoch: Long, callback: (Int) -> Unit = {}) {
+        queue.revoke(id)
+        nativeRevocation(id, epoch, null, callback)
+    }
+
+    /** Takes ownership of a verified session digest. A nonmatching proof is a true no-op:
+     * do not revoke unrelated queued work before the core performs its atomic comparison. */
+    fun retireWebSession(id: String, epoch: Long, digest: ByteArray, callback: (Int) -> Unit = {}) =
+        nativeRevocation(id, epoch, digest, callback)
+
+    private fun nativeRevocation(id: String, epoch: Long, digest: ByteArray?, callback: (Int) -> Unit) {
+        val active = handle
+        val owned = try { digest?.copyOf() } finally { digest?.fill(0) }
+        fun report(code: Int) {
+            try { main.execute { if (!closing && active != 0L && handle == active) callback(code) } }
+            catch (_: RejectedExecutionException) { }
+        }
+        if (active == 0L || epoch !in 1L..9007199254740991L || !opaqueId.matches(id) ||
+            (owned != null && owned.size != 32)) {
+            owned?.fill(0); report(FAILED); return
+        }
+        val server = CoreUtf8.encode(id)
+        try {
+            revocations.execute {
+                val code = try {
+                    if (handle != active) -2 else if (owned == null) CoreBindings.cancelAuth(active, server, epoch)
+                    else CoreBindings.retireWebSession(active, server, epoch, owned)
+                } catch (_: Exception) { FAILED } catch (_: LinkageError) { FAILED }
+                finally { server.fill(0); owned?.fill(0) }
+                report(code)
+            }
+        } catch (_: RejectedExecutionException) {
+            server.fill(0); owned?.fill(0); report(-6)
         }
     }
 
@@ -338,13 +446,16 @@ if (trusted && op in setOf("service.notice", "service.decision", "service.decide
         }, callback, discardResult = { it?.fill(0) }, scope = id)
     }
 
-    override fun close() = queue.close(cancelInRust = {
-        if (handle != 0L) {
-            val stop = JSONObject().put("op", "device.update").put("foreground", false).put("eligible", false)
-            CoreBindings.nativeRequest(handle, CoreUtf8.encode(stop.toString()))
+    override fun close() {
+        closing = true
+        queue.close(cancelInRust = {
+            if (handle != 0L) {
+                val stop = JSONObject().put("op", "device.update").put("foreground", false).put("eligible", false)
+                CoreBindings.nativeRequest(handle, CoreUtf8.encode(stop.toString()))
+            }
+        }) {
+            val h = handle; handle = 0
+            if (h != 0L) CoreBindings.close(h)
         }
-    }) {
-        val h = handle; handle = 0
-        if (h != 0L) CoreBindings.close(h)
     }
 }

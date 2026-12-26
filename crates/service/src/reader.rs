@@ -2,6 +2,7 @@
 //! Inputs from IPC are object IDs and validated page edges, never documents, frames or grants.
 use connector_net::{NetError, ReadRoute, ResourceId, Server, Window};
 use connector_sync::{
+    online::ShareReferences,
     scheduler::{Priority, Scheduler},
     store::{Limits, Store},
     AccessClass, HttpWindow, Identity, PageKey, Pane, Protocol, ReadTicket, ReaderStatus,
@@ -19,6 +20,7 @@ use std::{
 use tokio::sync::{watch, Semaphore};
 
 mod discovery;
+mod shares;
 mod socket;
 #[cfg(all(test, debug_assertions))]
 mod tests;
@@ -66,7 +68,7 @@ fn page_key(before: Option<i64>) -> Result<PageKey> {
 }
 fn hidden(status: ReaderStatus, revision: u64) -> Value {
     json!({"status":status,"confirmedAt":null,"expiresAt":null,"rows":[],"beforeSeq":null,"anchorLost":false,
-        "revision":revision,"gap":true,"readOnly":true,"stream":[],"tracking":"untracked"})
+        "revision":revision,"gap":true,"readOnly":true,"stream":[],"tracking":"untracked","onlineShares":[]})
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -146,6 +148,7 @@ struct FollowPlan {
 }
 struct Inner {
     session: Session,
+    shares: ShareReferences,
     bound: Option<Server>,
     phase: Phase,
     panes: BTreeMap<String, Demand>,
@@ -182,8 +185,10 @@ struct Inner {
 }
 impl Inner {
     fn new(session: Session) -> Self {
+        let shares = ShareReferences::new(session.identity().clone());
         Self {
             session,
+            shares,
             bound: None,
             phase: Phase::Active,
             panes: BTreeMap::new(),
@@ -310,6 +315,7 @@ impl Inner {
         desired
     }
     fn drop_pane(&mut self, id: &str) {
+        self.shares.forget(id);
         self.forget_flights(Some(id));
         if let Some(d) = self.panes.remove(id) {
             self.session.close(&d.pane);
@@ -426,6 +432,7 @@ impl Inner {
         }
     }
     fn clear_proofs(&mut self) {
+        self.shares.clear();
         self.family = None;
         self.plan = FollowPlan::default();
         for d in self.panes.values_mut() {
@@ -464,6 +471,7 @@ impl Inner {
         self.bound = None;
     }
     fn deny(&mut self, id: &str) {
+        self.shares.forget(id);
         self.forget_flights(Some(id));
         self.recent.remove(id);
         self.active.remove(id);
@@ -580,6 +588,23 @@ impl Inner {
         result["stream"] = if result["tracking"] == "messages" {
             serde_json::to_value(self.session.stream_view(pane, when).map_err(sync_error)?)
                 .map_err(|_| "readerProjection")?
+        } else {
+            json!([])
+        };
+        result["onlineShares"] = if surface {
+            let visible: Vec<_> = view
+                .rows
+                .iter()
+                .filter(|row| row.stream == pane.narrator_id())
+                .map(|row| row.id.as_str())
+                .collect();
+            serde_json::to_value(self.shares.project(
+                pane.narrator_id(),
+                key,
+                &visible,
+                Instant::now(),
+            ))
+            .map_err(|_| "readerProjection")?
         } else {
             json!([])
         };
@@ -755,6 +780,7 @@ impl Reader {
     }
     pub fn hide_views(&self) {
         let mut s = self.inner();
+        s.shares.clear();
         s.views.clear();
         s.legacy.clear();
         s.replan(now(), Instant::now());
@@ -825,6 +851,9 @@ impl Reader {
             s.views.remove(&h);
         } else {
             s.legacy.remove(narrator);
+        }
+        if !s.visible(narrator) {
+            s.shares.forget(narrator);
         }
         s.replan(now(), Instant::now());
         if !s.priorities(now(), Instant::now()).contains_key(narrator) {
@@ -1145,6 +1174,22 @@ impl Reader {
                     );
                     match result {
                         Ok(()) => {
+                            // Keep capabilities out of the normal sync projection/cache. Capture
+                            // only after its complete, authorized HTTP window was accepted.
+                            if s.visible(&id.0)
+                                && s.shares
+                                    .capture(
+                                        &id.0,
+                                        id.1,
+                                        req.limit,
+                                        net.endpoint().canonical(),
+                                        r.body(),
+                                        Instant::now(),
+                                    )
+                                    .is_err()
+                            {
+                                s.shares.forget(&id.0);
+                            }
                             if let Some(d) = s.panes.get_mut(&id.0) {
                                 d.last_success = Some((id.1, Instant::now()));
                             }

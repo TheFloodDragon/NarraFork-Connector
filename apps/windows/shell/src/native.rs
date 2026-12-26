@@ -16,6 +16,8 @@ mod policy;
 pub mod popup;
 #[path = "native/save.rs"]
 pub(crate) mod save;
+#[path = "native/session.rs"]
+pub(crate) mod session;
 #[path = "native/shortcuts.rs"]
 pub(crate) mod shortcuts;
 #[path = "native/sound_owner.rs"]
@@ -103,6 +105,8 @@ struct State {
     downloads: RefCell<Vec<ICoreWebView2DownloadOperation>>,
     download_scope: RefCell<Option<save::Scope>>,
     download_frames: Cell<usize>,
+    download_intents: save::Intents,
+    session: session::Capture,
     shortcuts: shortcuts::Router,
     browser: RefCell<Option<BrowserHandle>>,
     picker: RefCell<Option<windows::Win32::UI::Shell::IFileSaveDialog>>,
@@ -248,6 +252,8 @@ impl State {
             downloads: RefCell::default(),
             download_scope: RefCell::default(),
             download_frames: Cell::new(0),
+            download_intents: save::Intents::default(),
+            session: session::Capture::default(),
             shortcuts: shortcuts::Router::default(),
             browser: RefCell::default(),
             exit: RefCell::default(),
@@ -549,7 +555,9 @@ impl State {
             } else {
                 // Never leave a live hidden renderer audible or reporting visible, even
                 // if a caller ignores a failed hide during a tab or tray transition.
-                if self.navigated.get() && let Err(reason) = mute(true) {
+                if self.navigated.get()
+                    && let Err(reason) = mute(true)
+                {
                     self.fail(reason);
                     return Err(reason);
                 }
@@ -563,10 +571,12 @@ impl State {
         if !show && self.activity.wants_suspend() {
             self.refresh_background();
         }
+        session::visible(self);
         Ok(())
     }
     fn close(&self) {
         self.closed.set(true);
+        session::invalidate(self);
         self.sound.reset(None);
         popup::cancel(self);
         let popup = self.popup.borrow_mut().take();

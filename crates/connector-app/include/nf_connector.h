@@ -33,6 +33,61 @@ int32_t nf_mfa(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch, uint8
 int32_t nf_restore(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch, const uint8_t *session, size_t len, uint8_t consent);
 int32_t nf_cache_key(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch, const uint8_t *key, size_t len, uint8_t consent);
 int32_t nf_session_copy(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch, uint8_t *out, size_t cap, uint8_t consent);
+/* Native-only file handoff. The caller owns an empty regular unlinked private staging FD.
+ * Zero rejects a start before IO. The core duplicates the FD and returns a process-local job.
+ * Status is redacted JSON (nf_free); ready means staged, not saved. Publish through the OS
+ * picker, then commit. Cancel/release are allowed during teardown. URLs never enter JSON. */
+uint64_t nf_download_start(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch,
+                          const uint8_t *profile, size_t profile_len,
+                          const uint8_t *target, size_t target_len, int32_t fd, uint64_t limit, uint8_t consent);
+char *nf_download_status(uint64_t, uint64_t job);
+int32_t nf_download_cancel(uint64_t, uint64_t job);
+int32_t nf_download_release(uint64_t, uint64_t job);
+int32_t nf_download_commit(uint64_t, uint64_t job);
+/* Native reader/export entry points never return capability URLs. Selection bits:
+ * requests=1, sessions=2, providers=4. Providers need method 1=TOTP or 2=backup code,
+ * account password, second factor and archive sealing passphrase. Otherwise all are empty. */
+char *nf_export_methods(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch,
+                        const uint8_t *profile, size_t profile_len, uint8_t consent);
+uint64_t nf_export_download(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch,
+                           const uint8_t *profile, size_t profile_len, uint8_t selection, uint8_t method,
+                           const uint8_t *password, size_t password_len, const uint8_t *code, size_t code_len,
+                           const uint8_t *passphrase, size_t passphrase_len, int32_t fd, uint64_t limit, uint8_t consent);
+uint64_t nf_reader_share_download(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch,
+                                 const uint8_t *profile, size_t profile_len,
+                                 const uint8_t *narrator, size_t narrator_len, uint64_t share_handle,
+                                 int32_t fd, uint64_t limit, uint8_t consent);
+/* Candidate sessions are always verified independently. Only full first-party sessions are
+ * eligible. Account status/configuration contain no secrets. rc==3 from startup_restore is
+ * the only permission for one startup_authenticate call with that same startup attempt. */
+int32_t nf_webview_session(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch,
+                          const uint8_t *profile, size_t profile_len, const uint8_t *mount, size_t mount_len,
+                          const uint8_t *session, size_t session_len, uint8_t consent);
+int32_t nf_startup_restore(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch,
+                          uint64_t attempt, const uint8_t *session, size_t session_len);
+int32_t nf_startup_authenticate(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch,
+                               uint64_t attempt, const uint8_t *user, size_t user_len,
+                               const uint8_t *password, size_t password_len);
+int32_t nf_credentials_saved(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch,
+                            uint8_t has_username, uint8_t has_password, uint8_t consent);
+/* Capture this local generation BEFORE enqueueing an asynchronous secret operation.
+ * The guarded calls reject a captured generation retired by cancel/lock before entry. */
+uint64_t nf_auth_fence(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch);
+int32_t nf_authenticate_guarded(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch,
+                              uint64_t expected_fence, const uint8_t *user, size_t user_len,
+                              const uint8_t *password, size_t password_len, uint8_t consent);
+int32_t nf_restore_guarded(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch,
+                         uint64_t expected_fence, const uint8_t *session, size_t session_len, uint8_t consent);
+int32_t nf_webview_session_guarded(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch,
+                                 uint64_t expected_fence, const uint8_t *profile, size_t profile_len,
+                                 const uint8_t *mount, size_t mount_len,
+                                 const uint8_t *session, size_t session_len, uint8_t consent);
+/* Pure revocation; never signs in or removes saved credentials. */
+int32_t nf_cancel_auth(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch);
+/* Compare and retire only this exact restored/web session. The SHA-256 digest is 32 bytes.
+ * 1 retired, 0 no match, negative invalid/closed/unavailable. No other proof is cancelled. */
+int32_t nf_retire_web_session(uint64_t, const uint8_t *id, size_t id_len, uint64_t epoch,
+                            const uint8_t *digest, size_t digest_len);
 #ifdef __cplusplus
 }
 #endif

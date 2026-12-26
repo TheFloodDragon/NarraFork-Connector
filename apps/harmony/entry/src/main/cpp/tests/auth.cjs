@@ -71,25 +71,29 @@ async function test() {
 
   let tick = false;
   setTimeout(() => { tick = true; }, 0);
+  assert.equal(await host.auth(h, id, 14, bytes(1, 0xfe), bytes(1, 0xf1), true), 1);
+  assert.ok(tick, 'native authentication blocked the JS loop');
   const order = [];
   const record = (name, p) => p.then(value => { order.push(name); return value; });
-  const slow = record('slow', host.auth(h, id, 14, bytes(1, 0xfe), bytes(1, 0xf1), true)).then(value => {
-    assert.ok(tick, 'native authentication blocked the JS loop'); return value;
-  });
+  const slow = record('slow', host.call(h, 'slow'));
   const pass = bytes(4103, 0xea).subarray(7); // Overlapping JS input views, independently owned on the Rust side.
   const user = pass.subarray(13, 13 + 128);
-  const code = bytes(139, 0xe7).subarray(11), token = bytes(16384, 0xf3), key = bytes(32, 0xf4);
+  const code = bytes(139, 0xe7).subarray(11), key = bytes(32, 0xf4);
   const pending = [slow, record('auth', host.auth(h, id, e, user, pass, true)),
-    record('mfa', host.mfa(h, id, e, 2, code, true)), record('restore', host.restore(h, id, e, token, true)),
-    record('cacheKey', host.cacheKey(h, id, e, key, true)), record('session', host.session(h, id, e, true))];
+    record('mfa', host.mfa(h, id, e, 2, code, true)), record('cacheKey', host.cacheKey(h, id, e, key, true)),
+    record('session', host.session(h, id, e, true))];
   pass.fill(0); code.fill(0); key.fill(0);
-  structuredClone(token.buffer, { transfer: [token.buffer] });
   const result = await Promise.all(pending);
-  assert.deepEqual(order, ['slow', 'auth', 'mfa', 'restore', 'cacheKey', 'session']);
-  assert.deepEqual(result.slice(0, 5), [1, 1, 2, 0, 0]);
-  assert.ok(matches(result[5], 5, 0xfe));
+  assert.deepEqual(order, ['slow', 'auth', 'mfa', 'cacheKey', 'session']);
+  assert.deepEqual(result.slice(0, 4), ['call:slow', 1, 2, 0]);
+  assert.ok(matches(result[4], 5, 0xfe));
+  // A new manual proof gets a fresh admission fence; a previously queued proof must not be silently refreshed.
+  const blocking = host.call(h, 'slow'), token = bytes(16384, 0xf3);
+  const restored = host.restore(h, id, e, token, true);
+  structuredClone(token.buffer, { transfer: [token.buffer] });
+  await blocking; assert.equal(await restored, 0);
   const otherSession = await host.session(h, id, e, true);
-  result[5].fill(0);
+  result[4].fill(0);
   assert.ok(matches(otherSession, 5, 0xfe)); otherSession.fill(0);
   const full = await host.session(h, id, 4, true);
   assert.ok(matches(full, 16384, 0xfe)); full.fill(0);

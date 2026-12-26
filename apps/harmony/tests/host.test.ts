@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { Connector, NOTIFICATION_KEYS, displayLeaseMs, displayPage, showHttpWarning, lockedPage, loginSnapshot, notificationCategoryAllowed,
   notificationPolicyReply, notificationSettingAvailable, notificationSwitch, proxyCredentialInput, proxyInput, validId } from '../entry/src/main/ets/host/Connector';
 import type { Bridge, Isolation, NetworkSettings, Policy, ProxyConfig, ProxyStatus, ReaderPage, Scalar, Server, Setting } from '../entry/src/main/ets/host/Connector';
+import { PendingAccountPair, PENDING_PAIR_TTL_MS } from '../entry/src/main/ets/host/PendingAccountPair';
 const A='a'.repeat(32), B='b'.repeat(32), P='1'.repeat(32), Q='2'.repeat(32), NEXT='3'.repeat(32);
 const record=(id=A,p=P,url='https://same.invalid/a/'):Server=>({id,profile:p,name:'NF',url,selected:false,authEpoch:1,userId:null,cleanup:null});
 class EngineStub implements Bridge {
@@ -314,7 +315,9 @@ function preferenceHarness(ui:string,core:Connector, exerciseWrites=false) {
   panel.scroller={currentOffset:()=>({xOffset:0,yOffset:scrollY}),scrollTo:(options:{xOffset:number,yOffset:number,animation:boolean})=>{scroll.push(options);scrollY=options.yOffset;}};
   panel.getUIContext=()=>({getFocusController:()=>({requestFocus:(id:string)=>{focus.push(id);}})});
   panel.policyDrafts={};panel.policyStatus='';panel.ctx=()=>({});panel.reveal=true;
-  const reads:number[]=[];panel.load=async(gen:number)=>{reads.push(gen);};const actualReload=panel.reload.bind(panel);
+  const reads:number[]=[];panel.load=async(gen:number)=>{reads.push(gen);};
+  panel.loadAccount=async()=>{}; // This extracted fixture isolates preference navigation, not account authorization.
+  const actualReload=panel.reload.bind(panel);
   panel.reloadCalls=0;panel.reload=()=>{panel.reloadCalls++;panel.generation++;};
   if(exerciseWrites){const write=panel.writePolicy.bind(panel);panel.writePolicy=(patch:Record<string,Scalar|null>)=>{const job=write(patch);pending.push(job);return job;};}
   else panel.writePolicy=(patch:Record<string,Scalar|null>)=>{const job=core.patchSettings(panel.serverId,panel.values.revision,patch);pending.push(job);return job;};
@@ -1111,14 +1114,26 @@ describe('Harmony explicit system-notification authorization',()=>{
 
 async function authPanelModel(row:Server,result:number,proof:boolean) {
   const ui=await Bun.file(new URL('../entry/src/main/ets/pages/AuthPanel.ets',import.meta.url)).text();
-  const methods=sourceMethods(ui,['reset','knownBinding','rebind','submit','explain']);
-  const js=new Bun.Transpiler({loader:'ts'}).transformSync(`class AuthModel {${methods}}`);let auth=0,checks=0,changes=0,saves=0;
-  const core={list:async()=>[row],allocation:async()=>row,bound:async()=>true,verified:async()=>{checks++;return proof;},signIn:async()=>{auth++;return result;}};
-  const panel=new Function('host','util','loginSnapshot','saveSession','restoreSession','forgetSession','cacheKey',`${js}\nreturn new AuthModel();`)(
-    {core},{TextEncoder:class {encodeInto(text:string){return new TextEncoder().encode(text);}}},loginSnapshot,async()=>{saves++;},async()=>null,async()=>{},async()=>new Uint8Array(32));
-  Object.assign(panel,{serverId:row.id,profile:row.profile,authEpoch:row.authEpoch,visible:true,busy:false,generation:1,username:'example',password:'private-password',code:'',
-    pendingInput:[],status:'',verified:false,needsMfa:false,backup:false,remember:true,privateCache:false,t:(zh:string)=>zh,changed:()=>{changes++;}});
-  return {panel,auth:()=>auth,checks:()=>checks,changes:()=>changes,saves:()=>saves};
+  const methods=sourceMethods(ui,['clearPending','armPending','reset','knownBinding','rebind','submit','explain']);
+  const js=new Bun.Transpiler({loader:'ts'}).transformSync(`class AuthModel {${methods}}`);
+  let auth=0,checks=0,changes=0,saves=0,pairSaves=0,cancelled=0,nextTimer=0;
+  const timers=new Map<number,()=>void>(),log:string[]=[],savedPairs:{username:Uint8Array,password:Uint8Array}[]=[];
+  const core={list:async()=>[row],allocation:async()=>row,bound:async()=>true,verified:async()=>{checks++;return proof;},
+    account:async()=>({serverId:row.id,profile:row.profile,authEpoch:row.authEpoch,credentialSource:null,savedCredentialsSource:null,
+      credentialsSaved:pairSaves>0,startupAutoLogin:true,startupEligible:false,startupAttempted:false,webEnabled:true,nativeEnabled:true}),
+    signIn:async()=>{auth++;return result;},challenge:async()=>result,cancelAuth:async()=>{cancelled++;return 0;},
+    recordCredentials:async()=>{log.push('receipt');return 0;},copyVerifiedSession:async()=>new Uint8Array([17])};
+  const panel=new Function('host','util','loginSnapshot','saveSession','restoreSession','forgetSession','cacheKey','saveAccount','forgetAccount',
+    'setTimeout','clearTimeout','PENDING_PAIR_TTL_MS',`${js}\nreturn new AuthModel();`)(
+    {core},{TextEncoder:class {encodeInto(text:string){return new TextEncoder().encode(text);}}},loginSnapshot,async()=>{saves++;},async()=>null,async()=>{},async()=>new Uint8Array(32),
+    async(_ctx:unknown,_scope:unknown,username:Uint8Array,password:Uint8Array,current:()=>Promise<boolean>)=>{
+      expect(await current()).toBe(true);log.push('pair');pairSaves++;savedPairs.push({username:username.slice(),password:password.slice()});
+    },async()=>{},(callback:()=>void,ms:number)=>{expect(ms).toBe(PENDING_PAIR_TTL_MS);timers.set(++nextTimer,callback);return nextTimer;},
+    (id:number)=>timers.delete(id),PENDING_PAIR_TTL_MS);
+  Object.assign(panel,{serverId:row.id,profile:row.profile,mount:row.url,authEpoch:row.authEpoch,visible:true,busy:false,generation:1,username:'example',password:'private-password',code:'',
+    pendingInput:[],pendingPair:new PendingAccountPair(),pendingTimer:-1,authOwner:null,account:null,savePair:false,status:'',verified:false,needsMfa:false,backup:false,remember:true,
+    privateCache:false,t:(zh:string)=>zh,changed:()=>{changes++;},getUIContext:()=>({getHostContext:()=>({})})});
+  return {panel,core,timers,log,savedPairs,auth:()=>auth,checks:()=>checks,changes:()=>changes,saves:()=>saves,pairSaves:()=>pairSaves,cancelled:()=>cancelled};
 }
 
 describe('Harmony native authentication UI remains mode- and proof-bound',()=>{
@@ -1136,6 +1151,41 @@ describe('Harmony native authentication UI remains mode- and proof-bound',()=>{
     const row:Server={...record(),selected:true,userId:'subject',loginMode:'native',loginState:'unverified'};
     const x=await authPanelModel(row,0,false);await x.panel.submit('sign');
     expect(x.auth()).toBe(1);expect(x.checks()).toBe(1);expect(x.changes()).toBe(1);expect(x.panel.verified).toBe(false);expect(x.saves()).toBe(0);expect(x.panel.status).toContain('尚未核验');
+  });
+});
+
+describe('Harmony explicit full-pair saving and pending MFA cleanup',()=>{
+  test('only explicit pair consent saves the entered username, after proof and before the native metadata receipt',async()=>{
+    const row:Server={...record(),selected:true,userId:'subject-not-username',loginMode:'native'};
+    const x=await authPanelModel(row,0,true);x.panel.savePair=true;
+    await x.panel.submit('sign');
+    expect(x.log).toEqual(['pair','receipt']);expect(x.pairSaves()).toBe(1);
+    expect(new TextDecoder().decode(x.savedPairs[0].username)).toBe('example');
+    expect(new TextDecoder().decode(x.savedPairs[0].password)).toBe('private-password');
+    expect(x.panel.password).toBe('');expect(x.panel.pendingPair.take(row)).toBeNull();expect(x.timers.size).toBe(0);
+    const y=await authPanelModel(row,0,true);await y.panel.submit('sign');expect(y.log).toEqual([]);expect(y.pairSaves()).toBe(0);
+  });
+  test('MFA timeout erases the retained pair and shrinks native auth without replaying a password',async()=>{
+    const row:Server={...record(),selected:true,userId:null,loginMode:'native',loginState:'mfa'};
+    const x=await authPanelModel(row,1,false);x.panel.savePair=true;await x.panel.submit('sign');
+    const retainedUser=x.panel.pendingPair.username as Uint8Array,retainedPassword=x.panel.pendingPair.password as Uint8Array;
+    expect(retainedUser.byteLength).toBeGreaterThan(0);expect(x.pairSaves()).toBe(0);expect(x.timers.size).toBe(1);
+    [...x.timers.values()][0]();await Promise.resolve();
+    expect(retainedUser.every(value=>value===0)).toBe(true);expect(retainedPassword.every(value=>value===0)).toBe(true);
+    expect(x.panel.needsMfa).toBe(false);expect(x.panel.pendingPair.owner).toBeNull();expect(x.cancelled()).toBe(1);expect(x.auth()).toBe(1);
+  });
+  test('an old success after concealment cannot save credentials or clear a newer UI draft',async()=>{
+    const row:Server={...record(),selected:true,userId:'subject',loginMode:'native'};
+    const x=await authPanelModel(row,0,true);let entered=()=>{},release=()=>{};
+    const invoked=new Promise<void>(r=>{entered=r;}),hold=new Promise<void>(r=>{release=r;});
+    x.core.signIn=async()=>{entered();await hold;return 0;};x.panel.savePair=true;
+    const pending=x.panel.submit('sign');await invoked;
+    const retained=x.panel.pendingPair.password as Uint8Array;
+    x.panel.visible=false;x.panel.reset();x.panel.username='newer-scope-draft';
+    expect(retained.every(value=>value===0)).toBe(true);expect(x.cancelled()).toBe(1);
+    release();await pending;
+    expect(x.log).toEqual([]);expect(x.pairSaves()).toBe(0);expect(x.saves()).toBe(0);expect(x.checks()).toBe(0);
+    expect(x.panel.username).toBe('newer-scope-draft');expect(x.panel.verified).toBe(false);
   });
 });
 

@@ -16,7 +16,8 @@
     focusManager: [], attachTab:['paneId'], 'downloads.list':[], 'downloads.clear':[], 'downloads.cancel':['id'], 'downloads.reveal':['id'],
     'sound.preview':['kind','serverId'],
     back: ['paneId'], tile: ['ratio'], movePane: ['paneId','slot'], detachPane: ['paneId'], nativeLogin: ['serverId'],
-    nativeRestore: ['serverId'], nativeMfa: ['serverId','method'], 'layout.get': [], 'layout.save': ['revision','layout'],
+    nativeRestore: ['serverId'], nativeMfa: ['serverId','method'], nativeSyncWeb:['serverId'], 'account.get':['serverId'], 'account.configure':['serverId','authEpoch','startupAutoLogin'],
+    'layout.get': [], 'layout.save': ['revision','layout'],
     'layout.reset': ['revision'], 'layout.savePreset':['revision','slot'], 'layout.restorePreset':['revision','slot'], 'layout.removePreset':['revision','slot'],
     restoreLayout: ['revision'], 'network.get': [], 'network.inspect': ['url'], 'network.set': ['proxy','credentials'], 'policy.get': ['scope','serverId'],
     'policy.set': ['scope','serverId','expectedRevision','patch'], 'policy.reset': ['scope','serverId','expectedRevision'],
@@ -48,6 +49,11 @@
             (op === 'reader.streaming' && typeof args.allow !== 'boolean') ||
             ((op === 'reader.page' || Object.hasOwn(args,'beforeSeq')) && !positive(args.beforeSeq))) throw fail('invalidRequest');
       }
+      if (op === 'nativeSyncWeb' && !id(args.serverId)) throw fail('invalidId');
+      if (op === 'account.get' || op === 'account.configure') {
+        if (!id(args.serverId)) throw fail('invalidId');
+        if (op === 'account.configure' && (!positive(args.authEpoch) || typeof args.startupAutoLogin !== 'boolean')) throw fail('invalidRequest');
+      }
       if ((op === 'downloads.cancel' || op === 'downloads.reveal') && !id(args.id)) throw fail('invalidId');
       if (op === 'sound.preview' && !['done','waiting','chat','review','error','download'].includes(args.kind)) throw fail('invalidRequest');
       if (Object.hasOwn(args,'mode') && (!['tab','window'].includes(args.mode) || Object.hasOwn(args,'slot'))) throw fail('invalidRequest');
@@ -75,6 +81,11 @@
       if (!Object.hasOwn(out, 'data')) throw fail('invalidCoreReply');
       if (op === 'edition') return edition(out.data);
       if (op.startsWith('hosted.')) return hostedStatus(out.data);
+      if (op === 'account.get' || op === 'account.configure') {
+        const metadata = accountMetadata(out.data);
+        if (metadata.serverId !== args.serverId || (op === 'account.configure' && metadata.authEpoch !== args.authEpoch)) throw fail('invalidCoreReply');
+        return metadata;
+      }
       return op === 'diagnostics.export' ? diagnosticSummary(out.data) : out.data;
     };
   }
@@ -182,10 +193,20 @@
       return {proxy:saved,activeProxy:active,restartRequired:data.restartRequired};
     } catch { throw fail('invalidCoreReply'); }
   }
+  function accountMetadata(data) {
+    const flags = ['credentialsSaved','startupAutoLogin','startupEligible','startupAttempted','webEnabled','nativeEnabled'];
+    if (!plain(data) || !id(data.serverId) || !positive(data.authEpoch) ||
+        ![null,'nativePassword','savedPassword','savedSession','webViewSession'].includes(data.credentialSource) ||
+        ![null,'nativePassword'].includes(data.savedCredentialsSource) || flags.some(k => typeof data[k] !== 'boolean') ||
+        data.credentialsSaved !== (data.savedCredentialsSource === 'nativePassword')) throw fail('invalidCoreReply');
+    // Display provenance and complete-pair storage facts only, never the native profile or secrets.
+    return {serverId:data.serverId,authEpoch:data.authEpoch,credentialSource:data.credentialSource,
+      savedCredentialsSource:data.savedCredentialsSource,...Object.fromEntries(flags.map(k => [k,data[k]]))};
+  }
   const loginStates = Object.freeze(['locked','cleanup','disconnected','offline','checking','verified','unverified','webUnknown','signedOut','mfa','expired','unavailable','mismatch']);
   const privateLogin = s => ['locked','cleanup','mismatch'].includes(s.loginState);
   function verifiedIdentity(s) {
-    return !!s && s.selected === true && s.cleanup === null && positive(s.authEpoch) && s.loginMode === 'native' && s.loginState === 'verified' &&
+    return !!s && s.selected === true && s.cleanup === null && positive(s.authEpoch) && s.loginState === 'verified' &&
       cleanText(s.userId, 512);
   }
   function serverView(x, requireLogin = false) {
@@ -197,7 +218,7 @@
     const loginState = snapshot ? x.loginState : x.cleanup ? 'cleanup' : x.selected ? 'unverified' : 'disconnected';
     const verifiedAt = x.verifiedAt === undefined && !snapshot ? null : x.verifiedAt;
     if (![null,'web','native'].includes(loginMode) || !loginStates.includes(loginState) || !(verifiedAt === null || positive(verifiedAt) && verifiedAt <= 253402300799999) ||
-        (loginState === 'verified' && (loginMode !== 'native' || !x.userId || !x.selected || x.cleanup)) ||
+        (loginState === 'verified' && (!x.userId || !x.selected || x.cleanup)) ||
         (loginState === 'webUnknown' && loginMode !== 'web')) throw fail('invalidCoreReply');
     // Do not copy the profile, private filesystem paths, tokens or extra host fields into the view.
 const hidden = privateLogin({loginState}), url = mount(x.url);
@@ -205,7 +226,8 @@ return {id:x.id,name:x.name,url,warnHttp:url.startsWith('http:')&&x.warnHttp!==f
   }
   function paneView(x) {
     if (!record(x) || !id(x.serverId) || !id(x.paneId) || !['left','right'].includes(x.slot) || typeof x.ready !== 'boolean' || (x.detached !== undefined && typeof x.detached !== 'boolean')) throw fail('invalidCoreReply');
-    return {paneId:x.paneId, serverId:x.serverId, authEpoch:number(x.authEpoch) && x.authEpoch > 0 ? x.authEpoch : null, slot:x.slot, ready:x.ready, detached:x.detached === true, mainTab:x.mainTab === true, active:x.active === true, failed:Boolean(x.error), downloadFailed:typeof x.downloadError === 'string' && x.downloadError.startsWith('DOWNLOAD_')};
+    return {paneId:x.paneId, serverId:x.serverId, authEpoch:number(x.authEpoch) && x.authEpoch > 0 ? x.authEpoch : null, slot:x.slot, ready:x.ready, detached:x.detached === true, mainTab:x.mainTab === true, active:x.active === true, failed:Boolean(x.error), downloadFailed:typeof x.downloadError === 'string' && x.downloadError.startsWith('DOWNLOAD_'),
+      downloadReason:['DOWNLOAD_ADAPTER_UNAVAILABLE','DOWNLOAD_UNVERIFIED_SOURCE'].includes(x.downloadError)?x.downloadError:null};
   }
   function paneMatchesServer(p,s) { return !!s && s.id === p.serverId && s.selected === true && s.cleanup === null && number(p.authEpoch) && p.authEpoch > 0 && p.authEpoch === s.authEpoch; }
   function viewList(xs, fn, key, max) {
@@ -292,7 +314,7 @@ return {id:x.id,name:x.name,url,warnHttp:url.startsWith('http:')&&x.warnHttp!==f
     if (e.target?.closest?.('input,textarea,select,[contenteditable=true],dialog')) return null;
     return {KeyN:'add', KeyL:'layout', KeyS:'servers'}[e.code] || null;
   }
-const api={id, number, cleanText, fail, trustedInvoke, client, edition, hostedConfiguration, hostedStatus, mount, proxy, proxyCredentials, network, serverView, servers, verifiedIdentity, panes, paneMatchesServer, noticeInbox, noticeReader, noticeDecision, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
+const api={id, number, cleanText, fail, trustedInvoke, client, edition, hostedConfiguration, hostedStatus, mount, proxy, proxyCredentials, network, accountMetadata, serverView, servers, verifiedIdentity, panes, paneMatchesServer, noticeInbox, noticeReader, noticeDecision, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
   if (typeof module === 'object' && module.exports) module.exports = Object.freeze(api);
   else globalThis.NFModel = Object.freeze(api);
 })();

@@ -24,7 +24,7 @@ fn keys(r: &Value, allowed: &[&str]) -> Result<()> {
     }
 }
 fn hidden(status: &str) -> Value {
-    json!({"status":status,"rows":[],"confirmedAt":null,"expiresAt":null,"beforeSeq":null,"anchorLost":false,"gap":true,"readOnly":true})
+    json!({"status":status,"rows":[],"confirmedAt":null,"expiresAt":null,"beforeSeq":null,"anchorLost":false,"gap":true,"readOnly":true,"onlineShares":[]})
 }
 impl Core {
     pub(super) fn policy_proof(&self, s: &Scope, st: &State) -> bool {

@@ -345,6 +345,10 @@ pub enum LegacyWsPolicy {
     AllowQueryToken,
 }
 impl Server {
+    /// Immutable selected mount; this does not grant access or accept a caller-supplied route.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.0.ep
+    }
     pub fn disconnect(&self) {
         self.0.stop();
     }

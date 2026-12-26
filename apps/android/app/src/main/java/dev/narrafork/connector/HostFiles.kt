@@ -41,15 +41,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 data class FileScope(val serverId: String, val authEpoch: Long, val profileName: String,
-                     val mountUrl: String, val documentEpoch: Long)
+                     val mountUrl: String, val documentEpoch: Long, val publicPage: Boolean = false)
+
+internal enum class DownloadKind { FsTicket, ExportTicket, Share, PublicFile }
 
 internal object FileRules {
-    const val MAX_DOWNLOAD = 64L * 1024 * 1024
+    const val MAX_DOWNLOAD = 1024L * 1024 * 1024
+    const val MAX_BLOB = 64L * 1024 * 1024
     const val MAX_UPLOAD = 16L * 1024 * 1024 // cumulative across one selection
     const val MAX_FILES = 8
     const val BUFFER = 32 * 1024
     fun permitsNativeDownload(proxy: HostProxy?, systemProxy: Boolean): Boolean = proxy != null &&
-        !proxy.hasCredentials && when (proxy.mode) {
+        when (proxy.mode) {
             "direct" -> !systemProxy
             "http", "socks5" -> true // Core uses the configured route, with no direct fallback.
             else -> false
@@ -71,6 +74,31 @@ internal object FileRules {
         val route = input.substringBefore('?').removePrefix(mount)
         return u.takeIf { route in ticketRoutes && input == "$mount$route?${u.rawQuery}" }
     }
+    /** A download endpoint, not a share preview/document and never a static-file fallback. */
+    fun share(mount: String, input: String): URI? {
+        if (!input.startsWith(mount)) return null
+        val relative = input.removePrefix(mount)
+        if (!Regex("api/shares/[A-Za-z0-9_-]{1,128}").matches(relative)) return null
+        val u = MountPolicy.networkUri(input) ?: return null
+        return u.takeIf { MountPolicy.parse(mount)?.classify(input) == LinkKind.OWN && u.rawQuery == null && u.rawFragment == null }
+    }
+
+    fun downloadKind(mount: String, input: String): DownloadKind? = when {
+        ticket(mount, input) != null -> if (input.removePrefix(mount).startsWith("api/fs/")) DownloadKind.FsTicket else DownloadKind.ExportTicket
+        share(mount, input) != null -> DownloadKind.Share
+        target(mount, input) != null -> DownloadKind.PublicFile
+        else -> null
+    }
+
+    fun publicProfile(name: String) = Regex("nf_share_[0-9a-f]{32}").matches(name)
+
+    fun blob(mount: String, input: String): Boolean {
+        if (!input.startsWith("blob:")) return false
+        val u = MountPolicy.networkUri(input.removePrefix("blob:")) ?: return false
+        return MountPolicy.parse(mount)?.sameOrigin(u) == true && u.rawQuery == null && u.rawFragment == null &&
+            Regex("/[A-Za-z0-9-]{1,128}").matches(u.rawPath)
+    }
+
     private val path = Regex("/[A-Za-z0-9._~/-]*")
     private val leaf = Regex("[A-Za-z0-9][A-Za-z0-9._~-]{0,95}")
     val formats = mapOf("txt" to "text/plain", "md" to "text/markdown", "pdf" to "application/pdf", "png" to "image/png",
@@ -83,7 +111,8 @@ internal object FileRules {
         // Static, named public resources only. Never accept a query ticket, escaped segment,
         // fragment, userinfo, alternate authority interpretation or guessed download method.
         if (input.length > 2048 || u.rawAuthority.endsWith(':') || u.rawQuery != null || u.rawFragment != null ||
-            !path.matches(u.rawPath) || root.classify(input) !in setOf(LinkKind.OWN, LinkKind.PUBLIC)) return null
+            !path.matches(u.rawPath) || root.classify(input) !in setOf(LinkKind.OWN, LinkKind.PUBLIC) ||
+            u.rawPath.removePrefix(URI(mount).rawPath.trimEnd('/') + "/").startsWith("api/", ignoreCase = true)) return null
         val name = u.rawPath.substringAfterLast('/')
         return u.takeIf { leaf.matches(name) && name.substringAfterLast('.', "").lowercase(Locale.ROOT) in formats }
     }
@@ -98,12 +127,17 @@ internal object FileRules {
         return length?.let { require(it.isNotEmpty() && it.all { c -> c in '0'..'9' }); it.toLong().also { n -> require(n in 0..MAX_DOWNLOAD) } }
     }
 
-    fun attachmentName(hint: String): String {
-        val base = hint.substringBeforeLast('.')
-        val ext = hint.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        return if (base.length in 1..60 && base.first().isLetterOrDigit() && ext in formats &&
-            base.all { it.isLetterOrDigit() || it in "-_ " }) "$base.$ext" else "download.bin"
+    fun safeFilename(name: String): Boolean {
+        if (name.isEmpty() || name.toByteArray(Charsets.UTF_8).size > 180 || name.startsWith('.') || name.startsWith(' ') ||
+            name.endsWith('.') || name.endsWith(' ') || name.any { it.isISOControl() || it in "/\\\\:<>\"|?*" ||
+                it in '\u2028'..'\u202e' || it in '\u2066'..'\u2069' }) return false
+        val stem = name.substringBefore('.').trimEnd().uppercase(Locale.ROOT)
+        return stem !in setOf("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$") &&
+            !Regex("(?:COM|LPT)[0-9¹²³]").matches(stem)
     }
+
+    /** A leaf is save-only; its suffix never authorizes launching or rendering it. */
+    fun attachmentName(hint: String): String = if (safeFilename(hint)) hint else "download.bin"
 
     fun localChild(parent: String, child: String, name: String): Boolean {
         val volume = parent.substringBefore(':')
@@ -116,7 +150,8 @@ internal object FileRules {
         return child == prefix + name
     }
 
-    data class ResponseFile(val name: String, val length: Long?)
+    data class ResponseFile(val name: String, val length: Long?, val saveOnly: Boolean = false,
+                            val byteLimit: Long = MAX_DOWNLOAD)
 
     /** Metadata of a body already returned by the engine, not permission to issue another request.
      * Do not use a query string, a ticket-shaped path or a server-supplied directory as a filename. */
@@ -130,9 +165,13 @@ internal object FileRules {
         require(header("X-NarraFork-Starting") == null)
         val rawType = requireNotNull(header("Content-Type")).substringBefore(';').trim().lowercase(Locale.ROOT)
         val type = if (rawType == "application/x-zip-compressed") "application/zip" else rawType
-        val suffix = formats.entries.firstOrNull { it.value == type }?.key ?: throw IOException()
-        val length = verifyHeaders(status, type, header("Content-Encoding"), header("Content-Length"), type)
         val disposition = header("Content-Disposition").orEmpty()
+        val attachment = disposition.substringBefore(';').trim().equals("attachment", true)
+        require(type.matches(Regex("[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+")))
+        val suffix = formats.entries.firstOrNull { it.value == type }?.key ?: if (attachment) "bin" else throw IOException()
+        val length = verifyHeaders(status, type, header("Content-Encoding"), header("Content-Length"), type)
+        val parameterNames = disposition.split(';').drop(1).map { it.substringBefore('=').trim().lowercase(Locale.ROOT) }
+        require(parameterNames.size == parameterNames.distinct().size)
         val extended = Regex("(?i)(?:^|;)\\s*filename\\*=utf-8''([^;]+)").find(disposition)?.groupValues?.get(1)
         val simple = Regex("(?i)(?:^|;)\\s*filename=\\s*\"?([^;\"]+)\"?").find(disposition)?.groupValues?.get(1)
         val hint = when {
@@ -140,6 +179,7 @@ internal object FileRules {
             simple != null -> simple.trim()
             else -> MountPolicy.networkUri(url)?.path?.substringAfterLast('/').orEmpty().takeIf { '.' in it }.orEmpty()
         }
+        if (attachment && safeFilename(hint)) return ResponseFile(hint, length, saveOnly = true)
         val fromName = hint.substringAfterLast('.', "").lowercase(Locale.ROOT)
         val ext = when {
             formats[fromName] == type -> fromName
@@ -148,7 +188,43 @@ internal object FileRules {
         }
         val base = hint.substringBeforeLast('.').takeIf { it.length in 1..60 && it.first().isLetterOrDigit() &&
             it.all { c -> c.isLetterOrDigit() || c in "-_ " } } ?: "download"
-        return ResponseFile("$base.$ext", length)
+        return ResponseFile("$base.$ext", length, saveOnly = attachment)
+    }
+
+    fun blobFile(name: String, type: String, length: Long): ResponseFile {
+        require(length in 0..MAX_BLOB && name.length <= 180 && type.length <= 128 && type.none(Char::isISOControl))
+        // Blob exports are intentionally save-only, including HTML, SVG and extensionless data.
+        return ResponseFile(attachmentName(name), length, saveOnly = true, byteLimit = MAX_BLOB)
+    }
+
+    /** Gecko has already returned a Blob body. Only its metadata is inspected; the body is
+     * bounded while streaming directly to a private scratch FD. It is never fetched again. */
+    fun responseBlob(mount: String, url: String, status: Int, headers: Map<String, String>, redirected: Boolean): ResponseFile {
+        require(blob(mount, url))
+        fun header(key: String): String? {
+            val values = headers.entries.filter { it.key.equals(key, true) }
+            require(values.size <= 1)
+            return values.firstOrNull()?.value?.also { require(it.length <= 2048 && it.none(Char::isISOControl)) }
+        }
+        require(status == 200 && !redirected && header("Content-Range") == null &&
+            (header("Content-Encoding") == null || header("Content-Encoding").equals("identity", true)))
+        val length = header("Content-Length")?.let {
+            require(it.isNotEmpty() && it.all(Char::isDigit))
+            it.toLong().also { size -> require(size in 0..MAX_BLOB) }
+        }
+        val type = header("Content-Type")?.substringBefore(';')?.trim().orEmpty()
+        require(type.isEmpty() || type.matches(Regex("[a-zA-Z0-9!#$&^_.+-]+/[a-zA-Z0-9!#$&^_.+-]+")))
+        val disposition = header("Content-Disposition").orEmpty()
+        val extended = Regex("(?i)(?:^|;)\\s*filename\\*=utf-8''([^;]+)").find(disposition)?.groupValues?.get(1)
+        val simple = Regex("(?i)(?:^|;)\\s*filename=\\s*\"?([^;\"]+)\"?").find(disposition)?.groupValues?.get(1)
+        val fallback = MountPolicy.networkUri(url.removePrefix("blob:"))?.path?.substringAfterLast('/')
+            ?.takeIf { it.contains('.') }.orEmpty()
+        val name = when {
+            extended != null -> runCatching { java.net.URLDecoder.decode(extended.replace("+", "%2B"), "UTF-8") }.getOrNull()
+            simple != null -> simple.trim()
+            else -> fallback
+        }.orEmpty().ifBlank { "download.bin" }
+        return ResponseFile(attachmentName(name), length, saveOnly = true, byteLimit = MAX_BLOB)
     }
 
     fun copy(input: InputStream, output: OutputStream, limit: Long, live: () -> Boolean): Long {
@@ -227,6 +303,10 @@ private val redeemed = TicketRedemptions()
 private class Job(val code: Int, val scope: FileScope, val view: WebView?) {
     val live = AtomicBoolean(true)
     var ticket = false
+    var kind: DownloadKind? = null
+    @Volatile var handedOff = false
+    var needsDocument = false
+    var saveOnly = false
     var downloadName: String? = null
     var finished: (() -> Unit)? = null
     fun finish() { val done = finished; finished = null; done?.invoke() }
@@ -299,7 +379,8 @@ private val stopping = Executors.newSingleThreadExecutor()
  * cancels on navigation, lock, network loss, logout and destruction. URI grants are not persisted. */
 internal class HostFiles(private val activity: Activity, private val isCurrent: (FileScope) -> Boolean,
                          private val notice: (String) -> Unit, private val downloadRouteAllowed: () -> Boolean,
-                         private val ui: NativeUi = NativeUi(activity)) {
+                         private val ui: NativeUi = NativeUi(activity),
+                         private val isBindingCurrent: (FileScope) -> Boolean = isCurrent) {
     private fun t(cn: String, en: String) = ui.t(cn, en)
     private val main = Handler(Looper.getMainLooper())
     private var current: Job? = null
@@ -309,10 +390,12 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
 
     private fun matches(view: WebView?, scope: FileScope) = try {
         !closed && !activity.isFinishing && !activity.isDestroyed && scope.authEpoch >= 0 && scope.documentEpoch >= 0 &&
-            opaqueId.matches(scope.serverId) && opaqueId.matches(scope.profileName) && isCurrent(scope) &&
+            opaqueId.matches(scope.serverId) &&
+            (if (scope.publicPage) FileRules.publicProfile(scope.profileName) else opaqueId.matches(scope.profileName)) && isCurrent(scope) &&
             (view == null || (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) &&
                 WebViewCompat.getProfile(view).name == scope.profileName &&
-                MountPolicy.parse(scope.mountUrl)?.classify(view.url.orEmpty()) == LinkKind.OWN))
+                MountPolicy.parse(scope.mountUrl)?.classify(view.url.orEmpty()) ==
+                    if (scope.publicPage) LinkKind.PUBLIC else LinkKind.OWN))
     } catch (_: Exception) { false }
 
     fun chooseUpload(view: WebView, scope: FileScope?, params: WebChromeClient.FileChooserParams,
@@ -329,7 +412,7 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
 
     private fun choose(view: WebView?, scope: FileScope?, multi: Boolean, types: Array<out String>?,
                        callback: ValueCallback<Array<Uri>>, approved: Boolean) {
-        if (!approved || scope == null || !matches(view, scope) || current != null || !activity.hasWindowFocus()) {
+        if (!approved || scope == null || scope.publicPage || !matches(view, scope) || current != null || !activity.hasWindowFocus()) {
             callback.onReceiveValue(null)
             notice(t("请在当前页面点选本机文件，不支持拍摄或目录上传。", "Select local files on this page. Camera capture and folder uploads are unavailable."))
             return
@@ -358,27 +441,51 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
                               redirected: Boolean, input: InputStream, finished: () -> Unit) {
         val file = runCatching {
             check(current == null && matches(null, scope) && activity.hasWindowFocus())
-            check(MountPolicy.parse(scope.mountUrl)?.classify(url) == LinkKind.OWN)
-            if (FileRules.ticketPath(scope.mountUrl, url)) {
-                check(FileRules.ticket(scope.mountUrl, url) != null)
-                check(headers["content-disposition"]?.substringBefore(';')?.trim().equals("attachment", true))
+            val kind = FileRules.downloadKind(scope.mountUrl, url)
+            val ownedBlob = FileRules.blob(scope.mountUrl, url)
+            check(ownedBlob || MountPolicy.parse(scope.mountUrl)?.classify(url) in setOf(LinkKind.OWN, LinkKind.PUBLIC))
+            if (scope.publicPage) check(ownedBlob || kind in setOf(DownloadKind.Share, DownloadKind.PublicFile))
+            if (FileRules.ticketPath(scope.mountUrl, url) || kind == DownloadKind.Share) {
+                check(kind in setOf(DownloadKind.FsTicket, DownloadKind.ExportTicket, DownloadKind.Share))
+                check(headers.entries.singleOrNull { it.key.equals("Content-Disposition", true) }
+                    ?.value?.substringBefore(';')?.trim().equals("attachment", true))
             }
-            FileRules.responseFile(url, status, headers, redirected)
+            if (ownedBlob) FileRules.responseBlob(scope.mountUrl, url, status, headers, redirected)
+            else FileRules.responseFile(url, status, headers, redirected)
         }.getOrNull()
-        val job = if (file != null) create(scope, null) else null
-        if (job == null || file == null) {
+        if (file == null || !saveStream(null, scope, file, input, false, finished)) {
             stopping.execute { runCatching { input.close() } }
             finished()
             notice(t("下载已过期、发生重定向或文件类型不受支持。", "Expired, redirected or unsupported download. Nothing was saved."))
-            return
         }
+    }
+
+    internal fun saveBlob(view: WebView, scope: FileScope, name: String, type: String, length: Long,
+                          input: InputStream, finished: () -> Unit): Boolean {
+        val file = runCatching { FileRules.blobFile(name, type, length) }.getOrNull()
+        if (file == null || !saveStream(view, scope, file, input, true, finished)) {
+            input.close()
+            return false
+        }
+        return true
+    }
+
+    private fun saveStream(view: WebView?, scope: FileScope, file: FileRules.ResponseFile, input: InputStream,
+                           documentStream: Boolean, finished: () -> Unit): Boolean {
+        if (current != null || !matches(view, scope) || !activity.hasWindowFocus()) return false
+        val job = create(scope, view) ?: return false
         job.finished = finished
         job.body = input
         job.response = file
+        job.saveOnly = file.saveOnly
+        job.needsDocument = documentStream
         job.interrupt = { runCatching { input.close() } }
+        val limit = if (documentStream) "64 MiB" else "1 GiB"
         confirm(job, t("保存文件？", "Save file?"), "${scope.mountUrl}\n${file.name}\n\n" + t(
-            "仅保存本次响应，最大 64 MiB。请选择本机文件夹。", "Save only this response, up to 64 MiB. Select a local folder."),
+            "仅保存本次内容，最大 $limit。不会重新发送请求。请选择本机文件夹。",
+            "Save this content only, up to $limit, without repeating a request. Select a local folder."),
             t("选择文件夹", "Choose folder"), Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(Intent.EXTRA_LOCAL_ONLY, true))
+        return true
     }
 
     private fun confirm(job: Job, title: String, message: String, positive: String, intent: Intent) {
@@ -398,23 +505,9 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
     /** Only a native-approved standalone public GET from an owned user action. Never a
      * DownloadListener, page message, ticket, or URL requiring credentials. */
     fun saveGet(view: WebView, scope: FileScope, target: String, ownerProven: Boolean, repeatable: Boolean): Boolean {
-        val uri = FileRules.target(scope.mountUrl, target)
-        if (!ownerProven || !repeatable || uri == null || !matches(view, scope) || current != null) {
-            notice(t("仅支持本服务器内且没有查询参数的公开静态文件。", "Only static public files on this server without a query are supported."))
-            return false
-        }
-        if (!downloadRouteAllowed()) {
-            notice(t("当前代理不支持单独下载；不会绕过代理。", "A separate download cannot use this proxy. It will not be bypassed."))
-            return false
-        }
-        val job = create(scope, view) ?: return false
-        // The wire accepts only the registry's canonical authority, including default-port aliases.
-        job.target = URI(scope.mountUrl).resolve(uri.rawPath)
-        confirm(job, t("保存公开文件？", "Save public file?"), "${uri.toASCIIString()}\n\n" + t(
-            "仅限公开、可重复读取的文件。不带登录信息，不跟随重定向。选择本机文件夹后开始。",
-            "For repeatable public files only. The request sends no sign-in information and follows no redirects. Choose a local folder to start."),
-            t("选择文件夹", "Choose folder"), Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(Intent.EXTRA_LOCAL_ONLY, true))
-        return true
+        val kind = FileRules.downloadKind(scope.mountUrl, target)
+        if (!repeatable || kind !in setOf(DownloadKind.Share, DownloadKind.PublicFile)) return false
+        return saveDownload(view, scope, target, ownerProven)
     }
 
     internal fun acceptsResult(code: Int) = current?.let { it.code == code && it.picker } == true
@@ -431,18 +524,29 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
     /** Only SitePane's first, user-initiated top-frame GET may enter here. Never retry or pass
      * the ticket to Android's picker, logs or clipboard, even after a network error. */
     internal fun saveTicket(view: WebView, scope: FileScope, url: String) {
-        val uri = FileRules.ticket(scope.mountUrl, url)
-        if (current != null || uri == null || !matches(view, scope) || !view.hasWindowFocus() || !downloadRouteAllowed()) {
+        if (FileRules.ticket(scope.mountUrl, url) != null) saveDownload(view, scope, url, true)
+    }
+
+    /** Admission happens before any GET, including a[download] and extensionless shares. */
+    internal fun saveDownload(view: WebView, scope: FileScope, url: String, ownerProven: Boolean): Boolean {
+        val kind = FileRules.downloadKind(scope.mountUrl, url)
+        if (!ownerProven || current != null || kind == null || !matches(view, scope) || !view.hasWindowFocus() ||
+            !downloadRouteAllowed() || scope.publicPage && kind !in setOf(DownloadKind.Share, DownloadKind.PublicFile)) {
             notice(t("无法确认下载链接、页面或代理，未发送请求。", "Could not verify the link, page or route. No request was sent."))
-            return
+            return false
         }
-        val job = create(scope, view) ?: return
-        job.target = uri
-        job.ticket = true
-        confirm(job, t("保存服务器附件？", "Save server attachment?"), "${scope.mountUrl}\n\n" + t(
-            "选择本机文件夹后只下载一次。上限 64 MiB，过期或中断后请回原页重新发起。",
-            "Choose a local folder for a single download, up to 64 MiB. An expired or interrupted download needs a new link from the page."),
+        val parsed = requireNotNull(MountPolicy.networkUri(url))
+        val job = create(scope, view) ?: return false
+        // Canonicalize only static resources. Capabilities and exact share routes are byte-exact.
+        job.target = if (kind == DownloadKind.PublicFile) URI(scope.mountUrl).resolve(parsed.rawPath) else parsed
+        job.kind = kind
+        job.ticket = kind in setOf(DownloadKind.FsTicket, DownloadKind.ExportTicket)
+        job.saveOnly = kind != DownloadKind.PublicFile
+        confirm(job, t("保存服务器文件？", "Save server file?"), "${scope.mountUrl}\n\n" + t(
+            "选择本机文件夹后只下载一次。上限 1 GiB，不携带网页登录信息，不跟随重定向。过期或中断后请回原页重新发起。",
+            "Choose a local folder for one download, up to 1 GiB. No website credentials or redirects. An expired or interrupted download needs a new link."),
             t("选择文件夹", "Choose folder"), Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(Intent.EXTRA_LOCAL_ONLY, true))
+        return true
     }
 
     private fun launch(job: Job, intent: Intent) {
@@ -537,11 +641,26 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
         runCatching { callback?.onReceiveValue(result) }.onFailure { revoke(job) }
     }
 
-    /** Worker-side rendezvous. No View, Activity state or route inspection on the IO thread. */
+    private fun valid(job: Job): Boolean = if (job.handedOff)
+        !closed && !activity.isFinishing && !activity.isDestroyed && isBindingCurrent(job.scope)
+        else matches(job.view, job.scope)
+
+    private fun handoff(job: Job) {
+        job.handedOff = true
+        main.post {
+            if (current === job) {
+                job.timeout?.let(main::removeCallbacks)
+                job.timeout = Runnable { if (current === job) cancelCurrent() }.also { main.postDelayed(it, 30 * 60_000L) }
+            }
+        }
+    }
+
+    /** Worker-side rendezvous. Page admission precedes handoff; then only the account binding
+     * and device permission remain authoritative, not a tab that can close after saving. */
     private fun revalidate(job: Job) {
         val gate = CountDownLatch(1)
         main.post {
-            val ok = runCatching { current === job && matches(job.view, job.scope) &&
+            val ok = runCatching { current === job && valid(job) &&
                 (job.response != null || downloadRouteAllowed()) }.getOrDefault(false)
             if (!ok) job.live.set(false)
             gate.countDown()
@@ -560,21 +679,28 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
                 Scratch.create(activity).use { stage ->
                     revalidate(job)
                     if (response != null) {
+                        if (!job.needsDocument) handoff(job)
                         val size = requireNotNull(job.body).use { input ->
-                            stage.output().use { FileRules.copy(input, it, FileRules.MAX_DOWNLOAD, job.live::get) }
+                            stage.output().use { FileRules.copy(input, it,
+                                response.byteLimit, job.live::get) }
                         }
                         job.interrupt = null
                         check(response.length == null || response.length == size)
+                        if (!job.handedOff) handoff(job) // The Blob no longer needs its creating document.
                     } else {
                         val target = requireNotNull(job.target)
                         if (job.ticket) check(redeemed.claim(target.toASCIIString()))
+                        handoff(job)
                         val hint = stage.writer().use { fd ->
+                            // The native reader accepts only a private, owner-only regular file FD.
+                            android.system.Os.fchmod(fd.fileDescriptor, android.system.OsConstants.S_IRUSR or android.system.OsConstants.S_IWUSR)
                             (activity as MainActivity).core.saveAttachment(job.scope, target.toASCIIString(), job.ticket, fd.fd, job.live)
                         }
-                        job.downloadName = if (job.ticket) FileRules.attachmentName(hint) else target.rawPath.substringAfterLast('/')
+                        job.downloadName = if (job.kind == DownloadKind.PublicFile) target.rawPath.substringAfterLast('/')
+                            else FileRules.attachmentName(hint)
                     }
                     check(job.live.get())
-                    stage.input().use { check(!FileRules.looksLikeMarkup(it)) }
+                    if (!job.saveOnly) stage.input().use { check(!FileRules.looksLikeMarkup(it)) }
                     revalidate(job)
                     publish(job, tree, dir, stage)
                 }
@@ -602,7 +728,9 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
         val targetName = job.response?.name ?: requireNotNull(job.downloadName)
         val newId = token()
         val partName = "nf-$newId.partial"
-        val finalName = "${targetName.substringBeforeLast('.')}-$newId.${targetName.substringAfterLast('.')}"
+        val split = targetName.lastIndexOf('.').takeIf { it > 0 && it < targetName.lastIndex }
+        val finalName = if (split == null) "$targetName-$newId"
+            else "${targetName.substring(0, split)}-$newId${targetName.substring(split)}"
         check(job.live.get())
         // System local provider creates a fresh child. Never open an existing user file for write.
         val part = Docs.createDocument(resolver, dir, "application/octet-stream", partName) ?: throw IOException()
@@ -657,12 +785,18 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
     /** Navigation/close invalidates only this pane. Another server's active transfer survives. */
     fun invalidateView(view: WebView) {
         granted?.takeIf { it.view === view }?.let(::revoke)
-        if (current?.view === view) cancelCurrent()
+        if (current?.let { it.view === view && !it.handedOff } == true) cancelCurrent()
     }
 
     fun cancelServer(id: String) {
         granted?.takeIf { it.scope.serverId == id }?.let(::revoke)
         if (current?.scope?.serverId == id) cancelCurrent()
+    }
+
+    /** Losing a document revokes uploads and unadmitted work, not a native-owned response. */
+    fun cancelDocument() {
+        granted?.let(::revoke)
+        if (current?.handedOff != true) cancelCurrent()
     }
 
     fun cancel() { granted?.let(::revoke); cancelCurrent() }

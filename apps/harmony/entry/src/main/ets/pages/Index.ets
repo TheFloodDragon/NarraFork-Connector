@@ -9,6 +9,8 @@ import { host } from '../host/SessionHost';
 import { ServerWebPane } from '../web/ServerWebPane';
 import { ReadPanel } from './ReadPanel';
 import { PreferencePanel } from './PreferencePanel';
+import { DownloadPanel } from './DownloadPanel';
+import { downloads } from '../platform/DownloadHost';
 
 @Entry
 @Component
@@ -30,6 +32,7 @@ struct Index {
   @State private readerIntent: number = 0;
   private pendingReaderIntent: NoticeRoute | null = null;
   @StorageLink('nfNoticeTick') @Watch('noticeArrived') noticeTick: number = 0;
+  @StorageLink('nfAccountTick') @Watch('accountChanged') accountTick: number = 0;
   @State private online: Server | null = null;
   @State private noticeMaster: boolean | null = null;
   @State private noticePermission: NotificationPermissionState = 'unavailable';
@@ -58,7 +61,7 @@ struct Index {
   onBackPress(): boolean { if (this.screen === 'home') return false; this.back(); return true; }
   private back(): void {
     if (this.widthVp < 720 && ['global','policy'].includes(this.screen) && this.settingsCategory) { this.settingsCategory=''; return; }
-    if (['auth','read','policy','inbox','web'].includes(this.screen) && this.current()) this.go('details',this.serverId);
+    if (['auth','read','policy','inbox','web','downloads'].includes(this.screen) && this.current()) this.go('details',this.serverId);
     else this.go('home');
   }
   private async initialize(): Promise<void> {
@@ -111,6 +114,7 @@ struct Index {
     }
     if (live()) { this.noticeMaster=master; this.noticePermission=permission; this.noticeSettings=settings; }
   }
+  private accountChanged(): void { if (this.phase === 'ready' && this.reveal) this.refreshBinding(); }
   private async refreshBinding(): Promise<void> {
     const core = host.core, gen = this.gen, serial=++this.statusSerial;
     if (!core || !this.attached || !this.reveal) return;
@@ -197,11 +201,17 @@ struct Index {
   }
   private toggle(row: Server): void {
     if (row.selected && this.online?.id === row.id) this.hideWeb();
-    this.run(async (core: Connector) => { await core.select(row.id,!row.selected); });
+    this.run(async (core: Connector) => {
+      if (row.selected) { await core.cancelAuth(row); await downloads.revoke(row.id); }
+      await core.select(row.id,!row.selected);
+    });
   }
   private wipe(kind: 'logout' | 'remove' | 'retry'): void {
     const id = this.serverId;
     this.run(async (core: Connector) => {
+      const row = this.current();
+      if (row && row.id === id) await core.cancelAuth(row);
+      await downloads.revoke(id);
       await core.cleanup(id,kind,() => {
         // Durable intent has already disabled the identity. Hide it before waiting for OS/vault erasure.
         this.servers=this.servers.map((row:Server):Server=>row.id===id?{id:row.id,name:row.name,url:row.url,profile:row.profile,
@@ -319,6 +329,8 @@ if (this.reveal) { Text(row.url).fontSize(14).fontColor($r('app.color.muted')).m
         Divider().color($r('app.color.rule'))
         Flex({ wrap: FlexWrap.Wrap }) {
           this.action(this.t('此服设置','Server settings'),() => this.go('policy',row.id))
+          this.action(this.t('账号、导出与存储','Account, export and storage'),() => { this.go('policy',row.id); this.settingsCategory = 'storage'; })
+          this.action(this.t('原生下载','Native downloads'),() => this.go('downloads',row.id))
           this.action(this.t('本服原生登录','Native sign-in'),() => this.go('auth',row.id),false,row.selected && this.reveal)
           this.action(this.t('只读阅读','Reader'),() => this.go('read',row.id))
           this.action(this.t('收件箱','Inbox'),() => this.go('inbox',row.id))
@@ -360,16 +372,18 @@ if (this.reveal) { Text(row.url).fontSize(14).fontColor($r('app.color.muted')).m
         if (!this.servers.some((s:Server) => s.selected && !s.cleanup)) { Text(this.t('没有已选择的服务器。','No selected servers.')).fontColor($r('app.color.muted')) }
       }.alignItems(HorizontalAlign.Start).width('100%')
     } else if (this.screen === 'auth' && this.current()) { AuthPanel({serverId:this.serverId,serverName:this.current()!.name,mount:this.current()!.url,warnHttp:this.current()!.warnHttp !== false,profile:this.current()!.profile,authEpoch:this.current()!.authEpoch,changed:()=>this.refreshBinding(),reader:()=>this.go('read',this.serverId)}) }
+    else if (this.screen === 'downloads') { DownloadPanel() }
     else if (this.screen === 'global') { PreferencePanel({ serverId:'', wide:this.widthVp >= 720, category:this.$settingsCategory }) }
     else if (this.screen === 'policy' && this.current()) {
       PreferencePanel({ serverId:this.serverId, serverName:this.current()!.name, profile:this.current()!.profile,
+        mount:this.current()!.url, warnHttp:this.current()!.warnHttp !== false,
         authEpoch:this.current()!.authEpoch, selected:this.current()!.selected, wide:this.widthVp >= 720, category:this.$settingsCategory })
     }
     else if ((this.screen === 'inbox' || this.screen === 'read') && this.current()) {
       ReadPanel({ serverId:this.serverId, mode:this.screen, selected:this.current()!.selected, profile:this.current()!.profile,
         authEpoch:this.current()!.authEpoch, initialNarrator:this.narrator, initialIntent:this.readerIntent,
         claimInitial:(id:string,narrator:string,seq:number) => this.claimReaderIntent(id,narrator,seq),
-        openChecked:(r:NoticeRoute)=>this.openChecked(r), openSite:() => this.openSite() })
+        openChecked:(r:NoticeRoute)=>this.openChecked(r), openSite:() => this.openSite(), openDownloads:() => this.go('downloads',this.serverId) })
     }
     else if (this.current() && this.screen === 'details') { this.details(this.current()!) }
     else if (this.widthVp < 720) { this.serverList() }
@@ -382,6 +396,7 @@ if (this.reveal) { Text(row.url).fontSize(14).fontColor($r('app.color.muted')).m
         if (this.screen !== 'home') {
           this.action(this.screen === 'web' ? this.t('关闭原页','Close site') : this.t('返回','Back'),() => this.back())
         }
+        if (this.screen !== 'downloads') this.action(this.t('下载','Downloads'), () => this.go('downloads'),false,this.phase === 'ready' && this.reveal)
         if (this.screen !== 'global') this.action(this.t('设置','Settings'), () => this.go('global'),false,this.phase === 'ready')
       }.backgroundColor($r('app.color.surface')).width('100%').padding(14)
       Divider().color($r('app.color.rule'))

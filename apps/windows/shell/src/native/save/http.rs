@@ -1,7 +1,7 @@
 //! Cancel the browser-owned request *before* the wire, then redeem exactly once using a
 //! fixed-purpose NF ticket client. Neither a WebView2 download URI nor a redirect is fetched.
 use super::*;
-use connector_app::download::{Ticket, TicketError, TicketEvent, TicketReader};
+use connector_app::download::{DownloadKind, Ticket, TicketError, TicketEvent, TicketReader};
 use std::{
     collections::{HashSet, hash_map::RandomState},
     hash::BuildHasher,
@@ -26,6 +26,11 @@ fn claim(raw: &str) -> bool {
 struct Job {
     owner: Weak<State>,
     epoch: u64,
+    // Once the native save target is accepted, only this application/server gate owns
+    // the transfer. Closing its source tab must not revoke an already admitted file.
+    authority: Rc<dyn Fn() -> bool>,
+    origin: String,
+    handed_off: Cell<bool>,
     item: Rc<Item>,
     reader: TicketReader,
     timer: Cell<usize>,
@@ -38,12 +43,14 @@ struct Job {
 }
 
 fn candidate(t: &State, raw: &str) -> bool {
-    raw.strip_prefix(t.mount.entry())
-        .and_then(|s| s.split_once('?'))
-        .is_some_and(|(route, q)| {
-            matches!(route, "api/fs/download" | "api/storage/export/download")
-                && q.split('&').any(|k| k.starts_with("ticket="))
-        })
+    let Some(relative) = raw.strip_prefix(t.mount.entry()) else {
+        return false;
+    };
+    let route = relative.split(['?', '#']).next().unwrap_or("");
+    matches!(route, "api/fs/download" | "api/storage/export/download")
+        || route
+            .strip_prefix("api/shares/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
 // Only this private source, constructed after WebView2 proves the real initiating main
@@ -208,22 +215,28 @@ fn begin(t: &Rc<State>, raw: &str, source: TicketSource) {
     if !t.interactive()
         || matches!(source, TicketSource::UnknownFrame) && !no_frames(t)
         || !current(t, epoch)
-        || !t.mount.resource(raw, false)
     {
         return;
     }
-    let Some(ticket) = Ticket::parse(t.mount.entry(), raw) else {
-        return;
-    };
-    let Some((server, route)) = t
-        .download_scope
-        .borrow()
-        .as_ref()
-        .map(|s| (s.server.clone(), s.proxy.download_route()))
+    // Exact shares are save-only responses, not trusted private documents/resources.
+    // Keep public_path closed; classification uses the shared canonical mount parser.
+    let Some(kind @ (DownloadKind::FsTicket | DownloadKind::ExportTicket | DownloadKind::Share)) =
+        DownloadKind::parse(t.mount.entry(), raw)
     else {
         return;
     };
-    if !claim(raw) {
+    let Some(ticket) = Ticket::parse(t.mount.entry(), raw) else {
+        return;
+    };
+    let Some((server, route, authority)) = t
+        .download_scope
+        .borrow()
+        .as_ref()
+        .map(|s| (s.server.clone(), s.proxy.download_route(), s.active.clone()))
+    else {
+        return;
+    };
+    if matches!(kind, DownloadKind::FsTicket | DownloadKind::ExportTicket) && !claim(raw) {
         return;
     }
     let Some(item) = Item::new(&server, "http", "download.bin".into(), None) else {
@@ -231,6 +244,11 @@ fn begin(t: &Rc<State>, raw: &str, source: TicketSource) {
     };
     let owner = Rc::downgrade(t);
     let fail = |code| finish(&owner, &item, Status::Failed, Some(code));
+    let Ok(origin) = url::Url::parse(t.mount.entry()).map(|u| u.origin().ascii_serialization())
+    else {
+        fail("DOWNLOAD_UNSUPPORTED_RESPONSE");
+        return;
+    };
     let Ok((proxy, credentials)) = route else {
         fail("DOWNLOAD_INTERRUPTED");
         return;
@@ -258,6 +276,9 @@ fn begin(t: &Rc<State>, raw: &str, source: TicketSource) {
     let job = Rc::new(Job {
         owner,
         epoch,
+        authority,
+        origin,
+        handed_off: Cell::new(false),
         item,
         reader,
         timer: Cell::new(timer),
@@ -289,7 +310,7 @@ pub(super) fn cancel_id(id: &str) -> bool {
     found
 }
 pub(super) fn cancel_owner(t: &State) {
-    for j in jobs(|j| std::ptr::eq(j.owner.as_ptr(), t)) {
+    for j in jobs(|j| std::ptr::eq(j.owner.as_ptr(), t) && !j.handed_off.get()) {
         j.stop(Status::Canceled, "DOWNLOAD_SOURCE_CLOSED");
     }
 }
@@ -333,11 +354,14 @@ impl Job {
         if self.created.elapsed() >= MAX_TIME {
             self.stop(Status::Failed, "DOWNLOAD_TIMEOUT");
         }
-        if owner.as_ref().is_none_or(|t| {
-            !authorized(t)
-                || t.doc.get() != self.epoch
-                || self.selecting.get() && !t.visible_bounds()
-        }) {
+        if !(self.authority)()
+            || (!self.handed_off.get()
+                && owner.as_ref().is_none_or(|t| {
+                    !authorized(t)
+                        || t.doc.get() != self.epoch
+                        || self.selecting.get() && !t.visible_bounds()
+                }))
+        {
             self.stop(Status::Canceled, "DOWNLOAD_SOURCE_CLOSED");
         }
         if self.busy.replace(true) {
@@ -419,6 +443,7 @@ impl Job {
                 if result.is_err() {
                     self.stop(Status::Failed, "DOWNLOAD_SAVE_FAILED");
                 } else {
+                    self.handed_off.set(true);
                     self.item.status.set(Status::Receiving);
                 }
             }
@@ -431,29 +456,26 @@ impl Job {
                     self.end(Status::Failed, Some(reason(e)));
                     return;
                 }
-                let Some(t) = owner.filter(|t| current(t, self.epoch)) else {
+                if !self.handed_off.get() || !(self.authority)() {
                     self.end(Status::Canceled, Some("DOWNLOAD_SOURCE_CLOSED"));
                     return;
-                };
+                }
                 self.item.status.set(Status::Checking);
                 let Some(mut staged) = self.staged.borrow_mut().take() else {
                     self.end(Status::Failed, Some("DOWNLOAD_SAVE_FAILED"));
                     return;
                 };
-                let origin = url::Url::parse(t.mount.entry())
-                    .ok()
-                    .map(|u| u.origin().ascii_serialization());
-                let checked = protection::allowed()
-                    && origin.is_some_and(|s| protection::scan(&staged, &s).is_ok());
+                let checked =
+                    protection::allowed() && protection::scan(&staged, &self.origin).is_ok();
                 let outcome = if let Some(stop) = self.stop.get() {
                     (stop.0, Some(stop.1))
-                } else if !current(&t, self.epoch) {
+                } else if !(self.authority)() {
                     (Status::Canceled, Some("DOWNLOAD_SOURCE_CLOSED"))
                 } else if !checked {
                     (Status::Failed, Some("DOWNLOAD_POLICY_BLOCKED"))
                 } else if staged
                     .commit_if(self.reader.received(), || {
-                        authorized(&t) && t.doc.get() == self.epoch && self.stop.get().is_none()
+                        (self.authority)() && self.stop.get().is_none()
                     })
                     .is_err()
                 {

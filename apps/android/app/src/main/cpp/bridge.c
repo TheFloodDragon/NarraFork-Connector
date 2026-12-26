@@ -110,6 +110,48 @@ JNIEXPORT jint JNICALL JNI_NAME(authenticate)(JNIEnv *env, jobject self, jlong h
     drop(&p); drop(&u); drop(&id); return rc;
 }
 
+/* Capture before the Kotlin executor can enqueue any secret operation. */
+JNIEXPORT jlong JNICALL JNI_NAME(authFence)(JNIEnv *env, jobject self, jlong h, jbyteArray server, jlong epoch) {
+    (void)self; Buffer id = {0}; uint64_t fence = 0;
+    if (h > 0 && epoch > 0 && take(env, server, NF_SERVER_ID_BYTES, 0, &id))
+        fence = nf_auth_fence((uint64_t)h, id.ptr, id.len, (uint64_t)epoch);
+    drop(&id); return fence <= UINT64_C(9007199254740991) ? (jlong)fence : 0;
+}
+
+JNIEXPORT jint JNICALL JNI_NAME(authenticateGuarded)(JNIEnv *env, jobject self, jlong h, jbyteArray server,
+        jlong epoch, jlong fence, jbyteArray user, jbyteArray pass, jboolean consent) {
+    (void)self; Buffer id = {0}, u = {0}, p = {0}; jint rc = -1;
+    if (h > 0 && epoch > 0 && fence > 0 && take(env, server, NF_SERVER_ID_BYTES, 0, &id)
+        && take(env, user, NF_USERNAME_MAX_BYTES, 0, &u) && take(env, pass, NF_PASSWORD_MAX_BYTES, 0, &p)) {
+        rc = nf_authenticate_guarded((uint64_t)h, id.ptr, id.len, (uint64_t)epoch, (uint64_t)fence,
+            u.ptr, u.len, p.ptr, p.len, consent == JNI_TRUE);
+    }
+    drop(&p); drop(&u); drop(&id); return rc;
+}
+
+JNIEXPORT jint JNICALL JNI_NAME(restoreGuarded)(JNIEnv *env, jobject self, jlong h, jbyteArray server,
+        jlong epoch, jlong fence, jbyteArray token, jboolean consent) {
+    (void)self; Buffer id = {0}, secret = {0}; jint rc = -1;
+    if (h > 0 && epoch > 0 && fence > 0 && take(env, server, NF_SERVER_ID_BYTES, 0, &id)
+        && take(env, token, NF_SESSION_BUFFER_BYTES, 0, &secret)) {
+        rc = nf_restore_guarded((uint64_t)h, id.ptr, id.len, (uint64_t)epoch, (uint64_t)fence,
+            secret.ptr, secret.len, consent == JNI_TRUE);
+    }
+    drop(&secret); drop(&id); return rc;
+}
+
+JNIEXPORT jint JNICALL JNI_NAME(webviewSessionGuarded)(JNIEnv *env, jobject self, jlong h, jbyteArray server,
+        jlong epoch, jlong fence, jbyteArray profile, jbyteArray mount, jbyteArray token, jboolean consent) {
+    (void)self; Buffer id = {0}, partition = {0}, root = {0}, secret = {0}; jint rc = -1;
+    if (h > 0 && epoch > 0 && fence > 0 && take(env, server, NF_SERVER_ID_BYTES, 0, &id)
+        && take(env, profile, NF_SERVER_ID_BYTES, 0, &partition) && take(env, mount, 8192, 0, &root)
+        && take(env, token, NF_SESSION_BUFFER_BYTES, 0, &secret)) {
+        rc = nf_webview_session_guarded((uint64_t)h, id.ptr, id.len, (uint64_t)epoch, (uint64_t)fence,
+            partition.ptr, partition.len, root.ptr, root.len, secret.ptr, secret.len, consent == JNI_TRUE);
+    }
+    drop(&secret); drop(&root); drop(&partition); drop(&id); return rc;
+}
+
 JNIEXPORT jint JNICALL JNI_NAME(mfa)(JNIEnv *env, jobject self, jlong h, jbyteArray server, jlong epoch,
         jint method, jbyteArray code, jboolean consent) {
     (void)self; Buffer id = {0}, c = {0}; jint rc = -1;
@@ -134,6 +176,74 @@ static jint secret_call(JNIEnv *env, jlong h, jbyteArray server, jlong epoch, jb
 JNIEXPORT jint JNICALL JNI_NAME(restore)(JNIEnv *env, jobject self, jlong h, jbyteArray id, jlong e,
         jbyteArray token, jboolean consent) {
     (void)self; return secret_call(env, h, id, e, token, consent, 0);
+}
+
+JNIEXPORT jint JNICALL JNI_NAME(webviewSession)(JNIEnv *env, jobject self, jlong h, jbyteArray server,
+        jlong epoch, jbyteArray profile, jbyteArray mount, jbyteArray token, jboolean consent) {
+    (void)self;
+    Buffer id = {0}, partition = {0}, root = {0}, secret = {0}; jint rc = -1;
+    if (epoch > 0 && take(env, server, NF_SERVER_ID_BYTES, 0, &id)
+        && take(env, profile, NF_SERVER_ID_BYTES, 0, &partition)
+        && take(env, mount, 8192, 0, &root)
+        && take(env, token, NF_SESSION_BUFFER_BYTES, 0, &secret)) {
+        rc = nf_webview_session((uint64_t)h, id.ptr, id.len, (uint64_t)epoch,
+            partition.ptr, partition.len, root.ptr, root.len, secret.ptr, secret.len, consent == JNI_TRUE);
+    }
+    drop(&secret); drop(&root); drop(&partition); drop(&id); return rc;
+}
+
+JNIEXPORT jint JNICALL JNI_NAME(startupRestore)(JNIEnv *env, jobject self, jlong h, jbyteArray server,
+        jlong epoch, jlong attempt, jbyteArray token) {
+    (void)self;
+    Buffer id = {0}, secret = {0}; jint rc = -1;
+    if (epoch > 0 && attempt > 0 && take(env, server, NF_SERVER_ID_BYTES, 0, &id)
+        && take(env, token, NF_SESSION_BUFFER_BYTES, 0, &secret)) {
+        rc = nf_startup_restore((uint64_t)h, id.ptr, id.len, (uint64_t)epoch, (uint64_t)attempt,
+            secret.ptr, secret.len);
+    }
+    drop(&secret); drop(&id); return rc;
+}
+
+JNIEXPORT jint JNICALL JNI_NAME(startupAuthenticate)(JNIEnv *env, jobject self, jlong h, jbyteArray server,
+        jlong epoch, jlong attempt, jbyteArray username, jbyteArray password) {
+    (void)self;
+    Buffer id = {0}, user = {0}, pass = {0}; jint rc = -1;
+    if (epoch > 0 && attempt > 0 && take(env, server, NF_SERVER_ID_BYTES, 0, &id)
+        && take(env, username, NF_USERNAME_MAX_BYTES, 0, &user)
+        && take(env, password, NF_PASSWORD_MAX_BYTES, 0, &pass)) {
+        rc = nf_startup_authenticate((uint64_t)h, id.ptr, id.len, (uint64_t)epoch, (uint64_t)attempt,
+            user.ptr, user.len, pass.ptr, pass.len);
+    }
+    drop(&pass); drop(&user); drop(&id); return rc;
+}
+
+JNIEXPORT jint JNICALL JNI_NAME(credentialsSaved)(JNIEnv *env, jobject self, jlong h, jbyteArray server,
+        jlong epoch, jboolean has_username, jboolean has_password, jboolean consent) {
+    (void)self;
+    Buffer id = {0}; jint rc = -1;
+    if (epoch > 0 && take(env, server, NF_SERVER_ID_BYTES, 0, &id)) {
+        rc = nf_credentials_saved((uint64_t)h, id.ptr, id.len, (uint64_t)epoch,
+            has_username == JNI_TRUE, has_password == JNI_TRUE, consent == JNI_TRUE);
+    }
+    drop(&id); return rc;
+}
+
+JNIEXPORT jint JNICALL JNI_NAME(cancelAuth)(JNIEnv *env, jobject self, jlong h, jbyteArray server, jlong epoch) {
+    (void)self;
+    Buffer id = {0}; jint rc = -1;
+    if (epoch > 0 && take(env, server, NF_SERVER_ID_BYTES, 0, &id))
+        rc = nf_cancel_auth((uint64_t)h, id.ptr, id.len, (uint64_t)epoch);
+    drop(&id); return rc;
+}
+
+JNIEXPORT jint JNICALL JNI_NAME(retireWebSession)(JNIEnv *env, jobject self, jlong h, jbyteArray server,
+        jlong epoch, jbyteArray fingerprint) {
+    (void)self; Buffer id = {0}, digest = {0}; jint rc = -1;
+    if (h > 0 && epoch > 0 && take(env, server, NF_SERVER_ID_BYTES, 0, &id)
+        && take(env, fingerprint, 32, 0, &digest) && digest.len == 32) {
+        rc = nf_retire_web_session((uint64_t)h, id.ptr, id.len, (uint64_t)epoch, digest.ptr, digest.len);
+    }
+    drop(&digest); drop(&id); return rc;
 }
 
 JNIEXPORT jint JNICALL JNI_NAME(cacheKey)(JNIEnv *env, jobject self, jlong h, jbyteArray id, jlong e,
