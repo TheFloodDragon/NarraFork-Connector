@@ -20,6 +20,20 @@ fn add(e: &Engine, name: &str) -> Value {
         json!({"op":"add","name":name,"url":format!("https://{name}.invalid/")}),
     )
 }
+fn drop_account_columns(db: &rusqlite::Connection) {
+    for column in [
+        "web_enabled",
+        "native_enabled",
+        "credential_source",
+        "credentials_saved",
+        "saved_credentials_source",
+        "startup_auto_login",
+        "web_session_authorized",
+    ] {
+        db.execute_batch(&format!("ALTER TABLE servers DROP COLUMN {column};"))
+            .unwrap();
+    }
+}
 fn set(e: &Engine, scope: &str, server: Option<&str>, patch: Value) {
     let mut r = json!({"op":"policy.get","scope":scope});
     if let Some(s) = server {
@@ -113,35 +127,99 @@ fn explicit_logout_preserves_settings_but_rotates_only_its_profile() {
 }
 
 #[test]
-fn web_login_cannot_be_overlaid_with_a_second_independent_native_identity() {
+fn web_and_native_entries_coexist_without_identity_and_cleanup_resets_their_history() {
     let d = tempfile::tempdir().unwrap();
     let e = Engine::open(d.path()).unwrap();
     let a = add(&e, "work");
     let id = a["id"].as_str().unwrap();
+    let epoch = a["authEpoch"].as_u64().unwrap();
     ok(&e, json!({"op":"connect","serverId":id}));
     ok(&e, json!({"op":"open","serverId":id}));
-    let epoch = a["authEpoch"].as_u64().unwrap();
-    assert_eq!(e.restore(id, epoch, b"synthetic", true), -7);
+    let web = e.server(id).unwrap();
+    assert!(web.web_enabled && !web.native_enabled);
+    assert!(!web.web_session_authorized);
+
+    // Reserving a second entry is allowed, but no interactive facts or /me grant exist.
+    assert_eq!(e.restore(id, epoch, b"nfs_fixture", true), -2);
+    let both = e.server(id).unwrap();
+    assert!(both.web_enabled && both.native_enabled);
+    assert_eq!(both.login_mode.as_deref(), Some("web"));
+    assert_eq!(both.profile, a["profile"]);
+    assert!(both.user_id.is_none() && both.verified_at.is_none());
+    assert!(both.credential_source.is_none() && both.saved_credentials_source.is_none());
+    assert!(!both.credentials_saved && !both.web_session_authorized);
+    let status = ok(&e, json!({"op":"service.status","serverId":id}));
+    assert_eq!(status["probe"], "deferred");
+    assert_eq!(status["verified"], false);
+    assert_eq!(status["loginState"], "locked");
     e.shutdown();
     drop(e);
+
     let e = Engine::open(d.path()).unwrap();
+    let remembered = e.server(id).unwrap();
+    assert!(remembered.web_enabled && remembered.native_enabled);
+    assert_eq!(remembered.profile, a["profile"]);
+    assert!(remembered.user_id.is_none() && remembered.credential_source.is_none());
     ok(&e, json!({"op":"connect","serverId":id}));
-    assert_eq!(e.authenticate(id, epoch, b"test", b"synthetic", true), -7);
-    let p = ok(&e, json!({"op":"logout","serverId":id}));
+    assert_eq!(e.authenticate(id, epoch, b"test", b"synthetic", true), -2);
+    assert!(e.server(id).unwrap().user_id.is_none());
+    assert_eq!(
+        ok(&e, json!({"op":"service.status","serverId":id}))["verified"],
+        false
+    );
+
+    // Seed historical receipts only, never a live proof, so cleanup must actually erase them.
+    {
+        let db = rusqlite::Connection::open(d.path().join("servers.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE servers SET user_id='historical-account',verified_at=1700000000000,
+             credential_source='webViewSession',credentials_saved=1,
+             saved_credentials_source='nativePassword',web_session_authorized=1 WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+    }
+    let historical = e.server(id).unwrap();
+    assert_eq!(
+        historical.credential_source.as_deref(),
+        Some("webViewSession")
+    );
+    assert!(historical.credentials_saved && historical.web_session_authorized);
+    assert_eq!(
+        ok(&e, json!({"op":"service.status","serverId":id}))["verified"],
+        false
+    );
+    let pending = ok(&e, json!({"op":"logout","serverId":id}));
+    assert_eq!(pending["authEpoch"], epoch + 1);
     assert_eq!(
         invoke(
             &e,
-            json!({"op":"cleaned","serverId":id,"profile":p["profile"],"authEpoch":p["authEpoch"]}),
+            json!({"op":"cleaned","serverId":id,"profile":pending["profile"],"authEpoch":pending["authEpoch"]}),
             true
         )["ok"],
         true
     );
+    let clean = e.server(id).unwrap();
+    assert_ne!(clean.profile, a["profile"]);
+    assert_eq!(clean.auth_epoch, epoch + 1);
+    assert!(!clean.web_enabled && !clean.native_enabled && !clean.web_session_authorized);
+    assert!(!clean.credentials_saved);
+    assert!(clean.login_mode.is_none() && clean.credential_source.is_none());
+    assert!(clean.saved_credentials_source.is_none());
+    assert!(clean.user_id.is_none() && clean.verified_at.is_none());
+
+    // Native-first then Web also coexists, and neither reservation invents an account.
     ok(&e, json!({"op":"connect","serverId":id}));
-    let n = p["authEpoch"].as_u64().unwrap();
-    assert_ne!(e.restore(id, n, b"synthetic", true), -7);
+    assert_eq!(e.restore(id, clean.auth_epoch, b"nfs_fixture", true), -2);
+    let opened = ok(&e, json!({"op":"open","serverId":id}));
+    assert_eq!(opened["webEnabled"], true);
+    assert_eq!(opened["nativeEnabled"], true);
+    assert_eq!(opened["loginMode"], "native");
+    assert_eq!(opened["userId"], Value::Null);
+    assert_eq!(opened["credentialSource"], Value::Null);
     assert_eq!(
-        invoke(&e, json!({"op":"open","serverId":id}), false)["error"],
-        "identityModeConflict"
+        ok(&e, json!({"op":"service.status","serverId":id}))["verified"],
+        false
     );
 }
 
@@ -456,13 +534,15 @@ fn legacy_manual_proxy_migrates_without_credentials() {
     let route = json!({"mode":"http","host":"proxy.example","port":8080});
     ok(&engine, json!({"op":"network.set","proxy":route}));
     drop(engine);
-    rusqlite::Connection::open(dir.path().join("servers.sqlite3"))
-        .unwrap()
-        .execute_batch(
+    {
+        let db = rusqlite::Connection::open(dir.path().join("servers.sqlite3")).unwrap();
+        drop_account_columns(&db);
+        db.execute_batch(
             "ALTER TABLE network_settings DROP COLUMN proxy_secret;
              ALTER TABLE servers DROP COLUMN verified_at; PRAGMA user_version=3;",
         )
         .unwrap();
+    }
     let upgraded = Engine::open(dir.path()).unwrap();
     assert_eq!(
         ok(&upgraded, json!({"op":"network.get"}))["activeProxy"],
@@ -524,6 +604,7 @@ fn existing_registry_migrates_with_direct_routing_and_preserves_profiles() {
     drop(engine);
     {
         let db = rusqlite::Connection::open(dir.path().join("servers.sqlite3")).unwrap();
+        drop_account_columns(&db);
         db.execute_batch("DROP TABLE network_settings; ALTER TABLE servers DROP COLUMN verified_at; PRAGMA user_version=2;")
             .unwrap();
     }
@@ -545,6 +626,7 @@ fn version_four_registry_adds_login_history_without_changing_existing_binding() 
     let id = server["id"].as_str().unwrap();
     drop(engine);
     let db = rusqlite::Connection::open(dir.path().join("servers.sqlite3")).unwrap();
+    drop_account_columns(&db);
     db.execute_batch("ALTER TABLE servers DROP COLUMN verified_at; PRAGMA user_version=4;")
         .unwrap();
     db.execute(
@@ -558,10 +640,13 @@ fn version_four_registry_adds_login_history_without_changing_existing_binding() 
     assert_eq!(current.user_id.as_deref(), Some("old-subject"));
     assert_eq!(current.login_mode.as_deref(), Some("web"));
     assert_eq!(current.verified_at, None);
+    assert!(current.web_enabled && !current.native_enabled);
+    assert!(!current.web_session_authorized && !current.credentials_saved);
+    assert!(current.credential_source.is_none() && current.saved_credentials_source.is_none());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        5
+        6
     );
     let listed = ok(&upgraded, json!({"op":"list"}));
     assert_eq!(listed[0]["loginState"], "locked");

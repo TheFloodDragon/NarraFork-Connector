@@ -30,8 +30,12 @@ try {
     } finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k,$saved[$k]) } }
     $archive = Join-Path $targetDir "$TargetTriple/release/libconnector_app.a"
     $nm = Join-Path $bin 'llvm-nm.exe'
-    $required = @('nf_open','nf_call','nf_call_native','nf_free','nf_close',
-                  'nf_authenticate','nf_mfa','nf_restore','nf_cache_key','nf_session_copy')
+    $required = @('nf_open','nf_open_with_proxy_key','nf_call','nf_call_native','nf_free','nf_close',
+                  'nf_authenticate','nf_mfa','nf_restore','nf_cache_key','nf_session_copy',
+                  'nf_startup_restore','nf_startup_authenticate','nf_credentials_saved','nf_cancel_auth',
+                  'nf_auth_fence','nf_authenticate_guarded','nf_restore_guarded',
+                  'nf_export_methods','nf_export_download','nf_reader_share_download',
+                  'nf_download_start','nf_download_status','nf_download_cancel','nf_download_release','nf_download_commit')
     $names = @(& $nm --defined-only --extern-only --just-symbol-name $archive | Where-Object { $_ -cmatch '^nf_' })
     if ($LASTEXITCODE -ne 0) { throw '[compile:rust] Cannot inspect release archive.' }
     foreach ($name in $required) { if ($names -cnotcontains $name) { throw "[compile:rust] Missing ABI symbol: $name" } }

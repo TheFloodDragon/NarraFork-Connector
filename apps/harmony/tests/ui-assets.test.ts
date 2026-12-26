@@ -9,7 +9,7 @@ const checker = join(workspace, 'apps/harmony/scripts/ui_assets.py');
 const manifestPath = join(workspace, 'apps/harmony/scripts/ui-assets.json');
 const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { files: string[]; source: string; destination: string };
 const expected = [
-  'desktop-tabs.css', 'desktop-tabs.js', 'downloads.css', 'downloads.js', 'hosted.js', 'index.html', 'model.js', 'mobile-host.js',
+  'account.js', 'desktop-tabs.css', 'desktop-tabs.js', 'downloads.css', 'downloads.js', 'hosted.js', 'index.html', 'model.js', 'mobile-host.js',
   'network.js', 'panes.js', 'policy.js', 'reader.js', 'shortcuts.css', 'shortcuts.js', 'settings.css', 'workbench.css', 'workbench.js',
   ...readdirSync(join(workspace, 'apps/ui/icons')).filter(name => name.endsWith('.svg')).map(name => `icons/${name}`).sort(),
 ].sort();
@@ -59,10 +59,10 @@ function fixture() {
 afterEach(() => { for (const path of temporary.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
 describe('Harmony local UI asset contract', () => {
-  test('manifest is the exact 64-file source set and includes the mobile host script', () => {
+  test('manifest is the exact 65-file source set and includes the mobile host script', () => {
     expect(manifest.source).toBe('apps/ui');
     expect(manifest.destination).toBe('entry/src/main/resources/rawfile/ui');
-    expect(manifest.files).toHaveLength(64);
+    expect(manifest.files).toHaveLength(65);
     expect([...manifest.files].sort()).toEqual(expected);
     expect(manifest.files.some(name => /(?:^|\/)(?:probe|tests)(?:\/|$)|(?:^|\/)LICENSE$/.test(name))).toBe(false);
     expect(manifest.files).toContain('mobile-host.js');
@@ -73,7 +73,7 @@ describe('Harmony local UI asset contract', () => {
     expect(run(workspace, '--source-only').status).toBe(0);
   });
 
-  test('all 64 staged paths and every byte exactly match source', () => {
+  test('all 65 staged paths and every byte exactly match source', () => {
     const root = fullAssetFixture();
     expect(run(root, '--require-staged').status).toBe(0);
     const bridge = join(root, 'apps/harmony/entry/src/main/resources/rawfile/ui/mobile-host.js');

@@ -140,6 +140,19 @@ test("save builds fresh home-only geometry with current focus and confirmed rati
   assert.equal(h.refreshes, 1); assert.equal(h.messages.length, 1);
 });
 
+test("core-verified web identities can identify panes and save their layout",async()=>{
+  const web={...a,loginMode:'web'},h=fixture({servers:[web],panes:[left]});renderMap(h.ctx);
+  assert.match(h.root.textContent,/Identity: owner/);await renderLayout(h.ctx);
+  assert.equal(h.button('Save current layout').disabled,false);await click(h,'Save current layout');
+  assert.equal(ops(h).filter(op=>op==='layout.save').length,1);
+});
+test("fixed adapter and provenance failures remain visible without disabling a usable source pane",()=>{
+  for(const [downloadReason,pattern] of [['DOWNLOAD_ADAPTER_UNAVAILABLE',/adapter could not initialize.*Reopen the source page/],['DOWNLOAD_UNVERIFIED_SOURCE',/top-level source page could not be verified.*Saving was refused/]]){
+    const h=fixture({panes:[{...left,downloadFailed:true,downloadReason}]});renderMap(h.ctx);
+    assert.match(h.root.textContent,pattern);assert.doesNotMatch(h.root.textContent,/Canceled|cancelled|canceled/);assert.equal(h.button('Focus pane: Office').disabled,false);
+    const stale=fixture({servers:[{...a,authEpoch:2}],panes:[{...left,downloadFailed:true,downloadReason}]});renderMap(stale.ctx);assert.doesNotMatch(stale.root.textContent,pattern);
+  }
+});
 test("historical bindings cannot identify or save panes without current native verification", async () => {
   for(const loginState of ['unverified','checking','offline','expired','mfa','mismatch','locked','webUnknown']){
     const server={...a,loginState,loginMode:loginState==='webUnknown'?'web':'native'};

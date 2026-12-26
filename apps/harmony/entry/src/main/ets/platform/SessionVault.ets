@@ -13,7 +13,7 @@ const REVISION: asset.Tag = asset.Tag.DATA_LABEL_NORMAL_1;
 const NOT_FOUND: number = 24000002;
 const DUPLICATED: number = 24000003;
 type IsCurrent = () => Promise<boolean>;
-enum Kind { Session, CacheKey, ProxyKey }
+enum Kind { Session, CacheKey, ProxyKey, AccountKey }
 
 class Slot {
   readonly alias: Uint8Array;
@@ -38,7 +38,7 @@ class Slot {
 function serverSlot(serverId: string, profile: string, epoch: number, kind: Kind): Slot {
   const scope = partitionKey(serverId, profile); // Logout matches exactly this label.
   if (!Number.isSafeInteger(epoch) || epoch <= 0) throw new Error('VAULT_INVALID_EPOCH');
-  const purpose = kind === Kind.Session ? 'session:' : 'cache-kek:';
+  const purpose = kind === Kind.Session ? 'session:' : kind === Kind.AccountKey ? 'account-kek:' : 'cache-kek:';
   return new Slot(kind, purpose + scope + ':' + epoch.toString(), scope);
 }
 
@@ -183,6 +183,25 @@ export async function forgetSession(serverId: string, profile: string, epoch: nu
 
 export async function cacheKey(serverId: string, profile: string, epoch: number, isCurrent: IsCurrent): Promise<Uint8Array> {
   return readOrCreateKey(serverSlot(serverId, profile, epoch, Kind.CacheKey), isCurrent);
+}
+
+// AccountVault encrypts the full pair outside Asset Store. This separate purpose holds only a 32-byte key.
+export async function accountKey(serverId: string, profile: string, epoch: number, isCurrent: IsCurrent): Promise<Uint8Array> {
+  return readOrCreateKey(serverSlot(serverId, profile, epoch, Kind.AccountKey), isCurrent);
+}
+
+// Restore must never interpret locked/failed IPC as absence or generate a replacement key for an existing file.
+export async function restoreAccountKey(serverId: string, profile: string, epoch: number, isCurrent: IsCurrent): Promise<Uint8Array | null> {
+  return readExact(serverSlot(serverId, profile, epoch, Kind.AccountKey), isCurrent);
+}
+
+export async function forgetAccountKey(serverId: string, profile: string, epoch: number, isCurrent: IsCurrent): Promise<void> {
+  const slot = serverSlot(serverId, profile, epoch, Kind.AccountKey);
+  const stamp = await revision(slot, isCurrent);
+  if (stamp === null) return;
+  if (!await live(isCurrent)) throw new Error('VAULT_STALE_SCOPE');
+  await eraseWrite(slot, stamp);
+  if (!await live(isCurrent)) throw new Error('VAULT_STALE_SCOPE');
 }
 
 /** Proxy settings belong to the app and survive per-server logout. The caller wipes the copy. */

@@ -202,6 +202,19 @@ pub fn forget_session(profile: &str) -> io::Result<()> {
     erase(profile, Slot::Session)
 }
 
+/// Subtractive WebView revocation must not delete a newer or independent native session.
+pub fn forget_session_matching(profile: &str, digest: &[u8; 32]) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+    let _guard = ProfileLock::acquire(profile)?;
+    if let Some(token) = load(profile, Slot::Session)? {
+        let actual: [u8; 32] = Sha256::digest(token.as_slice()).into();
+        if &actual == digest {
+            erase(profile, Slot::Session)?;
+        }
+    }
+    Ok(())
+}
+
 fn encode_login(user: &str, password: &str) -> io::Result<Zeroizing<Vec<u8>>> {
     let len = user.len().saturating_add(password.len()).saturating_add(6);
     if len > MAX
@@ -260,6 +273,82 @@ pub fn write_login(profile: &str, username: &str, password: &str, consent: bool)
 pub fn forget_login(profile: &str) -> io::Result<()> {
     let _guard = ProfileLock::acquire(profile)?;
     erase(profile, Slot::Login)
+}
+
+/// Save only a freshly verified native session. A complete login and its session are
+/// written and read back under one cross-process profile lock; callers may publish
+/// credentials_saved only after this returns. None preserves an existing login.
+pub fn save_verified(
+    profile: &str,
+    token: &[u8],
+    login: Option<(&str, &str, bool)>,
+) -> io::Result<bool> {
+    let _guard = ProfileLock::acquire(profile)?;
+    commit_verified(&mut NativeVault(profile), token, login)
+}
+
+trait VerifiedVault {
+    fn read(&mut self, slot: Slot) -> io::Result<Option<Zeroizing<Vec<u8>>>>;
+    fn write(&mut self, slot: Slot, value: Option<&[u8]>) -> io::Result<()>;
+}
+struct NativeVault<'a>(&'a str);
+impl VerifiedVault for NativeVault<'_> {
+    fn read(&mut self, slot: Slot) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        load(self.0, slot)
+    }
+    fn write(&mut self, slot: Slot, value: Option<&[u8]>) -> io::Result<()> {
+        match value {
+            Some(value) => store(self.0, slot, value),
+            None => erase(self.0, slot),
+        }
+    }
+}
+fn commit_verified(
+    vault: &mut impl VerifiedVault,
+    token: &[u8],
+    login: Option<(&str, &str, bool)>,
+) -> io::Result<bool> {
+    if token.is_empty() || token.len() > MAX || !token.iter().all(u8::is_ascii_graphic) {
+        return Err(bad_blob());
+    }
+    // Validate before writing either slot. Never persist a username alone.
+    let wanted_login = login
+        .filter(|(_, _, consent)| *consent)
+        .map(|(user, password, _)| encode_login(user, password))
+        .transpose()?;
+    let previous_session = vault.read(Slot::Session)?;
+    let previous_login = vault.read(Slot::Login)?;
+    // A corrupt old pair is not silently relabeled as saved credentials.
+    if let Some(old) = &previous_login {
+        decode_login(old)?;
+    }
+    let desired_login = if login.is_some() {
+        wanted_login.as_deref().map(Vec::as_slice)
+    } else {
+        previous_login.as_deref().map(Vec::as_slice)
+    };
+    let result = (|| {
+        vault.write(Slot::Session, Some(token))?;
+        if login.is_some() {
+            vault.write(Slot::Login, desired_login)?;
+        }
+        if vault.read(Slot::Session)?.as_deref().map(Vec::as_slice) != Some(token)
+            || vault.read(Slot::Login)?.as_deref().map(Vec::as_slice) != desired_login
+        {
+            return Err(io::Error::other("verified credentials were not confirmed"));
+        }
+        Ok(desired_login.is_some())
+    })();
+    if result.is_err() {
+        // WinCred has no multi-target transaction. Roll back both slots while still
+        // holding the lock; failed rollback remains an error, never a saved fact.
+        let _ = vault.write(
+            Slot::Session,
+            previous_session.as_deref().map(Vec::as_slice),
+        );
+        let _ = vault.write(Slot::Login, previous_login.as_deref().map(Vec::as_slice));
+    }
+    result
 }
 
 fn random_bytes(len: usize) -> io::Result<Zeroizing<Vec<u8>>> {
@@ -344,6 +433,103 @@ mod tests {
                 == io::ErrorKind::PermissionDenied
         );
     }
+    #[derive(Default)]
+    struct MemoryVault {
+        session: Option<Zeroizing<Vec<u8>>>,
+        login: Option<Zeroizing<Vec<u8>>>,
+        writes: usize,
+        fail_write: Option<usize>,
+        corrupt_confirmation: bool,
+    }
+    impl VerifiedVault for MemoryVault {
+        fn read(&mut self, slot: Slot) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+            if self.corrupt_confirmation && self.writes == 2 && matches!(slot, Slot::Session) {
+                return Ok(Some(Zeroizing::new(b"nfs_wrong_confirmation".to_vec())));
+            }
+            let value = match slot {
+                Slot::Session => &self.session,
+                Slot::Login => &self.login,
+                _ => unreachable!(),
+            };
+            Ok(value.as_ref().map(|v| Zeroizing::new(v.to_vec())))
+        }
+        fn write(&mut self, slot: Slot, value: Option<&[u8]>) -> io::Result<()> {
+            self.writes += 1;
+            if self.fail_write == Some(self.writes) {
+                return Err(io::Error::other("fixture write failure"));
+            }
+            let target = match slot {
+                Slot::Session => &mut self.session,
+                Slot::Login => &mut self.login,
+                _ => unreachable!(),
+            };
+            *target = value.map(|v| Zeroizing::new(v.to_vec()));
+            Ok(())
+        }
+    }
+    #[test]
+    fn verified_pair_and_session_are_confirmed_together_without_reading_windows_vault() {
+        let mut vault = MemoryVault::default();
+        assert_eq!(
+            commit_verified(&mut vault, b"nfs_fixture", Some(("user", "password", true))).unwrap(),
+            true
+        );
+        let (user, password) = decode_login(vault.login.as_ref().unwrap()).unwrap();
+        assert_eq!(user.as_str(), "user");
+        assert_eq!(password.as_str(), "password");
+        assert_eq!(vault.session.as_ref().unwrap().as_slice(), b"nfs_fixture");
+        assert_eq!(
+            commit_verified(&mut vault, b"nfs_web_session", None).unwrap(),
+            true
+        );
+        assert!(vault.login.is_some()); // candidate cannot synthesize or discard the password pair
+        assert_eq!(
+            commit_verified(
+                &mut vault,
+                b"nfs_no_save",
+                Some(("user", "password", false))
+            )
+            .unwrap(),
+            false
+        );
+        assert!(vault.login.is_none());
+    }
+    #[test]
+    fn partial_write_or_failed_readback_never_reports_saved_and_rolls_back_both_slots() {
+        for readback in [false, true] {
+            let old_login = encode_login("old-user", "old-password").unwrap();
+            let mut vault = MemoryVault {
+                session: Some(Zeroizing::new(b"nfs_old".to_vec())),
+                login: Some(old_login.clone()),
+                fail_write: (!readback).then_some(2),
+                corrupt_confirmation: readback,
+                ..Default::default()
+            };
+            assert!(
+                commit_verified(
+                    &mut vault,
+                    b"nfs_new",
+                    Some(("new-user", "new-password", true))
+                )
+                .is_err()
+            );
+            assert_eq!(vault.session.as_ref().unwrap().as_slice(), b"nfs_old");
+            assert_eq!(
+                vault.login.as_ref().unwrap().as_slice(),
+                old_login.as_slice()
+            );
+        }
+    }
+    #[test]
+    fn partial_or_malformed_saved_credentials_never_start_a_verified_commit() {
+        let mut vault = MemoryVault::default();
+        assert!(commit_verified(&mut vault, b"nfs_fixture", Some(("user", "", true))).is_err());
+        assert_eq!(vault.writes, 0);
+        vault.login = Some(Zeroizing::new(b"legacy-password-only".to_vec()));
+        assert!(commit_verified(&mut vault, b"nfs_fixture", None).is_err());
+        assert_eq!(vault.writes, 0);
+    }
+
     struct TestProfile(String);
     impl TestProfile {
         fn new() -> Self {

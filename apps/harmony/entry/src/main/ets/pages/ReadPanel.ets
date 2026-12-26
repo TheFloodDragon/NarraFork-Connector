@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
-import { Connector, Inbox, InboxItem, NoticeBinding, NoticeRoute, ReaderBlock, ReaderPage, ReaderPane, ReaderRow, RecentNarrator, Server, displayLeaseMs, lockedPage, noticeCategory } from '../host/Connector';
+import { Connector, Inbox, InboxItem, NoticeBinding, NoticeRoute, OnlineShare, ReaderBlock, ReaderPage, ReaderPane, ReaderRow, RecentNarrator, Server, displayLeaseMs, lockedPage, noticeCategory } from '../host/Connector';
+import { downloads } from '../platform/DownloadHost';
 import { syncDeviceNotices } from '../host/NoticeDelivery';
 import { host } from '../host/SessionHost';
 import { text } from '../host/Appearance';
@@ -16,6 +17,7 @@ export struct ReadPanel {
   claimInitial: (id: string, narrator: string, seq: number) => boolean = (_id: string, _narrator: string, _seq: number) => false;
   openChecked: (route: NoticeRoute) => void = (_route: NoticeRoute) => {};
   openSite: () => void = () => {};
+  openDownloads: () => void = () => {};
   @StorageLink('nfPrivateVisible') @Watch('reset') reveal: boolean = false;
   @StorageLink('nfLocale') locale: string = 'system';
   @State private name: string = '';
@@ -241,6 +243,24 @@ export struct ReadPanel {
     return until !== null && until * 1000 > Date.now() ? date + this.t(' · 跟踪至 ',' · Tracking until ') + new Date(until * 1000).toLocaleString() : date;
   }
   private block(block: ReaderBlock): string { return block.kind === 'text' ? (block.text || '') : (block.kind === 'tool' ? this.t('工具活动','Tool activity') : this.t('未支持的消息块','Unsupported block')); }
+  private sharesFor(row: ReaderRow): OnlineShare[] {
+    if (!this.reveal || this.page.source !== 'online' || !['online','syncing'].includes(this.page.status) || displayLeaseMs(this.page,Date.now()) <= 0) return [];
+    return (this.page.onlineShares || []).filter(share => share.messageId === row.id);
+  }
+  private async downloadShare(share: OnlineShare): Promise<void> {
+    const core = this.readerCore, owner = this.readerOwner, pane = this.pane, gen = this.generation, id = this.serverId;
+    if (!core || !owner || !pane || this.busy || !this.active(gen,id) || host.core !== core || this.page.source !== 'online' ||
+        displayLeaseMs(this.page,Date.now()) <= 0 || !(this.page.onlineShares || []).some(item => item.handle === share.handle)) return;
+    this.busy = true; this.message = '';
+    this.page.onlineShares = (this.page.onlineShares || []).filter(item => item.handle !== share.handle); // A one-use click; retry by reading a fresh page.
+    const live = (): boolean => this.active(gen,id) && this.pane === pane && host.core === core;
+    try {
+      await downloads.startPrepared(owner,(fd: number, limit: number, admitted: () => boolean): Promise<string> =>
+        core.readerShareDownload(owner,pane.narratorId,share.handle,fd,limit,() => live() && admitted()),'download.bin');
+      if (live()) this.message = this.t('分享文件已加入原生下载列表；完成后选择保存位置。','Share file added to native downloads; choose a save location when it is ready.');
+    } catch { if (live()) this.message = this.t('分享文件未能开始下载。引用可能过期或权限已变化，请重新读取在线页。','The share download could not start. Its reference may have expired or access changed; read a fresh online page.'); }
+    finally { if (live()) this.busy = false; }
+  }
   @Builder
   action(label: string, click: () => void, enabled: boolean = true) {
     Button(label,{ type: ButtonType.Normal }).fontSize(14).borderRadius(7).backgroundColor($r('app.color.tint')).fontColor($r('app.color.signal')).enabled(enabled && this.selected && !this.busy).onClick(click)
@@ -274,6 +294,7 @@ Text(this.kind(item.kind, item.detail)).fontColor($r('app.color.ink')).layoutWei
           this.action(this.t('读取最新页','Read latest page'), () => this.read(false), this.reveal && this.validNarrator(this.name.trim()))
           this.action(this.t('读取更早一页','Read earlier page'), () => this.read(true), this.reveal && this.page.beforeSeq !== null)
           this.action(this.t('打开在线原页','Open original site'), () => this.openSite(), this.reveal)
+          this.action(this.t('查看原生下载','Native downloads'), () => this.openDownloads(), this.reveal)
         }
         if (this.reveal && this.preparedUnread.length > 0) {
           Text(this.t('已完成未读','Completed unread')).fontSize(17).fontColor($r('app.color.ink'))
@@ -303,6 +324,9 @@ Text(this.kind(item.kind, item.detail)).fontColor($r('app.color.ink')).layoutWei
             Column({ space: 5 }) {
               Text(row.role + (row.time === null ? '' : '  /  ' + row.time)).fontWeight(FontWeight.Medium).fontSize(13).fontColor($r('app.color.muted'))
               ForEach(row.blocks, (b: ReaderBlock) => { Text(this.block(b)).width('100%').fontSize(16).fontColor($r('app.color.ink')).copyOption(CopyOptions.InApp) }, (_b: ReaderBlock, i: number): string => i.toString())
+              ForEach(this.sharesFor(row),(share: OnlineShare) => {
+                this.action(this.t('下载分享文件','Download shared file'),() => this.downloadShare(share),this.reveal)
+              },(share: OnlineShare): string => share.handle.toString())
             }.alignItems(HorizontalAlign.Start).padding(12).width('100%').borderRadius(10)
             .backgroundColor(row.role === 'user' ? $r('app.color.tint') : $r('app.color.surface'))
           }, (row: ReaderRow): string => JSON.stringify([row.stream,row.id]))

@@ -7,7 +7,7 @@
   let prefs=M.appearance({}), language='en';
   if (!native) { try { prefs=M.appearance(JSON.parse(localStorage.getItem(previewKey) || '{}')); } catch { /* File previews may reject storage. */ } }
   const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], query:'', known:false, panesKnown:false, loadError:null, paneError:null, ratio:50, focus:null, view:0, load:0, refreshing:0, disposers:[], settingsView:{},mobileHistory:[],
-    editionKnown:!native,standalone:false,mobile:null,editionError:null,hosted:null,hostedError:null,hostedActionError:null,hostedBusy:null};
+    editionKnown:!native,standalone:false,mobile:null,editionError:null,hosted:null,hostedError:null,hostedActionError:null,hostedBusy:null,accountRevision:0};
   let announcement, redrawQueued=false, actionBusy=false, dialogResolve=null, dialogOrigin=null, modalEpoch=0;
   const hostedWatchers=new Set();
   let editionRead=null,hostedTimer,hostedReading=null,hostedSerial=0,hostedSync=null,hostedSyncAgain=false,hostedSyncAt=0,hostedRegistryKey=null,hostedRail=null;
@@ -61,7 +61,7 @@
     layout_revision_conflict:['布局已变化。请刷新后重新查看。','The layout has changed. Refresh to review it again.'],
     operationNotAllowed:['此版本的原生宿主尚未提供该操作。','This operation is not available in this native host.'],
     nativeGestureRequired:['需要从原生窗口发起此操作。','Start this action from the native window.'],
-    identityModeConflict:['本站正使用另一种登录方式。继续使用当前方式，或先明确退出账号再切换。','This site is using a different sign-in method. Keep that method, or explicitly sign out before switching.'],
+    identityModeConflict:['当前会话身份不一致。请核对账号，必要时注销旧账号后重试。','The current session identities do not match. Check the account and sign out of the old account if needed before retrying.'],
     invalidCoreReply:['宿主返回了无法识别的数据，未显示结果。','The host returned unrecognized data. No result is shown.'],
     hostUnavailable:['本机宿主没有响应。请重试或重启连接器。','The native host did not respond. Retry or restart the connector.'],
     busy:['另一项操作正在处理中。','Another operation is in progress.'],
@@ -107,7 +107,7 @@
   function status(s) {return s.cleanup ? t('待清理','Cleanup pending') : state.standalone ? s.selected?t('已连接','Connected'):t('等待自动连接','Awaiting automatic connection') : s.selected ? t('已选连接','Selected') : t('未选连接','Not selected');}
   const loginLabels={locked:['设备已锁定','Device locked'],cleanup:['正在清理账号','Clearing account'],disconnected:['已断开 · 待核验','Disconnected · unverified'],offline:['离线 · 待核验','Offline · unverified'],checking:['正在核验','Checking identity'],verified:['已登录 · 已核验','Signed in · verified'],unverified:['身份待核验','Identity unverified'],webUnknown:['已选择网页登录 · 状态待核验','Web sign-in selected · state unknown'],signedOut:['未登录','Not signed in'],mfa:['需完成额外验证','Complete additional verification'],expired:['核验已失效 · 请重新验证','Verification expired · verify again'],unavailable:['暂时无法核验','Verification unavailable'],mismatch:['身份冲突 · 请先清理旧账号','Identity mismatch · clear the old account']};
   const loginStatus = s=>nameOf(loginLabels[s.loginState] || loginLabels.unverified);
-  const loginMode = s=>s.loginMode==='web'?t('原站网页登录','Original-site web sign-in'):s.loginMode==='native'?t('原生登录 · 同站 /me 核验','Native sign-in · same-site /me'):t('未选择登录方式','No sign-in method selected');
+  const loginMode = s=>s.loginMode==='web'?t('原站网页登录 · 原生 /me 核验','Original-site web sign-in · native /me'):s.loginMode==='native'?t('原生登录 · 同站 /me 核验','Native sign-in · same-site /me'):t('未选择登录方式','No sign-in method selected');
   const account = s=>M.verifiedIdentity(s)?`${s.userId} · ${loginStatus(s)}`:loginStatus(s);
   const boundAccount = s=>s.userId&&!['locked','cleanup','mismatch'].includes(s.loginState)?s.userId:t('无可展示的身份','No identity available');
   function verifiedTime(s){return Number.isSafeInteger(s.verifiedAt)&&s.verifiedAt>0?new Intl.DateTimeFormat(language,{dateStyle:'medium',timeStyle:'short'}).format(s.verifiedAt):t('尚无成功核验','No successful verification');}
@@ -319,7 +319,7 @@
       const [ss,pp,geometry]=await Promise.allSettled([call('list').then(serverSnapshot),call('panes').then(M.panes),call('paneGeometry')]);
       if(ticket!==state.load||document.hidden)return;
       const records=ss.status==='fulfilled'?ss.value:[],next=records.find(s=>s.id===state.selected) || records[0] || null;
-      const identity=s=>s?JSON.stringify([s.id,s.profile??null,s.authEpoch,s.userId,s.selected,s.cleanup,s.url]):null;
+      const identity=s=>s?JSON.stringify([s.id,s.profile??null,s.authEpoch,s.userId,s.selected,s.cleanup,s.url,s.loginMode,s.loginState]):null;
       const privateChanged=(state.screen==='inbox'||state.screen==='server'&&['reader','inbox','assets'].includes(state.tab))&&identity(previous)!==identity(next);
       // A changed identity retires private views; global editors and the service form are not rebuilt by polling.
       if(privateChanged)dispose();
@@ -827,7 +827,7 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     const ticket=state.view,record=el('div','hosted-record');root.append(record);let key,releaseRecord;
     const update=()=>{
       if(ticket!==state.view||record.parentNode!==root)return;
-      const s=managedServer(),next=JSON.stringify(s);if(next===key)return;key=next;releaseRecord?.();record.replaceChildren();
+      const s=managedServer(),next=JSON.stringify([s,state.accountRevision]);if(next===key)return;key=next;releaseRecord?.();record.replaceChildren();
       if(!s){record.append(note(state.loadError?error(state.loadError):t('服务就绪后，本机宿主会自动注册并连接工作页，无需添加服务器。','The local host registers and connects the work page when ready; no server needs to be added.'),state.loadError?'error':''));return;}
       if(s.cleanup){record.append(note(t('本站分区待清理，工作页和私有数据暂不可用。','This site is pending cleanup. Its work page and private data are unavailable.'),'warning'));return;}
       releaseRecord=drawServer(record,s);
@@ -836,7 +836,7 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
   }
   function facts(pairs){const f=el('dl','facts');for(const [k,v] of pairs)f.append(el('dt',null,k),el('dd',null,v));return f;}
   function drawServer(root,s){
-    const controls=[],track=b=>{controls.push(b);return b;};
+    const controls=[],cleanups=[],track=b=>{controls.push(b);return b;};
     if(!state.standalone){
       const head=$('head-actions');
       if(state.mobile){
@@ -852,7 +852,7 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     const details=section(t('连接信息','Connection details'));details.classList.add('surface-card');
     if(!state.standalone)details.firstChild.append(button(t('重命名','Rename'),'pencil',()=>serverDialog(s),'icon-btn',true));
     details.append(facts([[t('挂载地址','Mount address'),s.url],[t('连接选择','Connection selection'),status(s)],
-      [t('登录状态','Sign-in state'),account(s)],[t('身份来源','Identity source'),loginMode(s)],
+      [t('登录状态','Sign-in state'),account(s)],[t('登录入口','Sign-in entry'),loginMode(s)],
       [t('历史绑定（不是登录凭据）','Historical binding (not a sign-in grant)'),boundAccount(s)],
       [t('最近成功核验','Last successful verification'),verifiedTime(s)]]),
       el('p','subtle',t('已选连接、站点可达和历史绑定都不代表当前账号已验证。','Selection, site availability and a historical binding do not verify the current account.')));
@@ -874,17 +874,19 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     grid.append(web);
     const auth=section(t('账号与验证','Account and verification'));auth.classList.add('surface-card');
     auth.append(el('p','status-note',account(s)),el('p','subtle',t('密码和验证码仅在原生窗口或原站输入。','Enter passwords and verification codes only in the native dialog or on the original site.')));
-    if(s.loginMode==='web'&&(!state.mobile||state.mobile.web))auth.append(note(t('当前宿主无法可靠核验原页登录状态。请打开原页查看；不会读取或复制页面凭据。','This host cannot reliably verify the original page’s sign-in state. Check the original site; page credentials are not read or copied.')));
+    if(s.loginMode==='web'&&(!state.mobile||state.mobile.web))auth.append(note(t('已验证的网页登录会话可在同服原生功能中复用；每个会话仍由核心独立核验。','A verified website session can be reused by native features on this server; each session is still independently checked by the core.')));
     if(s.loginState==='expired')auth.append(note(t('本机核验或验证码挑战已失效，不代表服务端凭据自然到期。请由本人重新验证。','The local verification or MFA challenge has expired; this does not prove natural server-token expiry. Verify again explicitly.')));
     const accountActions=el('div','actions');
     if(state.mobile?.nativeNavigation) {
       accountActions.append(track(button(t('登录与验证','Sign in and verify'),'key-round',()=>navigateNative('auth',s.id))));
     } else if(!state.mobile) {
-      for(const [op,img,label] of [['nativeLogin','key-round',t('登录','Sign in')],['nativeRestore','shield-check',t('验证已存会话','Verify saved session')]])
-        accountActions.append(track(button(label,img,()=>authAction(op,s))));
+      for(const [op,img,label] of [['nativeLogin','key-round',t('登录','Sign in')],['nativeRestore','shield-check',t('验证已存会话','Verify saved session')],['nativeSyncWeb','refresh-cw',t('同步网页登录','Sync website sign-in')]]) {
+        const b=track(button(label,img,()=>authAction(op,s)));b.disabled=!s.selected;accountActions.append(b);
+      }
     }
-    auth.append(accountActions);grid.append(auth);
-    const signOut=button(t('退出此账号','Sign out of this account'),'log-out',()=>serverAction('logout',s),'btn danger');
+    const accountSettings=el('div','section');auth.append(accountActions,accountSettings);grid.append(auth);
+    delegate(globalThis.NFAccount?.renderAccount,accountSettings,s,{onDispose:f=>{if(typeof f==='function')cleanups.push(f);}});
+    const signOut=button(t('注销并清理此账号','Sign out and clear this account'),'log-out',()=>serverAction('logout',s),'btn danger');
     if(state.standalone)accountActions.append(signOut);
     else {
       const manage=section(t('管理此服务器','Manage this server'));manage.classList.add('surface-card');
@@ -896,7 +898,8 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
       manage.append(managementActions);grid.append(manage);
     }
     const update=()=>{for(const b of controls)b.disabled=!s.selected||state.standalone&&(!managedReady(s)||Boolean(state.hostedBusy));};
-    const unwatch=state.standalone?watchHosted(update):()=>{};update();return unwatch;
+    const unwatch=state.standalone?watchHosted(update):()=>{};update();
+    const disposeAccount=()=>{unwatch();for(const f of cleanups.splice(0))f();const at=state.disposers.indexOf(disposeAccount);if(at>=0)state.disposers.splice(at,1);};state.disposers.push(disposeAccount);return disposeAccount;
   }
   async function serverAction(op,s,extra={}) {
     const now=selected();if(!native || !state.editionKnown || !s || !now || now.id!==s.id || now.authEpoch!==s.authEpoch || now.cleanup || state.standalone&&['connect','disconnect','remove','rename','add'].includes(op))return;
@@ -939,10 +942,16 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     keyBindings=Object.fromEntries(Object.entries(defaults).map(([key,value])=>[key,settings?.[key]?.value ?? value]));
   }
   async function authAction(op,s,method) {
-    if(actionBusy||!s.selected||s.cleanup||selected()?.id!==s.id||state.standalone&&!managedReady(s))return;actionBusy=true;
+    if(actionBusy||!s.selected||s.cleanup||selected()?.id!==s.id||selected()?.authEpoch!==s.authEpoch||state.standalone&&!managedReady(s))return;actionBusy=true;
     let outcome;try{const data=await call(op,{serverId:s.id,...(method?{method}:{})});outcome=data?.status;}catch(e){warn(e);}finally{actionBusy=false;if(state.standalone)await syncHostedRegistry(true);else await refresh();}
     if(document.hidden||selected()?.id!==s.id||selected()?.authEpoch!==s.authEpoch)return;
-    if(outcome==='mfa')mfaDialog(s);else if(outcome==='originalSite')notify('请在原页完成登录。','Complete sign-in on the original site.');else if(outcome==='verified')notify('宿主已验证身份。','The native host verified the identity.');else if(outcome==='cancelled')notify('登录已取消。','Sign-in cancelled.');
+    if(outcome==='mfa')mfaDialog(s);
+    else if(outcome==='originalSite') {
+      if(op==='nativeSyncWeb')notify('请先打开本站原页并完成登录，再重试同步。','Open this server’s original page and sign in before retrying sync.');
+      else notify('请在原页完成登录。','Complete sign-in on the original site.');
+    }else if(outcome==='syncing')notify('已安排原页会话核验，尚未确认登录。请等待原生核验结果。','Original-page session verification was scheduled; sign-in is not yet confirmed. Wait for the native result.');
+    else if(outcome==='verified')notify('宿主已验证身份。','The native host verified the identity.');
+    else if(outcome==='cancelled')notify('登录已取消。','Sign-in cancelled.');
   }
   async function diagnosticsDialog(){
 if(state.screen!=='settings'||state.selected!==null)return;
@@ -1072,6 +1081,7 @@ if(prefs.shortcutMode!=='disabled'&&e.isTrusted&&!e.isComposing&&e.keyCode!==229
   window.addEventListener('connector:open-downloads',openDownloads);
   window.addEventListener('connector:tabs-changed',refreshMobileTabs);
   window.addEventListener('connector:servers-changed',refreshMobileServers);
+  window.addEventListener('connector:download-failed',async()=>{if(!native)return;await openDownloads();if(!document.hidden)notify('下载未保存。请在下载中心查看原因并从来源页重试。','The download was not saved. Check the reason in Download center and retry from the source page.');});
   window.addEventListener('connector:download-started',()=>{if(document.hidden)return;const b=$('downloads-top');b.classList.remove('download-arrival');void b.offsetWidth;b.classList.add('download-arrival');});
   window.addEventListener('connector:shortcut-unavailable',()=>notify('此页面未提供该操作。','This page does not expose that action.'));
   // Focus can move to a native child view without the manager window leaving the screen.
@@ -1080,6 +1090,7 @@ if(prefs.shortcutMode!=='disabled'&&e.isTrusted&&!e.isComposing&&e.keyCode!==229
     let readerHidden=false,settingsHidden=false;
     // Focus can precede the native /me and item checks. The event carries no target.
     window.addEventListener('connector:notice-ready',consumeNotice);
+    window.addEventListener('connector:account-changed',()=>{++state.accountRevision;refresh();});
     $('dialog').addEventListener('close',()=>{if(rerunNotice)consumeNotice();});
     const refreshVisible=()=>{
       if(document.hidden){clearTimeout(hostedTimer);return;}

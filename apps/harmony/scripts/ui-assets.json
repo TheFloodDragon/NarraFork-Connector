@@ -3,6 +3,7 @@
   "source": "apps/ui",
   "destination": "entry/src/main/resources/rawfile/ui",
   "files": [
+    "account.js",
     "desktop-tabs.css",
     "desktop-tabs.js",
     "downloads.css",

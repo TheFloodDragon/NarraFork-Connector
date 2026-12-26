@@ -3,13 +3,18 @@ import { preferences } from '@kit.ArkData';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { commonEventManager } from '@kit.BasicServicesKit';
 import { deviceUnlocked } from '../platform/UnlockGate';
-import { proxySettingsKey } from '../platform/SessionVault';
+import { proxySettingsKey, restoreSession, saveSession } from '../platform/SessionVault';
+import { AccountScope, clearAccountFiles, restoreAccount } from '../platform/AccountVault';
+import { downloads } from '../platform/DownloadHost';
+import { StartupLogin, StartupPair, StartupVault } from './StartupLogin';
 import { connection } from '@kit.NetworkKit';
 import nfHost from 'libnf_host.so';
-import { Bridge, Connector, DeviceFacts, Isolation, Policy, validId } from './Connector';
+import { Bridge, Connector, DeviceFacts, Isolation, Policy, Server, validId } from './Connector';
 import { canOpenPersistentPartition, clearPersistentPartition } from '../web/PersistentPartition';
 import { clearServerAssets, clearServerNotifications, notificationPermission, setNotificationForeground } from '../platform/NativePlatform';
 import { clearPendingNoticeRoute, reconcileDeviceNoticeSettings, syncDeviceNotices } from './NoticeDelivery';
+
+interface SystemPickerLease { current(): boolean; finish(): Promise<void>; }
 
 class NativeBridge implements Bridge {
   async open(dir: string): Promise<string> {
@@ -25,7 +30,7 @@ class NativeBridge implements Bridge {
 }
 class SiteIsolation implements Isolation {
   private store: preferences.Preferences;
-  constructor(store: preferences.Preferences) { this.store = store; }
+  constructor(store: preferences.Preferences, private ctx: common.UIAbilityContext) { this.store = store; }
   private key(id: string, profile: string): string {
     if (!validId(id) || !validId(profile)) throw new Error('INVALID_PARTITION');
     return 'new:' + id + ':' + profile;
@@ -41,8 +46,28 @@ class SiteIsolation implements Isolation {
   async forgetProof(id: string, profile: string): Promise<void> {
     await this.store.delete(this.key(id, profile)); await this.store.flush();
   }
-  clearSecrets(id: string, profile: string): Promise<void> { return clearServerAssets(id, profile); }
+  async clearSecrets(id: string, profile: string): Promise<void> {
+    await downloads.revoke(id);
+    let erased = true;
+    try { await clearAccountFiles(this.ctx,id,profile); } catch { erased = false; }
+    try { await clearServerAssets(id,profile); } catch { erased = false; }
+    if (!erased) throw new Error('ACCOUNT_ERASE_PENDING');
+  }
   clearAlerts(id: string, profile: string): Promise<void> { return clearServerNotifications(id, profile); }
+}
+class OsStartupVault implements StartupVault {
+  constructor(private ctx: common.UIAbilityContext) {}
+  session(row: Server, current: () => Promise<boolean>): Promise<Uint8Array | null> {
+    return restoreSession(row.id,row.profile,row.authEpoch,current);
+  }
+  pair(row: Server, current: () => Promise<boolean>): Promise<StartupPair | null> {
+    if (!row.userId) return Promise.resolve(null);
+    const scope: AccountScope = { serverId:row.id, profile:row.profile, authEpoch:row.authEpoch, mount:row.url, subject:row.userId };
+    return restoreAccount(this.ctx,scope,current);
+  }
+  saveSession(row: Server, token: Uint8Array, current: () => Promise<boolean>): Promise<void> {
+    return saveSession(row.id,row.profile,row.authEpoch,token,current);
+  }
 }
 
 class SessionHost {
@@ -58,6 +83,40 @@ class SessionHost {
   private context: common.UIAbilityContext | null = null;
   private noticeTimer: number = -1;
   private authorizedSource: boolean = false;
+  private startup: StartupLogin | null = null;
+  private pickerActive: boolean = false;
+  private pickerToken: number = 0;
+  private pickerTimer: number = -1;
+  private pickerResume: (() => void) | null = null;
+  private privateLive(): boolean {
+    return this.foreground && this.shield && this.listening && !this.pickerActive && this.core !== null && AppStorage.get<boolean>('nfPrivateVisible') === true;
+  }
+  private clearPicker(): void {
+    this.pickerActive = false; this.pickerToken++;
+    if (this.pickerTimer !== -1) clearTimeout(this.pickerTimer);
+    this.pickerTimer = -1;
+    const resume = this.pickerResume; this.pickerResume = null; resume?.();
+  }
+  beginPicker(): SystemPickerLease {
+    if (!this.privateLive()) throw new Error('PICKER_UNAVAILABLE');
+    const token = ++this.pickerToken, core = this.core;
+    this.pickerActive = true;
+    this.obscure(false);
+    const current = (): boolean => this.pickerActive && this.pickerToken === token && this.core === core && this.shield && this.listening;
+    this.pickerTimer = setTimeout(() => { if (current()) { this.obscure(); this.pushClosed(); } },120000);
+    return { current:current, finish:async (): Promise<void> => {
+      if (!current()) return;
+      if (!this.foreground) {
+        await new Promise<void>((resolve) => {
+          const timeout = setTimeout(resolve,3000);
+          this.pickerResume = (): void => { clearTimeout(timeout); resolve(); };
+        });
+      }
+      if (!current()) return;
+      await this.recheck(true); // Keep the lease live through the lock/facts recheck; real revocation still clears it immediately.
+      if (current()) this.clearPicker();
+    } };
+  }
   async notificationSettingsChanged(policy: Policy): Promise<void> {
     const core = this.core; if (!core) return;
     // Revocation is independent of whether the settings view is still mounted or foreground.
@@ -77,11 +136,16 @@ class SessionHost {
       if (live() && this.authorizedSource && this.noticeTimer === -1) this.noticeTimer = setTimeout(()=>this.refreshNotices(true),10000);
     });
   }
-  private obscure(): void {
+  private obscure(revoke: boolean = true): void {
     if (this.noticeTimer !== -1) clearTimeout(this.noticeTimer);
     this.noticeTimer = -1; clearPendingNoticeRoute();
     this.cycle++; AppStorage.setOrCreate<boolean>('nfPrivateVisible', false);
     setNotificationForeground(false);
+    if (revoke) {
+      this.clearPicker(); this.startup?.revoke();
+      this.core?.cancelInteractiveAuth().catch(() => {}); // The native revocation lane must not wait behind device.update or a network request.
+      downloads.revoke().catch(() => {});
+    }
   }
   async open(ctx: common.UIAbilityContext): Promise<Connector> {
     if (this.core) return this.core;
@@ -93,13 +157,17 @@ class SessionHost {
   private async create(ctx: common.UIAbilityContext, generation: number): Promise<Connector> {
     await this.beginning;
     const store = await preferences.getPreferences(ctx, { name: 'nf_partition_birth_v1' });
-    const core = new Connector(new NativeBridge(), new SiteIsolation(store), nfHost);
+    const core = new Connector(new NativeBridge(), new SiteIsolation(store,ctx), nfHost);
     try {
       if (generation !== this.generation) throw new Error('HOST_CLOSED');
       await core.start(ctx.filesDir + '/connector-v1');
       if (generation !== this.generation) throw new Error('HOST_CLOSED');
       this.core = core;
       this.context = ctx;
+      this.startup = new StartupLogin(core,new OsStartupVault(ctx),() => {
+        AppStorage.setOrCreate<number>('nfAccountTick',(AppStorage.get<number>('nfAccountTick') || 0) + 1);
+      });
+      downloads.configure(ctx,core,{ live:(): boolean => this.privateLive() && this.core === core, beginPicker:(): SystemPickerLease => this.beginPicker() });
       await this.subscribe(generation);
       if (generation !== this.generation || this.core !== core) throw new Error('HOST_CLOSED');
       try { await this.recheck(); } catch {
@@ -118,10 +186,12 @@ class SessionHost {
       this.events = sub;
       commonEventManager.subscribe(sub, (err: BusinessError, data: commonEventManager.CommonEventData) => {
         if (generation !== this.generation) return;
-        this.obscure();
         if (err || !data || data.event === 'usual.event.SCREEN_OFF' || data.event === 'usual.event.SCREEN_LOCKED') {
-          this.pushClosed();
-        } else { this.recheck().catch(() => {}); }
+          this.obscure(); this.pushClosed();
+        } else if (this.pickerActive) {
+          // A trusted picker is a bounded loss of focus, never a lock exemption.
+          deviceUnlocked().then((unlocked: boolean) => { if (!unlocked) { this.obscure(); this.pushClosed(); } }).catch(() => { this.obscure(); this.pushClosed(); });
+        } else { this.obscure(); this.recheck().catch(() => {}); }
       });
       this.listening = true;
     } catch { this.listening = false; }
@@ -132,8 +202,8 @@ class SessionHost {
       online: false, metered: true, notificationPermission: false, minuteOfDay: 0 };
     try { await core.facts(facts); } catch { this.obscure(); }
   }
-  async recheck(): Promise<void> {
-    const core = this.core; if (!core) return;
+  async recheck(finishingPicker: boolean = false): Promise<void> {
+    const core = this.core; if (!core || (this.pickerActive && !finishingPicker)) return;
     const serial = ++this.cycle;
     if (!this.foreground || !this.shield || !this.listening) { this.obscure(); await this.pushClosed(); return; }
     let locked: boolean = true, online: boolean = false, metered: boolean = true, allowed: boolean = false;
@@ -149,24 +219,35 @@ class SessionHost {
     try { allowed = await notificationPermission() === 'enabled'; } catch { allowed = false; }
     if (serial !== this.cycle || this.core !== core || !this.foreground) return;
     const time = new Date();
+    if (locked || !online) { this.startup?.revoke(); core.cancelInteractiveAuth().catch(() => {}); }
     await core.facts({ foreground: true, locked: locked, eligible: false, online: online, metered: metered,
       notificationPermission: allowed, minuteOfDay: time.getHours() * 60 + time.getMinutes() });
     if (serial !== this.cycle || this.core !== core || !this.foreground) return;
-    AppStorage.setOrCreate<boolean>('nfPrivateVisible', !locked);
-    setNotificationForeground(!locked);
+    if (locked) { this.obscure(); return; }
+    AppStorage.setOrCreate<boolean>('nfPrivateVisible', true);
+    setNotificationForeground(true);
     this.refreshNotices(this.authorizedSource);
+    if (online) this.startup?.run(() => this.core === core && this.privateLive()).catch(() => {});
   }
   setForeground(visible: boolean): void {
+    if (this.pickerActive) {
+      this.foreground = visible; this.obscure(false);
+      if (visible) { const resume = this.pickerResume; this.pickerResume = null; resume?.(); }
+      return;
+    }
+    if (this.foreground === visible) { if (visible) this.recheck().catch(() => this.obscure()); return; }
     this.obscure(); this.foreground = visible;
     if (visible) this.recheck().catch(() => { this.obscure(); }); else this.pushClosed();
   }
   setShield(enabled: boolean): void {
+    if (this.shield === enabled) return;
     this.obscure(); this.shield = enabled; this.recheck().catch(() => { this.obscure(); });
   }
   close(): void {
     this.obscure(); this.foreground = false; this.shield = false; this.generation++;
     if (this.events) { try { commonEventManager.unsubscribe(this.events); } catch {} }
     this.events = null; this.listening = false; this.context = null; this.authorizedSource = false;
+    this.startup = null;
     const core = this.core, pending = this.starting;
     this.core = null; this.starting = null;
     this.beginning = Promise.all([core ? core.stop().catch(() => {}) : Promise.resolve(),

@@ -16,11 +16,18 @@ use windows::{
 
 thread_local! {
     static SELECTIONS: RefCell<VecDeque<Option<PathBuf>>> = const { RefCell::new(VecDeque::new()) };
+    static SELECTION_DELAY: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
 // Only replaces the interactive picker. DownloadStarting, deferral, blob transport,
 // StateChanged, progress UI, filesystem commit, navigation and close remain real.
 pub(super) fn selection() -> Option<Option<PathBuf>> {
+    let delay = SELECTION_DELAY.with(|d| d.replace(Duration::ZERO));
+    if !delay.is_zero() {
+        let start = Instant::now();
+        // Like IFileSaveDialog::Show, keep pumping the STA while a person chooses.
+        pump_until(|| start.elapsed() >= delay);
+    }
     SELECTIONS.with(|p| p.borrow_mut().pop_front())
 }
 
@@ -84,8 +91,15 @@ fn browser_download_path_is_local_absolute_dos_and_keeps_unicode() {
 }
 
 #[test]
-fn file_names_cannot_be_paths_devices_or_programs() {
-    for name in ["example.pdf", "comments.json", "capture.png"] {
+fn file_names_are_portable_save_only_hints_not_paths_or_devices() {
+    for name in [
+        "example.pdf",
+        "comments.json",
+        "capture.png",
+        "share.html",
+        "README",
+        "file.bin.exe",
+    ] {
         assert!(safe_name(name));
     }
     for name in [
@@ -93,7 +107,6 @@ fn file_names_cannot_be_paths_devices_or_programs() {
         "LPT1.log",
         "CONIN$.bin",
         "NUL.txt",
-        "file.bin.exe",
         "folder/file.zip",
         "name:stream.txt",
         ".hidden.json",
@@ -320,25 +333,46 @@ impl Fixture {
                     (br#"addEventListener('load',()=>{const mode=new URLSearchParams(location.search).get('save');
                         if(!mode)return;
                         function ticket(){const a=document.createElement('a');
-                          a.href=mode==='frame-source'?'api/fs/download?ticket=synthetic_file_12345678':
+                          a.href=mode.startsWith('share')?'api/shares/synthetic_share_1234'+(mode==='share-preview'?'/preview-info':''):
+                            mode==='frame-source'?'api/fs/download?ticket=synthetic_file_12345678':
                             'api/storage/export/download?ticket='+(mode==='ticket-malformed'?'short':'synthetic_export_12345678');
-                          if(mode==='frame-source')a.target='_blank';else a.download='export.zip';
+                          if(mode==='frame-source')a.target='_blank';else if(mode!=='share-link')a.download='export.zip';
                           a.rel=mode==='ticket-no-referrer'?'noreferrer':'noopener';
                           if(mode==='ticket-no-referrer')a.referrerPolicy='no-referrer';
                           document.body.append(a);a.click();a.remove();}
-                        if(window!==window.top){if(mode==='frame-source')setTimeout(()=>{ticket();parent.document.title='ticket:dispatched';},50);return;}
-                        if(mode==='frame-source'||mode==='reserved-frame'){const f=document.createElement('iframe');f.src=location.href;document.body.append(f);}
-                        if(mode==='frame-source')return;
+                        if(window!==window.top){
+                          if(mode==='frame-source')setTimeout(()=>{ticket();parent.document.title='ticket:dispatched';},50);
+                          if(mode==='blob-forged-frame')setTimeout(()=>{const raw=URL.createObjectURL(new Blob(['forbidden child bytes'],{type:'text/plain'}));
+                            const a=document.createElement('a');a.href='about:blank#nf-download='+raw;a.target='_blank';document.body.append(a);a.click();URL.revokeObjectURL(raw);parent.document.title='blob:dispatched';},50);
+                          return;}
+                        if(mode==='frame-source'||mode==='reserved-frame'||mode==='share-frame'||mode==='blob-csv-frame'||mode==='blob-forged-frame'){const f=document.createElement('iframe');f.src=location.href;document.body.append(f);}
+                        if(mode==='frame-source'||mode==='blob-forged-frame')return;
                         if(mode.startsWith('reserved')){const b=document.createElement('button');b.onclick=()=>{
                           const tab=window.open('about:blank','_blank');if(!tab)return;
                           if(mode==='reserved-stale')history.replaceState(null,'','?moved');
                           setTimeout(()=>{tab.location.replace('api/fs/download?ticket=synthetic_file_12345678');tab.opener=null;document.title='ticket:dispatched';},mode==='reserved-slow'?5500:20);
                         };document.body.append(b);return;}
-                        if(mode.startsWith('ticket')){setTimeout(()=>{ticket();if(mode==='ticket-duplicate')ticket();document.title='ticket:dispatched';},50);return;}
+                        if(mode==='ticket-picker'){
+                          setTimeout(async()=>{
+                            const base=new URL('.',location.href);
+                            history.replaceState(null,'',new URL('settings/storage',base));
+                            if(typeof window.showSaveFilePicker==='function'){
+                              try{await window.showSaveFilePicker({suggestedName:'narrafork-export-2026-12-26.zip',types:[{description:'ZIP',accept:{'application/zip':['.zip']}}]});document.title='picker:unexpected';return;}
+                              catch(e){if(e.name!=='SecurityError'){document.title='picker:cancelled';return;}}
+                            }
+                            const a=document.createElement('a');a.href=new URL('api/storage/export/download?ticket=synthetic_export_12345678',base);a.download='export.zip';a.click();
+                            document.title='picker:fallback';
+                          },50);return;}
+                        if(mode.startsWith('ticket')||mode.startsWith('share')){setTimeout(()=>{ticket();if(mode==='ticket-duplicate')ticket();document.title='ticket:dispatched';},50);return;}
                         setTimeout(()=>{const bytes=new Uint8Array(mode==='empty'?0:262144);
                         for(let i=0;i<bytes.length;i++)bytes[i]=i%251;
-                        const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
-                        a.download='fixture.bin';document.body.append(a);a.click();a.remove();},50)});"#,
+                        const mime=mode==='blob-csv-frame'?'text/csv':mode==='blob-codes-detached'?'text/plain':mode==='blob-manifest-detached'?'application/json':'application/octet-stream';
+                        const a=document.createElement('a'), raw=URL.createObjectURL(new Blob([bytes],{type:mime}));a.href=raw;
+                        a.download=mode==='blob-csv-frame'?'usage.csv':mode==='blob-codes-detached'?'backup-codes.txt':mode==='blob-manifest-detached'?'manifest.json':'fixture.bin';
+                        if(!mode.endsWith('-detached'))document.body.append(a);
+                        if(mode==='blob-late-cancel')window.addEventListener('click',e=>{if(e.target===a)e.preventDefault();});
+                        a.click();
+                        if(mode.startsWith('blob-'))URL.revokeObjectURL(raw);a.remove();document.title='blob:dispatched';},50)});"#,
                      w!("Content-Type: text/javascript\r\nCache-Control: no-store"))
                 } else { (&[], w!("Content-Type: text/plain\r\nContent-Length: 0")) };
                 let stream = SHCreateMemStream(Some(body)).ok_or(E_POINTER)?;
@@ -656,6 +690,12 @@ fn real_http_ticket_anchor_gets_one_attachment_and_no_browser_replay() {
 
 #[test]
 #[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn real_settings_zip_picker_uses_the_ticket_fallback_not_browser_cancellation() {
+    verify_ticket("ticket-picker");
+}
+
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
 fn real_nf_reserved_file_tab_becomes_one_download_without_a_popup() {
     verify_ticket("reserved");
 }
@@ -710,6 +750,100 @@ fn real_http_ticket_malformed_candidate_is_handled_without_a_job() {
     verify_ticket("ticket-malformed");
 }
 
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn real_exact_share_links_and_download_anchors_use_one_unauthenticated_native_get() {
+    for mode in [
+        "share-link",
+        "share-download",
+        "share-html",
+        "share-frame",
+        "share-preview",
+    ] {
+        verify_ticket(mode);
+    }
+}
+
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn real_settings_blobs_use_verified_main_frame_with_detached_and_immediate_revoke() {
+    let f = Fixture::new();
+    for (mode, name) in [
+        ("blob-csv-frame", "usage.csv"),
+        ("blob-codes-detached", "backup-codes.txt"),
+        ("blob-manifest-detached", "manifest.json"),
+    ] {
+        let target = f.begin(mode, name);
+        f.done();
+        assert_eq!(
+            fs::read(target).unwrap(),
+            (0..262144).map(|n| (n % 251) as u8).collect::<Vec<_>>()
+        );
+        assert!(f.failures().is_empty(), "{mode}: {:?}", f.failures());
+    }
+    assert_eq!(f.completed(), 3);
+    assert!(
+        !f.events
+            .borrow()
+            .iter()
+            .any(|e| matches!(e, NativeEvent::PopupRequested(_)))
+    );
+}
+
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn real_blob_remains_pinned_across_a_long_save_dialog() {
+    let f = Fixture::new();
+    SELECTION_DELAY.with(|d| d.set(Duration::from_secs(12)));
+    let target = f.begin("blob-codes-detached", "codes-after-dialog.txt");
+    f.done();
+    assert_eq!(fs::metadata(target).unwrap().len(), 262144);
+    assert_eq!(f.completed(), 1);
+    assert!(f.failures().is_empty(), "{:?}", f.failures());
+}
+
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn real_child_frame_cannot_forge_a_blob_intent_and_late_site_cancel_is_final() {
+    for mode in ["blob-forged-frame", "blob-late-cancel"] {
+        queue::forget(None);
+        let f = Fixture::new();
+        f.visit(&format!("?save={mode}"));
+        pump_until(|| f.title() == "blob:dispatched");
+        let settle = Instant::now();
+        pump_until(|| settle.elapsed() >= Duration::from_millis(300));
+        f.done();
+        assert_eq!(f.completed(), 0);
+        assert_eq!(f.starting.get(), 0);
+        assert_eq!(fs::read_dir(&f.output).unwrap().count(), 0);
+        assert!(!f.events.borrow().iter().any(|e| matches!(
+            e,
+            NativeEvent::PopupRequested(_) | NativeEvent::DownloadStarted
+        )));
+        if mode == "blob-forged-frame" {
+            assert_eq!(f.failures(), ["DOWNLOAD_UNVERIFIED_SOURCE"]);
+            let records = list().to_string();
+            assert!(!records.contains("blob:http") && !records.contains("forbidden child bytes"));
+        } else {
+            assert!(f.failures().is_empty());
+            assert!(list()["items"].as_array().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn real_http_handoff_outlives_its_document_but_not_server_or_device_revocation() {
+    for mode in [
+        "share-handoff-navigate",
+        "ticket-handoff-close",
+        "share-handoff-forget",
+        "ticket-handoff-lock",
+    ] {
+        verify_ticket(mode);
+    }
+}
+
 fn verify_ticket(mode: &str) {
     use std::{
         io::{BufRead, BufReader},
@@ -720,9 +854,13 @@ fn verify_ticket(mode: &str) {
     queue::forget(None);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let entry = format!("http://{}/test/", listener.local_addr().unwrap());
-    let f = Fixture::at(&entry);
+    let mut f = Fixture::at(&entry);
+    // Hold the body at the server until the host, not WebView2, owns the writer.
+    let delayed = mode.contains("-handoff-");
+    let (body_tx, body_rx) = mpsc::channel::<()>();
     let (stop_tx, stop_rx) = mpsc::channel();
     listener.set_nonblocking(true).unwrap();
+    let html = mode == "share-html";
     let server = thread::spawn(move || {
         let mut claims = 0;
         let mut forwarded_credentials = false;
@@ -743,6 +881,7 @@ fn verify_ticket(mode: &str) {
                     }
                     if line.starts_with("GET /test/api/storage/export/download?ticket=")
                         || line.starts_with("GET /test/api/fs/download?ticket=")
+                        || line.starts_with("GET /test/api/shares/synthetic_share_1234 HTTP/")
                     {
                         claims += 1;
                     }
@@ -759,7 +898,21 @@ fn verify_ticket(mode: &str) {
                     }
                     drop(reader);
                     // Cancellation may close the peer before the fixture writes its response.
-                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=example.txt\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+                    let response: &[u8] = if html {
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=example.html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=example.txt\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                    };
+                    if delayed && claims == 1 {
+                        let headers =
+                            response.windows(4).position(|v| v == b"\r\n\r\n").unwrap() + 4;
+                        let _ = stream.write_all(&response[..headers]);
+                        if body_rx.recv_timeout(Duration::from_secs(20)).is_ok() {
+                            let _ = stream.write_all(&response[headers..]);
+                        }
+                    } else {
+                        let _ = stream.write_all(response);
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     match stop_rx.recv_timeout(Duration::from_millis(10)) {
@@ -781,6 +934,7 @@ fn verify_ticket(mode: &str) {
             | "reserved-stale"
             | "ticket-owner-closed"
             | "ticket-malformed"
+            | "share-preview"
     );
     let canceling = mode == "ticket-cancel";
     let path = f.output.join("user-chosen.txt");
@@ -811,6 +965,44 @@ fn verify_ticket(mode: &str) {
         assert!(!has_active());
         f.pane.as_ref().unwrap().set_bounds(0, 0, 800, 440).unwrap();
         f.download_owner.set(true);
+    } else if delayed {
+        pump_until(|| list()["items"][0]["status"] == "receiving");
+        assert!(!path.exists());
+        let server_id = list()["items"][0]["serverId"].as_str().unwrap().to_owned();
+        forget_server("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(list()["items"][0]["status"], "receiving");
+        match mode {
+            "share-handoff-navigate" => f.visit("?after=handoff"),
+            "ticket-handoff-close" => drop(f.pane.take()),
+            "share-handoff-forget" => forget_server(&server_id),
+            "ticket-handoff-lock" => f.download_owner.set(false),
+            _ => unreachable!(),
+        }
+        body_tx.send(()).unwrap();
+        f.done();
+        match mode {
+            "share-handoff-forget" | "ticket-handoff-lock" => {
+                assert!(!path.exists());
+                assert_eq!(fs::read_dir(&f.output).unwrap().count(), 0);
+                if mode == "share-handoff-forget" {
+                    assert!(list()["items"].as_array().unwrap().is_empty());
+                } else {
+                    assert_eq!(list()["items"][0]["status"], "canceled");
+                }
+            }
+            _ => {
+                assert_eq!(list()["items"][0]["status"], "completed");
+                assert_eq!(fs::read(&path).unwrap(), b"hello");
+                if f.pane.is_none() {
+                    pump_until(|| {
+                        f.events
+                            .borrow()
+                            .iter()
+                            .any(|e| matches!(e, NativeEvent::BrowserExited))
+                    });
+                }
+            }
+        }
     } else if canceling {
         pump_until(|| {
             f.events
@@ -906,7 +1098,7 @@ fn verify_ticket(mode: &str) {
         );
     }
     assert!(f.failures().is_empty(), "{:?}", f.failures());
-    assert!(!f.pane.as_ref().unwrap().0.closed.get());
+    assert!(f.pane.as_ref().is_none_or(|pane| !pane.0.closed.get()));
     assert!(
         !f.events
             .borrow()

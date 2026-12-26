@@ -76,9 +76,14 @@ impl Dialer for Playback {
         ep: &'a Endpoint,
     ) -> Pin<Box<dyn Future<Output = Result<Stream, NetError>> + Send + 'a>> {
         Box::pin(async move {
-            if !ep
-                .canonical()
-                .starts_with("https://connector-fixture.invalid/")
+            // Both schemes replay strictly in memory at this one synthetic host.
+            // There is still no socket/DNS fallback or caller-controlled origin.
+            if ![
+                "https://connector-fixture.invalid/",
+                "http://connector-fixture.invalid/",
+            ]
+            .iter()
+            .any(|mount| ep.canonical().starts_with(mount))
             {
                 return Err(NetError::PolicyDenied);
             }

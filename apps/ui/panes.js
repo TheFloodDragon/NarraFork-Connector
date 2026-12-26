@@ -1,7 +1,7 @@
 (() => {
   "use strict";
   const mounts = new WeakMap(), mime = "application/x-nf-local-pane";
-  const identity = s => s?.selected === true && !s.cleanup && s.authEpoch > 0 && s.loginMode === 'native' && s.loginState === 'verified' && typeof s.userId === 'string' && s.userId.trim() !== '';
+  const identity = s => s?.selected === true && s.cleanup === null && Number.isSafeInteger(s.authEpoch) && s.authEpoch > 0 && s.loginState === 'verified' && typeof s.userId === 'string' && s.userId.trim() !== '';
   const usable = p => p.ready === true && !p.failed;
   const validRatio = n => Number.isInteger(n) && n >= 20 && n <= 80;
 
@@ -77,7 +77,10 @@
       if (pane.paneId === ctx.focusedPane) title.append(el("span", "tag selected", t("上次聚焦", "Last focused")));
       row.append(title, el("div", "pane-meta", t("身份：", "Identity: ") + (identity(s) ? s.userId : t("未核验", "Not verified"))),
         el("div", "pane-meta", t("挂载：", "Mount: ") + (s?.url || t("未知", "Unknown"))));
-      if (s && pane.downloadFailed) row.append(el("p", "status-note error", t("下载未保存。原页面仍保持打开，请重新发起下载并检查保存位置。", "The download was not saved. The page remains open; retry and check the destination.")));
+      if (s && pane.downloadFailed) row.append(el("p", "status-note error", pane.downloadReason === 'DOWNLOAD_ADAPTER_UNAVAILABLE' ?
+        t("下载适配初始化失败。请重新打开来源页后重试。", "The download adapter could not initialize. Reopen the source page and retry.") : pane.downloadReason === 'DOWNLOAD_UNVERIFIED_SOURCE' ?
+        t("无法确认下载的顶层来源页面，已拒绝保存。", "The top-level source page could not be verified. Saving was refused.") :
+        t("下载未保存。原页面仍保持打开，请重新发起下载并检查保存位置。", "The download was not saved. The page remains open; retry and check the destination.")));
       const actions = el("div", "actions");
       const add = (label, pic, fn, allowed = usable(pane)) => actions.append(button(label, pic, fn, true, () => !!s && allowed, label + t("：", ": ") + name));
       add(t("聚焦窗格", "Focus pane"), "monitor", () => command(pane.paneId, "focusPane"));

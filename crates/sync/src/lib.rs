@@ -23,6 +23,7 @@
 //! ```
 #![forbid(unsafe_code)]
 mod model;
+pub mod online;
 pub mod scheduler;
 mod session;
 pub mod store;

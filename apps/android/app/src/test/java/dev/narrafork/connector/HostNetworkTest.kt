@@ -236,7 +236,7 @@ class HostNetworkTest {
         for (proxy in listOf(http, socks)) {
             assertTrue(FileRules.permitsNativeDownload(proxy, false))
             assertTrue(FileRules.permitsNativeDownload(proxy, true))
-            assertFalse(FileRules.permitsNativeDownload(HostProxy.parse(proxy.json().put("hasCredentials", true)), false))
+            assertTrue(FileRules.permitsNativeDownload(HostProxy.parse(proxy.json().put("hasCredentials", true)), false))
         }
         assertNotNull(
             FileRules.target("http://example.test/nf/", "http://example.test:80/nf/file.pdf")

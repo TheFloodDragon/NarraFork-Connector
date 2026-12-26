@@ -202,6 +202,18 @@ test('notification catalogue keeps the device master global, event toggles share
   assert.deepEqual(single.calls[1],['policy.set',{...sid(verifiedServer),expectedRevision:4,patch:{quickOutline:true}}]);
 });
 
+test('a native-verified web account may explicitly enable scoped quick actions, but a web source alone cannot',async()=>{
+  const verified={...a,selected:true,cleanup:null,loginMode:'web',loginState:'verified',verifiedAt:1700000000000};
+  const rows={quickOutline:row(false)},enabled={quickOutline:row(true,{parentValue:false,override:true,source:'server'})};
+  const h=fixture([model(verified,1,rows),model(verified,2,enabled)],{server:verified,settingsView:{group:'notifications'}});await renderSettings(h.ctx);
+  const quick=instant(h,'Allow outline approval from notifications');assert.equal(quick.disabled,false);quick.value='true';await quick.fire('change');
+  assert.equal(h.confirmations.length,1);assert.deepEqual(h.calls[1],['policy.set',{...sid(verified),expectedRevision:1,patch:{quickOutline:true}}]);
+  for(const patch of [{loginState:'webUnknown'},{loginState:'offline'},{userId:null},{authEpoch:0}]){
+    const server={...verified,...patch,credentialSource:'webViewSession',credentialsSaved:true};
+    const blocked=fixture([model(server,1,rows)],{server,settingsView:{group:'notifications'}});await renderSettings(blocked.ctx);
+    assert.equal(instant(blocked,'Allow outline approval from notifications').disabled,true);assert.equal(blocked.calls.length,1);
+  }
+});
 test('new notification policies reject a response with the wrong native scope',async()=>{
   for(const [server,setting] of [[null,['systemNotifications',row(true)]],[a,['notifyServer',deviceRow(true)]],[a,['quickPlan',deviceRow(false)]]]) {
     const h=fixture([model(server,1,{[setting[0]]:setting[1]})],{server,settingsView:{group:'notifications'}});

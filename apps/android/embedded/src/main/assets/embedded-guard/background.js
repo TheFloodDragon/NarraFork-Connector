@@ -66,6 +66,16 @@ function allowsRequest(details, current) {
   if (typeof details.url !== "string" || !NETWORK_TYPES.has(details.type)) return false;
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(details.url)?.[1].toLowerCase();
   if (scheme === "data" || scheme === "blob") {
+    if (scheme === "blob" && details.type === "main_frame") {
+      // The owner still requires the creating GeckoSession's committed document and a fresh
+      // native gesture before accepting the already-returned stream. This is not a URL loader.
+      if (details.method !== "GET" || !Number.isInteger(details.tabId) || details.tabId < 0 ||
+          details.frameId !== 0 || !hasOwnedDocument(details, current)) return false;
+      const source = networkUrl(details.url.slice(5));
+      return !source.websocket && source.origin === current.mount.origin &&
+        !source.hasQueryOrFragment && /^\/[A-Za-z0-9-]{1,128}$/.test(source.path) &&
+        details.url === "blob:" + source.origin + source.path;
+    }
     if (!NON_TOP_TYPES.has(details.type) || !hasSameOriginContext(details, current)) return false;
     if (details.type === "sub_frame" &&
         !(Number.isInteger(details.frameId) && details.frameId > 0 &&
@@ -77,6 +87,22 @@ function allowsRequest(details, current) {
   const target = networkUrl(details.url);
   if (target.websocket !== (details.type === "websocket")) return false;
   const relative = target.path.slice(current.mount.prefix.length).replace(/\/$/, "");
+  const shareRoute = /^api\/shares(?:\/|$)/i.test(relative);
+  if (shareRoute) {
+    // The extension-less attachment API is public, never an authenticated static-file
+    // fallback. Only the native owner can create its isolated private session. Preview
+    // APIs are not download capabilities and cannot become a top-level navigation.
+    if (/^api\/shares\/[A-Za-z0-9_-]{1,128}\/(?:preview|preview-info)$/.test(relative)) {
+      if (!["xmlhttprequest", "image", "media", "sub_frame"].includes(details.type) ||
+          !["GET", "HEAD"].includes(details.method) || !hasOwnedDocument(details, current)) return false;
+    } else {
+      if (details.incognito !== true || details.type !== "main_frame" || details.method !== "GET" ||
+          !Number.isInteger(details.tabId) || details.tabId < 0 || details.frameId !== 0 ||
+          !/^api\/shares\/[A-Za-z0-9_-]{1,128}$/.test(relative) ||
+          details.url !== current.mount.origin + current.mount.prefix + relative) return false;
+      return isOwnTarget(target, current, true, false);
+    }
+  }
   if (["api/fs/download", "api/storage/export/download"].includes(relative)) {
     // Restrict ticket consumption to the initiating top navigation. Subframes, workers,
     // authenticated share contexts and malformed query variants cannot consume a download.
@@ -91,6 +117,20 @@ function allowsRequest(details, current) {
   // Its main frame must stay on a share. Static resources, APIs and sockets stay in that
   // same private cookie jar; a normal session cannot load share routes, even as subresources.
   return isOwnTarget(target, current, details.incognito === true, details.type === "main_frame");
+}
+
+function hasOwnedDocument(details, current) {
+  let verified = false;
+  for (const key of ["initiator", "documentUrl", "originUrl"]) {
+    if (details[key] === undefined) continue;
+    const source = networkUrl(details[key]);
+    if (source.websocket || source.origin !== current.mount.origin) return false;
+    if (key !== "initiator") {
+      if (!isOwnTarget(source, current, details.incognito === true, true)) return false;
+      verified = true;
+    }
+  }
+  return verified;
 }
 
 function hasSameOriginContext(details, current) {

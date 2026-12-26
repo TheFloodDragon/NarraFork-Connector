@@ -16,6 +16,7 @@ fn release_origin_contains_only_known_manager_assets() {
         "index.html",
         "mobile-host.js",
         "model.js",
+        "account.js",
         "network.js",
         "panes.js",
         "policy.js",

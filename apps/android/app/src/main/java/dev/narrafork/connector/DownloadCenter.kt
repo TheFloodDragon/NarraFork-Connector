@@ -65,6 +65,11 @@ internal fun downloadTransitionAllowed(from: String, to: String) = when (from) {
     else -> false
 }
 
+internal fun validDownloadScope(scope: FileScope): Boolean =
+    opaqueId.matches(scope.serverId) &&
+        (if (scope.publicPage) FileRules.publicProfile(scope.profileName) else opaqueId.matches(scope.profileName)) &&
+        scope.authEpoch >= 0 && scope.documentEpoch >= 0
+
 /** App-private SQLite ledger shared by the manager and all Gecko processes. */
 internal object DownloadCenter {
     private const val DB_NAME = "nf-download-center.sqlite"
@@ -238,8 +243,7 @@ internal object DownloadCenter {
     }
 
     internal fun begin(scope: FileScope, name: String): DownloadTaskRef? {
-        require(opaqueId.matches(scope.serverId) && opaqueId.matches(scope.profileName) &&
-            scope.authEpoch >= 0 && scope.documentEpoch >= 0)
+        require(validDownloadScope(scope))
         val context = DownloadAppContext.require()
         var ownerId: String? = null
         val result = try {

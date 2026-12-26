@@ -123,7 +123,9 @@ pub(super) fn request(
     let Some(sender) = sender else {
         return Ok(());
     };
-    if super::save::ticket_window(owner, &sender, &args)? {
+    if super::save::ticket_window(owner, &sender, &args)?
+        || super::save::blob_window(owner, &sender, &args)?
+    {
         return Ok(());
     }
     let decision = provenance(owner, &sender, &args);

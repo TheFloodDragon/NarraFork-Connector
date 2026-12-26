@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod auth;
 mod driver;
+pub mod exports;
 mod feed;
 mod key_store;
 mod reader;
@@ -9,7 +10,6 @@ mod requests;
 #[cfg(all(test, debug_assertions))]
 mod tests;
 
-#[cfg(any(windows, target_os = "android"))]
 pub use connector_net::download;
 #[cfg(target_os = "android")]
 pub use connector_net::init_android_verifier;
@@ -101,10 +101,12 @@ struct BoundReader {
 }
 #[derive(Default)]
 struct State {
+    exports: exports::ExportState,
     dead: bool,
     generation: u64,
     view_generation: u64,
     auth_busy: bool,
+    session_retirement: auth::SessionRetirement,
     probe: ProbePhase,
     net: Option<Server>,
     challenge: Option<(MfaChallenge, Instant)>,
@@ -232,11 +234,13 @@ impl Core {
     // Fence publication and invalidate reader work before cancelling the transport. Otherwise
     // a socket worker can mistake an ordinary suspend for credential revocation.
     fn stop(&self, s: &Arc<Scope>, st: &mut State, offline: bool, update_policy: bool) {
+        st.exports.clear();
         st.generation = st.generation.checked_add(1).unwrap_or_else(|| {
             st.dead = true;
             u64::MAX
         });
         st.auth_busy = false;
+        st.session_retirement = Default::default();
         st.verified = false;
         st.login_state = LoginState::Unverified;
         // Keep only the last success time, never the authority it once represented.
