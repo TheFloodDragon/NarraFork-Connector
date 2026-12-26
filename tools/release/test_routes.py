@@ -102,6 +102,21 @@ class SyntheticRepo(unittest.TestCase):
         self.assertNotIn('private', r.canonical(doc).decode().lower())
         self.assertEqual(r.canonical(doc), r.canonical(r.scan(self.repo, 'A', self.base_commit)))
 
+    def test_nf_011_settings_projects_and_artifacts_have_reviewed_names(self):
+        files = self.base.copy()
+        for route in ('artifacts', 'shared/artifacts/$shareId', 'projects/$projectId_/knowledge',
+                      'projects/$projectId_/settings', 'settings/account', 'settings/address',
+                      'settings/conversation', 'settings/data', 'settings/environment',
+                      'settings/general', 'settings/maintenance'):
+            files[r.ROUTE_DIR + route + '.tsx'] = page('/' + route)
+        doc = r.scan(self.repo, 'A', self.commit(files))
+        self.assertEqual(doc['uncertainties'], [])
+        added = r.reviewed_diff(self.catalog, doc)['added_ids']
+        self.assertEqual(len(added), 11)
+        self.assertIn('r-settings.account', added)
+        self.assertIn('r-projects.arg.settings', added)
+        self.assertIn('r-shared.artifacts.arg', added)
+
     def test_source_modification_changes_fingerprint_even_for_identical_rows(self):
         files = self.base | {'frontend/App.tsx': 'changed synthetic source only\n'}
         doc = r.scan(self.repo, 'A', self.commit(files))

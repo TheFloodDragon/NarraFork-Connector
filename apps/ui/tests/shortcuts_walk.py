@@ -88,6 +88,24 @@ def check_page(page):
     assert page.evaluate('used') == 4
     print('  settings focus, four shell keys, composition, terminal, iframe, stale receipts and remap: PASS')
 
+    # NF 0.11 wraps the instance actions in a Paper. Only its final button saves.
+    actions = '''<div class="mantine-Affix-root"><div class="mantine-Paper-root"><div class="mantine-Group-root">
+      <button class="mantine-Button-root" data-variant="subtle" onclick="window.discarded=true">A</button>
+      <button class="mantine-Button-root" id="save">B</button></div></div></div>'''
+    form = '<main><input id="ordinary"></main>'
+    assert dom('settings/general', form + actions) == 1
+    press_at('#ordinary','Control+s',0,1)
+    assert page.evaluate('used === 1 && !window.discarded')
+    page.locator('#save').evaluate('b => b.disabled=true')
+    press_at('#ordinary','Control+s',0,2)
+    assert take(0,1) == 3 and page.evaluate('used === 1 && !window.discarded')
+    assert dom('settings/general', form + actions + actions.replace('id="save"', 'id="other"')) == 1
+    press_at('#ordinary','Control+s',0,2)
+    assert take(0,1) == 3 and page.evaluate('used === 0 && !window.discarded')
+    assert dom('settings/account', form + actions) == 1
+    press_at('#ordinary','Control+s',0,0)
+    assert page.evaluate('used === 0 && !window.discarded')
+
     assert dom('settings/providers', '''<main><button id="neutral">Focus</button></main><div class="mantine-Affix-root">
       <div class="mantine-Group-root"><button class="mantine-Button-root" data-variant="subtle">A</button>
       <button class="mantine-Button-root" id="save">B</button></div></div>''') == 1

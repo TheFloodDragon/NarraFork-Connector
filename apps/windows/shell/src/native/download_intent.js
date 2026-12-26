@@ -63,7 +63,7 @@
   if(typeof picker==='function'){
     try{window.showSaveFilePicker=function(options,...rest){
       const path=location.pathname.slice(mount.pathname.length), type=options?.types?.[0], accept=type?.accept;
-      if(owned() && ['settings/storage','admin/storage'].includes(path) &&
+      if(owned() && ['settings/storage','admin/storage','settings/data'].includes(path.replace(/\/$/,'')) &&
         /^narrafork-export-\d{4}-\d{2}-\d{2}\.zip$/.test(options?.suggestedName) &&
         Array.isArray(options?.types) && options.types.length===1 && type.description==='ZIP' &&
         accept && Object.keys(accept).length===1 && Array.isArray(accept['application/zip']) &&

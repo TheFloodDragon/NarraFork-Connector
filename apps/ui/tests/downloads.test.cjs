@@ -144,7 +144,7 @@ test('unactivated, hidden, unrelated and ordinary new-window calls delegate unch
   assert.deepEqual(h.opens[0].args,['/nf/narrators/other','_blank','noopener']);assert.equal(h.opens[0].receiver,h.win);
 });
 test('standard storage exports fall back to tickets instead of using the browser picker',async()=>{
-  for(const route of ['settings/storage','admin/storage']){
+  for(const route of ['settings/storage','admin/storage','settings/data','settings/data/?tab=export#transfer']){
     const h=intentFixture({route});await assert.rejects(h.win.showSaveFilePicker(exportPicker()),{name:'SecurityError'});
     assert.equal(h.pickerCalls.length,0);h.activation=false;h.link('api/storage/export/download?ticket='+TOKEN,'export.zip').click();
     managedLink(h,'api/storage/export/download');
