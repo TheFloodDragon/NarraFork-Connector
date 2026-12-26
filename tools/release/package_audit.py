@@ -400,7 +400,7 @@ APK_LIBS = {'libconnector_app.so', 'libnf_connector_jni.so'}
 HAP_LIBS = {'libnf_host.so'}
 RESOURCE = r'[A-Za-z0-9_.$+@~-]+'
 MANAGER_UI_FILES = (
-    'desktop-tabs.css', 'desktop-tabs.js', 'downloads.css', 'downloads.js', 'hosted.js',
+    'account.js', 'desktop-tabs.css', 'desktop-tabs.js', 'downloads.css', 'downloads.js', 'hosted.js',
     'index.html', 'mobile-host.js', 'model.js', 'network.js', 'panes.js', 'policy.js',
     'reader.js', 'shortcuts.css', 'shortcuts.js', 'settings.css', 'workbench.css', 'workbench.js',
     *(f'icons/{icon}.svg' for icon in (

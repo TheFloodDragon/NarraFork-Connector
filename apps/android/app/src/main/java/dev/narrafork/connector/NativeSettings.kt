@@ -299,6 +299,10 @@ internal class NativeSettings(
             ui.gap(box, 8)
             box.addView(warning)
         }
+        if (server != null && group == null) {
+            ui.gap(box, 10)
+            a.auth.accountPanel(box, server, ::current, loginLink = true)
+        }
         ui.gap(box, 10)
         statusArea = ui.column().apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }.also(box::addView)
         val content = ui.column().also(box::addView)
@@ -689,16 +693,15 @@ internal class NativeSettings(
                     t("查看公共资源用量或清除此服务器的缓存", "View public asset usage or clear this server’s cache")) {
                     if (current()) storage(s)
                 })
-                p.addView(ui.entry(t("忘记此账号的密码", "Forget saved password"),
-                    t("仅移除此服务器保存的密码，不退出账号。", "Remove the saved password for this server without signing out.")) {
-                    confirm(t("忘记此账号的密码？", "Forget saved password?"), target + "\n" + (s.user ?: s.url), t("忘记密码", "Forget password")) {
-                        a.storage.execute {
-                            val ok = a.secrets.forgetPassword(s.id, s.epoch)
-                            a.runOnUiThread {
-                                if (current()) {
-                                    if (ok) a.notice("已忘记保存的密码。", "Saved password removed.")
-                                    else a.notice("未能清除密码。", "Could not remove the password.")
-                                }
+                p.addView(ui.entry(t("忘记保存的账号与密码", "Forget saved username and password"),
+                    t("仅删除此服务器加密保存的用户名、密码和旧版密码记录，不退出现有会话。", "Delete this server's encrypted username/password and legacy password record without signing out of the current session.")) {
+                    confirm(t("忘记保存的账号与密码？", "Forget saved credentials?"), target + "\n" + s.url,
+                        t("忘记凭证", "Forget credentials")) {
+                        a.auth.forgetCredentials(s) { deleted, metadataUpdated ->
+                            if (current()) when {
+                                !deleted -> a.notice("未能清除保存的凭证。", "Could not remove saved credentials.")
+                                !metadataUpdated -> a.notice("凭证已删除，但账号状态暂未更新；不会保留可重放的密码。", "Credentials were deleted, but account metadata could not be updated. No replayable password remains.")
+                                else -> a.notice("已忘记保存的用户名和密码。", "Saved username and password removed.")
                             }
                         }
                     }

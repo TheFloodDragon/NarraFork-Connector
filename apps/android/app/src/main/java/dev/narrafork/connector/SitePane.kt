@@ -79,7 +79,8 @@ private class WorkerGrants {
     fun allowed() = grants.any { it() }
 }
 
-/** Each document is unprivileged, including child windows. No JavaScript/native bridge. */
+/** Documents never receive CoreClient or vault access. A capability-checked, top-frame-only
+ * message bridge can hand off known downloads and a separately authorized session candidate. */
 internal class SitePane
 private constructor(
     val server: Server,
@@ -137,6 +138,9 @@ private constructor(
     private val fileGesture = DocumentGesture()
     @Volatile private var presented = false
     private var jsDialog: android.app.AlertDialog? = null
+    private var credentialDialog: android.app.AlertDialog? = null
+    private var credentialLease: java.util.concurrent.atomic.AtomicBoolean? = null
+    private var documentBridge: WebDocumentBridge? = null
     private fun canShowUi() = presented && !closed && !suspended && host.interactive(this)
     val canKeepInBackground get() = !publicPage && !atIdentityProvider && idpOrigin == null
     val allowBackgroundRendering get() = !presented && silentPreload && !suspended && !closed && canKeepInBackground
@@ -149,14 +153,17 @@ private constructor(
             !presented && WebViewCompat.isAudioMuted(web)
         }.getOrDefault(false)
         (web as SiteWebView).allowInput(presented)
-        if (!presented) { fileGesture.clear(); opener = null; jsDialog?.dismiss(); jsDialog = null }
+        if (!presented) {
+            fileGesture.clear(); opener = null; jsDialog?.dismiss(); jsDialog = null
+            documentBridge?.pause(keepTransfer = (web.context as? MainActivity)?.files?.isPicking == true)
+        } else if (committed) documentBridge?.activate()
         if (!closed) updateEnginePause()
     }
 
     fun consumeFileGesture(exactTicket: Boolean = false): Boolean =
         fileGesture.consume(doc.get(), android.os.SystemClock.elapsedRealtime(), exactTicket) &&
         canShowUi() && web.hasWindowFocus() && fileScope != null && idpOrigin == null && !loadError &&
-        mount.classify(web.url.orEmpty(), neighbours) == LinkKind.OWN
+        mount.classify(web.url.orEmpty(), neighbours) == if (publicPage) LinkKind.PUBLIC else LinkKind.OWN
 
     fun updateMounts(servers: Collection<Server>) {
         neighbours = servers.filter { it.id != server.id }.mapNotNull { MountPolicy.parse(it.url) }
@@ -192,14 +199,13 @@ private constructor(
         get() =
             if (
                 closed ||
-                    publicPage ||
                     atIdentityProvider || idpOrigin != null ||
                     !committed || loadError ||
                     suspended || !presented ||
                     !WebViewNetwork.ready(networkOwner)
             )
                 null
-            else FileScope(server.id, server.epoch, profileName, server.url, doc.get())
+            else FileScope(server.id, server.epoch, profileName, server.url, doc.get(), publicPage)
 
     private fun isIdp(url: String): Boolean {
         val uri = MountPolicy.secureUri(url) ?: return false
@@ -213,7 +219,7 @@ private constructor(
         if (url == "about:blank") return waitingForTarget && top
         // A ticket can only be redeemed by the dedicated native client, never by a worker,
         // POST, browser retry, hidden tab or frame. The first navigation is handled below.
-        if (FileRules.ticketPath(server.url, url)) return false
+        if (FileRules.ticketPath(server.url, url) || top && FileRules.share(server.url, url) != null) return false
         return when (mount.classify(url, neighbours)) {
             LinkKind.OWN -> !publicPage || !top
             LinkKind.PUBLIC -> publicPage
@@ -251,7 +257,8 @@ private constructor(
             mount.classify(url, neighbours) == LinkKind.OWN
 
     fun ownsPublicDownload(url: String) = fileScope != null && idpOrigin == null && canShowUi() &&
-        mount.classify(url, neighbours) in setOf(LinkKind.OWN, LinkKind.PUBLIC) && FileRules.target(server.url, url) != null
+        mount.classify(url, neighbours) in setOf(LinkKind.OWN, LinkKind.PUBLIC) &&
+            FileRules.downloadKind(server.url, url) in setOf(DownloadKind.Share, DownloadKind.PublicFile)
 
     private data class PopupOrigin(val parent: SitePane, val epoch: Long, val at: Long)
     private var opener: PopupOrigin? = null
@@ -337,16 +344,17 @@ private constructor(
                     val popup = opener
                     opener = null // Android reports the gesture to onCreateWindow, not always to its first request.
                     val kind = mount.classify(url, neighbours)
-                    val ticket = kind == LinkKind.OWN && FileRules.ticket(server.url, url) != null
+                    val ticket = !publicPage && kind == LinkKind.OWN && FileRules.ticket(server.url, url) != null
+                    val shareFile = kind == LinkKind.OWN && FileRules.share(server.url, url) != null
                     if (popup != null && !popupLive(popup, ticket)) {
                         noticeBlocked()
                         web.post { if (!closed && waitingForTarget) host.close(this@SitePane) }
                         return true
                     }
-                    val userGet = !publicPage && !atIdentityProvider && idpOrigin == null && canShowUi() &&
+                    val userGet = !atIdentityProvider && idpOrigin == null && canShowUi() &&
                         web.hasWindowFocus() && !request.isRedirect && request.method == "GET" &&
                         (popup != null || if (ticket) consumeFileGesture(exactTicket = true) else request.hasGesture())
-                    val download = userGet && (ticket || FileRules.target(server.url, url) != null && (kind == LinkKind.PUBLIC ||
+                    val download = userGet && (ticket || shareFile || FileRules.target(server.url, url) != null && (kind == LinkKind.PUBLIC ||
                         kind == LinkKind.OWN && url.substringAfterLast('.').lowercase() in setOf("md", "zip", "bin", "csv")))
                     // Renderer redirects, in-page anchors, identity callbacks, subresources and
                     // downloads retain their own handling. A gesture on another NF must use its profile.
@@ -356,14 +364,16 @@ private constructor(
                         (destination != server.url || popup == null && committed &&
                             web.url?.substringBefore('#') != url.substringBefore('#'))
                     if (!download && !newSite && allowed(url, true)) return false
-                    if (!userGet || (!download && !newSite && kind != LinkKind.PUBLIC && kind != LinkKind.EXTERNAL)) {
+                    if (!userGet || publicPage && !download ||
+                        (!download && !newSite && kind != LinkKind.PUBLIC && kind != LinkKind.EXTERNAL)) {
                         if (popup != null) web.post { if (!closed && waitingForTarget) host.close(this@SitePane) }
                         noticeBlocked()
                         return true
                     }
                     fun handOff(owner: SitePane) {
                         val scope = owner.fileScope ?: return
-                        if (!owner.canShowUi() || owner.mount.classify(owner.web.url.orEmpty(), owner.neighbours) != LinkKind.OWN) return
+                        if (!owner.canShowUi() || owner.mount.classify(owner.web.url.orEmpty(), owner.neighbours) !=
+                            if (owner.publicPage) LinkKind.PUBLIC else LinkKind.OWN) return
                         // Decide before the first request, not from an ambiguous DownloadListener.
                         if (ticket) (owner.web.context as MainActivity).files.saveTicket(owner.web, scope, url)
                         else if (download) host.downloadPublicMarkdown(owner, url)
@@ -390,6 +400,7 @@ private constructor(
 
                 override fun onPageStarted(v: WebView, url: String, favicon: Bitmap?) {
                     if (closed) return
+                    documentBridge?.reset()
                     doc.set(next.incrementAndGet())
                     fileGesture.clear()
                     committed = false
@@ -415,6 +426,7 @@ private constructor(
                     // an online sync.
                     committed = true
                     host.changed(this@SitePane)
+                    if (presented) documentBridge?.activate()
                 }
 
                 override fun onPageFinished(v: WebView, url: String) {
@@ -531,6 +543,117 @@ private constructor(
                 override fun onConsoleMessage(message: ConsoleMessage): Boolean = true
             }
         web.setDownloadListener { url, _, _, _, _ -> if (canShowUi()) host.download(url) }
+        installDocumentBridge()
+    }
+
+    private fun installDocumentBridge() {
+        val activity = web.context as? MainActivity ?: return
+        val bridge = WebDocumentBridge(
+            web = web,
+            mount = server.url,
+            scope = { fileScope },
+            gesture = { exact -> consumeFileGesture(exactTicket = exact) },
+            download = { scope, url -> activity.files.saveDownload(web, scope, url, ownerProven = true) },
+            blob = { scope, name, type, size, stream, finished ->
+                activity.files.saveBlob(web, scope, name, type, size, stream, finished)
+            },
+            authorizeSession = { scope, decided ->
+                val current = activity.servers[scope.serverId]
+                if (!canShowUi() || current == null || !sameAccountScope(server, current) ||
+                    scope.publicPage || scope.profileName != current.profile) {
+                    decided(false)
+                } else activity.core.request(cmd("account.get", "serverId" to scope.serverId)) { reply ->
+                    val bound = activity.servers[scope.serverId]
+                    val account = NativeAccount.parse(reply.optJSONObject("data").takeIf { reply.opt("ok") == true }, bound ?: return@request decided(false))
+                    if (!canShowUi() || fileScope != scope || !sameAccountScope(server, activity.servers[scope.serverId]) ||
+                        account?.canImportWebSession != true) {
+                        decided(false)
+                    } else if (account.webSessionAuthorized || WebSessionConsent.allowed(activity, scope.serverId, scope.authEpoch, scope.profileName)) {
+                        decided(true)
+                    } else {
+                        var settled = false
+                        fun settle(yes: Boolean) {
+                            if (settled) return
+                            settled = true
+                            decided(yes && canShowUi() && fileScope == scope &&
+                                WebSessionConsent.grant(activity, scope.serverId, scope.authEpoch, scope.profileName))
+                        }
+                        activity.ui.dialog(activity.ui.dialogBuilder()
+                            .setTitle(activity.t("允许原生功能复用网页登录？", "Allow native features to reuse this website sign-in?"))
+                            .setMessage(activity.t(
+                                "只会把当前服务器此分区的会话交给原生独立核验。每次会话都会重新核验；不会把会话发给网页或其他服务器。",
+                                "Only this server and profile's current session is submitted for independent native verification. Every candidate is checked again; it is not shared with the page or another server."))
+                            .setNegativeButton(android.R.string.cancel) { _, _ -> settle(false) }
+                            .setPositiveButton(activity.t("允许", "Allow")) { _, _ -> settle(true) }
+                            .setOnCancelListener { settle(false) }
+                            .setOnDismissListener { settle(false) })
+                    }
+                }
+            },
+            session = { scope, token, candidateDigest, admission, lease, completed ->
+                if (!canShowUi() || fileScope != scope || !lease.get()) {
+                    token.fill(0); candidateDigest.fill(0); admission.cancel(); completed(false)
+                } else activity.core.webviewSession(scope.serverId, scope.authEpoch, scope.profileName, scope.mountUrl,
+                    token, consent = true, maySubmit = { lease.get() }, admission = admission) { rc ->
+                        candidateDigest.fill(0)
+                        completed(rc == 0)
+                    }
+            },
+            sessionSaved = { scope, candidateDigest, lease, completed ->
+                if (!canShowUi() || fileScope != scope || !lease.get()) {
+                    candidateDigest.fill(0); completed(false)
+                } else activity.core.copySession(scope.serverId, scope.authEpoch, true) { verifiedToken ->
+                    if (verifiedToken == null || !lease.get()) {
+                        verifiedToken?.fill(0); candidateDigest.fill(0); completed(false)
+                    } else {
+                        val actual = java.security.MessageDigest.getInstance("SHA-256").digest(verifiedToken)
+                        val sameCandidate = java.security.MessageDigest.isEqual(actual, candidateDigest)
+                        actual.fill(0); candidateDigest.fill(0)
+                        if (!sameCandidate || !lease.get()) {
+                            verifiedToken.fill(0); completed(false)
+                        } else {
+                            val copy = verifiedToken.copyOf()
+                            activity.storage.execute {
+                                val saved = try { activity.secrets.saveSession(scope.serverId, scope.authEpoch, copy, lease::get) }
+                                    finally { copy.fill(0) }
+                                activity.runOnUiThread {
+                                    completed(saved && lease.get() && canShowUi() && fileScope == scope)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            sessionPublished = { scope, lease, completed ->
+                if (!canShowUi() || fileScope != scope || !lease.get()) completed(false)
+                else activity.reload(renderAfter = false, failed = { completed(false) }) {
+                    if (lease.get() && canShowUi() && fileScope == scope &&
+                        sameAccountScope(server, activity.servers[scope.serverId])) {
+                        activity.verified.add(scope.serverId to scope.authEpoch)
+                        activity.scopes(); activity.serviceActions()
+                        completed(true)
+                    } else completed(false)
+                }
+            },
+            retirePublished = { scope, digest, retired ->
+                val nativeDigest = digest.copyOf()
+                val vaultDigest = digest.copyOf()
+                digest.fill(0)
+                activity.core.retireWebSession(scope.serverId, scope.authEpoch, nativeDigest) {
+                    activity.storage.execute {
+                        val removed = try { activity.secrets.forgetSessionIfMatches(scope.serverId, scope.authEpoch, vaultDigest) }
+                            finally { vaultDigest.fill(0) }
+                        activity.runOnUiThread { retired(if (removed) 0 else -1) }
+                    }
+                }
+            },
+            unavailable = { if (canShowUi()) host.notice("此 Blob 无法安全保存，或超过 64 MiB。", "This Blob cannot be saved safely or exceeds 64 MiB.") },
+        )
+        if (bridge.install()) documentBridge = bridge
+    }
+
+    fun retryWebSessionSync() {
+        if (!publicPage && canShowUi() && fileScope != null) documentBridge?.activate(retry = true)
     }
 
     fun setRenderingEnabled(enabled: Boolean) {
@@ -562,6 +685,7 @@ private constructor(
         if (closed) return
         closed = true
         runCatching { setPresented(false) }
+        documentBridge?.reset(); documentBridge = null
         committed = false
         doc.set(next.incrementAndGet())
         live[profileName]?.remove(this)

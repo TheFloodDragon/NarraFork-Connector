@@ -1,6 +1,8 @@
 //! All choices, WebView2 operations and manager records belong to this UI STA.
 #[path = "save/http.rs"]
 mod http;
+#[path = "save/intent.rs"]
+mod intent;
 #[path = "save/protection.rs"]
 mod protection;
 #[path = "save/queue.rs"]
@@ -11,6 +13,7 @@ use super::{
 };
 pub(super) use http::guard_requests;
 pub(super) use http::{ticket_navigation, ticket_window};
+pub(super) use intent::{Intents, blob_window, install as install_intent};
 pub(crate) use protection::reveal;
 use queue::{Item, Status};
 use std::{
@@ -52,7 +55,7 @@ const CLEANUP_TIME: Duration = Duration::from_secs(10);
 
 pub(crate) struct Scope {
     server: String,
-    active: Box<dyn Fn() -> bool>,
+    active: Rc<dyn Fn() -> bool>,
     proxy: crate::network::BrowserProxy,
 }
 
@@ -67,7 +70,7 @@ impl NativePane {
         if scope.is_none() && crate::partition::valid_id(server) {
             *scope = Some(Scope {
                 server: server.to_owned(),
-                active: Box::new(active),
+                active: Rc::new(active),
                 proxy: proxy.clone(),
             });
         }
@@ -214,12 +217,32 @@ fn finish(owner: &Weak<State>, item: &Item, status: Status, reason: Option<&'sta
     }
 }
 
+// Adapter/provenance failures happen before a transfer exists. Give them the same
+// bounded, URL-free history and visible native feedback as an ordinary failed save.
+fn failed_intent(owner: &Rc<State>, reason: &'static str) {
+    let server = owner
+        .download_scope
+        .borrow()
+        .as_ref()
+        .filter(|s| (s.active)())
+        .map(|s| s.server.clone());
+    let Some(server) = server.filter(|_| !owner.closed.get() && !owner.is_warm()) else {
+        return;
+    };
+    if let Some(item) = Item::new(&server, "blob", "download.bin".into(), None) {
+        finish(&Rc::downgrade(owner), &item, Status::Failed, Some(reason));
+    } else {
+        (owner.notify)(NativeEvent::DownloadFailed(reason));
+    }
+}
+
 struct Pending {
     item: Rc<Item>,
     owner: Weak<State>,
     epoch: u64,
     args: ICoreWebView2DownloadStartingEventArgs,
     operation: ICoreWebView2DownloadOperation,
+    pin: Rc<intent::BlobPin>,
     defer: RefCell<Option<ICoreWebView2Deferral>>,
     canceled: Cell<bool>,
     stopped: Cell<Option<&'static str>>,
@@ -268,7 +291,11 @@ impl Pending {
         let Some(defer) = self.defer.borrow_mut().take() else {
             return Ok(());
         };
-        let decision = unsafe { self.args.SetCancel(!allow || self.canceled.get()) };
+        let cancel = !allow || self.canceled.get();
+        if cancel {
+            self.pin.release();
+        }
+        let decision = unsafe { self.args.SetCancel(cancel) };
         // Complete even when the decision failed, so WebView2 cannot retain a deferral forever.
         let completed = unsafe { defer.Complete() };
         decision.and(completed)
@@ -293,7 +320,7 @@ pub(super) fn start(
         args.SetCancel(true)?;
         args.SetHandled(true)?;
     }
-    if !owner.interactive() || !current(owner, owner.doc.get()) || !no_frames(owner) {
+    if !owner.interactive() || !current(owner, owner.doc.get()) {
         return Ok(());
     }
     let uri = string(|p| unsafe { op.Uri(p) })?;
@@ -319,6 +346,14 @@ pub(super) fn start(
         }
         return Ok(());
     }
+    let pin = intent::pin(owner, &uri);
+    // DownloadStarting has no source-frame API. A one-use native permit can replace
+    // the conservative no-iframe fallback, never an origin/referrer or a JS assertion.
+    if !intent::consume(owner, &uri) && (owner.download_intents.managed() || !no_frames(owner)) {
+        failed_intent(owner, "DOWNLOAD_UNVERIFIED_SOURCE");
+        return Ok(());
+    }
+    pin.hold();
     let mime = string(|p| unsafe { op.MimeType(p) })?;
     if !safe_mime(&mime) {
         if let Some(item) = Item::new(&server, "blob", "download.bin".into(), None) {
@@ -376,6 +411,7 @@ pub(super) fn start(
         epoch: owner.doc.get(),
         args,
         operation: op,
+        pin,
         defer: RefCell::new(Some(defer)),
         canceled: Cell::new(false),
         stopped: Cell::new(None),
@@ -444,6 +480,7 @@ fn safe_mime(raw: &str) -> bool {
 }
 
 pub(super) fn cancel(owner: &State) {
+    intent::cancel(owner);
     http::cancel_owner(owner);
     if let Some(id) = owner.timer.take() {
         unsafe {
@@ -616,6 +653,7 @@ fn accept(task: &Pending, t: &Rc<State>, path: &Path) -> Result<Option<Rc<Transf
         owner: Rc::downgrade(t),
         epoch: task.epoch,
         operation: task.operation.clone(),
+        pin: task.pin.clone(),
         file: RefCell::new(Some(staged)),
         expected: task.expected,
         created: task.created,
@@ -723,6 +761,7 @@ struct Transfer {
     owner: Weak<State>,
     epoch: u64,
     operation: ICoreWebView2DownloadOperation,
+    pin: Rc<intent::BlobPin>,
     file: RefCell<Option<Staged>>,
     expected: i64,
     created: Instant,
@@ -904,6 +943,7 @@ impl Transfer {
             return;
         }
         self.detach();
+        self.pin.release();
         let file = self.file.borrow_mut().take();
         let committed = file.as_ref().is_some_and(|file| file.committed);
         if committed && let Some(file) = &file {
@@ -1194,54 +1234,7 @@ impl Drop for Staged {
 }
 
 fn safe_name(s: &str) -> bool {
-    if s.is_empty()
-        || s.len() > 180
-        || s.starts_with('.')
-        || s.ends_with(['.', ' '])
-        || s.chars().any(|c| {
-            c.is_control()
-                || "<>:/|?*".contains(c)
-                || matches!(u32::from(c), 34 | 92 | 0x202a..=0x202e | 0x2066..=0x2069)
-        })
-    {
-        return false;
-    }
-    let stem = s
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_ascii_uppercase();
-    let port = stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"));
-    if matches!(
-        stem.as_str(),
-        "CON" | "AUX" | "PRN" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || port.is_some_and(|n| {
-        n.len() == 1 && n.as_bytes()[0].is_ascii_digit()
-            || matches!(n, "\u{b9}" | "\u{b2}" | "\u{b3}")
-    }) {
-        return false;
-    }
-    s.rsplit_once('.').is_some_and(|(_, ext)| {
-        matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "bin"
-                | "zip"
-                | "json"
-                | "jsonl"
-                | "csv"
-                | "txt"
-                | "md"
-                | "log"
-                | "png"
-                | "jpg"
-                | "jpeg"
-                | "webp"
-                | "pdf"
-        )
-    })
+    connector_app::download::safe_filename(s)
 }
 
 #[cfg(test)]

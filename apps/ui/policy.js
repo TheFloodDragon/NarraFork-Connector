@@ -170,7 +170,7 @@
     return !!server && loginStates.has(server.loginState) && loginModes.has(server.loginMode) &&
       (server.verifiedAt === null || uint(server.verifiedAt));
   }
-  function verifiedLogin(server) { return validLoginMetadata(server) && server.loginMode==='native' && server.loginState==='verified' && server.selected===true && server.cleanup===null; }
+  function verifiedLogin(server) { return validLoginMetadata(server) && server.loginState==='verified' && server.selected===true && server.cleanup===null && uint(server.authEpoch) && server.authEpoch>0 && typeof server.userId==='string' && server.userId.trim()!==''; }
   function loginText(t, server) {
     if (!validLoginMetadata(server)) return t('登录状态不可用；不会根据账号标识推断已登录。','Login status unavailable; sign-in is not inferred from an account identifier.');
     const [zh,en]=loginLabels[server.loginState];

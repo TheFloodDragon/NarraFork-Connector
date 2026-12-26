@@ -1,6 +1,8 @@
 use super::*;
 use connector_net::fixtures::SyntheticReply;
+use sha2::{Digest, Sha256};
 use tempfile::{tempdir, TempDir};
+use tokio::sync::Notify;
 const ID: &str = "0123456789abcdef0123456789abcdef";
 const OTHER: &str = "1123456789abcdef0123456789abcdef";
 const URL: &str = "https://connector-fixture.invalid/mount/";
@@ -23,6 +25,25 @@ fn probe() -> Vec<SyntheticReply> {
 }
 fn me(id: &str) -> SyntheticReply {
     reply("GET", "api/auth/me", json!({"id":id}))
+}
+fn retirement_digest(token: &[u8]) -> [u8; 32] {
+    Sha256::digest(token).into()
+}
+fn assert_session(s: &Services, id: &str, epoch: u64, token: &[u8]) {
+    let mut exported = [77; 16384];
+    assert_eq!(
+        s.session_copy(id, epoch, &mut exported, true),
+        token.len() as i32
+    );
+    assert_eq!(&exported[..token.len()], token);
+    assert!(exported[token.len()..].iter().all(|b| *b == 0));
+}
+fn assert_requested(s: &Services, started: &Notify) {
+    s.driver.handle.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .expect("the fixture request must actually reach the selected mount")
+    });
 }
 fn set_follow(p: &mut PolicyStore, enabled: bool) {
     let revision = p
@@ -167,6 +188,1146 @@ fn authentication_denial_and_service_failure_have_distinct_login_states() {
         assert_eq!(s.login_snapshot(ID, 7).unwrap().verified_at, None);
         assert!(!s.is_verified(ID, 7));
     }
+}
+
+#[test]
+fn every_webview_candidate_rechecks_me_even_with_an_existing_verified_session() {
+    let checks: Vec<_> = (0..3).map(|_| Arc::new(Notify::new())).collect();
+    let mut script = Vec::new();
+    for check in &checks {
+        script.extend(probe());
+        script.push(me("account").notify_started(check.clone()));
+    }
+    let (_dir, s) = fixture(script);
+    device(&s, false, true, true);
+    s.select(ID, URL, 7, Some("account")).unwrap();
+    let tokens = [
+        b"nfs_fixture".to_vec(),
+        b"nfs_fixture".to_vec(),
+        format!("nfs_{}", "Az0-_".repeat(818) + "Az").into_bytes(),
+    ];
+    assert_eq!(tokens[2].len(), 4096);
+    let mut binds = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        let bind = |subject: &str| {
+            assert_eq!(subject, "account");
+            binds += 1;
+            Ok(())
+        };
+        let rc = if index == 0 {
+            s.restore(ID, 7, token, true, bind)
+        } else {
+            s.webview_session(ID, 7, token, true, bind)
+        };
+        assert_eq!(rc, 0);
+        assert_requested(&s, &checks[index]);
+        assert!(s.is_verified(ID, 7));
+        let mut exported = [0; 16384];
+        assert_eq!(
+            s.session_copy(ID, 7, &mut exported, true),
+            token.len() as i32
+        );
+        assert_eq!(&exported[..token.len()], token.as_slice());
+    }
+    assert_eq!(binds, 3);
+}
+
+#[test]
+fn a_webview_account_change_discards_old_proof_instead_of_reusing_success() {
+    let changed = Arc::new(Notify::new());
+    let mut script = probe();
+    script.push(me("account"));
+    script.extend(probe());
+    script.push(me("other-account").notify_started(changed.clone()));
+    let (_dir, s) = fixture(script);
+    device(&s, false, true, true);
+    s.select(ID, URL, 7, Some("account")).unwrap();
+    assert_eq!(s.webview_session(ID, 7, b"nfs_first", true, |_| Ok(())), 0);
+    assert!(s.is_verified(ID, 7));
+    assert_eq!(
+        s.webview_session(ID, 7, b"nfs_other", true, |_| {
+            panic!("mismatch must not bind")
+        }),
+        -7
+    );
+    assert_requested(&s, &changed);
+    assert!(!s.is_verified(ID, 7));
+    let snapshot = s.login_snapshot(ID, 7).unwrap();
+    assert_eq!(snapshot.login_state, LoginState::Mismatch);
+    assert_eq!(snapshot.verified_at, None);
+    let scope = s.core.scope(ID).unwrap();
+    let st = lock(&scope.state);
+    assert_eq!(st.bound.as_deref(), Some("account"));
+    assert!(st.net.is_none() && st.private.is_none() && st.auth_until.is_none());
+    drop(st);
+    let mut exported = [77; 16384];
+    assert_eq!(s.session_copy(ID, 7, &mut exported, true), -2);
+    assert!(exported.iter().all(|b| *b == 0));
+}
+
+#[test]
+fn foreground_session_inputs_reject_jwt_restricted_oauth_and_malformed_tokens_without_me() {
+    let mut invalid: Vec<Vec<u8>> = [
+        "",
+        "nfs_",
+        "NFS_fixture",
+        "nfs_a+b",
+        "nfs_a/b",
+        "nfs_a=b",
+        "nfs_a.b",
+        " nfs_a",
+        "nfs_a ",
+        "nfs_a\n",
+        "nfs_中文",
+        "nfr_restricted",
+        "nfo_oauth",
+        "nfm_challenge",
+        "oauth_fixture",
+        "share_fixture",
+        "mfa_fixture",
+        "a.b.c",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhY2NvdW50In0.fixture",
+        "Bearer nfs_fixture",
+        "{\"token\":\"nfs_fixture\"}",
+    ]
+    .into_iter()
+    .map(|token| token.as_bytes().to_vec())
+    .collect();
+    invalid.push(b"nfs_a\0".to_vec());
+    invalid.push(b"nfs_\xff".to_vec());
+    let mut oversized = b"nfs_".to_vec();
+    oversized.resize(4097, b'a');
+    invalid.push(oversized);
+    for startup in [false, true] {
+        let checked = Arc::new(Notify::new());
+        let mut script = probe();
+        script.push(me("account").notify_started(checked.clone()));
+        let (_dir, s) = fixture(script);
+        device(&s, false, true, true);
+        s.select(ID, URL, 7, Some("account")).unwrap();
+        for (index, token) in invalid.iter().enumerate() {
+            let rc = if startup {
+                s.startup_restore(ID, 7, token, true, |_| {
+                    panic!("invalid input must not bind")
+                })
+            } else {
+                s.webview_session(ID, 7, token, true, |_| {
+                    panic!("invalid input must not bind")
+                })
+            };
+            assert_eq!(rc, -1, "startup: {startup}, case: {index}");
+        }
+        let declined = if startup {
+            s.startup_restore(ID, 7, b"nfs_a", false, |_| panic!())
+        } else {
+            s.webview_session(ID, 7, b"nfs_a", false, |_| panic!())
+        };
+        assert_eq!(declined, -1);
+        assert!(!s.is_verified(ID, 7));
+        // The only scripted /me is still available: none of the rejected inputs sent it.
+        let accepted = if startup {
+            s.startup_restore(ID, 7, b"nfs_a", true, |_| Ok(()))
+        } else {
+            s.webview_session(ID, 7, b"nfs_a", true, |_| Ok(()))
+        };
+        assert_eq!(accepted, 0);
+        assert_requested(&s, &checked);
+    }
+}
+
+#[test]
+fn foreground_sessions_require_unlocked_online_foreground_and_the_selected_epoch() {
+    for startup in [false, true] {
+        let blocked_facts = [
+            (true, true, true),
+            (false, false, true),
+            (false, true, false),
+        ];
+        for (locked, online, foreground) in blocked_facts {
+            let mut script = probe();
+            script.push(me("account"));
+            let (_dir, s) = fixture(script);
+            device(&s, locked, online, foreground);
+            s.select(ID, URL, 7, Some("account")).unwrap();
+            let attempt = |id: &str, epoch: u64| {
+                if startup {
+                    s.startup_restore(id, epoch, b"nfs_fixture", true, |_| {
+                        panic!("blocked auth must not bind")
+                    })
+                } else {
+                    s.webview_session(id, epoch, b"nfs_fixture", true, |_| {
+                        panic!("blocked auth must not bind")
+                    })
+                }
+            };
+            assert_eq!(attempt(ID, 7), -2);
+            let scope = s.core.scope(ID).unwrap();
+            assert!(lock(&scope.state).net.is_none());
+            assert!(!lock(&scope.state).auth_busy);
+            device(&s, false, true, true);
+            assert_eq!(attempt(ID, 8), -2);
+            assert_eq!(attempt(ID, 0), -1);
+            assert_eq!(attempt(ID, MAX_EPOCH + 1), -1);
+            assert_eq!(attempt(OTHER, 7), -2);
+            assert_eq!(attempt("invalid", 7), -1);
+            let accepted = if startup {
+                s.startup_restore(ID, 7, b"nfs_fixture", true, |_| Ok(()))
+            } else {
+                s.webview_session(ID, 7, b"nfs_fixture", true, |_| Ok(()))
+            };
+            assert_eq!(accepted, 0);
+            assert!(s.is_verified(ID, 7));
+        }
+    }
+}
+
+#[test]
+fn only_startup_invalid_session_allows_a_controlled_fallback() {
+    for code in ["SESSION_REQUIRED", "UNAUTHORIZED"] {
+        for mode in 0..3 {
+            let mut script = probe();
+            script.push(
+                SyntheticReply::json(
+                    "GET",
+                    "/mount/api/auth/me",
+                    401,
+                    &json!({"code":code}).to_string(),
+                )
+                .unwrap(),
+            );
+            let (_dir, s) = fixture(script);
+            device(&s, false, true, true);
+            s.select(ID, URL, 7, Some("account")).unwrap();
+            let rc = match mode {
+                0 => s.restore(ID, 7, b"nfs_fixture", true, |_| panic!()),
+                1 => s.webview_session(ID, 7, b"nfs_fixture", true, |_| panic!()),
+                _ => s.startup_restore(ID, 7, b"nfs_fixture", true, |_| panic!()),
+            };
+            assert_eq!(rc, if mode == 2 { 3 } else { -4 });
+            assert_eq!(
+                s.login_snapshot(ID, 7).unwrap().login_state,
+                LoginState::SignedOut
+            );
+            assert!(!s.is_verified(ID, 7));
+            assert!(lock(&s.core.scope(ID).unwrap().state).net.is_none());
+        }
+    }
+}
+
+#[test]
+fn opaque_session_expiry_or_revocation_only_allows_startup_fallback() {
+    for error in ["Token expired", "Session revoked"] {
+        for mode in 0..3 {
+            let checked = Arc::new(Notify::new());
+            let mut script = probe();
+            script.push(
+                SyntheticReply::json(
+                    "GET",
+                    "/mount/api/auth/me",
+                    401,
+                    &json!({"code":"TOKEN_EXPIRED","error":error}).to_string(),
+                )
+                .unwrap()
+                .notify_started(checked.clone()),
+            );
+            let (_dir, s) = fixture(script);
+            device(&s, false, true, true);
+            s.select(ID, URL, 7, Some("account")).unwrap();
+            let rc = match mode {
+                0 => s.restore(ID, 7, b"nfs_fixture", true, |_| panic!()),
+                1 => s.webview_session(ID, 7, b"nfs_fixture", true, |_| panic!()),
+                _ => s.startup_restore(ID, 7, b"nfs_fixture", true, |_| panic!()),
+            };
+            // Both descriptions share the same wire code. Only the strictly opaque
+            // startup entry may report a dead credential to its one-use fallback controller.
+            assert_eq!(rc, if mode == 2 { 3 } else { -4 });
+            assert_requested(&s, &checked);
+            assert_eq!(
+                s.login_snapshot(ID, 7).unwrap().login_state,
+                LoginState::SignedOut
+            );
+            assert!(!s.is_verified(ID, 7));
+            let scope = s.core.scope(ID).unwrap();
+            let st = lock(&scope.state);
+            assert!(st.net.is_none() && st.private.is_none() && st.auth_until.is_none());
+            assert!(!st.auth_busy);
+        }
+    }
+}
+
+#[test]
+fn expired_legacy_jwt_is_rejected_before_startup_me_and_normal_restore_remains_denied() {
+    const JWT: &[u8] = b"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhY2NvdW50In0.fixture";
+    let checked = Arc::new(Notify::new());
+    let mut script = probe();
+    script.push(
+        SyntheticReply::json(
+            "GET",
+            "/mount/api/auth/me",
+            401,
+            "{\"code\":\"TOKEN_EXPIRED\",\"error\":\"Token expired\"}",
+        )
+        .unwrap()
+        .notify_started(checked.clone()),
+    );
+    let (_dir, s) = fixture(script);
+    device(&s, false, true, true);
+    s.select(ID, URL, 7, Some("account")).unwrap();
+    assert_eq!(s.startup_restore(ID, 7, JWT, true, |_| panic!()), -1);
+    assert!(!s.is_verified(ID, 7));
+    // The sole /me reply remains available to the legacy restore path: startup did not consume it.
+    assert_eq!(s.restore(ID, 7, JWT, true, |_| panic!()), -4);
+    assert_requested(&s, &checked);
+    assert_eq!(
+        s.login_snapshot(ID, 7).unwrap().login_state,
+        LoginState::SignedOut
+    );
+    assert!(!s.is_verified(ID, 7));
+}
+
+#[test]
+fn startup_unknown_forbidden_proxy_mfa_and_other_failures_never_allow_fallback() {
+    for (status, body, expected) in [
+        (401, json!({"error":"fixture"}), -4),
+        // Descriptions and internal catalog keys do not substitute for recognized wire codes.
+        (401, json!({"error":"Token expired"}), -4),
+        (401, json!({"error":"Session revoked"}), -4),
+        (401, json!({"code":"SESSION_REVOKED"}), -4),
+        (401, json!({"code":"TOKEN_INVALID"}), -4),
+        (401, json!({"code":"USER_GONE"}), -4),
+        (401, json!({"code":"STEP_UP_REQUIRED"}), -4),
+        (401, json!({"code":"MFA_REQUIRED"}), -4),
+        (401, json!({"code":"MFA_TOKEN_INVALID"}), -4),
+        (403, json!({"code":"SESSION_REQUIRED"}), -4),
+        (407, json!({"code":"SESSION_REQUIRED"}), -3),
+        (408, json!({"code":"SESSION_REQUIRED"}), -3),
+        (429, json!({"code":"SESSION_REQUIRED"}), -5),
+        (503, json!({"code":"SESSION_REQUIRED"}), -3),
+        (
+            200,
+            json!({"mfaRequired":true,"mfaToken":"fixture","methods":["totp"]}),
+            -3,
+        ),
+        (200, json!({"id":"other-account"}), -7),
+    ] {
+        let mut script = probe();
+        script.push(
+            SyntheticReply::json("GET", "/mount/api/auth/me", status, &body.to_string()).unwrap(),
+        );
+        let (_dir, s) = fixture(script);
+        device(&s, false, true, true);
+        s.select(ID, URL, 7, Some("account")).unwrap();
+        assert_eq!(
+            s.startup_restore(ID, 7, b"nfs_fixture", true, |_| panic!()),
+            expected
+        );
+        assert!(!s.is_verified(ID, 7));
+        let scope = s.core.scope(ID).unwrap();
+        let st = lock(&scope.state);
+        assert!(st.net.is_none() && st.private.is_none() && st.auth_until.is_none());
+        assert!(!st.auth_busy);
+    }
+}
+
+#[test]
+fn cancel_auth_fences_late_foreground_results_without_cancelling_a_new_generation() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    for (startup, invalid_session) in [(false, false), (true, false), (true, true)] {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut script = probe();
+        let delayed = if invalid_session {
+            SyntheticReply::json(
+                "GET",
+                "/mount/api/auth/me",
+                401,
+                "{\"code\":\"SESSION_REQUIRED\"}",
+            )
+            .unwrap()
+        } else {
+            me("late-account")
+        };
+        script.push(
+            delayed
+                .notify_started(started.clone())
+                .wait_for(release.clone()),
+        );
+        script.extend(probe());
+        script.push(me("current-account"));
+        let (_dir, s) = fixture(script);
+        let s = Arc::new(s);
+        device(&s, false, true, true);
+        s.select(ID, URL, 7, None).unwrap();
+        let binds = Arc::new(AtomicUsize::new(0));
+        let (done, result) = mpsc::channel();
+        let worker = s.clone();
+        let writes = binds.clone();
+        let thread = std::thread::spawn(move || {
+            let bind = |_: &str| {
+                writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            };
+            let rc = if startup {
+                worker.startup_restore(ID, 7, b"nfs_late", true, bind)
+            } else {
+                worker.webview_session(ID, 7, b"nfs_late", true, bind)
+            };
+            done.send(rc).unwrap();
+        });
+        assert_requested(&s, &started);
+        let scope = s.core.scope(ID).unwrap();
+        let generation = lock(&scope.state).generation;
+        assert!(lock(&scope.state).auth_busy);
+        let overlap = if startup {
+            s.startup_restore(ID, 7, b"nfs_other", true, |_| panic!())
+        } else {
+            s.webview_session(ID, 7, b"nfs_other", true, |_| panic!())
+        };
+        assert_eq!(
+            overlap, -6,
+            "different candidates must not join a server-wide success"
+        );
+        assert_eq!(s.cancel_auth(OTHER, 7), Err("staleIdentity".into()));
+        assert_eq!(s.cancel_auth(ID, 8), Err("staleIdentity".into()));
+        assert_eq!(lock(&scope.state).generation, generation);
+        assert!(lock(&scope.state).auth_busy);
+        s.cancel_auth(ID, 7).unwrap();
+        assert!(lock(&scope.state).generation > generation);
+        assert!(!lock(&scope.state).auth_busy);
+        assert!(!s.is_verified(ID, 7));
+        // Cancellation must return without waiting for the server to release its response.
+        assert_eq!(result.recv_timeout(Duration::from_secs(2)).unwrap(), -2);
+        assert_eq!(binds.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            s.webview_session(ID, 7, b"nfs_current", true, |subject| {
+                assert_eq!(subject, "current-account");
+                Ok(())
+            }),
+            0
+        );
+        release.notify_one();
+        thread.join().unwrap();
+        assert_eq!(binds.load(Ordering::SeqCst), 0);
+        assert!(s.is_verified(ID, 7));
+        assert_eq!(lock(&scope.state).bound.as_deref(), Some("current-account"));
+    }
+}
+
+#[test]
+fn retire_web_session_preserves_password_and_mfa_proofs_even_when_the_token_is_reused() {
+    use std::sync::mpsc;
+    for mfa in [false, true] {
+        for reuse_token in [false, true] {
+            let native_token = if reuse_token { "nfs_A" } else { "nfs_B" };
+            let started = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let mut script = probe();
+            script.push(me("account"));
+            script.extend(probe());
+            if mfa {
+                script.push(reply(
+                    "POST",
+                    "api/auth/login",
+                    json!({
+                        "mfaRequired":true,"mfaToken":"fixture-challenge","methods":["totp"]
+                    }),
+                ));
+                script.push(reply(
+                    "POST",
+                    "api/auth/mfa/verify",
+                    json!({"token":native_token}),
+                ));
+            } else {
+                script.push(reply(
+                    "POST",
+                    "api/auth/login",
+                    json!({"token":native_token}),
+                ));
+            }
+            script.push(
+                me("account")
+                    .notify_started(started.clone())
+                    .wait_for(release.clone()),
+            );
+            let (_dir, s) = fixture(script);
+            let s = Arc::new(s);
+            device(&s, false, true, true);
+            s.select(ID, URL, 7, Some("account")).unwrap();
+            assert_eq!(s.webview_session(ID, 7, b"nfs_A", true, |_| Ok(())), 0);
+            assert_session(&s, ID, 7, b"nfs_A");
+            // Native authentication starts after explicitly retiring the old login, not by
+            // faking a State flag or transplanting a token into a verified transport.
+            s.cancel_auth(ID, 7).unwrap();
+            let (done, result) = mpsc::channel();
+            let worker = s.clone();
+            let thread = std::thread::spawn(move || {
+                let bind = |subject: &str| {
+                    assert_eq!(subject, "account");
+                    Ok(())
+                };
+                let rc = if mfa {
+                    assert_eq!(
+                        worker.authenticate(
+                            ID,
+                            7,
+                            b"fixture",
+                            b"fixture-password",
+                            true,
+                            |_| panic!()
+                        ),
+                        1
+                    );
+                    worker.mfa(ID, 7, 1, b"123456", true, bind)
+                } else {
+                    worker.authenticate(ID, 7, b"fixture", b"fixture-password", true, bind)
+                };
+                done.send(rc).unwrap();
+            });
+            assert_requested(&s, &started);
+            let scope = s.core.scope(ID).unwrap();
+            let generation = lock(&scope.state).generation;
+            assert!(lock(&scope.state).auth_busy);
+            assert_eq!(
+                lock(&scope.state).session_retirement.pending_restore_digest,
+                None
+            );
+            let digest = retirement_digest(b"nfs_A");
+            assert_eq!(
+                s.retire_web_session(ID, 7, &digest, || panic!(
+                    "native auth is not a restore candidate"
+                )),
+                0
+            );
+            assert_eq!(lock(&scope.state).generation, generation);
+            assert!(lock(&scope.state).auth_busy);
+            release.notify_one();
+            assert_eq!(result.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+            thread.join().unwrap();
+            assert!(s.is_verified(ID, 7));
+            assert_session(&s, ID, 7, native_token.as_bytes());
+            assert!(!lock(&scope.state).session_retirement.published_from_restore);
+            assert_eq!(
+                s.retire_web_session(ID, 7, &digest, || panic!(
+                    "native proof must not be retired"
+                )),
+                0
+            );
+            assert!(s.is_verified(ID, 7));
+            assert_session(&s, ID, 7, native_token.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn retire_web_session_revokes_only_the_exact_published_restore_credential_once() {
+    for mode in 0..3 {
+        let mut script = probe();
+        script.push(me("account"));
+        let (_dir, s) = fixture(script);
+        device(&s, false, true, true);
+        s.select(ID, URL, 7, Some("account")).unwrap();
+        let rc = match mode {
+            0 => s.restore(ID, 7, b"nfs_A", true, |_| Ok(())),
+            1 => s.webview_session(ID, 7, b"nfs_A", true, |_| Ok(())),
+            _ => s.startup_restore(ID, 7, b"nfs_A", true, |_| Ok(())),
+        };
+        assert_eq!(rc, 0);
+        assert_session(&s, ID, 7, b"nfs_A");
+        let scope = s.core.scope(ID).unwrap();
+        assert!(lock(&scope.state).session_retirement.published_from_restore);
+        assert_eq!(
+            lock(&scope.state).session_retirement.pending_restore_digest,
+            None
+        );
+        let digest = retirement_digest(b"nfs_A");
+        let mut retired = 0;
+        assert_eq!(
+            s.retire_web_session(ID, 7, &digest, || {
+                retired += 1;
+                Ok(true)
+            }),
+            1
+        );
+        assert_eq!(retired, 1);
+        assert!(!s.is_verified(ID, 7));
+        let mut exported = [77; 16384];
+        assert_eq!(s.session_copy(ID, 7, &mut exported, true), -2);
+        assert!(exported.iter().all(|b| *b == 0));
+        assert_eq!(
+            lock(&scope.state).session_retirement.pending_restore_digest,
+            None
+        );
+        assert!(!lock(&scope.state).session_retirement.published_from_restore);
+        assert_eq!(
+            s.retire_web_session(ID, 7, &digest, || panic!("retirement cannot be replayed")),
+            0
+        );
+    }
+}
+
+#[test]
+fn retire_web_session_accepts_the_input_digest_after_a_renewed_token_is_reverified() {
+    for mode in 0..3 {
+        let input_me = Arc::new(Notify::new());
+        let renewed_me = Arc::new(Notify::new());
+        let mut script = probe();
+        script.push(
+            me("account")
+                .header("x-narrafork-session-token", "nfs_B")
+                .unwrap()
+                .notify_started(input_me.clone()),
+        );
+        script.push(me("account").notify_started(renewed_me.clone()));
+        let (_dir, s) = fixture(script);
+        device(&s, false, true, true);
+        s.select(ID, URL, 7, Some("account")).unwrap();
+        let bind = |subject: &str| {
+            assert_eq!(subject, "account");
+            Ok(())
+        };
+        let rc = match mode {
+            0 => s.restore(ID, 7, b"nfs_A", true, bind),
+            1 => s.webview_session(ID, 7, b"nfs_A", true, bind),
+            _ => s.startup_restore(ID, 7, b"nfs_A", true, bind),
+        };
+        assert_eq!(rc, 0);
+        assert_requested(&s, &input_me);
+        assert_requested(&s, &renewed_me);
+        assert!(s.is_verified(ID, 7));
+        assert_session(&s, ID, 7, b"nfs_B");
+        let scope = s.core.scope(ID).unwrap();
+        let input_digest = retirement_digest(b"nfs_A");
+        assert_eq!(
+            lock(&scope.state)
+                .session_retirement
+                .published_restore_input_digest,
+            Some(input_digest)
+        );
+        assert_eq!(s.retire_web_session(ID, 7, &input_digest, || Ok(true)), 1);
+        assert!(!s.is_verified(ID, 7));
+        assert_eq!(
+            lock(&scope.state)
+                .session_retirement
+                .published_restore_input_digest,
+            None
+        );
+        assert!(!lock(&scope.state).session_retirement.published_from_restore);
+        let mut exported = [77; 16384];
+        assert_eq!(s.session_copy(ID, 7, &mut exported, true), -2);
+        assert!(exported.iter().all(|b| *b == 0));
+        for token in [b"nfs_A", b"nfs_B"] {
+            assert_eq!(
+                s.retire_web_session(ID, 7, &retirement_digest(token), || panic!(
+                    "a retired renewal cannot be replayed"
+                )),
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn retire_web_session_does_not_carry_a_renewed_input_into_a_later_restore() {
+    use std::sync::mpsc;
+    let input_me = Arc::new(Notify::new());
+    let renewed_me = Arc::new(Notify::new());
+    let next_me = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut script = probe();
+    script.push(
+        me("account")
+            .header("x-narrafork-session-token", "nfs_B")
+            .unwrap()
+            .notify_started(input_me.clone()),
+    );
+    script.push(me("account").notify_started(renewed_me.clone()));
+    script.extend(probe());
+    script.push(
+        me("account")
+            .notify_started(next_me.clone())
+            .wait_for(release.clone()),
+    );
+    let (_dir, s) = fixture(script);
+    let s = Arc::new(s);
+    device(&s, false, true, true);
+    s.select(ID, URL, 7, Some("account")).unwrap();
+    assert_eq!(
+        s.webview_session(ID, 7, b"nfs_A", true, |subject| {
+            assert_eq!(subject, "account");
+            Ok(())
+        }),
+        0
+    );
+    assert_requested(&s, &input_me);
+    assert_requested(&s, &renewed_me);
+    assert_session(&s, ID, 7, b"nfs_B");
+    let scope = s.core.scope(ID).unwrap();
+    assert_eq!(
+        lock(&scope.state)
+            .session_retirement
+            .published_restore_input_digest,
+        Some(retirement_digest(b"nfs_A"))
+    );
+    let worker = s.clone();
+    let (done, result) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let rc = worker.restore(ID, 7, b"nfs_C", true, |subject| {
+            assert_eq!(subject, "account");
+            Ok(())
+        });
+        done.send(rc).unwrap();
+    });
+    assert_requested(&s, &next_me);
+    let generation = lock(&scope.state).generation;
+    assert!(lock(&scope.state).auth_busy);
+    assert_eq!(
+        lock(&scope.state).session_retirement.pending_restore_digest,
+        Some(retirement_digest(b"nfs_C"))
+    );
+    assert_eq!(
+        lock(&scope.state)
+            .session_retirement
+            .published_restore_input_digest,
+        None
+    );
+    for token in [b"nfs_A", b"nfs_B"] {
+        assert_eq!(
+            s.retire_web_session(ID, 7, &retirement_digest(token), || panic!(
+                "the old renewal does not own the new candidate"
+            )),
+            0
+        );
+    }
+    assert_eq!(lock(&scope.state).generation, generation);
+    assert!(lock(&scope.state).auth_busy);
+    release.notify_one();
+    assert_eq!(result.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+    thread.join().unwrap();
+    assert!(s.is_verified(ID, 7));
+    assert_session(&s, ID, 7, b"nfs_C");
+    assert_eq!(
+        lock(&scope.state)
+            .session_retirement
+            .published_restore_input_digest,
+        Some(retirement_digest(b"nfs_C"))
+    );
+    assert_eq!(
+        lock(&scope.state).session_retirement.pending_restore_digest,
+        None
+    );
+    for token in [b"nfs_A", b"nfs_B"] {
+        assert_eq!(
+            s.retire_web_session(ID, 7, &retirement_digest(token), || panic!(
+                "a renewal link is not a permanent token alias"
+            )),
+            0
+        );
+        assert_session(&s, ID, 7, b"nfs_C");
+    }
+}
+
+#[test]
+fn retire_web_session_clears_a_renewal_link_before_password_or_mfa_reuses_its_token() {
+    for mfa in [false, true] {
+        let input_me = Arc::new(Notify::new());
+        let renewed_me = Arc::new(Notify::new());
+        let native_me = Arc::new(Notify::new());
+        let mut script = probe();
+        script.push(
+            me("account")
+                .header("x-narrafork-session-token", "nfs_B")
+                .unwrap()
+                .notify_started(input_me.clone()),
+        );
+        script.push(me("account").notify_started(renewed_me.clone()));
+        script.extend(probe());
+        if mfa {
+            script.push(reply(
+                "POST",
+                "api/auth/login",
+                json!({
+                    "mfaRequired":true,"mfaToken":"fixture-challenge","methods":["totp"]
+                }),
+            ));
+            script.push(reply(
+                "POST",
+                "api/auth/mfa/verify",
+                json!({"token":"nfs_B"}),
+            ));
+        } else {
+            script.push(reply("POST", "api/auth/login", json!({"token":"nfs_B"})));
+        }
+        script.push(me("account").notify_started(native_me.clone()));
+        let (_dir, s) = fixture(script);
+        device(&s, false, true, true);
+        s.select(ID, URL, 7, Some("account")).unwrap();
+        assert_eq!(
+            s.webview_session(ID, 7, b"nfs_A", true, |subject| {
+                assert_eq!(subject, "account");
+                Ok(())
+            }),
+            0
+        );
+        assert_requested(&s, &input_me);
+        assert_requested(&s, &renewed_me);
+        assert_session(&s, ID, 7, b"nfs_B");
+        let scope = s.core.scope(ID).unwrap();
+        assert_eq!(
+            lock(&scope.state)
+                .session_retirement
+                .published_restore_input_digest,
+            Some(retirement_digest(b"nfs_A"))
+        );
+        s.cancel_auth(ID, 7).unwrap();
+        assert_eq!(
+            lock(&scope.state)
+                .session_retirement
+                .published_restore_input_digest,
+            None
+        );
+        let bind = |subject: &str| {
+            assert_eq!(subject, "account");
+            Ok(())
+        };
+        let rc = if mfa {
+            assert_eq!(
+                s.authenticate(ID, 7, b"fixture", b"fixture-password", true, |_| panic!()),
+                1
+            );
+            s.mfa(ID, 7, 1, b"123456", true, bind)
+        } else {
+            s.authenticate(ID, 7, b"fixture", b"fixture-password", true, bind)
+        };
+        assert_eq!(rc, 0);
+        assert_requested(&s, &native_me);
+        assert!(s.is_verified(ID, 7));
+        assert_session(&s, ID, 7, b"nfs_B");
+        assert_eq!(
+            lock(&scope.state)
+                .session_retirement
+                .published_restore_input_digest,
+            None
+        );
+        assert!(!lock(&scope.state).session_retirement.published_from_restore);
+        for token in [b"nfs_A", b"nfs_B"] {
+            assert_eq!(
+                s.retire_web_session(ID, 7, &retirement_digest(token), || panic!(
+                    "native proof is not owned by a previous restore input"
+                )),
+                0
+            );
+            assert!(s.is_verified(ID, 7));
+            assert_session(&s, ID, 7, b"nfs_B");
+        }
+    }
+}
+
+#[test]
+fn retire_web_session_cancels_matching_inflight_restores_and_fences_their_late_binders() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    for mode in 0..3 {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut script = probe();
+        script.push(
+            me("account")
+                .notify_started(started.clone())
+                .wait_for(release.clone()),
+        );
+        script.extend(probe());
+        script.push(me("account"));
+        let (_dir, s) = fixture(script);
+        let s = Arc::new(s);
+        device(&s, false, true, true);
+        s.select(ID, URL, 7, Some("account")).unwrap();
+        let binds = Arc::new(AtomicUsize::new(0));
+        let writes = binds.clone();
+        let worker = s.clone();
+        let (done, result) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let bind = |_: &str| {
+                writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            };
+            let rc = match mode {
+                0 => worker.restore(ID, 7, b"nfs_A", true, bind),
+                1 => worker.webview_session(ID, 7, b"nfs_A", true, bind),
+                _ => worker.startup_restore(ID, 7, b"nfs_A", true, bind),
+            };
+            done.send(rc).unwrap();
+        });
+        assert_requested(&s, &started);
+        let scope = s.core.scope(ID).unwrap();
+        let generation = lock(&scope.state).generation;
+        let digest = retirement_digest(b"nfs_A");
+        assert!(lock(&scope.state).auth_busy);
+        assert_eq!(
+            lock(&scope.state).session_retirement.pending_restore_digest,
+            Some(digest)
+        );
+        assert_eq!(
+            s.retire_web_session(ID, 7, &retirement_digest(b"nfs_B"), || panic!(
+                "wrong candidate digest"
+            )),
+            0
+        );
+        assert_eq!(lock(&scope.state).generation, generation);
+        assert!(lock(&scope.state).auth_busy);
+        assert_eq!(s.retire_web_session(ID, 7, &digest, || Ok(true)), 1);
+        assert!(lock(&scope.state).generation > generation);
+        assert!(!lock(&scope.state).auth_busy);
+        assert_eq!(
+            lock(&scope.state).session_retirement.pending_restore_digest,
+            None
+        );
+        assert!(!lock(&scope.state).session_retirement.published_from_restore);
+        // The response remains blocked: cancellation must not wait for or bind its result.
+        assert_eq!(result.recv_timeout(Duration::from_secs(3)).unwrap(), -2);
+        assert_eq!(binds.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            s.retire_web_session(ID, 7, &digest, || panic!(
+                "pending retirement must be cleared"
+            )),
+            0
+        );
+        assert_eq!(s.webview_session(ID, 7, b"nfs_B", true, |_| Ok(())), 0);
+        release.notify_one();
+        thread.join().unwrap();
+        assert_eq!(binds.load(Ordering::SeqCst), 0);
+        assert!(s.is_verified(ID, 7));
+        assert_session(&s, ID, 7, b"nfs_B");
+        assert_eq!(
+            s.retire_web_session(ID, 7, &digest, || panic!(
+                "old digest must not cancel a new generation"
+            )),
+            0
+        );
+        assert_session(&s, ID, 7, b"nfs_B");
+    }
+}
+
+#[test]
+fn retire_web_session_is_not_blocked_by_another_selected_mounts_inflight_authentication() {
+    use std::sync::mpsc;
+    let other_url = "https://connector-fixture.invalid/other/";
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut script = probe();
+    script.push(me("account"));
+    script.push(
+        SyntheticReply::json(
+            "GET",
+            "/other/api/health",
+            200,
+            "{\"status\":\"ok\",\"version\":\"fixture\"}",
+        )
+        .unwrap(),
+    );
+    script.push(
+        SyntheticReply::json(
+            "GET",
+            "/other/api/auth/status",
+            200,
+            "{\"hasUsers\":true,\"registrationOpen\":false}",
+        )
+        .unwrap(),
+    );
+    script.push(
+        SyntheticReply::json(
+            "GET",
+            "/other/api/auth/me",
+            200,
+            "{\"id\":\"other-account\"}",
+        )
+        .unwrap()
+        .notify_started(started.clone())
+        .wait_for(release.clone()),
+    );
+    let (_dir, s) = fixture(script);
+    let s = Arc::new(s);
+    device(&s, false, true, true);
+    s.select(ID, URL, 7, Some("account")).unwrap();
+    assert_eq!(s.webview_session(ID, 7, b"nfs_A", true, |_| Ok(())), 0);
+    s.select(OTHER, other_url, 7, Some("other-account"))
+        .unwrap();
+    let worker = s.clone();
+    let (done, result) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        done.send(worker.restore(OTHER, 7, b"nfs_other", true, |subject| {
+            assert_eq!(subject, "other-account");
+            Ok(())
+        }))
+        .unwrap();
+    });
+    assert_requested(&s, &started);
+    let other = s.core.scope(OTHER).unwrap();
+    let generation = lock(&other.state).generation;
+    assert!(lock(&other.state).auth_busy);
+    let digest = retirement_digest(b"nfs_A");
+    assert_eq!(
+        s.retire_web_session(OTHER, 7, &digest, || panic!(
+            "other mount owns a different candidate"
+        )),
+        0
+    );
+    assert_eq!(s.retire_web_session(ID, 7, &digest, || Ok(true)), 1);
+    assert!(!s.is_verified(ID, 7));
+    assert_eq!(lock(&other.state).generation, generation);
+    assert!(lock(&other.state).auth_busy);
+    assert_eq!(
+        lock(&other.state).session_retirement.pending_restore_digest,
+        Some(retirement_digest(b"nfs_other"))
+    );
+    release.notify_one();
+    assert_eq!(result.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+    thread.join().unwrap();
+    assert!(s.is_verified(OTHER, 7));
+    assert_session(&s, OTHER, 7, b"nfs_other");
+    assert_eq!(s.retire_web_session(ID, 7, &digest, || panic!()), 0);
+    assert_session(&s, OTHER, 7, b"nfs_other");
+}
+
+#[test]
+fn retire_web_session_rejects_invalid_digests_and_keeps_nonmatching_scopes_unchanged() {
+    let mut script = probe();
+    script.push(me("account"));
+    let (_dir, s) = fixture(script);
+    device(&s, false, true, true);
+    s.select(ID, URL, 7, Some("account")).unwrap();
+    assert_eq!(s.webview_session(ID, 7, b"nfs_A", true, |_| Ok(())), 0);
+    let scope = s.core.scope(ID).unwrap();
+    let generation = lock(&scope.state).generation;
+    let digest = retirement_digest(b"nfs_A");
+    for invalid in [vec![], vec![0; 31], vec![0; 33]] {
+        assert!(
+            s.retire_web_session(ID, 7, &invalid, || panic!(
+                "invalid digest must not enter callback"
+            )) < 0
+        );
+    }
+    assert!(s.retire_web_session("invalid", 7, &digest, || panic!()) < 0);
+    assert_eq!(
+        s.retire_web_session(ID, 8, &digest, || panic!("stale epoch must be a no-op")),
+        0
+    );
+    assert_eq!(
+        s.retire_web_session(OTHER, 7, &digest, || panic!(
+            "unknown scope must be a no-op"
+        )),
+        0
+    );
+    assert_eq!(
+        s.retire_web_session(ID, 7, &retirement_digest(b"nfs_B"), || panic!(
+            "wrong digest must be a no-op"
+        )),
+        0
+    );
+    let mut checked = 0;
+    assert_eq!(
+        s.retire_web_session(ID, 7, &digest, || {
+            checked += 1;
+            Ok(false)
+        }),
+        0
+    );
+    assert_eq!(checked, 1);
+    assert_eq!(lock(&scope.state).generation, generation);
+    assert!(s.is_verified(ID, 7));
+    assert_session(&s, ID, 7, b"nfs_A");
+    s.disconnect(ID, URL, false).unwrap();
+    assert_eq!(
+        s.retire_web_session(ID, 7, &digest, || panic!(
+            "disconnected scope must be a no-op"
+        )),
+        0
+    );
+}
+
+#[test]
+fn retire_web_session_holds_the_scope_gate_until_stop_before_a_new_proof_can_publish() {
+    use std::sync::{mpsc, TryLockError};
+    let next_me = Arc::new(Notify::new());
+    let mut script = probe();
+    script.push(me("account"));
+    script.extend(probe());
+    script.push(me("account").notify_started(next_me.clone()));
+    let (_dir, s) = fixture(script);
+    let s = Arc::new(s);
+    device(&s, false, true, true);
+    s.select(ID, URL, 7, Some("account")).unwrap();
+    assert_eq!(s.webview_session(ID, 7, b"nfs_A", true, |_| Ok(())), 0);
+    let scope = s.core.scope(ID).unwrap();
+    let generation = lock(&scope.state).generation;
+    let (entered, inside) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let (retired, retirement) = mpsc::channel();
+    let worker = s.clone();
+    let retiring = std::thread::spawn(move || {
+        let rc = worker.retire_web_session(ID, 7, &retirement_digest(b"nfs_A"), || {
+            entered.send(()).unwrap();
+            released
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "fixtureTimeout".to_owned())?;
+            Ok(true)
+        });
+        retired.send(rc).unwrap();
+    });
+    inside.recv_timeout(Duration::from_secs(3)).unwrap();
+    // This observes the real critical section after a real /me, rather than forging a proof.
+    let held_scope_gate = matches!(scope.state.try_lock(), Err(TryLockError::WouldBlock));
+    let (attempting, attempted) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    let worker = s.clone();
+    let restoring = std::thread::spawn(move || {
+        attempting.send(()).unwrap();
+        let rc = worker.webview_session(ID, 7, b"nfs_B", true, |subject| {
+            assert_eq!(subject, "account");
+            Ok(())
+        });
+        done.send(rc).unwrap();
+    });
+    attempted.recv_timeout(Duration::from_secs(3)).unwrap();
+    let early = result.recv_timeout(Duration::from_millis(100));
+    let could_not_publish = matches!(&early, Err(mpsc::RecvTimeoutError::Timeout));
+    // Always release before asserting, so a regression cannot strand the retirement callback.
+    release.send(()).unwrap();
+    let retired = retirement.recv_timeout(Duration::from_secs(3)).unwrap();
+    let restored = match early {
+        Ok(rc) => rc,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            result.recv_timeout(Duration::from_secs(3)).unwrap()
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => panic!("restore worker disconnected"),
+    };
+    retiring.join().unwrap();
+    restoring.join().unwrap();
+    assert!(
+        held_scope_gate,
+        "compare, callback and stop must share the Scope lock"
+    );
+    assert!(
+        could_not_publish,
+        "a new credential must not publish between comparison and stop"
+    );
+    assert_eq!(retired, 1);
+    assert_eq!(restored, 0);
+    assert_requested(&s, &next_me);
+    assert!(lock(&scope.state).generation > generation);
+    assert!(s.is_verified(ID, 7));
+    assert_session(&s, ID, 7, b"nfs_B");
+    assert_eq!(
+        s.retire_web_session(ID, 7, &retirement_digest(b"nfs_A"), || panic!(
+            "old credential must remain retired"
+        )),
+        0
+    );
+    assert_session(&s, ID, 7, b"nfs_B");
 }
 
 #[test]
@@ -844,6 +2005,15 @@ fn scheduled_restore_needs_an_existing_binding_and_an_eligible_window() {
         -2
     );
     assert_eq!(s.restore(ID, 2, b"nfs_fixture", false, |_| panic!()), -1);
+    // Even this eligible, previously bound background window is not a startup/WebView gesture.
+    assert_eq!(
+        s.webview_session(ID, 2, b"nfs_fixture", true, |_| panic!()),
+        -2
+    );
+    assert_eq!(
+        s.startup_restore(ID, 2, b"nfs_fixture", true, |_| panic!()),
+        -2
+    );
     for setting in ["pauseAll", "chargingOnly"] {
         policy(json!({(setting): true}));
         assert_eq!(restore(), -2);

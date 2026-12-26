@@ -195,10 +195,29 @@ test('login snapshots never promote a historical account or timestamp into curre
   }
   for(const raw of [{...server(),loginMode:'bad'},{...server(),loginState:'loggedIn'},{...server(),verifiedAt:'1700000000000'},
     {...server(),verifiedAt:0},{...server(),verifiedAt:-1},{...server(),verifiedAt:2**53},{...server(),verifiedAt:253402300800000},
-    {...server(),loginMode:'web'},{...server(),userId:null},{...server(),selected:false},{...server(),cleanup:'logout'}])assert.throws(()=>m.serverView(raw),{code:'invalidCoreReply'});
+    {...server(),userId:null},{...server(),selected:false},{...server(),cleanup:'logout'}])assert.throws(()=>m.serverView(raw),{code:'invalidCoreReply'});
   const raw=server();delete raw.loginState;assert.throws(()=>m.servers([raw]),{code:'invalidCoreReply'});
   const single=m.serverView(raw);assert.equal(single.loginState,'unverified');assert.equal(m.verifiedIdentity(single),false);
   assert.equal(m.verifiedIdentity(m.serverView({...server(),verifiedAt:null})),true);
+});
+test('native /me verification is authoritative for both sign-in entry modes, not the mode or credential source',()=>{
+  for(const loginMode of ['native','web']){
+    const s=m.serverView({...server(),loginMode});assert.equal(m.verifiedIdentity(s),true);
+    assert.equal(m.countSaved(m.layoutFromPanes([pane()],[s])),1);
+    assert.deepEqual(m.noticeReader({status:'open',serverId:A,authEpoch:2,targetKind:'narrator',targetId:'thread'},[s]),{serverId:A,narratorId:'thread'});
+    assert.equal(m.noticeDecision({status:'decision',serverId:A,authEpoch:2,decisionStatus:'success'},[s]),'success');
+    for(const loginState of ['unverified','checking','offline','expired','locked','mismatch']){
+      assert.equal(m.verifiedIdentity(m.serverView({...server(),loginMode,loginState,credentialSource:'webViewSession',credentialsSaved:true})),false);
+    }
+  }
+});
+test('pane failure reasons expose only fixed download codes, never host-provided text or URLs',()=>{
+  for(const downloadError of ['DOWNLOAD_ADAPTER_UNAVAILABLE','DOWNLOAD_UNVERIFIED_SOURCE']){
+    const [p]=m.panes([{...pane(),downloadError}]);assert.equal(p.downloadReason,downloadError);assert.equal(p.downloadFailed,true);assert.equal(p.failed,false);
+  }
+  for(const downloadError of ['DOWNLOAD_PRIVATE_ERROR_https://secret.invalid/path','DOWNLOAD_SAVE_FAILED','C:/private/file']){
+    const [p]=m.panes([{...pane(),downloadError}]);assert.equal(p.downloadReason,null);assert.equal('downloadError' in p,false);
+  }
 });
 test('projection never carries non-UI fields; mounted instances and bound identities remain distinct',()=>{
   const s=m.servers([{...server(),token:'must-not-copy',userId:'one'},server(B)]);assert.equal(s.length,2);assert.equal(s[0].userId,'one');

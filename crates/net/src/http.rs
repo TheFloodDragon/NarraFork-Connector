@@ -45,6 +45,10 @@ pub(super) enum Purpose<'a> {
     Mfa,
     Me,
     Read,
+    // Fixed, native-only export endpoints; never a generic authenticated POST dispatcher.
+    ExportMethods,
+    ExportStepUp,
+    ExportTicket,
     AttentionDecision,
     PermissionDecision(&'a (dyn Fn() -> bool + Sync)),
 }
@@ -223,9 +227,9 @@ fn unauthorized(purpose: Purpose<'_>, body: &[u8]) -> AuthFailure {
     match (purpose, code) {
         (Purpose::Me, Some("TOKEN_EXPIRED")) => AuthFailure::AmbiguousSessionExpiry,
         (Purpose::Me, Some("SESSION_REQUIRED" | "UNAUTHORIZED")) => AuthFailure::InvalidSession,
-        (Purpose::Mfa, Some("MFA_CODE_INVALID" | "MFA_TOKEN_INVALID")) => {
-            AuthFailure::ChallengeRejected
-        }
+        (Purpose::Mfa, Some("MFA_CODE_INVALID" | "MFA_TOKEN_INVALID"))
+        | (Purpose::ExportStepUp, Some("STEP_UP_FAILED"))
+        | (Purpose::ExportTicket, Some("STEP_UP_REQUIRED")) => AuthFailure::ChallengeRejected,
         (Purpose::Login, Some("INVALID_CREDENTIALS" | "LOGIN_FAILED" | "UNAUTHORIZED")) => {
             AuthFailure::CredentialsRejected
         }
@@ -252,7 +256,12 @@ pub(super) async fn send(
     }
     let post = matches!(
         spec.purpose,
-        Purpose::Login | Purpose::Mfa | Purpose::AttentionDecision | Purpose::PermissionDecision(_)
+        Purpose::Login
+            | Purpose::Mfa
+            | Purpose::ExportStepUp
+            | Purpose::ExportTicket
+            | Purpose::AttentionDecision
+            | Purpose::PermissionDecision(_)
     );
     if spec.body.is_some() != post
         || spec.token.is_some()
@@ -260,6 +269,9 @@ pub(super) async fn send(
                 spec.purpose,
                 Purpose::Read
                     | Purpose::Me
+                    | Purpose::ExportMethods
+                    | Purpose::ExportStepUp
+                    | Purpose::ExportTicket
                     | Purpose::AttentionDecision
                     | Purpose::PermissionDecision(_)
             )

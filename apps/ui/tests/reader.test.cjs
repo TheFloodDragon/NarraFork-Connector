@@ -95,7 +95,31 @@ test("classic exports; a preview or invalid selection makes no reader call",asyn
   assert.doesNotMatch(text(f),/ticket=|session=/);
 });
 
-test("history rejects stale account authority and unsupported original-page sessions",async()=>{
+test("a core-verified web session can read leased history and explicitly manage legacy consent",async()=>{
+  const f=fixture(),h=f.context({...A,loginMode:'web'});h.status.loginMode='web';
+  await f.api.renderReader(h.ctx);assert.ok(match(f,'input'));
+  assert.equal(match(f,'button','Allow legacy streaming').disabled,false);
+  await typeId(f,'abc');h.responses.push(page([row(1,'verified web history')]));await latest(f);
+  assert.match(text(f),/verified web history/);
+  await click(f,'Allow legacy streaming');assert.equal(h.status.legacySocketConsent,true);
+  h.status.verified=false;await click(f,'Refresh streaming status');
+  assert.equal(match(f,'button','Revoke legacy streaming consent').disabled,true);
+});
+test("a contradictory verified flag cannot keep a web reader labelled as live",async()=>{
+  const f=fixture(),h=f.context({...A,loginMode:'web'});h.status.loginMode='web';h.status.legacySocketConsent=true;
+  await f.api.renderReader(h.ctx);await typeId(f,'abc');
+  h.responses.push(page([row(1,'leased body')],{source:'online',tracking:'messages',gap:false}));await latest(f);
+  assert.match(text(f),/Verified · live message tracking/);
+  h.status.loginState='unverified';await click(f,'Refresh streaming status');
+  assert.doesNotMatch(text(f),/Verified · live message tracking/);assert.equal(match(f,'button','Revoke legacy streaming consent').disabled,true);
+});
+test("offline web history still expires with its native authorization window",async()=>{
+  const f=fixture(),h=f.context({...A,loginMode:'web',loginState:'offline'});h.status.loginMode='web';h.status.verified=false;h.status.loginState='offline';
+  await f.api.renderReader(h.ctx);await typeId(f,'abc');h.responses.push(page([row(1,'leased web history')],{status:'offline'}));await latest(f);
+  assert.match(text(f),/leased web history/);assert.equal(match(f,'button','Allow legacy streaming').disabled,true);
+  f.tick(30001);assert.doesNotMatch(text(f),/leased web history/);
+});
+test("history rejects stale account authority and unverified original-page sessions",async()=>{
   for(const loginState of ['locked','mismatch','checking','mfa','expired','unavailable','unverified','signedOut','webUnknown']){
     const f=fixture(),h=f.context({...A,loginState,loginMode:loginState==='webUnknown'?'web':'native'});
     await f.api.renderReader(h.ctx);assert.equal(match(f,'input'),undefined);assert.deepEqual(h.calls,[]);

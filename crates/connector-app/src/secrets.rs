@@ -2,7 +2,12 @@
 //! Secret inputs are borrowed; ownership and erasure of the original stay with the host.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use crate::{ffi, registry::valid_id, Engine};
+use crate::{
+    account::{PASSWORD_SOURCE, SESSION_SOURCE, WEB_SOURCE},
+    ffi,
+    registry::valid_id,
+    Engine,
+};
 use serde_json::Value;
 use std::{
     ops::Range,
@@ -77,7 +82,7 @@ fn copy_session(out: &mut [u8], produce: impl FnOnce(&mut [u8]) -> i32) -> i32 {
 }
 
 impl Engine {
-    fn secret_scope(&self, id: &str, epoch: u64) -> Status<()> {
+    pub(crate) fn secret_scope(&self, id: &str, epoch: u64) -> Status<()> {
         if !valid_id(id) || !valid_epoch(epoch) {
             return Err(INVALID);
         }
@@ -109,7 +114,8 @@ impl Engine {
         })
     }
 
-    /// Explicit attempt. Consent here never opts the user into password storage.
+    /// Compatibility synchronous entry; queued native hosts must use authenticate_guarded.
+    /// Consent here never opts the user into password storage.
     pub fn authenticate(
         &self,
         id: &str,
@@ -118,19 +124,67 @@ impl Engine {
         pass: &[u8],
         consent: bool,
     ) -> i32 {
+        self.authenticate_inner(id, epoch, user, pass, consent, None)
+    }
+    pub fn authenticate_guarded(
+        &self,
+        id: &str,
+        epoch: u64,
+        expected_fence: u64,
+        user: &[u8],
+        pass: &[u8],
+        consent: bool,
+    ) -> i32 {
+        self.authenticate_inner(id, epoch, user, pass, consent, Some(expected_fence))
+    }
+    fn proof_fence(
+        &self,
+        id: &str,
+        epoch: u64,
+        background_restore: bool,
+        expected: Option<u64>,
+    ) -> Status<u64> {
+        if expected.is_some_and(|fence| !valid_epoch(fence)) {
+            return Err(INVALID);
+        }
+        self.secret_scope(id, epoch)?;
+        self.account_manual_login_at(id, epoch, background_restore, expected)
+            .map_err(|e| {
+                if e == "stateUnavailable" {
+                    UNAVAILABLE
+                } else {
+                    STALE
+                }
+            })
+    }
+    fn authenticate_inner(
+        &self,
+        id: &str,
+        epoch: u64,
+        user: &[u8],
+        pass: &[u8],
+        consent: bool,
+        expected: Option<u64>,
+    ) -> i32 {
         if !consent {
             return DENIED;
         }
         if !text(user, USER) || !text(pass, PASSWORD) {
             return INVALID;
         }
+        let fence = match self.proof_fence(id, epoch, false, expected) {
+            Ok(fence) => fence,
+            Err(rc) => return rc,
+        };
         if let Err(rc) = self.reserve_secret_scope(id, epoch) {
             return rc;
         }
-        self.services
+        let rc = self
+            .services
             .authenticate(id, epoch, user, pass, consent, |subject| {
-                self.bind_verified(id, epoch, subject).map(|_| ())
-            })
+                self.bind_credential_source(id, epoch, fence, subject, PASSWORD_SOURCE)
+            });
+        self.account_auth_result(id, epoch, fence, PASSWORD_SOURCE, rc)
     }
 
     pub fn mfa(&self, id: &str, epoch: u64, method: u8, code: &[u8], consent: bool) -> i32 {
@@ -146,26 +200,135 @@ impl Engine {
         if let Err(rc) = self.secret_scope(id, epoch) {
             return rc;
         }
-        self.services
+        let (source, fence) = match self.account_mfa_source(id, epoch) {
+            Ok(provenance) => provenance,
+            Err(_) => return STALE,
+        };
+        let rc = self
+            .services
             .mfa(id, epoch, method, code, consent, |subject| {
-                self.bind_verified(id, epoch, subject).map(|_| ())
-            })
+                self.bind_credential_source(id, epoch, fence, subject, source)
+            });
+        self.account_auth_result(id, epoch, fence, source, rc)
     }
 
     /// Validate an existing session; never retry with a saved password here.
     pub fn restore(&self, id: &str, epoch: u64, token: &[u8], consent: bool) -> i32 {
+        self.restore_inner(id, epoch, token, consent, None)
+    }
+    pub fn restore_guarded(
+        &self,
+        id: &str,
+        epoch: u64,
+        expected_fence: u64,
+        token: &[u8],
+        consent: bool,
+    ) -> i32 {
+        self.restore_inner(id, epoch, token, consent, Some(expected_fence))
+    }
+    fn restore_inner(
+        &self,
+        id: &str,
+        epoch: u64,
+        token: &[u8],
+        consent: bool,
+        expected: Option<u64>,
+    ) -> i32 {
         if !consent {
             return DENIED;
         }
         if !text(token, SESSION) {
             return INVALID;
         }
+        let fence = match self.proof_fence(id, epoch, true, expected) {
+            Ok(fence) => fence,
+            Err(rc) => return rc,
+        };
         if let Err(rc) = self.reserve_secret_scope(id, epoch) {
             return rc;
         }
-        self.services.restore(id, epoch, token, consent, |subject| {
-            self.bind_verified(id, epoch, subject).map(|_| ())
-        })
+        let rc = self.services.restore(id, epoch, token, consent, |subject| {
+            self.bind_credential_source(id, epoch, fence, subject, SESSION_SOURCE)
+        });
+        self.account_auth_result(id, epoch, fence, SESSION_SOURCE, rc)
+    }
+
+    /// A native adapter may submit only its own current, independent site partition.
+    /// The token is an untrusted candidate until a fresh fixed same-mount /me succeeds.
+    pub fn webview_session(
+        &self,
+        id: &str,
+        epoch: u64,
+        profile: &[u8],
+        mount: &[u8],
+        token: &[u8],
+        consent: bool,
+    ) -> i32 {
+        self.webview_session_inner(id, epoch, profile, mount, token, consent, None)
+    }
+    pub fn webview_session_guarded(
+        &self,
+        id: &str,
+        epoch: u64,
+        expected_fence: u64,
+        profile: &[u8],
+        mount: &[u8],
+        token: &[u8],
+        consent: bool,
+    ) -> i32 {
+        self.webview_session_inner(
+            id,
+            epoch,
+            profile,
+            mount,
+            token,
+            consent,
+            Some(expected_fence),
+        )
+    }
+    fn webview_session_inner(
+        &self,
+        id: &str,
+        epoch: u64,
+        profile: &[u8],
+        mount: &[u8],
+        token: &[u8],
+        consent: bool,
+        expected: Option<u64>,
+    ) -> i32 {
+        if !consent {
+            return DENIED;
+        }
+        if profile.len() != ID || !text(mount, 2048) || token.len() > SESSION {
+            return INVALID;
+        }
+        if let Err(rc) = self.secret_scope(id, epoch) {
+            return rc;
+        }
+        let server = match self.server(id) {
+            Ok(s) => s,
+            Err(_) => return STALE,
+        };
+        if !server.web_enabled
+            || profile != server.profile.as_bytes()
+            || mount != server.url.as_bytes()
+        {
+            return STALE;
+        }
+        let fence = match self.proof_fence(id, epoch, false, expected) {
+            Ok(fence) => fence,
+            Err(rc) => return rc,
+        };
+        let rc = self
+            .services
+            .webview_session(id, epoch, token, true, |subject| {
+                self.bind_credential_source(id, epoch, fence, subject, WEB_SOURCE)
+            });
+        // A rejected or restricted candidate never leaves an unrelated old proof advertised.
+        if matches!(rc, INVALID | UNSUPPORTED) {
+            let _ = self.services.cancel_auth(id, epoch);
+        }
+        self.account_auth_result(id, epoch, fence, WEB_SOURCE, rc)
     }
 
     pub fn cache_key(&self, id: &str, epoch: u64, key: &[u8], consent: bool) -> i32 {
@@ -362,7 +525,7 @@ impl Call {
     }
 
     // All foreign references are scoped to this synchronous call; lookup only clones an Arc.
-    unsafe fn run(&self, op: impl FnOnce(&Engine, &str) -> Status<i32>) -> Status<i32> {
+    unsafe fn run<T>(&self, op: impl FnOnce(&Engine, &str) -> Status<T>) -> Status<T> {
         if self.consent != 1 {
             return Err(DENIED);
         }
@@ -403,6 +566,118 @@ pub unsafe extern "C" fn nf_authenticate(
                 epoch,
                 Input(user, user_len).read(1, USER)?,
                 Input(pass, pass_len).read(1, PASSWORD)?,
+                true,
+            ))
+        })
+    })
+}
+
+/// # Safety
+/// The id range follows `nf_authenticate`. Capture before queueing, never after a cancellation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_auth_fence(
+    handle: u64,
+    id: *const u8,
+    id_len: usize,
+    epoch: u64,
+) -> u64 {
+    let call = Call::new(handle, id, id_len, epoch, 1);
+    // SAFETY: the only foreign borrow is the bounded synchronous id input.
+    match catch_unwind(AssertUnwindSafe(|| unsafe {
+        call.run(|e, id| Ok(e.auth_fence(id, epoch)))
+    })) {
+        Ok(Ok(fence)) => fence,
+        _ => 0,
+    }
+}
+
+/// # Safety
+/// All input ranges follow `nf_authenticate`; expected_fence was captured before native queueing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_authenticate_guarded(
+    handle: u64,
+    id: *const u8,
+    id_len: usize,
+    epoch: u64,
+    expected_fence: u64,
+    user: *const u8,
+    user_len: usize,
+    pass: *const u8,
+    pass_len: usize,
+    consent: u8,
+) -> i32 {
+    let call = Call::new(handle, id, id_len, epoch, consent);
+    // SAFETY: bounded, immutable input borrows remain within the call.
+    boundary(|| unsafe {
+        call.run(|e, id| {
+            Ok(e.authenticate_guarded(
+                id,
+                epoch,
+                expected_fence,
+                Input(user, user_len).read(1, USER)?,
+                Input(pass, pass_len).read(1, PASSWORD)?,
+                true,
+            ))
+        })
+    })
+}
+
+/// # Safety
+/// Both input ranges follow `nf_authenticate`; capture expected_fence before native queueing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_restore_guarded(
+    handle: u64,
+    id: *const u8,
+    id_len: usize,
+    epoch: u64,
+    expected_fence: u64,
+    token: *const u8,
+    token_len: usize,
+    consent: u8,
+) -> i32 {
+    let call = Call::new(handle, id, id_len, epoch, consent);
+    // SAFETY: bounded, immutable input borrows remain within the call.
+    boundary(|| unsafe {
+        call.run(|e, id| {
+            Ok(e.restore_guarded(
+                id,
+                epoch,
+                expected_fence,
+                Input(token, token_len).read(1, SESSION)?,
+                true,
+            ))
+        })
+    })
+}
+
+/// # Safety
+/// All inputs follow `nf_webview_session`; expected_fence belongs to the captured document/token lease.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_webview_session_guarded(
+    handle: u64,
+    id: *const u8,
+    id_len: usize,
+    epoch: u64,
+    expected_fence: u64,
+    profile: *const u8,
+    profile_len: usize,
+    mount: *const u8,
+    mount_len: usize,
+    token: *const u8,
+    token_len: usize,
+    consent: u8,
+) -> i32 {
+    let call = Call::new(handle, id, id_len, epoch, consent);
+    // SAFETY: only bounded immutable input ranges are borrowed for this synchronous call.
+    boundary(|| unsafe {
+        call.run(|e, id| {
+            Ok(e.webview_session_guarded(
+                id,
+                epoch,
+                expected_fence,
+                Input(profile, profile_len).read(ID, ID)?,
+                Input(mount, mount_len).read(1, 2048)?,
+                Input(token, token_len).read(1, SESSION)?,
                 true,
             ))
         })
@@ -453,6 +728,159 @@ pub unsafe extern "C" fn nf_restore(
     // SAFETY: bounded, immutable, call-scoped borrows of caller input.
     boundary(|| unsafe {
         call.run(|e, id| Ok(e.restore(id, epoch, Input(token, token_len).read(1, SESSION)?, true)))
+    })
+}
+
+/// # Safety
+/// All input ranges obey `nf_authenticate`; profile is exactly 32 UTF-8 bytes and mount <=2048.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_webview_session(
+    handle: u64,
+    id: *const u8,
+    id_len: usize,
+    epoch: u64,
+    profile: *const u8,
+    profile_len: usize,
+    mount: *const u8,
+    mount_len: usize,
+    token: *const u8,
+    token_len: usize,
+    consent: u8,
+) -> i32 {
+    let call = Call::new(handle, id, id_len, epoch, consent);
+    // SAFETY: only bounded immutable input ranges are borrowed for this synchronous call.
+    boundary(|| unsafe {
+        call.run(|e, id| {
+            Ok(e.webview_session(
+                id,
+                epoch,
+                Input(profile, profile_len).read(ID, ID)?,
+                Input(mount, mount_len).read(1, 2048)?,
+                Input(token, token_len).read(1, SESSION)?,
+                true,
+            ))
+        })
+    })
+}
+
+/// # Safety
+/// Inputs obey `nf_authenticate`. A null/zero token means the vault explicitly has no session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_startup_restore(
+    handle: u64,
+    id: *const u8,
+    id_len: usize,
+    epoch: u64,
+    attempt: u64,
+    token: *const u8,
+    token_len: usize,
+) -> i32 {
+    let call = Call::new(handle, id, id_len, epoch, 1);
+    // SAFETY: the empty-token case does not form a slice from a null pointer.
+    boundary(|| unsafe {
+        if !valid_epoch(attempt) {
+            return Err(INVALID);
+        }
+        call.run(|e, id| {
+            let input = Input(token, token_len);
+            let token = if token_len == 0 {
+                &[]
+            } else {
+                input.read(1, SESSION)?
+            };
+            Ok(e.startup_restore(id, epoch, attempt, token))
+        })
+    })
+}
+
+/// # Safety
+/// All three input ranges obey `nf_authenticate`; an issued attempt is not permission to retain input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_startup_authenticate(
+    handle: u64,
+    id: *const u8,
+    id_len: usize,
+    epoch: u64,
+    attempt: u64,
+    user: *const u8,
+    user_len: usize,
+    pass: *const u8,
+    pass_len: usize,
+) -> i32 {
+    let call = Call::new(handle, id, id_len, epoch, 1);
+    // SAFETY: all borrowed inputs remain bounded and local to this call.
+    boundary(|| unsafe {
+        if !valid_epoch(attempt) {
+            return Err(INVALID);
+        }
+        call.run(|e, id| {
+            Ok(e.startup_authenticate(
+                id,
+                epoch,
+                attempt,
+                Input(user, user_len).read(1, USER)?,
+                Input(pass, pass_len).read(1, PASSWORD)?,
+            ))
+        })
+    })
+}
+
+/// # Safety
+/// The id range obeys `nf_authenticate`. Flags are exactly 0 or 1; only a native vault writes receipts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_credentials_saved(
+    handle: u64,
+    id: *const u8,
+    id_len: usize,
+    epoch: u64,
+    has_username: u8,
+    has_password: u8,
+    consent: u8,
+) -> i32 {
+    let call = Call::new(handle, id, id_len, epoch, consent);
+    // SAFETY: only the bounded id is borrowed; no secret is copied or serialized.
+    boundary(|| unsafe {
+        if has_username > 1 || has_password > 1 || has_username != has_password {
+            return Err(INVALID);
+        }
+        call.run(|e, id| {
+            Ok(e.credentials_saved(id, epoch, has_username == 1, has_password == 1, true))
+        })
+    })
+}
+
+/// # Safety
+/// The id input obeys `nf_authenticate`. Cancellation only narrows an existing native scope.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_cancel_auth(
+    handle: u64,
+    id: *const u8,
+    id_len: usize,
+    epoch: u64,
+) -> i32 {
+    let call = Call::new(handle, id, id_len, epoch, 1);
+    // SAFETY: the id borrow is bounded to this synchronous call.
+    boundary(|| unsafe { call.run(|e, id| Ok(e.cancel_auth(id, epoch))) })
+}
+
+/// # Safety
+/// Both inputs obey `nf_authenticate`; digest is exactly 32 raw SHA-256 bytes, not hex or JSON.
+/// Returns 1 only after matching and retiring that exact restored session, 0 on a stale/non-match.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_retire_web_session(
+    handle: u64,
+    id: *const u8,
+    id_len: usize,
+    epoch: u64,
+    digest: *const u8,
+    digest_len: usize,
+) -> i32 {
+    let call = Call::new(handle, id, id_len, epoch, 1);
+    // SAFETY: bounded immutable call-scoped borrows; this can only narrow existing authority.
+    boundary(|| unsafe {
+        call.run(|engine, id| {
+            Ok(engine.retire_web_session(id, epoch, Input(digest, digest_len).read(32, 32)?))
+        })
     })
 }
 
@@ -853,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reserved_web_profile_refuses_native_password_and_restore_before_io() {
+    fn web_and_native_entries_coexist_but_unverified_profiles_never_export_session() {
         let host = Host::open();
         let engine = ffi::lookup(host.h).unwrap();
         let entry = {
@@ -862,7 +1290,8 @@ mod tests {
             registry.select(&s.id, true).unwrap()
         };
         let (id, epoch) = (entry.id.as_str(), entry.auth_epoch);
-        // Denied consent / malformed UTF-8 must not reserve either mode.
+        engine.service_selected(id).unwrap(); // Initial locked facts defer every network request.
+                                              // Denied consent / malformed UTF-8 must not reserve either entry.
         assert_eq!(
             engine.authenticate(id, epoch, b"test", b"input", false),
             DENIED
@@ -888,14 +1317,19 @@ mod tests {
                     p.len(),
                     1
                 ),
-                MISMATCH
+                STALE
             );
             assert_eq!(
                 nf_restore(host.h, id.as_ptr(), id.len(), epoch, t.as_ptr(), t.len(), 1),
-                MISMATCH
+                STALE
             );
         }
-        assert!(engine.server(id).unwrap().user_id.is_none());
+        let current = engine.server(id).unwrap();
+        assert!(current.web_enabled && current.native_enabled);
+        assert_eq!(current.login_mode.as_deref(), Some("web"));
+        assert_eq!(current.profile, entry.profile);
+        assert!(current.user_id.is_none() && current.credential_source.is_none());
+        assert!(!engine.services.is_verified(id, epoch));
         let mut out = vec![0x44; SESSION];
         assert_eq!(engine.session_copy(id, epoch, &mut out, true), STALE);
         assert!(out.iter().all(|&b| b == 0));
@@ -952,5 +1386,167 @@ mod tests {
         assert_eq!(engine.service_native(&req).unwrap(), fallback);
         req["url"] = serde_json::json!("https://other.invalid/");
         assert!(engine.service_native(&req).is_err());
+    }
+}
+
+#[cfg(test)]
+mod account_ffi_tests {
+    use super::*;
+    use serde_json::json;
+    use std::{ffi::CString, ptr};
+
+    #[test]
+    fn account_abi_rejects_invalid_flags_handles_and_bounded_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = CString::new(dir.path().to_str().unwrap()).unwrap();
+        let handle = unsafe { ffi::nf_open(path.as_ptr()) };
+        assert_ne!(handle, 0);
+        let engine = ffi::lookup(handle).unwrap();
+        let result: Value = serde_json::from_str(
+            &engine.call(&json!({"op":"add","url":"https://account-fixture.invalid/"}).to_string()),
+        )
+        .unwrap();
+        let id = result["data"]["id"].as_str().unwrap();
+        let epoch = result["data"]["authEpoch"].as_u64().unwrap();
+        engine.select_server(id, true).unwrap();
+        let profile = engine.server(id).unwrap().profile;
+        let mount = b"https://account-fixture.invalid/";
+        let token = b"nfs_fixture";
+        let user = b"fixture-user";
+        let pass = b"fixture-pass";
+        unsafe {
+            assert_eq!(nf_auth_fence(0, id.as_ptr(), ID, epoch), 0);
+            assert_eq!(nf_auth_fence(handle, ptr::null(), ID, epoch), 0);
+            let captured = nf_auth_fence(handle, id.as_ptr(), ID, epoch);
+            assert!(captured > 0);
+            assert_eq!(nf_cancel_auth(handle, id.as_ptr(), ID, epoch), 0);
+            let digest = [0u8; 32];
+            let before_retire = nf_auth_fence(handle, id.as_ptr(), ID, epoch);
+            assert_eq!(
+                nf_retire_web_session(handle, id.as_ptr(), ID, epoch, ptr::null(), 32),
+                INVALID
+            );
+            assert_eq!(
+                nf_retire_web_session(handle, id.as_ptr(), ID, epoch, digest.as_ptr(), 31),
+                INVALID
+            );
+            assert_eq!(
+                nf_retire_web_session(handle, id.as_ptr(), ID, epoch + 1, digest.as_ptr(), 32),
+                0
+            );
+            assert_eq!(
+                nf_retire_web_session(handle, id.as_ptr(), ID, epoch, digest.as_ptr(), 32),
+                0
+            );
+            assert_eq!(nf_auth_fence(handle, id.as_ptr(), ID, epoch), before_retire);
+            assert_eq!(
+                nf_authenticate_guarded(
+                    handle,
+                    id.as_ptr(),
+                    ID,
+                    epoch,
+                    captured,
+                    user.as_ptr(),
+                    user.len(),
+                    pass.as_ptr(),
+                    pass.len(),
+                    1
+                ),
+                STALE
+            );
+            assert_eq!(
+                nf_restore_guarded(
+                    handle,
+                    id.as_ptr(),
+                    ID,
+                    epoch,
+                    captured,
+                    token.as_ptr(),
+                    token.len(),
+                    1
+                ),
+                STALE
+            );
+            assert_eq!(
+                nf_startup_restore(handle, id.as_ptr(), ID, epoch, 1, ptr::null(), 0),
+                STALE
+            );
+            assert_eq!(
+                nf_startup_restore(handle, id.as_ptr(), ID, epoch, 1, ptr::null(), 1),
+                INVALID
+            );
+            assert_eq!(
+                nf_startup_restore(handle, id.as_ptr(), ID, epoch, 0, ptr::null(), 0),
+                INVALID
+            );
+            assert_eq!(
+                nf_startup_authenticate(
+                    handle,
+                    id.as_ptr(),
+                    ID,
+                    epoch,
+                    0,
+                    user.as_ptr(),
+                    user.len(),
+                    pass.as_ptr(),
+                    pass.len()
+                ),
+                INVALID
+            );
+            assert_eq!(
+                nf_credentials_saved(handle, id.as_ptr(), ID, epoch, 1, 0, 1),
+                INVALID
+            );
+            assert_eq!(
+                nf_credentials_saved(handle, id.as_ptr(), ID, epoch, 2, 2, 1),
+                INVALID
+            );
+            assert_eq!(
+                nf_credentials_saved(handle, id.as_ptr(), ID, epoch, 0, 0, 2),
+                DENIED
+            );
+            assert_eq!(
+                nf_webview_session(
+                    handle,
+                    id.as_ptr(),
+                    ID,
+                    epoch,
+                    profile.as_ptr(),
+                    ID,
+                    mount.as_ptr(),
+                    mount.len(),
+                    token.as_ptr(),
+                    token.len(),
+                    0
+                ),
+                DENIED
+            );
+            assert_eq!(
+                nf_webview_session_guarded(
+                    handle,
+                    id.as_ptr(),
+                    ID,
+                    epoch,
+                    captured,
+                    profile.as_ptr(),
+                    ID - 1,
+                    mount.as_ptr(),
+                    mount.len(),
+                    token.as_ptr(),
+                    token.len(),
+                    1
+                ),
+                INVALID
+            );
+        }
+        ffi::nf_close(handle);
+        unsafe {
+            assert_eq!(nf_auth_fence(handle, id.as_ptr(), ID, epoch), 0);
+            assert_eq!(nf_cancel_auth(handle, id.as_ptr(), ID, epoch), STALE);
+            assert_eq!(
+                nf_retire_web_session(handle, id.as_ptr(), ID, epoch, [0u8; 32].as_ptr(), 32),
+                STALE
+            );
+        }
     }
 }

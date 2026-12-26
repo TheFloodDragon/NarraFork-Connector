@@ -29,9 +29,20 @@ pub struct Server {
     pub auth_epoch: u64,
     pub user_id: Option<String>,
     pub cleanup: Option<String>,
+    /// Legacy preferred entry point, not a credential or a mutually exclusive mode.
     pub login_mode: Option<String>,
     /// Historical same-mount /me success, never an access grant.
     pub verified_at: Option<u64>,
+    pub web_enabled: bool,
+    pub native_enabled: bool,
+    /// Provenance of the last independently verified native session, not authorization.
+    pub credential_source: Option<String>,
+    /// A trusted host has saved both username and password in its secure vault.
+    pub credentials_saved: bool,
+    pub saved_credentials_source: Option<String>,
+    pub startup_auto_login: bool,
+    /// Successful explicit WebView-session reuse consent for this profile and auth epoch only.
+    pub web_session_authorized: bool,
 }
 
 pub(crate) fn valid_id(value: &str) -> bool {
@@ -59,7 +70,14 @@ fn db(_: rusqlite::Error) -> String {
     "registryUnavailable".into()
 }
 
-const FIELDS: &str = "SELECT id,name,url,profile,auth_epoch,user_id,cleanup,EXISTS(SELECT 1 FROM selected s WHERE s.server_id=servers.id),login_mode,verified_at FROM servers";
+const FIELDS: &str = "SELECT id,name,url,profile,auth_epoch,user_id,cleanup,EXISTS(SELECT 1 FROM selected s WHERE s.server_id=servers.id),login_mode,verified_at,web_enabled,native_enabled,credential_source,credentials_saved,saved_credentials_source,startup_auto_login,web_session_authorized FROM servers";
+
+pub(crate) fn credential_source(value: &str) -> bool {
+    matches!(
+        value,
+        "nativePassword" | "savedPassword" | "savedSession" | "webViewSession"
+    )
+}
 
 fn record(row: &Row<'_>) -> rusqlite::Result<Server> {
     let url: String = row.get(2)?;
@@ -79,6 +97,13 @@ fn record(row: &Row<'_>) -> rusqlite::Result<Server> {
         selected: row.get(7)?,
         login_mode: row.get(8)?,
         verified_at: row.get(9)?,
+        web_enabled: row.get(10)?,
+        native_enabled: row.get(11)?,
+        credential_source: row.get(12)?,
+        credentials_saved: row.get(13)?,
+        saved_credentials_source: row.get(14)?,
+        startup_auto_login: row.get(15)?,
+        web_session_authorized: row.get(16)?,
     };
     // The profile is used by OS hosts as a path component. Check even disk reads.
     if !valid_id(&item.id)
@@ -91,6 +116,16 @@ fn record(row: &Row<'_>) -> rusqlite::Result<Server> {
         || item
             .verified_at
             .is_some_and(|v| v == 0 || v > 9_007_199_254_740_991)
+        || item
+            .credential_source
+            .as_deref()
+            .is_some_and(|v| !credential_source(v))
+        || item
+            .saved_credentials_source
+            .as_deref()
+            .is_some_and(|v| v != "nativePassword")
+        || item.credentials_saved != item.saved_credentials_source.is_some()
+        || item.credentials_saved && item.user_id.is_none()
         || item
             .cleanup
             .as_deref()
@@ -183,7 +218,7 @@ impl Registry {
                     wanted INTEGER NOT NULL DEFAULT 0 CHECK(wanted IN (0,1))
                 ) STRICT; PRAGMA user_version=1;").map_err(db)?;
             }
-            1..=5 => (),
+            1..=6 => (),
             _ => return Err("unsupportedRegistry".into()),
         }
         if version < 2 {
@@ -221,6 +256,21 @@ impl Registry {
                 PRAGMA user_version=5;",
             )
             .map_err(db)?;
+        }
+        if version < 6 {
+            tx.execute_batch(
+                "ALTER TABLE servers ADD COLUMN web_enabled INTEGER NOT NULL DEFAULT 0 CHECK(web_enabled IN (0,1));
+                 ALTER TABLE servers ADD COLUMN native_enabled INTEGER NOT NULL DEFAULT 0 CHECK(native_enabled IN (0,1));
+                 ALTER TABLE servers ADD COLUMN credential_source TEXT CHECK(credential_source IN ('nativePassword','savedPassword','savedSession','webViewSession'));
+                 ALTER TABLE servers ADD COLUMN credentials_saved INTEGER NOT NULL DEFAULT 0 CHECK(credentials_saved IN (0,1));
+                 ALTER TABLE servers ADD COLUMN saved_credentials_source TEXT CHECK(saved_credentials_source='nativePassword');
+                 ALTER TABLE servers ADD COLUMN startup_auto_login INTEGER NOT NULL DEFAULT 1 CHECK(startup_auto_login IN (0,1));
+                 ALTER TABLE servers ADD COLUMN web_session_authorized INTEGER NOT NULL DEFAULT 0 CHECK(web_session_authorized IN (0,1));
+                 UPDATE servers SET web_enabled=(login_mode='web'),native_enabled=(login_mode='native') WHERE login_mode IS NOT NULL;
+                 PRAGMA user_version=6;",
+            ).map_err(db)?;
+            // Legacy mode/subject never proves the origin or completeness of a vault record.
+            // In particular an old Android password-only entry must not become a saved pair.
         }
         tx.commit().map_err(db)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; CREATE TEMP TABLE selected(server_id TEXT PRIMARY KEY NOT NULL);").map_err(db)?;
@@ -276,7 +326,7 @@ impl Registry {
         let tx = self.conn.transaction().map_err(db)?;
         let s = get(&tx, id)?;
         check_open_binding(&s, epoch)?;
-        if s.login_mode.as_deref() != Some("web") {
+        if !s.web_enabled {
             return Err("webModeNotSelected".into());
         }
         tx.commit().map_err(db)?;
@@ -293,10 +343,16 @@ impl Registry {
             .map_err(db)?;
         let s = get(&tx, id)?;
         check_open_binding(&s, epoch)?;
-        let changed=tx.execute("UPDATE servers SET login_mode=?2 WHERE id=?1 AND (login_mode IS NULL OR login_mode=?2)",params![id,mode]).map_err(db)?;
-        if changed != 1 {
-            return Err("identityModeConflict".into());
-        }
+        // Entry points may coexist; they do not import credentials or establish an account.
+        // bind_source still requires an independently verified /me for this exact epoch,
+        // and never permits a different subject to replace the existing binding.
+        tx.execute(
+            "UPDATE servers SET login_mode=coalesce(login_mode,?2),
+             web_enabled=CASE WHEN ?2='web' THEN 1 ELSE web_enabled END,
+             native_enabled=CASE WHEN ?2='native' THEN 1 ELSE native_enabled END WHERE id=?1",
+            params![id, mode],
+        )
+        .map_err(db)?;
         let result = get(&tx, id)?;
         tx.commit().map_err(db)?;
         Ok(result)
@@ -388,6 +444,19 @@ impl Registry {
     }
 
     pub fn bind(&mut self, id: &str, epoch: u64, subject: &str) -> Result<Server> {
+        self.bind_source(id, epoch, subject, None)
+    }
+
+    pub(crate) fn bind_source(
+        &mut self,
+        id: &str,
+        epoch: u64,
+        subject: &str,
+        source: Option<&str>,
+    ) -> Result<Server> {
+        if source.is_some_and(|v| !credential_source(v)) {
+            return Err("invalidCredentialSource".into());
+        }
         if subject.trim().is_empty() || subject.len() > 256 || subject.chars().any(char::is_control)
         {
             return Err("invalidIdentity".into());
@@ -409,8 +478,68 @@ impl Registry {
             .and_then(|t| u64::try_from(t.as_millis()).ok())
             .filter(|t| *t > 0 && *t <= 9_007_199_254_740_991);
         tx.execute(
-            "UPDATE servers SET user_id=?1,verified_at=?2 WHERE id=?3",
-            params![subject, verified_at, id],
+            "UPDATE servers SET user_id=?1,verified_at=?2,
+             credential_source=coalesce(?4,credential_source),
+             native_enabled=CASE WHEN ?4 IS NOT NULL THEN 1 ELSE native_enabled END,
+             web_session_authorized=CASE WHEN ?4='webViewSession' THEN 1 ELSE web_session_authorized END WHERE id=?3",
+            params![subject, verified_at, id, source],
+        )
+        .map_err(db)?;
+        let result = get(&tx, id)?;
+        tx.commit().map_err(db)?;
+        Ok(result)
+    }
+
+    pub(crate) fn set_startup_auto_login(
+        &mut self,
+        id: &str,
+        epoch: u64,
+        enabled: bool,
+    ) -> Result<Server> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let entry = get(&tx, id)?;
+        if entry.auth_epoch != epoch || entry.cleanup.is_some() {
+            return Err("staleIdentity".into());
+        }
+        tx.execute(
+            "UPDATE servers SET startup_auto_login=?2 WHERE id=?1",
+            params![id, enabled],
+        )
+        .map_err(db)?;
+        let result = get(&tx, id)?;
+        tx.commit().map_err(db)?;
+        Ok(result)
+    }
+
+    pub(crate) fn set_credentials_saved(
+        &mut self,
+        id: &str,
+        epoch: u64,
+        saved: bool,
+    ) -> Result<Server> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let entry = get(&tx, id)?;
+        if entry.auth_epoch != epoch
+            || entry.cleanup.is_some()
+            || saved
+                && (!entry.selected
+                    || entry.user_id.is_none()
+                    || !matches!(
+                        entry.credential_source.as_deref(),
+                        Some("nativePassword" | "savedPassword")
+                    ))
+        {
+            return Err("staleIdentity".into());
+        }
+        tx.execute(
+            "UPDATE servers SET credentials_saved=?2,saved_credentials_source=?3 WHERE id=?1",
+            params![id, saved, saved.then_some("nativePassword")],
         )
         .map_err(db)?;
         let result = get(&tx, id)?;
@@ -426,7 +555,7 @@ impl Registry {
         let entry = get(&tx, id)?;
         match entry.cleanup.as_deref() {
             None => {
-                tx.execute("UPDATE servers SET auth_epoch=auth_epoch+1,cleanup=?,wanted=0,user_id=NULL,verified_at=NULL WHERE id=?", params![if remove {"remove"} else {"logout"},id]).map_err(db)?;
+                tx.execute("UPDATE servers SET auth_epoch=auth_epoch+1,cleanup=?,wanted=0,user_id=NULL,verified_at=NULL,credential_source=NULL,credentials_saved=0,saved_credentials_source=NULL,web_session_authorized=0 WHERE id=?", params![if remove {"remove"} else {"logout"},id]).map_err(db)?;
             }
             Some("logout") if remove => {
                 tx.execute("UPDATE servers SET cleanup='remove' WHERE id=?", [id])
@@ -461,7 +590,7 @@ impl Registry {
             None
         } else {
             tx.execute(
-                "UPDATE servers SET cleanup=NULL,login_mode=NULL,verified_at=NULL,profile=lower(hex(randomblob(16))) WHERE id=?",
+                "UPDATE servers SET cleanup=NULL,login_mode=NULL,verified_at=NULL,web_enabled=0,native_enabled=0,credential_source=NULL,credentials_saved=0,saved_credentials_source=NULL,web_session_authorized=0,profile=lower(hex(randomblob(16))) WHERE id=?",
                 [id],
             )
             .map_err(db)?;
@@ -596,7 +725,7 @@ impl Registry {
                 tx.execute("DELETE FROM selected WHERE server_id=?", [&existing.id])
                     .map_err(db)?;
                 tx.execute(
-                    "UPDATE servers SET url=?2,auth_epoch=auth_epoch+1,wanted=0 WHERE id=?1",
+                    "UPDATE servers SET url=?2,auth_epoch=auth_epoch+1,wanted=0,credential_source=NULL,credentials_saved=0,saved_credentials_source=NULL,web_session_authorized=0 WHERE id=?1",
                     params![existing.id, url],
                 )
                 .map_err(db)?;

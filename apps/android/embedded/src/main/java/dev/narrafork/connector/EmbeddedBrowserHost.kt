@@ -87,6 +87,7 @@ internal object EmbeddedBrowserHost {
                     .setAction(activity.packageName + ".embedded.STAGE")
                     .putExtra(EmbeddedLaunch.TOKEN, token).putExtra(EmbeddedLaunch.EXTRA, launch.encode())
                 EmbeddedProxySource.attach(activity, request, launch.proxy)
+                EmbeddedCredentialSource.attach(activity, request, launch, managed = true)
                 activity.sendBroadcast(request, activity.packageName + ".permission.ENGINE_CONTROL")
             } catch (error: Exception) {
                 EmbeddedProfiles.cancelPending(activity, server.profile, token)
@@ -158,6 +159,8 @@ internal object EmbeddedBrowserHost {
             .putExtra(EmbeddedLaunch.EXTRA, launch.encode())
             .apply { if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
         EmbeddedProxySource.attach(context, intent, launch.proxy)
+        EmbeddedCredentialSource.attach(context, intent, launch, managed = false)
+        EmbeddedProfiles.reserve(context, launch)
         return intent
     }
 
@@ -278,7 +281,8 @@ open class EmbeddedBrowserControlReceiver : BroadcastReceiver() {
                     return
                 }
                 val source = intent.extras?.getBinder(EmbeddedProxySource.EXTRA)
-                if (!EmbeddedPageOwner.stage(app, launch, source) && EmbeddedBrowserProcess.owner?.token != launch.nonce) {
+                val credentials = intent.extras?.getBinder(EmbeddedCredentialSource.EXTRA)
+                if (!EmbeddedPageOwner.stage(app, launch, source, credentials) && EmbeddedBrowserProcess.owner?.token != launch.nonce) {
                     EmbeddedPageBinding.end(app, launch.nonce)
                 }
             }
@@ -451,22 +455,26 @@ internal data class EmbeddedLaunch(
 
         fun fromIntent(context: Context, intent: Intent, component: Class<*>): EmbeddedLaunch {
             val launch = decode(requireNotNull(intent.getStringExtra(EXTRA)))
-            envelope(context, intent, component, "OPEN", launch.extraKeys())
+            envelope(context, intent, component, "OPEN", launch.extraKeys(intent))
             require(EmbeddedProfiles.slotFor(context, launch.server.profile, launch.nonce) == EmbeddedProfiles.processSlot(context))
             return launch
         }
 
         fun fromStage(context: Context, intent: Intent, component: Class<*>): EmbeddedLaunch {
             val launch = decode(requireNotNull(intent.getStringExtra(EXTRA)))
-            envelope(context, intent, component, "STAGE", launch.extraKeys() + TOKEN)
+            envelope(context, intent, component, "STAGE", launch.extraKeys(intent) + TOKEN)
             val token = requireNotNull(intent.getStringExtra(TOKEN))
             require(opaqueId.matches(token) && launch.nonce == token)
             require(EmbeddedProfiles.slotFor(context, launch.server.profile, token) == EmbeddedProfiles.processSlot(context))
             return launch
         }
 
-        private fun EmbeddedLaunch.extraKeys() =
-            if (proxy.hasCredentials) setOf(EXTRA, EmbeddedProxySource.EXTRA) else setOf(EXTRA)
+        private fun EmbeddedLaunch.extraKeys(intent: Intent): Set<String> {
+            val keys = if (proxy.hasCredentials) setOf(EXTRA, EmbeddedProxySource.EXTRA) else setOf(EXTRA)
+            if (!intent.hasExtra(EmbeddedCredentialSource.EXTRA)) return keys
+            require(intent.extras?.getBinder(EmbeddedCredentialSource.EXTRA) != null)
+            return keys + EmbeddedCredentialSource.EXTRA
+        }
 
         fun presentation(context: Context, intent: Intent, component: Class<*>): EmbeddedPresentation? = runCatching {
             val keys = intent.extras?.keySet() ?: emptySet()

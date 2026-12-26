@@ -41,7 +41,7 @@ internal data class Server(
                 epoch,
                 if (o.isNull("userId")) null else o.getString("userId"),
                 cleanup,
-                if (loginSnapshot) (o.opt("loginMode") as? String)?.takeIf { it in setOf("web", "native") } else null,
+                if (loginSnapshot) (o.opt("loginMode") as? String)?.takeIf { it in setOf("web", "native", "webviewSession") } else null,
                 if (loginSnapshot) LoginStatus.snapshotState(o) else "unavailable",
                 if (loginSnapshot) LoginStatus.timestamp(o.opt("verifiedAt")) else null,
                 showHttpWarning(url, o),
@@ -60,7 +60,7 @@ internal object LoginStatus {
     fun snapshotState(row: JSONObject): String {
         // Missing or malformed projections from older cores stay usable, but never show a logged-in identity.
         if (!row.has("loginMode") || !row.has("verifiedAt") ||
-            (!row.isNull("loginMode") && row.opt("loginMode") !in setOf("web", "native")) ||
+            (!row.isNull("loginMode") && row.opt("loginMode") !in setOf("web", "native", "webviewSession")) ||
             (!row.isNull("verifiedAt") && timestamp(row.opt("verifiedAt")) == null)) return "unavailable"
         return (row.opt("loginState") as? String)?.takeIf { it in states } ?: "unavailable"
     }
@@ -95,6 +95,7 @@ internal object LoginStatus {
     fun source(mode: String?, chinese: Boolean): String = when (mode) {
         "web" -> if (chinese) "网页登录" else "Website sign-in"
         "native" -> if (chinese) "应用内登录" else "In-app sign-in"
+        "webviewSession" -> if (chinese) "已核验网页会话" else "Verified website session"
         else -> if (chinese) "未选择登录方式" else "No sign-in method selected"
     }
 
@@ -119,3 +120,88 @@ internal fun sameBinding(a: Server, b: Server?) =
         a.epoch == b.epoch &&
         b.cleanup == null &&
         b.selected
+
+/** Non-secret account settings are not a /me proof and must never supply a login username. */
+internal data class NativeAccount(
+    val credentialSource: String?,
+    val savedCredentialsSource: String?,
+    val credentialsSaved: Boolean,
+    val startupAutoLogin: Boolean,
+    val startupEligible: Boolean,
+    val startupAttempted: Boolean,
+    val webEnabled: Boolean,
+    val nativeEnabled: Boolean,
+    // Persisted native consent to verify candidates, never proof that a new candidate is valid.
+    val webSessionAuthorized: Boolean = false,
+) {
+    val canStart get() = startupAutoLogin && credentialsSaved && savedCredentialsSource == "nativePassword" &&
+        startupEligible && !startupAttempted
+    // First import creates nativeEnabled only after independent /me succeeds. Requiring it
+    // here would make a web-only account unable to authorize its first candidate.
+    val canImportWebSession get() = webEnabled
+
+    companion object {
+        private val sources = setOf("nativePassword", "savedPassword", "savedSession", "webViewSession")
+
+        fun parse(data: JSONObject?, server: Server): NativeAccount? {
+            if (data == null || data.opt("serverId") != server.id || data.opt("profile") != server.profile ||
+                wireInteger(data.opt("authEpoch")) != server.epoch) return null
+            val flags = listOf("credentialsSaved", "startupAutoLogin", "startupEligible", "startupAttempted", "webEnabled", "nativeEnabled")
+            if (flags.any { data.opt(it) !is Boolean } || !data.has("credentialSource") || !data.has("savedCredentialsSource") ||
+                data.has("webSessionAuthorized") && data.opt("webSessionAuthorized") !is Boolean) return null
+            val source = if (data.isNull("credentialSource")) null else {
+                (data.opt("credentialSource") as? String)?.takeIf { it in sources } ?: return null
+            }
+            val savedSource = if (data.isNull("savedCredentialsSource")) null else {
+                (data.opt("savedCredentialsSource") as? String)?.takeIf { it == "nativePassword" } ?: return null
+            }
+            val saved = data.opt("credentialsSaved") == true
+            if (saved != (savedSource != null)) return null
+            return NativeAccount(source, savedSource, saved, data.opt("startupAutoLogin") == true,
+                data.opt("startupEligible") == true, data.opt("startupAttempted") == true,
+                data.opt("webEnabled") == true, data.opt("nativeEnabled") == true,
+                data.opt("webSessionAuthorized") == true)
+        }
+
+        fun sourceLabel(source: String?, chinese: Boolean): String = when (source) {
+            "nativePassword" -> if (chinese) "本次原生密码登录" else "Native password sign-in"
+            "savedPassword" -> if (chinese) "已保存的账号与密码" else "Saved username and password"
+            "savedSession" -> if (chinese) "已保存的会话" else "Saved session"
+            "webViewSession" -> if (chinese) "独立核验的网页会话" else "Independently verified website session"
+            else -> if (chinese) "尚无已核验凭证" else "No verified credential yet"
+        }
+    }
+}
+
+internal fun sameAccountScope(a: Server, b: Server?) = b != null && a.id == b.id && a.epoch == b.epoch &&
+    a.profile == b.profile && a.url == b.url && a.cleanup == null && b.cleanup == null
+
+/** Held by the activity's companion: rotation, resume, policy refresh and reconnect never reset it. */
+internal class NativeStartupGate {
+    private var claimed = false
+
+    fun claim(ready: Boolean, online: Boolean, servers: Collection<Server>): List<Server> {
+        if (claimed || !ready || !online) return emptyList()
+        claimed = true
+        // Selection is intentionally absent: the core admits and selects its eligible startup accounts.
+        return servers.filter { it.cleanup == null }.distinctBy { it.id }
+    }
+}
+
+internal class StartupAttempt private constructor(val id: Long) {
+    private var mayFallback = true
+
+    fun fallback(rc: Int): Boolean {
+        if (!mayFallback) return false
+        mayFallback = false
+        return rc == 3
+    }
+
+    companion object {
+        fun parse(reply: JSONObject): StartupAttempt? {
+            val data = reply.optJSONObject("data").takeIf { reply.opt("ok") == true } ?: return null
+            if (data.opt("action") != "restoreSession") return null
+            return wireInteger(data.opt("attempt"))?.let(::StartupAttempt)
+        }
+    }
+}

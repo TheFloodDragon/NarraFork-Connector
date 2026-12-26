@@ -76,6 +76,8 @@ pub struct Host {
     device_write: Arc<Mutex<()>>,
     pub(crate) auth_gate: Arc<Mutex<()>>,
     pub(crate) auth_busy: Arc<AtomicBool>,
+    pub(crate) pending_auth: Arc<Mutex<Option<auth::PendingLogin>>>,
+    pub(crate) web_consent: Arc<Mutex<auth::WebConsent>>,
     inflight: Arc<AtomicUsize>,
     preloads: Arc<Mutex<Reservations>>,
 }
@@ -117,6 +119,8 @@ impl Host {
 pub enum Job {
     Call(Value, u64, mpsc::SyncSender<Value>),
     Native(String, NativeEvent),
+    AccountChanged(String),
+    CheckWebCandidate(u128, mpsc::SyncSender<bool>),
     Device,
     Visibility,
     CloseWindow {
@@ -188,10 +192,15 @@ fn login_status_projection(server: &Server, data: &Value) -> Reply {
         login_state,
         LoginState::Locked | LoginState::Cleanup | LoginState::Mismatch
     );
+    let native_enabled = match data.get("nativeEnabled") {
+        Some(value) => value.as_bool().ok_or("invalidCoreReply")?,
+        None => login_mode.as_deref() == Some("native"),
+    };
     Ok(
         json!({"authEpoch":server.auth_epoch,"loginMode":login_mode,"loginState":login_state,
+        "nativeEnabled":native_enabled,
         "verifiedAt":if hidden {None} else {verified_at},
-        "verified":verified && login_state == LoginState::Verified && login_mode.as_deref() == Some("native")
+        "verified":verified && login_state == LoginState::Verified && native_enabled
             && server.selected && server.cleanup.is_none() && server.user_id.is_some(),
         "legacySocketConsent":allowed}),
     )
@@ -273,9 +282,9 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
         "add" => &["url", "name"],
         "rename" => &["serverId", "name"],
         "connect" | "disconnect" | "logout" | "remove" | "nativeLogin" | "nativeRestore"
-        | "assets.usage" | "assets.gc" | "assets.clear" | "assets.rebuild" | "inbox.list" => {
-            &["serverId"]
-        }
+        | "nativeSyncWeb" | "account.get" | "assets.usage" | "assets.gc" | "assets.clear"
+        | "assets.rebuild" | "inbox.list" => &["serverId"],
+        "account.configure" => &["serverId", "authEpoch", "startupAutoLogin"],
         "nativeMfa" => &["serverId", "method"],
         "open" => &["serverId", "slot", "mode"],
         "back" | "closePane" | "focusPane" | "detachPane" | "attachTab" => &["paneId"],
@@ -298,6 +307,16 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
     if obj
         .keys()
         .any(|k| k != "op" && !fields.contains(&k.as_str()))
+    {
+        return Err("invalidArguments");
+    }
+    if matches!(op, "account.get" | "account.configure" | "nativeSyncWeb")
+        && !q["serverId"].as_str().is_some_and(valid_id)
+    {
+        return Err("invalidId");
+    }
+    if op == "account.configure"
+        && (!reader_number(&q["authEpoch"]) || !q["startupAutoLogin"].is_boolean())
     {
         return Err("invalidArguments");
     }
@@ -523,6 +542,11 @@ fn begin_exit(app: &AppHandle, host: &Host) {
         return;
     }
     host.manager_ready.store(false, Ordering::Release);
+    auth::clear_pending(host, None);
+    host.web_consent
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     workspace::lock_visibility(host);
     let _ = host.tx.send(Job::StopServices);
     native::save::forget_all();
@@ -547,8 +571,7 @@ struct Worker {
     network: crate::network::BrowserProxy,
     parts: Partitions,
     notices: Option<crate::notices::NoticePump>,
-    auth_gate: Arc<Mutex<()>>,
-    auth_busy: Arc<AtomicBool>,
+    startup: Mutex<Option<Vec<Server>>>,
     #[cfg(feature = "standalone")]
     hosted: Option<crate::hosted::Hosted>,
     #[cfg(feature = "standalone")]
@@ -770,16 +793,18 @@ impl Worker {
             if stopping && !ui(&self.app, workspace::list)?.is_empty() {
                 self.confirm("close", None)?;
             }
+            if stopping {
+                ui(&self.app, || {
+                    native::save::forget_all();
+                    workspace::drop_where(|_| true);
+                })?;
+            }
             let reply = self
                 .hosted
                 .as_ref()
                 .ok_or("hostedControllerUnavailable")?
                 .request(request)?;
             if stopping {
-                ui(&self.app, || {
-                    native::save::forget_all();
-                    workspace::drop_where(|_| true);
-                })?;
                 self.disconnect_hosted();
                 *self
                     .auto_open_pid
@@ -823,7 +848,7 @@ impl Worker {
         {
             return;
         }
-        let Ok(_auth) = self.auth_gate.lock() else {
+        let Ok(_auth) = self.host.auth_gate.lock() else {
             return;
         };
         if let Ok(records) = servers(&self.engine) {
@@ -1193,6 +1218,7 @@ impl Worker {
                     return Err("deviceLocked".into());
                 }
                 self.network.credentials()?;
+                auth::switch_pending(&self.host, id);
                 let resp = core(&self.engine, json!({"op":"open","serverId":id}), false)?;
                 let s: Server =
                     serde_json::from_value(resp.clone()).map_err(|_| "invalidCoreReply")?;
@@ -1333,6 +1359,13 @@ impl Worker {
             }
             "focusPane" | "back" => {
                 let focus = op == "focusPane";
+                if focus
+                    && let Some(target) = ui(&self.app, workspace::list)?
+                        .into_iter()
+                        .find(|p| p.pane_id == pane)
+                {
+                    auth::switch_pending(&self.host, &target.server_id);
+                }
                 ui(&self.app, move || {
                     if focus {
                         workspace::focus(&pane)
@@ -1403,17 +1436,25 @@ impl Worker {
                 if let Ok(mut p) = self.host.preloads.lock() {
                     p.cancel(id);
                 }
+                auth::clear_pending(&self.host, Some(id));
+                self.host
+                    .web_consent
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(server, _, _, _), _| server != id);
+                // A disconnect may persist before service teardown fails. Retire the
+                // native jobs and their launch surfaces even if the reply never arrives.
+                let sid = id.to_owned();
+                ui(&self.app, move || {
+                    native::save::forget_server(&sid);
+                    workspace::drop_where(|p| p.server_id == sid)
+                })?;
                 let resp = core(&self.engine, q.clone(), false)?;
                 if let Ok(mut p) = self.host.preloads.lock() {
                     p.deselect(id);
                 }
                 let srv: Server =
                     serde_json::from_value(resp.clone()).map_err(|_| "invalidCoreReply")?;
-                let sid = id.to_owned();
-                ui(&self.app, move || {
-                    native::save::forget_server(&sid);
-                    workspace::drop_where(|p| p.server_id == sid)
-                })?;
                 self.scope(id);
                 if let Some(n) = &self.notices {
                     n.refresh();
@@ -1489,6 +1530,44 @@ impl Worker {
                 q["allow"].as_bool().ok_or("invalidArguments")?,
                 generation,
             ),
+            "nativeSyncWeb" => {
+                let server = selected(&self.engine, id)?;
+                self.require_hosted_ready(id)?;
+                if !notice_manager_focused(&self.app) {
+                    return Err("nativeGestureRequired".into());
+                }
+                let host = self.host.clone();
+                let engine = self.engine.clone();
+                ui(&self.app, move || -> Reply {
+                    if !host.active(generation) {
+                        return Err("deviceLocked".into());
+                    }
+                    let pane = workspace::list().into_iter().find(|p| {
+                        p.server_id == server.id
+                            && p.auth_epoch == server.auth_epoch
+                            && p.error.is_none()
+                    });
+                    let Some(pane) = pane else {
+                        return Ok(json!({"status":"originalSite"}));
+                    };
+                    workspace::focus(&pane.pane_id).map_err(str::to_owned)?;
+                    let mut scheduled = false;
+                    workspace::for_each_view(|id, view| {
+                        if id == server.id {
+                            view.bind_session(host.clone(), engine.clone(), &server);
+                            scheduled |= view.retry_session();
+                        }
+                    });
+                    Ok(json!({"status":if scheduled {"syncing"} else {"originalSite"}}))
+                })?
+            }
+            "account.configure" => {
+                let saved = core(&self.engine, q.clone(), false)?;
+                if q["startupAutoLogin"] == false {
+                    auth::clear_pending(&self.host, Some(id));
+                }
+                Ok(saved)
+            }
             "nativeLogin" | "nativeMfa" | "nativeRestore" => Err("nativeGestureRequired".into()),
             _ => core(&self.engine, q, false),
         }
@@ -1508,7 +1587,18 @@ impl Worker {
         if let Ok(v) = servers(&self.engine) {
             if let Some(s) = v.into_iter().find(|s| s.id == id) {
                 let sid = s.id.clone();
-                let n = ui(&self.app, move || workspace::visible_panes_for(&sid)).unwrap_or(0);
+                let server = s.clone();
+                let host = self.host.clone();
+                let engine = self.engine.clone();
+                let n = ui(&self.app, move || {
+                    workspace::for_each_view(|id, view| {
+                        if id == server.id {
+                            view.bind_session(host.clone(), engine.clone(), &server);
+                        }
+                    });
+                    workspace::visible_panes_for(&sid)
+                })
+                .unwrap_or(0);
                 let _ = core(
                     &self.engine,
                     json!({"op":"device.scope","serverId":s.id,"selected":s.selected,"visiblePanes":n,"authEpoch":s.auth_epoch}),
@@ -1537,7 +1627,35 @@ impl Worker {
             }
         }
     }
+    fn maybe_startup_login(&self) {
+        if !self.host.manager_ready.load(Ordering::Acquire)
+            || !self.host.manager_wanted.load(Ordering::Acquire)
+            || !self
+                .host
+                .active(self.host.generation.load(Ordering::SeqCst))
+            || !notice_manager_focused(&self.app)
+        {
+            return;
+        }
+        let Ok(mut pending) = self.startup.lock() else {
+            return;
+        };
+        let Some(rows) = pending.as_ref() else {
+            return;
+        };
+        if rows.is_empty()
+            || auth::startup(
+                self.app.clone(),
+                self.host.clone(),
+                self.engine.clone(),
+                rows.clone(),
+            )
+        {
+            *pending = None;
+        }
+    }
     fn lifecycle(&self) {
+        auth::prune_pending(&self.host, &self.engine);
         let locked = !self.host.unlocked.load(Ordering::SeqCst);
         if let Some(n) = &self.notices {
             n.refresh();
@@ -1609,7 +1727,18 @@ impl Worker {
                 json!({"op":"device.scope","serverId":s.id,"selected":true,"visiblePanes":n,"authEpoch":s.auth_epoch}),
                 true,
             );
+            let host = self.host.clone();
+            let engine = self.engine.clone();
+            let _ = ui(&self.app, move || {
+                workspace::for_each_view(|id, view| {
+                    if id == s.id {
+                        view.bind_session(host.clone(), engine.clone(), &s);
+                    }
+                })
+            });
         }
+        drop(_gate);
+        self.maybe_startup_login();
     }
     fn global_policy(&self) -> Value {
         core(
@@ -1988,11 +2117,23 @@ impl Worker {
             }
             NativeEvent::DownloadFailed(why) => {
                 let host = self.host.clone();
+                let app = self.app.clone();
                 let owner = ui(&self.app, move || {
                     workspace::download_failed(&id, why);
-                    workspace::list()
+                    let owner = workspace::list()
                         .into_iter()
-                        .find(|p| p.pane_id == id && workspace::source_visible(&host, &id))
+                        .find(|p| p.pane_id == id && workspace::source_visible(&host, &id));
+                    if owner.is_some()
+                        && show_manager(&app, &host, true)
+                        && let Some(w) = app
+                            .get_webview_window("manager")
+                            .filter(|w| w.url().is_ok_and(|u| trusted(&u)))
+                    {
+                        // An enum-only reason is queried separately through downloads.list.
+                        let _ =
+                            w.eval("window.dispatchEvent(new Event('connector:download-failed'))");
+                    }
+                    owner
                 })
                 .ok()
                 .flatten();
@@ -2141,6 +2282,31 @@ impl Worker {
                     ) {
                         self.maintain_preload();
                     }
+                }
+                Job::CheckWebCandidate(nonce, reply) => {
+                    let fallback = reply.clone();
+                    if ui(&self.app, move || native::session::recheck(nonce, reply)).is_err() {
+                        let _ = fallback.send(false);
+                    }
+                }
+                Job::AccountChanged(id) => {
+                    self.scope(&id);
+                    let app = self.app.clone();
+                    let host = self.host.clone();
+                    let generation = host.generation.load(Ordering::SeqCst);
+                    let _ = ui(&self.app, move || {
+                        if host.active(generation)
+                            && host.manager_ready.load(Ordering::Acquire)
+                            && let Some(w) = app
+                                .get_webview_window("manager")
+                                .filter(|w| w.url().is_ok_and(|u| trusted(&u)))
+                        {
+                            let _ = w.eval(
+                                "window.dispatchEvent(new Event('connector:account-changed'))",
+                            );
+                        }
+                    });
+                    self.lifecycle();
                 }
                 Job::Device => {
                     self.lifecycle();
@@ -2429,6 +2595,11 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
             return;
         }
         if event.state != DesktopState::Unlocked {
+            auth::clear_pending(&h, None);
+            h.web_consent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             workspace::lock_visibility(&h);
             let local = a.clone();
             let monitor_host = h.clone();
@@ -2561,6 +2732,7 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
     }
     let notices = crate::notices::start(app.clone(), engine.clone(), host.clone(), early);
     let exit = app.clone();
+    let startup = auth::startup_candidates(&engine, servers(&engine).unwrap_or_default());
     let worker = Worker {
         app,
         host,
@@ -2568,8 +2740,7 @@ fn start(app: AppHandle, host: Host, rx: mpsc::Receiver<Job>) -> Result<(), Star
         network,
         parts,
         notices,
-        auth_gate: Arc::new(Mutex::new(())),
-        auth_busy: Arc::new(AtomicBool::new(false)),
+        startup: Mutex::new(Some(startup)),
         #[cfg(feature = "standalone")]
         hosted,
         #[cfg(feature = "standalone")]
@@ -2596,6 +2767,8 @@ pub fn run() -> Result<(), StartupFailure> {
         visibility_queued: Default::default(),
         device_write: Default::default(),
         auth_gate: Default::default(),
+        pending_auth: Default::default(),
+        web_consent: Default::default(),
         auth_busy: Default::default(),
         inflight: Arc::new(AtomicUsize::new(0)),
         preloads: Default::default(),

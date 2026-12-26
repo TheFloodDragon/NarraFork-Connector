@@ -1,12 +1,30 @@
 use super::*;
-use connector_net::{AuthOutcome, MfaMethod, Password, SessionToken, VerificationCode};
+use connector_net::{
+    AuthFailure, AuthOutcome, MfaMethod, Password, SessionToken, VerificationCode,
+};
 use connector_sync::Identity;
+use sha2::{Digest, Sha256};
+
+/// Only in-memory ownership for exact-credential retirement, never a serialized credential.
+#[derive(Default)]
+pub(super) struct SessionRetirement {
+    pub(super) pending_restore_digest: Option<[u8; 32]>,
+    /// Input for this published proof only; /me may have replaced it with a renewed token.
+    pub(super) published_restore_input_digest: Option<[u8; 32]>,
+    pub(super) published_from_restore: bool,
+}
+
+fn session_digest(token: &[u8]) -> [u8; 32] {
+    Sha256::digest(token).into()
+}
 
 type Code<T> = std::result::Result<T, i32>;
 enum Proof {
     Password(String, Password),
     Mfa(MfaMethod, VerificationCode),
     Restore(SessionToken),
+    Webview(SessionToken),
+    StartupRestore(SessionToken),
 }
 impl Core {
     pub(super) fn login_snapshot(&self, s: &Scope, st: &State, f: Facts) -> LoginSnapshot {
@@ -70,6 +88,18 @@ fn text(bytes: &[u8], max: usize) -> Code<&str> {
         return Err(-1);
     }
     std::str::from_utf8(bytes).map_err(|_| -1)
+}
+fn first_party_session(token: &[u8]) -> Code<SessionToken> {
+    let token = text(token, 4096)?;
+    let suffix = token.strip_prefix("nfs_").ok_or(-1)?;
+    if suffix.is_empty()
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(-1);
+    }
+    SessionToken::new(token.into()).map_err(net_code)
 }
 fn finish(r: Code<i32>) -> i32 {
     r.unwrap_or_else(|e| e)
@@ -226,7 +256,7 @@ impl Services {
                 text(user, 128)?.into(),
                 Password::new(text(pass, 4096)?.into()).map_err(net_code)?,
             );
-            self.authorize(id, epoch, proof, bind)
+            self.authorize(id, epoch, proof, None, bind)
         })())
     }
     pub fn mfa(
@@ -251,7 +281,7 @@ impl Services {
                 method,
                 VerificationCode::new(text(code, 128)?.into()).map_err(net_code)?,
             );
-            self.authorize(id, epoch, proof, bind)
+            self.authorize(id, epoch, proof, None, bind)
         })())
     }
     pub fn restore(
@@ -270,12 +300,126 @@ impl Services {
                 id,
                 epoch,
                 Proof::Restore(SessionToken::new(text(token, 16384)?.into()).map_err(net_code)?),
+                Some(session_digest(token)),
                 bind,
             )
         })())
     }
-    // The foreground gate also protects password/MFA and session export.
-    // Only a vault restoration can enter an OS-granted background window.
+    /// Verify each foreground WebView candidate on this selected mount, even after a prior success.
+    pub fn webview_session(
+        &self,
+        id: &str,
+        epoch: u64,
+        token: &[u8],
+        consent: bool,
+        bind: impl FnOnce(&str) -> Result<()>,
+    ) -> i32 {
+        finish((|| {
+            if !consent {
+                return Err(-1);
+            }
+            self.authorize(
+                id,
+                epoch,
+                Proof::Webview(first_party_session(token)?),
+                Some(session_digest(token)),
+                bind,
+            )
+        })())
+    }
+    /// Return 3 only for an explicit dead opaque-session response; the core owns any fallback.
+    /// Legacy JWTs are rejected before IO, so fixed /me TOKEN_EXPIRED is unambiguous here.
+    pub fn startup_restore(
+        &self,
+        id: &str,
+        epoch: u64,
+        token: &[u8],
+        consent: bool,
+        bind: impl FnOnce(&str) -> Result<()>,
+    ) -> i32 {
+        finish((|| {
+            if !consent {
+                return Err(-1);
+            }
+            self.authorize(
+                id,
+                epoch,
+                Proof::StartupRestore(first_party_session(token)?),
+                Some(session_digest(token)),
+                bind,
+            )
+        })())
+    }
+    /// Revoke an in-flight native candidate/startup ticket before its late result can bind.
+    pub fn cancel_auth(&self, id: &str, epoch: u64) -> Result<()> {
+        let s = self
+            .core
+            .scope(id)
+            .map_err(|_| "staleIdentity".to_owned())?;
+        let mut st = lock(&s.state);
+        if s.epoch != epoch || st.dead {
+            return Err("staleIdentity".into());
+        }
+        self.core.stop(&s, &mut st, false, true);
+        Ok(())
+    }
+    /// Retire only this exact restored operation, under the same lock that publishes proofs.
+    /// Either its original input or its current verified token may name it across /me renewal.
+    /// The callback may only narrow local ownership (Scope -> account locks); it must not do network IO
+    /// or re-enter Services. No other server's authentication or worker queue is consulted.
+    pub fn retire_web_session(
+        &self,
+        id: &str,
+        epoch: u64,
+        digest: &[u8],
+        retire: impl FnOnce() -> Result<bool>,
+    ) -> i32 {
+        finish((|| {
+            if !valid_id(id) || !epoch_ok(epoch) {
+                return Err(-1);
+            }
+            let digest: &[u8; 32] = digest.try_into().map_err(|_| -1)?;
+            let Ok(s) = self.core.scope(id) else {
+                return Ok(0);
+            };
+            let mut st = lock(&s.state);
+            if s.epoch != epoch || st.dead {
+                return Ok(0);
+            }
+            let matches = if st.auth_busy {
+                st.session_retirement.pending_restore_digest.as_ref() == Some(digest)
+            } else {
+                st.verified
+                    && st.session_retirement.published_from_restore
+                    && st
+                        .net
+                        .as_ref()
+                        .zip(st.bound.as_deref())
+                        .is_some_and(|(net, user)| {
+                            net.with_verified_token(user, |token| {
+                                // The original input owns this proof even if /me renewed it.
+                                // A later restore start replaces this association immediately;
+                                // never copy a later operation's current token to infer ownership.
+                                st.session_retirement
+                                    .published_restore_input_digest
+                                    .as_ref()
+                                    == Some(digest)
+                                    || session_digest(token) == *digest
+                            })
+                            .unwrap_or(false)
+                        })
+            };
+            if !matches || !retire().map_err(|_| -3)? {
+                return Ok(0);
+            }
+            // Comparison, the application fence, and stop are one scope-locked decision.
+            // A new password/MFA/proof cannot be installed between them.
+            self.core.stop(&s, &mut st, false, true);
+            Ok(1)
+        })())
+    }
+    // The foreground gate also protects password/MFA, WebView candidates, startup and session export.
+    // Only a regular vault restoration can enter an OS-granted background window.
     fn can_restore(&self, s: &Scope, st: &State, background: bool) -> bool {
         if background {
             st.bound.as_deref().is_some_and(|user| {
@@ -295,12 +439,14 @@ impl Services {
         id: &str,
         epoch: u64,
         proof: Proof,
+        restore_digest: Option<[u8; 32]>,
         bind: impl FnOnce(&str) -> Result<()>,
     ) -> Code<i32> {
         if !valid_id(id) || !epoch_ok(epoch) {
             return Err(-1);
         }
         let s = self.core.scope(id).map_err(|_| -2)?;
+        let startup_restore = matches!(proof, Proof::StartupRestore(_));
         let background = !self.core.facts(id).map_err(|_| -3)?.foreground;
         if background && !matches!(proof, Proof::Restore(_)) {
             return Err(-2);
@@ -314,9 +460,14 @@ impl Services {
                 return Err(-6);
             }
             if st.verified {
-                if !matches!(proof, Proof::Restore(_)) {
+                if !matches!(
+                    proof,
+                    Proof::Restore(_) | Proof::Webview(_) | Proof::StartupRestore(_)
+                ) {
                     return Err(-6);
                 }
+                // A different (or repeated) candidate is a fresh authority decision, never a
+                // server-level cache hit. Drop the old proof and rebuild its transport first.
                 self.core.stop(&s, &mut st, false, true);
             }
             let challenge = if matches!(proof, Proof::Mfa(..)) {
@@ -344,6 +495,11 @@ impl Services {
                 }
             };
             st.auth_busy = true;
+            st.session_retirement = SessionRetirement {
+                pending_restore_digest: restore_digest,
+                published_restore_input_digest: None,
+                published_from_restore: false,
+            };
             st.login_state = LoginState::Checking;
             (net, challenge, st.generation)
         };
@@ -352,7 +508,9 @@ impl Services {
             n.probe().await?;
             match proof {
                 Proof::Password(user, p) => n.login(&user, p).await,
-                Proof::Restore(t) => n.restore(t).await.map(AuthOutcome::Verified),
+                Proof::Restore(t) | Proof::Webview(t) | Proof::StartupRestore(t) => {
+                    n.restore(t).await.map(AuthOutcome::Verified)
+                }
                 Proof::Mfa(method, code) => n
                     .verify_mfa(challenge.ok_or(NetError::Cancelled)?, method, code)
                     .await
@@ -364,6 +522,7 @@ impl Services {
             return Err(-2);
         }
         st.auth_busy = false;
+        st.session_retirement.pending_restore_digest = None;
         if !self.can_restore(&s, &st, background) {
             self.core.stop(&s, &mut st, false, true);
             return Err(-2);
@@ -381,7 +540,21 @@ impl Services {
                     | NetError::PolicyDenied => LoginState::Unverified,
                     _ => LoginState::Unavailable,
                 };
-                return Err(net_code(e));
+                // NF's opaque-session catalog uses TOKEN_EXPIRED for both natural expiry
+                // and revocation. This entry accepted only nfs_ and checked fixed same-mount
+                // /me, so it proves that credential is dead, not that a password may be looped.
+                // Keep the generic transport's legacy-JWT ambiguity and every other 401 intact.
+                return if startup_restore
+                    && matches!(
+                        e,
+                        NetError::Unauthorized(
+                            AuthFailure::InvalidSession | AuthFailure::AmbiguousSessionExpiry
+                        )
+                    ) {
+                    Ok(3)
+                } else {
+                    Err(net_code(e))
+                };
             }
             Err(e) => {
                 self.core.stop(&s, &mut st, false, true);
@@ -413,6 +586,8 @@ impl Services {
                     st.login_state = LoginState::Unavailable;
                     return Err(e);
                 }
+                st.session_retirement.published_restore_input_digest = restore_digest;
+                st.session_retirement.published_from_restore = restore_digest.is_some();
                 Ok(0)
             }
             AuthOutcome::Mfa(ch) => {

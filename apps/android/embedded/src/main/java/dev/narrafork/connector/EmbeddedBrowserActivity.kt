@@ -51,18 +51,23 @@ open class EmbeddedBrowserActivity : Activity() {
     private val tabStateViews = linkedMapOf<String, TextView>()
     private val overviewStateViews = linkedMapOf<String, TextView>()
     private var alert: AlertDialog? = null
+    private var confirmedAction: Pair<Long, () -> Unit>? = null
     private var toast: Toast? = null
     private val files = lazy {
         val pageOwner = requireNotNull(owner)
         HostFiles(this, { scope -> pageOwner.ownsFile(this, scope) },
             { message -> if (resumed) notice(message, message) }, { false }, ui = requireNotNull(ui),
-            transferCurrent = { scope -> pageOwner.ownsTransfer(scope) })
+            transferCurrent = { scope -> pageOwner.ownsTransfer(scope) },
+            isBindingCurrent = { scope -> pageOwner.ownsFileBinding(scope) })
     }
     private var selection: Triple<Int, Int, Intent?>? = null
     internal val pickingFile get() = files.isInitialized() && files.value.isPicking
     internal fun cancelFiles() {
         selection = null
-        if (files.isInitialized()) files.value.cancel()
+        if (files.isInitialized()) {
+            if (owner?.closing != false || !EmbeddedPageOwner.unlocked(this)) files.value.cancel()
+            else files.value.cancelDocument()
+        }
     }
     internal fun hostFiles(): HostFiles = files.value
     private val waitForStage = Runnable { if (resumed) connectWindow() }
@@ -94,7 +99,8 @@ open class EmbeddedBrowserActivity : Activity() {
                 launch == null -> null
                 current != null -> current.takeIf { !it.managed && it.launch == launch && !it.closing }
                 savedInstanceState != null -> null
-                else -> EmbeddedPageOwner.legacy(this, launch, intent.extras?.getBinder(EmbeddedProxySource.EXTRA))
+                else -> EmbeddedPageOwner.legacy(this, launch, intent.extras?.getBinder(EmbeddedProxySource.EXTRA),
+                    intent.extras?.getBinder(EmbeddedCredentialSource.EXTRA))
             }
             token = owner?.token
         }
@@ -194,6 +200,9 @@ open class EmbeddedBrowserActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         })
         bar.addView(native.icon(android.R.drawable.ic_popup_sync, native.t("刷新", "Reload")) { owner?.reload(this) })
+        bar.addView(native.icon(android.R.drawable.ic_lock_lock, native.t("同步网页登录", "Sync web sign-in")) {
+            owner?.syncCredentials(this)
+        })
         bar.addView(native.icon(android.R.drawable.ic_input_add, native.t("新建标签", "New tab")) { owner?.createTab() }.apply {
             id = R.id.embedded_new_tab
         })
@@ -493,11 +502,39 @@ open class EmbeddedBrowserActivity : Activity() {
         val message = if (publicShare) native.t("分享页使用独立临时分区，不带当前身份。", "A temporary profile opens without your sign-in.")
             else "${target.scheme}://${target.rawAuthority}\n" + native.t("外部应用使用自己的网络与登录设置。", "The other app uses its own network and sign-in settings.")
         alert = native.confirm(title, message, native.t("打开", "Open")) {
-            if (showingPage() && !isFinishing && !isDestroyed && EmbeddedPageOwner.unlocked(this)) open()
+            if (showingPage() && !isFinishing && !isDestroyed && EmbeddedPageOwner.unlocked(this)) afterDialog(open)
         }
     }
 
+    internal fun confirmCredentials(mount: String, allow: () -> Unit) {
+        val native = ui ?: return
+        if (!mayNotify() || !showingPage() || alert?.isShowing == true) return
+        alert = native.confirm(native.t("同步本服务器的网页登录？", "Synchronize this server's web sign-in?"),
+            mount + "\n\n" + native.t(
+                "仅读取当前网页的完整登录会话，不读取密码。确认后，同一服务器账号绑定中的登录变化将自动同步；每个新会话仍由原生核心独立核验。公开分享与其它服务器不参与同步。",
+                "Only this page's complete sign-in session is read, never its password. Later sign-in changes in this server binding synchronize automatically, with each new session independently verified by the native core. Public shares and other servers are excluded."),
+            native.t("允许同步", "Allow synchronization")) {
+            if (showingPage() && !isFinishing && !isDestroyed && EmbeddedPageOwner.unlocked(this)) afterDialog(allow)
+        }
+    }
+
+    private fun afterDialog(action: () -> Unit) {
+        confirmedAction = (SystemClock.elapsedRealtime() + 30_000L) to action
+        main.post { completeConfirmedAction() }
+    }
+
+    private fun completeConfirmedAction() {
+        val pending = confirmedAction ?: return
+        if (SystemClock.elapsedRealtime() > pending.first || !showingPage() || !EmbeddedPageOwner.unlocked(this)) {
+            confirmedAction = null; return
+        }
+        if (!hasWindowFocus() || alert?.isShowing == true) return
+        confirmedAction = null
+        pending.second()
+    }
+
     internal fun pauseDisplay() {
+        confirmedAction = null
         alert?.dismiss()
         alert = null
         toast?.cancel()
@@ -560,6 +597,7 @@ open class EmbeddedBrowserActivity : Activity() {
             if (hasFocus) {
                 consumePendingAction()
                 completeSelection()
+                completeConfirmedAction()
             }
             owner?.renderPolicyChanged()
         }

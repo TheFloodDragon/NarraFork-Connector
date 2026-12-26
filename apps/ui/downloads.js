@@ -5,6 +5,8 @@
   const terminal=s=>['completed','failed','canceled'].includes(s);
   reasons.DOWNLOAD_UNSUPPORTED_RESPONSE=['这个下载来源不受支持，未重新请求文件。','Unsupported download source. The file was not requested again.'];
   reasons.DOWNLOAD_NOT_ATTACHMENT=['服务器未返回可保存的附件。','The server did not return a downloadable attachment.'];
+  reasons.DOWNLOAD_ADAPTER_UNAVAILABLE=['下载适配初始化失败。请重新打开来源页后重试。','The download adapter could not initialize. Reopen the source page and retry.'];
+  reasons.DOWNLOAD_UNVERIFIED_SOURCE=['无法确认下载的顶层来源页面，已拒绝保存。','The top-level source page could not be verified. Saving was refused.'];
   const id=s=>typeof s==='string' && /^[a-f0-9]{32}$/.test(s), bytes=n=>Number.isSafeInteger(n)&&n>=0;
   function snapshot(raw){
     const invalid=()=>{throw Object.assign(new Error(),{code:'invalidCoreReply'});};

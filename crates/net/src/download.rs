@@ -1,4 +1,5 @@
-//! One verified ticket, one fresh wire and one request. No cookies, redirects, retries or Range.
+//! One typed download, one fresh wire and one request. No cookies, redirects, retries or Range.
+//! Public shares and files are save-only bytes; neither MIME types nor filenames authorize execution.
 pub use crate::NetError as TicketError;
 use crate::{http::Dialer, proxy::Platform, Endpoint, ProxyConfig, ProxyCredentials};
 use bytes::Bytes;
@@ -19,45 +20,100 @@ use zeroize::Zeroizing;
 use TicketError as NetError;
 
 const LIMIT: u64 = 1 << 30;
+
+/// Closed URL classes, not authority to download. The host must still check the active mount,
+/// document and user gesture; public files are only for an explicit native save action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadKind {
+    FsTicket,
+    ExportTicket,
+    Share,
+    PublicFile,
+}
+impl DownloadKind {
+    /// Pure classification using exactly the same parser as the single-request transport.
+    pub fn parse(mount: &str, raw: &str) -> Option<Self> {
+        Ticket::parse_download(mount, raw).map(|download| download.kind())
+    }
+}
+
+// Store the response rule with the parsed source, so a failed response cannot change modes.
+enum Source {
+    FsTicket,
+    ExportTicket,
+    Share,
+    PublicFile(&'static str),
+}
+
 pub struct Ticket {
     endpoint: Endpoint,
     path: Zeroizing<String>,
-    // None is the original ticket-only wire contract. Static GETs have a separately checked
-    // relative path and expected media type; never infer one mode from a failed response.
-    static_mime: Option<&'static str>,
+    source: Source,
 }
 
 impl Ticket {
+    /// Compatibility entry point for the two one-use ticket routes and exact public shares.
+    /// This does not opt arbitrary named files into automatic navigation interception.
     pub fn parse(mount: &str, raw: &str) -> Option<Self> {
         let endpoint = Endpoint::parse(mount).ok()?;
         let relative = raw.strip_prefix(endpoint.canonical())?;
-        let (route, token) = relative.split_once("?ticket=")?;
-        let route = match route {
-            "api/fs/download" => "api/fs/download",
-            "api/storage/export/download" => "api/storage/export/download",
-            _ => return None,
+        let source = if let Some(id) = relative.strip_prefix("api/shares/") {
+            if !(1..=128).contains(&id.len())
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            {
+                return None;
+            }
+            Source::Share
+        } else {
+            let (route, token) = relative.split_once("?ticket=")?;
+            if !(16..=512).contains(&token.len())
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            {
+                return None;
+            }
+            match route {
+                "api/fs/download" => Source::FsTicket,
+                "api/storage/export/download" => Source::ExportTicket,
+                _ => return None,
+            }
         };
-        if !(16..=512).contains(&token.len())
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        {
-            return None;
-        }
+        let path = Zeroizing::new(relative.to_owned());
         Some(Self {
             endpoint,
-            path: Zeroizing::new(format!("{route}?ticket={token}")),
-            static_mime: None,
+            path,
+            source,
         })
     }
 
-    /// Host-confirmed public files use the same single-request transport on older Android too.
-    /// This is not a fallback for failed tickets: no escaping, query, fragment or arbitrary URL.
-    #[cfg(any(target_os = "android", test))]
+    /// All supported URL classes, for a host-confirmed native save action. This is pure parsing,
+    /// never a network fallback, and it does not authorize retries or generic URL fetching.
+    pub fn parse_download(mount: &str, raw: &str) -> Option<Self> {
+        Self::parse(mount, raw).or_else(|| Self::public_file(mount, raw))
+    }
+
+    pub fn kind(&self) -> DownloadKind {
+        match self.source {
+            Source::FsTicket => DownloadKind::FsTicket,
+            Source::ExportTicket => DownloadKind::ExportTicket,
+            Source::Share => DownloadKind::Share,
+            Source::PublicFile(_) => DownloadKind::PublicFile,
+        }
+    }
+
+    /// Host-confirmed public files use the same single-request transport on every platform.
+    /// No escaping, query, fragment, API routes or implicit fallback from a failed attachment.
     pub fn public_file(mount: &str, raw: &str) -> Option<Self> {
         let endpoint = Endpoint::parse(mount).ok()?;
         let path = raw.strip_prefix(endpoint.canonical())?;
         if raw.len() > 2048
+            || path
+                .split('/')
+                .next()
+                .is_some_and(|segment| segment.eq_ignore_ascii_case("api"))
             || !path
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._~/-".contains(&b))
@@ -82,10 +138,11 @@ impl Ticket {
             "bin" => "application/octet-stream",
             _ => return None,
         };
+        let path = Zeroizing::new(path.to_owned());
         Some(Self {
             endpoint,
-            path: Zeroizing::new(path.to_owned()),
-            static_mime: Some(mime),
+            path,
+            source: Source::PublicFile(mime),
         })
     }
 
@@ -170,7 +227,16 @@ impl Ticket {
             .await
             .map_err(|_| NetError::Offline)?
             .into_parts();
-        let meta = metadata(parts.status.as_u16(), &parts.headers, self.static_mime)?;
+        let mut meta = metadata(parts.status.as_u16(), &parts.headers, &self.source)?;
+        if matches!(self.source, Source::PublicFile(_)) {
+            // Only the approved static path supplies this hint, never a response header.
+            meta.filename = self
+                .path
+                .rsplit('/')
+                .next()
+                .filter(|name| safe_filename(name))
+                .map(str::to_owned);
+        }
         let total = meta.total;
         let (start, gate) = oneshot::channel();
         events
@@ -203,6 +269,8 @@ impl Ticket {
 }
 
 pub struct TicketMetadata {
+    /// A checked single filename; never falls back to a share/ticket URL or its identifier.
+    /// Arbitrary extensions remain save-only; this hint grants no permission to open or execute.
     pub filename: Option<String>,
     pub total: Option<u64>,
 }
@@ -237,7 +305,6 @@ impl TicketReader {
         }
     }
     /// Off-UI host adapters can wait in bounded slices to recheck their revocation token.
-    #[cfg(target_os = "android")]
     pub fn wait(&self, timeout: Duration) -> Result<Option<TicketEvent>, NetError> {
         match self.receiver.recv_timeout(timeout) {
             Ok(event) => Ok(Some(event)),
@@ -255,6 +322,38 @@ impl Drop for TicketReader {
     }
 }
 
+/// A portable, bounded filename hint, not a path and not permission to open or execute it.
+/// The extension is deliberately unrestricted: downloaded shares are inert bytes, even HTML.
+pub fn safe_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 180
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.trim() != name || name.chars().any(|c| {
+        c.is_control()
+            || "<>:\"/\\|?*".contains(c)
+            || matches!(u32::from(c), 0x061c | 0x200e..=0x200f | 0x2028..=0x202e | 0x2066..=0x2069)
+    }) {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    !matches!(
+        stem.as_str(),
+        "CON" | "AUX" | "PRN" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !port.is_some_and(|n| {
+        n.len() == 1 && n.as_bytes()[0].is_ascii_digit()
+            || matches!(n, "\u{b9}" | "\u{b2}" | "\u{b3}")
+    })
+}
+
 fn one<'a>(h: &'a HeaderMap, name: &'static str) -> Result<Option<&'a str>, NetError> {
     let mut all = h.get_all(name).iter();
     let result = all
@@ -268,11 +367,7 @@ fn one<'a>(h: &'a HeaderMap, name: &'static str) -> Result<Option<&'a str>, NetE
     }
 }
 
-fn metadata(
-    status: u16,
-    h: &HeaderMap,
-    static_mime: Option<&str>,
-) -> Result<TicketMetadata, NetError> {
+fn metadata(status: u16, h: &HeaderMap, source: &Source) -> Result<TicketMetadata, NetError> {
     if (300..400).contains(&status) {
         return Err(NetError::Redirect);
     }
@@ -291,34 +386,57 @@ fn metadata(
         .next()
         .unwrap_or("")
         .trim();
-    let filename = if let Some(expected) = static_mime {
-        let markdown = expected == "text/markdown"
-            && ["text/plain", "application/octet-stream"]
+    let filename = match source {
+        Source::PublicFile(expected) => {
+            let markdown = *expected == "text/markdown"
+                && ["text/plain", "application/octet-stream"]
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case(mime));
+            if !mime.eq_ignore_ascii_case(expected) && !markdown {
+                return Err(NetError::WrongContentType);
+            }
+            None // Only the approved static path may supply a name, never the response header.
+        }
+        Source::FsTicket | Source::ExportTicket | Source::Share => {
+            let valid_mime = if matches!(source, Source::Share) {
+                // A real HTML (or any other MIME) attachment is still just bytes for the sink.
+                // Do not sniff its body or confuse it with an inline share preview/login page.
+                media_type(mime)
+            } else {
+                [
+                    "application/octet-stream",
+                    "application/zip",
+                    "application/x-zip-compressed",
+                ]
                 .iter()
-                .any(|v| v.eq_ignore_ascii_case(mime));
-        if !mime.eq_ignore_ascii_case(expected) && !markdown {
-            return Err(NetError::WrongContentType);
+                .any(|v| v.eq_ignore_ascii_case(mime))
+            };
+            if !valid_mime {
+                return Err(NetError::WrongContentType);
+            }
+            attachment_name(one(h, "content-disposition")?.ok_or(NetError::WrongContentType)?)?
         }
-        None // Only the approved static path may supply a name, never the response header.
-    } else {
-        if ![
-            "application/octet-stream",
-            "application/zip",
-            "application/x-zip-compressed",
-        ]
-        .iter()
-        .any(|v| v.eq_ignore_ascii_case(mime))
-        {
-            return Err(NetError::WrongContentType);
-        }
-        attachment_name(one(h, "content-disposition")?.ok_or(NetError::WrongContentType)?)?
     };
     let total = response_length(h)?;
     Ok(TicketMetadata { filename, total })
 }
 
+fn token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn media_type(raw: &str) -> bool {
+    raw.len() <= 255
+        && raw.split_once('/').is_some_and(|(kind, subtype)| {
+            kind != "*" && subtype != "*" && token(kind) && token(subtype)
+        })
+}
+
 fn attachment_name(disposition: &str) -> Result<Option<String>, NetError> {
-    let mut parts = disposition.split(';');
+    let mut parts = disposition.splitn(2, ';');
     if disposition.len() > 2048
         || !parts
             .next()
@@ -326,34 +444,84 @@ fn attachment_name(disposition: &str) -> Result<Option<String>, NetError> {
     {
         return Err(NetError::WrongContentType);
     }
+    if disposition.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(NetError::Protocol);
+    }
+    let mut rest = parts.next();
+    let mut names: Vec<&str> = Vec::new();
     let mut ascii = None;
     let mut utf8 = None;
-    for part in parts {
-        let (k, v) = part.trim().split_once('=').ok_or(NetError::Protocol)?;
-        if k.trim().eq_ignore_ascii_case("filename*") {
-            if utf8.is_some() {
-                return Err(NetError::Protocol);
-            }
-            utf8 = Some(decode_name(v.trim()).ok_or(NetError::Protocol)?);
-        } else if k.trim().eq_ignore_ascii_case("filename") {
-            if ascii.is_some() {
-                return Err(NetError::Protocol);
-            }
-            let v = v.trim();
-            ascii = Some(
-                v.strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .unwrap_or(v)
-                    .to_owned(),
-            );
+    while let Some(parameters) = rest {
+        let (key, raw) = parameters.split_once('=').ok_or(NetError::Protocol)?;
+        let key = key.trim();
+        if !token(key) || names.iter().any(|seen| seen.eq_ignore_ascii_case(key)) {
+            return Err(NetError::Protocol);
+        }
+        names.push(key);
+        if key.eq_ignore_ascii_case("filename*") && raw.trim_start().starts_with('"') {
+            return Err(NetError::Protocol);
+        }
+        let (value, next) = disposition_value(raw)?;
+        rest = next;
+        if key.eq_ignore_ascii_case("filename*") {
+            utf8 = Some(decode_name(&value).ok_or(NetError::Protocol)?);
+        } else if key.eq_ignore_ascii_case("filename") {
+            ascii = Some(value);
         }
     }
-    Ok(utf8.or(ascii))
+    // Invalid hints must never become filesystem paths. Do not fall back to a second name when
+    // filename* exists but is unsafe; the host may instead choose a constant generic filename.
+    Ok(utf8.or(ascii).filter(|name| safe_filename(name)))
+}
+
+fn disposition_value(raw: &str) -> Result<(String, Option<&str>), NetError> {
+    let raw = raw.trim_start_matches([' ', '\t']);
+    if let Some(quoted) = raw.strip_prefix('"') {
+        let mut value = String::new();
+        let mut chars = quoted.char_indices();
+        while let Some((index, c)) = chars.next() {
+            match c {
+                '"' => {
+                    let after = quoted[index + 1..].trim_start_matches([' ', '\t']);
+                    let next = if after.is_empty() {
+                        None
+                    } else {
+                        Some(after.strip_prefix(';').ok_or(NetError::Protocol)?)
+                    };
+                    return Ok((value, next));
+                }
+                '\\' => {
+                    let (_, escaped) = chars.next().ok_or(NetError::Protocol)?;
+                    if escaped.is_control() {
+                        return Err(NetError::Protocol);
+                    }
+                    value.push(escaped);
+                }
+                _ if c.is_control() => return Err(NetError::Protocol),
+                _ => value.push(c),
+            }
+        }
+        Err(NetError::Protocol)
+    } else {
+        let (value, next) = raw
+            .split_once(';')
+            .map_or((raw, None), |(value, next)| (value, Some(next)));
+        let value = value.trim_end_matches([' ', '\t']);
+        if !token(value) {
+            return Err(NetError::Protocol);
+        }
+        Ok((value.to_owned(), next))
+    }
 }
 
 fn response_length(h: &HeaderMap) -> Result<Option<u64>, NetError> {
     let total = one(h, "content-length")?
-        .map(|s| s.parse::<u64>().map_err(|_| NetError::Protocol))
+        .map(|s| {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(NetError::Protocol);
+            }
+            s.parse::<u64>().map_err(|_| NetError::Protocol)
+        })
         .transpose()?;
     // Without a length or a chunk terminator a reset/early orderly close can look like
     // end-of-file. Our HTTP/1.1 transport accepts unknown length only with explicit framing.
@@ -370,285 +538,31 @@ fn response_length(h: &HeaderMap) -> Result<Option<u64>, NetError> {
 }
 
 fn decode_name(raw: &str) -> Option<String> {
-    let mut chars = raw
-        .strip_prefix("UTF-8''")
-        .or_else(|| raw.strip_prefix("utf-8''"))?
-        .bytes();
+    let (charset, value) = raw.split_once('\'')?;
+    let (language, value) = value.split_once('\'')?;
+    if !charset.eq_ignore_ascii_case("UTF-8")
+        || language.len() > 35
+        || !language
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    let mut chars = value.bytes();
     let mut bytes = Vec::new();
     while let Some(b) = chars.next() {
         bytes.push(if b == b'%' {
             ((chars.next()? as char).to_digit(16)? * 16 + (chars.next()? as char).to_digit(16)?)
                 as u8
-        } else {
+        } else if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
             b
+        } else {
+            return None;
         });
     }
     String::from_utf8(bytes).ok()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{
-        io::{BufRead, BufReader},
-        net::TcpListener,
-        sync::Mutex,
-        thread,
-    };
-    const TOKEN: &str = "synthetic_12345678";
-    const HEAD: &str = "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=report.bin; filename*=UTF-8''%E6%96%87.bin\r\n";
-
-    #[derive(Clone, Default)]
-    struct Output(Arc<Mutex<Vec<u8>>>);
-    impl Write for Output {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    fn run(response: String, cancel: bool) -> (Option<Option<u64>>, Vec<u8>, Result<(), NetError>) {
-        run_route(response, cancel, false)
-    }
-
-    fn run_route(
-        response: String,
-        cancel: bool,
-        via_proxy: bool,
-    ) -> (Option<Option<u64>>, Vec<u8>, Result<(), NetError>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mount = if via_proxy {
-            "http://127.0.0.1:1/nf/".to_owned()
-        } else {
-            format!("http://{addr}/nf/")
-        };
-        let target = if via_proxy {
-            mount.clone()
-        } else {
-            "/nf/".to_owned()
-        };
-        let peer = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut rd = BufReader::new(&stream);
-            let mut line = String::new();
-            rd.read_line(&mut line).unwrap();
-            assert_eq!(
-                line,
-                format!("GET {target}api/fs/download?ticket={TOKEN} HTTP/1.1\r\n")
-            );
-            let mut authenticated = false;
-            loop {
-                line.clear();
-                assert!(rd.read_line(&mut line).unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                let h = line.to_ascii_lowercase();
-                assert!(!["cookie:", "authorization:", "referer:", "range:"]
-                    .iter()
-                    .any(|v| h.starts_with(v)));
-                if h.starts_with("proxy-authorization:") {
-                    assert!(via_proxy && !authenticated);
-                    assert_eq!(
-                        line.trim_end().split_once(": ").unwrap().1,
-                        "Basic Zml4dHVyZTpmaXh0dXJl"
-                    );
-                    authenticated = true;
-                }
-            }
-            assert_eq!(authenticated, via_proxy);
-            drop(rd);
-            stream.write_all(response.as_bytes()).unwrap();
-            drop(stream);
-            listener
-        });
-        let ticket =
-            Ticket::parse(&mount, &format!("{mount}api/fs/download?ticket={TOKEN}")).unwrap();
-        let reader = if via_proxy {
-            let route = ProxyConfig::Http {
-                host: addr.ip().to_string(),
-                port: addr.port(),
-            };
-            let credentials = ProxyCredentials::new("fixture".into(), "fixture".into()).unwrap();
-            ticket.start_with_credentials(route, Some(credentials))
-        } else {
-            ticket.start(ProxyConfig::default())
-        }
-        .unwrap();
-        let mut seen = None;
-        let sink = Output::default();
-        let result = loop {
-            match reader
-                .receiver
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-            {
-                TicketEvent::Headers(meta, ready) => {
-                    assert!(seen.is_none());
-                    seen = Some(meta.total);
-                    if cancel {
-                        reader.cancel();
-                        drop(ready);
-                    } else {
-                        ready.accept(sink.clone()).unwrap();
-                    }
-                }
-                TicketEvent::End(r) => break r,
-            }
-        };
-        let listener = peer.join().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock,
-            "ticket request was repeated"
-        );
-        let bytes = sink.0.lock().unwrap().clone();
-        (seen, bytes, result)
-    }
-
-    #[test]
-    fn one_ticket_request_uses_the_active_http_proxy_credentials() {
-        let (total, bytes, result) = run_route(
-            format!("HTTP/1.1 200 OK\r\n{HEAD}Content-Length: 3\r\n\r\nabc"),
-            false,
-            true,
-        );
-        assert_eq!(result, Ok(()));
-        assert_eq!(total, Some(Some(3)));
-        assert_eq!(bytes, b"abc");
-    }
-    #[test]
-    fn one_request_streams_chunked_known_and_empty_bodies() {
-        for (framing, body, expected) in [
-            ("Transfer-Encoding: chunked", "3\r\nabc\r\n0\r\n\r\n", None),
-            ("Content-Length: 3", "abc", Some(3)),
-            ("Content-Length: 0", "", Some(0)),
-        ] {
-            let (total, bytes, result) = run(
-                format!("HTTP/1.1 200 OK\r\n{HEAD}{framing}\r\n\r\n{body}"),
-                false,
-            );
-            assert_eq!(result, Ok(()));
-            assert_eq!(total, Some(expected));
-            assert_eq!(
-                bytes,
-                if body.is_empty() {
-                    &b""[..]
-                } else {
-                    &b"abc"[..]
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn interruption_cancellation_and_redirect_never_retry() {
-        let r = run(format!("HTTP/1.1 200 OK\r\n{HEAD}\r\nearly close"), false);
-        assert!(r.0.is_none() && r.1.is_empty() && r.2.is_err());
-        let r = run(
-            format!("HTTP/1.1 200 OK\r\n{HEAD}Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"),
-            false,
-        );
-        assert!(r.2.is_err());
-        let r = run(
-            format!("HTTP/1.1 200 OK\r\n{HEAD}Content-Length: 4\r\n\r\nabc"),
-            false,
-        );
-        assert!(r.2.is_err());
-        let r = run(
-            format!("HTTP/1.1 200 OK\r\n{HEAD}Content-Length: 3\r\n\r\nabc"),
-            true,
-        );
-        assert_eq!(r.2, Err(NetError::Cancelled));
-        assert!(r.1.is_empty());
-        let r = run(
-            "HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n".into(),
-            false,
-        );
-        assert_eq!(r.2, Err(NetError::Redirect));
-        assert!(r.0.is_none());
-    }
-
-    #[test]
-    fn errors_inline_content_and_partial_files_never_offer_a_sink() {
-        for (status,headers) in [("403 Forbidden",HEAD),("206 Partial Content",HEAD),("200 OK","Content-Type: text/html\r\nContent-Disposition: attachment\r\n"),("200 OK","Content-Type: application/zip\r\nContent-Disposition: inline\r\n"),("200 OK","Content-Type: application/zip\r\nContent-Disposition: attachment\r\nContent-Range: bytes 1-3/9\r\n")] {
-            let (meta,bytes,r)=run(format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 3\r\n\r\nbad"),false);
-            assert!(meta.is_none() && bytes.is_empty() && r.is_err());
-        }
-    }
-
-    #[test]
-    fn public_files_are_a_separate_closed_contract() {
-        let mount = "https://nf.invalid/base/";
-        let file = Ticket::public_file(mount, &format!("{mount}public/test.MD")).unwrap();
-        assert_eq!(file.path.as_str(), "public/test.MD");
-        assert_eq!(file.static_mime, Some("text/markdown"));
-        for route in [
-            "../test.md",
-            "a//test.md",
-            "x%2ftest.md",
-            "test.md?ticket=123",
-            "test.md#f",
-            "index.html",
-            "api/auth/me",
-            ".hidden.pdf",
-        ] {
-            assert!(Ticket::public_file(mount, &format!("{mount}{route}")).is_none());
-        }
-        let mut headers = HeaderMap::new();
-        headers.insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
-        headers.insert(header::CONTENT_LENGTH, "3".parse().unwrap());
-        assert_eq!(
-            metadata(200, &headers, file.static_mime).unwrap().total,
-            Some(3)
-        );
-        assert!(metadata(200, &headers, None).is_err());
-        assert!(metadata(302, &headers, file.static_mime).is_err());
-        headers.insert(header::CONTENT_TYPE, "text/html".parse().unwrap());
-        assert!(metadata(200, &headers, file.static_mime).is_err());
-        headers.insert(
-            header::CONTENT_TYPE,
-            "application/octet-stream".parse().unwrap(),
-        );
-        assert!(metadata(200, &headers, None).is_err());
-        assert!(metadata(200, &headers, file.static_mime).is_ok());
-        headers.insert(header::CONTENT_RANGE, "bytes 1-3/4".parse().unwrap());
-        assert!(metadata(200, &headers, file.static_mime).is_err());
-    }
-
-    #[test]
-    fn only_literal_approved_mount_and_ticket_routes_are_eligible() {
-        let m = "https://nf.invalid/base/";
-        for r in ["api/fs/download", "api/storage/export/download"] {
-            assert!(Ticket::parse(m, &format!("{m}{r}?ticket={TOKEN}")).is_some());
-        }
-        for r in [
-            "/base/api/fs/download",
-            "../base/api/fs/download",
-            "api/fs/../fs/download",
-            "api/fs/%64ownload",
-            "api/auth/me",
-            "api/fs/download?path=/tmp&x=",
-        ] {
-            assert!(Ticket::parse(m, &format!("{m}{r}?ticket={TOKEN}")).is_none());
-        }
-        assert!(Ticket::parse(
-            m,
-            &format!("https://elsewhere.invalid/base/api/fs/download?ticket={TOKEN}")
-        )
-        .is_none());
-        assert!(Ticket::parse(m, &format!("{m}api/fs/download?ticket={TOKEN}#private")).is_none());
-        assert_eq!(
-            decode_name("UTF-8''%E6%96%87.bin").as_deref(),
-            Some("\u{6587}.bin")
-        );
-    }
-}
+#[path = "download/tests.rs"]
+mod tests;

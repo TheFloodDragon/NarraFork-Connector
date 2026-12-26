@@ -1,4 +1,26 @@
 // Trusted ArkUI model; never register any of these operations as a Web method.
+import { DownloadSnapshot } from './DownloadService';
+
+export type CredentialSource = 'nativePassword' | 'savedPassword' | 'savedSession' | 'webViewSession' | null;
+export interface AccountStatus {
+  serverId: string; authEpoch: number; profile: string; credentialSource: CredentialSource;
+  savedCredentialsSource: 'nativePassword' | null; credentialsSaved: boolean;
+  startupAutoLogin: boolean; startupEligible: boolean; startupAttempted: boolean;
+  webEnabled: boolean; nativeEnabled: boolean;
+}
+export interface StartupAttempt { attempt: number; action: 'restoreSession'; }
+export interface ExportMethods { totp: boolean; backupCode: boolean; passkey: boolean; }
+export interface OnlineShare { handle: number; messageId: string; blockId?: string; }
+function checkedAccount(value: AccountStatus, id: string): AccountStatus {
+  if (!value || value.serverId !== id || !validId(value.profile) || !Number.isSafeInteger(value.authEpoch) || value.authEpoch < 1 ||
+      ![null,'nativePassword','savedPassword','savedSession','webViewSession'].includes(value.credentialSource) ||
+      ![null,'nativePassword'].includes(value.savedCredentialsSource) || typeof value.credentialsSaved !== 'boolean' ||
+      typeof value.startupAutoLogin !== 'boolean' || typeof value.startupEligible !== 'boolean' || typeof value.startupAttempted !== 'boolean' ||
+      typeof value.webEnabled !== 'boolean' || typeof value.nativeEnabled !== 'boolean') throw new Error('BAD_ACCOUNT_STATUS');
+  return { serverId: value.serverId, authEpoch: value.authEpoch, profile: value.profile, credentialSource: value.credentialSource,
+    savedCredentialsSource: value.savedCredentialsSource, credentialsSaved: value.credentialsSaved, startupAutoLogin: value.startupAutoLogin,
+    startupEligible: value.startupEligible, startupAttempted: value.startupAttempted, webEnabled: value.webEnabled, nativeEnabled: value.nativeEnabled };
+}
 export type LoginMode = 'web' | 'native' | null;
 export type LoginState = 'locked' | 'cleanup' | 'disconnected' | 'offline' | 'checking' | 'verified' | 'unverified' |
   'webUnknown' | 'signedOut' | 'mfa' | 'expired' | 'unavailable' | 'mismatch';
@@ -71,7 +93,7 @@ interface ServiceStatus { verified: boolean; authEpoch: number; legacySocketCons
 interface StreamingStatus { allowed: boolean; }
 export interface ReaderBlock { kind: string; text?: string; }
 export interface ReaderRow { id: string; stream: string; role: string; seq: number; time: string | number | null; blocks: ReaderBlock[]; }
-export interface ReaderPage { status: string; source?: 'online' | 'cache'; confirmedAt: number | null; expiresAt?: number | null; rows: ReaderRow[]; beforeSeq: number | null; anchorLost: boolean; }
+export interface ReaderPage { status: string; source?: 'online' | 'cache'; confirmedAt: number | null; expiresAt?: number | null; rows: ReaderRow[]; beforeSeq: number | null; anchorLost: boolean; onlineShares?: OnlineShare[]; }
 export interface ReaderPane { serverId: string; narratorId: string; paneHandle: number; }
 interface ReaderOpenReply { paneHandle: number | null; preview: ReaderPage; }
 export interface ReaderOpen { pane: ReaderPane | null; preview: ReaderPage; }
@@ -89,6 +111,18 @@ export interface SecretBridge {
   restore(h:string,id:string,epoch:number,token:Uint8Array,consent:boolean):Promise<number>;
   cacheKey(h:string,id:string,epoch:number,key:Uint8Array,consent:boolean):Promise<number>;
   session(h:string,id:string,epoch:number,consent:boolean):Promise<Uint8Array>;
+  startupRestore?(h:string,id:string,epoch:number,attempt:number,token:Uint8Array):Promise<number>;
+  startupAuth?(h:string,id:string,epoch:number,attempt:number,user:Uint8Array,pass:Uint8Array):Promise<number>;
+  credentialsSaved?(h:string,id:string,epoch:number,hasUsername:boolean,hasPassword:boolean,consent:boolean):Promise<number>;
+  downloadStart?(h:string,id:string,epoch:number,profile:string,target:Uint8Array,fd:number,limit:number,consent:boolean):Promise<string>;
+  downloadStatus?(h:string,job:string):Promise<string>;
+  downloadCancel?(h:string,job:string):Promise<number>;
+  downloadRelease?(h:string,job:string):Promise<number>;
+  downloadCommit?(h:string,job:string):Promise<number>;
+  cancelAuth?(h:string,id:string,epoch:number):Promise<number>;
+  exportMethods?(h:string,id:string,epoch:number,profile:string,consent:boolean):Promise<string>;
+  exportDownload?(h:string,id:string,epoch:number,profile:string,selection:number,method:number,password:Uint8Array,code:Uint8Array,passphrase:Uint8Array,fd:number,limit:number,consent:boolean):Promise<string>;
+  readerShareDownload?(h:string,id:string,epoch:number,profile:string,narrator:string,shareHandle:number,fd:number,limit:number,consent:boolean):Promise<string>;
 }
 export interface Isolation {
   canOpen(id: string, profile: string): boolean; clear(id: string, profile: string): Promise<boolean>;
@@ -96,7 +130,7 @@ export interface Isolation {
   forgetProof(id: string, profile: string): Promise<void>;
   clearSecrets(id: string, profile: string): Promise<void>; clearAlerts(id: string, profile: string): Promise<void>;
 }
-interface Command { op: string; proxy?: ProxyConfig; credentials?: ProxyCredentials | null; serverId?: string; name?: string; url?: string; profile?: string; authEpoch?: number; scope?: string; expectedRevision?: number; patch?: Record<string, Scalar | null>; actionId?: string; narratorId?: string; paneHandle?: number; beforeSeq?: number; manual?: boolean; allow?: boolean; selected?: boolean; visiblePanes?: number; verified?: boolean; foreground?: boolean; locked?: boolean; eligible?: boolean; online?: boolean; metered?: boolean; notificationPermission?: boolean; minuteOfDay?: number; }
+interface Command { op: string; startupAutoLogin?: boolean; proxy?: ProxyConfig; credentials?: ProxyCredentials | null; serverId?: string; name?: string; url?: string; profile?: string; authEpoch?: number; scope?: string; expectedRevision?: number; patch?: Record<string, Scalar | null>; actionId?: string; narratorId?: string; paneHandle?: number; beforeSeq?: number; manual?: boolean; allow?: boolean; selected?: boolean; visiblePanes?: number; verified?: boolean; foreground?: boolean; locked?: boolean; eligible?: boolean; online?: boolean; metered?: boolean; notificationPermission?: boolean; minuteOfDay?: number; }
 interface Reply<T> { ok: boolean; data?: T; error?: string; }
 export function validId(id: string): boolean { return typeof id === 'string' && id.length === 32 && /^[a-f0-9]{32}$/.test(id); }
 // Presentation only: the core remains responsible for validating and canonicalizing service URLs.
@@ -177,7 +211,7 @@ export function displayLeaseMs(page: ReaderPage, now: number): number {
   }
   return wireInteger(expires) && expires <= MAX_READER_SECONDS ? Math.max(0, expires * 1000 - now) : 0;
 }
-export function displayPage(page: ReaderPage): ReaderPage {
+export function displayPage(page: ReaderPage, allowOnlineShares: boolean = false): ReaderPage {
   if (!page || !['firstSync','syncing','offline','locked','lostAccess','unavailable','online'].includes(page.status)) return lockedPage();
   if (!['online','offline','syncing'].includes(page.status) || !Number.isSafeInteger(page.confirmedAt) || !Array.isArray(page.rows)) {
     return { status: page.status, confirmedAt: null, rows: [], beforeSeq: null, anchorLost: !!page.anchorLost };
@@ -186,18 +220,48 @@ export function displayPage(page: ReaderPage): ReaderPage {
   if (page.rows.length > 100 || page.rows.some(row => !row || typeof row.id !== 'string' || typeof row.stream !== 'string' ||
       typeof row.role !== 'string' || !Array.isArray(row.blocks) || row.blocks.length > 1024)) return lockedPage();
   const source = page.source === 'cache' || page.source === 'online' ? page.source : undefined;
-  return { status: page.status, source, confirmedAt: page.confirmedAt, expiresAt: page.expiresAt,
+  const rendered: ReaderPage = { status: page.status, source, confirmedAt: page.confirmedAt, expiresAt: page.expiresAt,
     beforeSeq: page.beforeSeq !== null && wireInteger(page.beforeSeq) ? page.beforeSeq : null,
     anchorLost: !!page.anchorLost, rows: page.rows.map(row => ({ id: row.id, stream: row.stream, role: row.role,
       seq: row.seq, time: row.time, blocks: row.blocks.map(block => block && block.kind === 'text' && typeof block.text === 'string' ?
         { kind: 'text', text: block.text } : { kind: block && block.kind === 'tool' ? 'tool' : 'unknown' }) })) };
+  if (allowOnlineShares && source === 'online' && ['online','syncing'].includes(page.status) && Array.isArray(page.onlineShares) && page.onlineShares.length <= 100) {
+    const seen = new Set<number>();
+    rendered.onlineShares = page.onlineShares.filter(share => {
+      if (!share || !wireInteger(share.handle) || seen.has(share.handle) || typeof share.messageId !== 'string' || !share.messageId.length || share.messageId.length > 256 ||
+          /[\u0000-\u001f\u007f]/.test(share.messageId) || !page.rows.some(row => row.id === share.messageId) ||
+          (share.blockId !== undefined && (typeof share.blockId !== 'string' || !share.blockId.length || share.blockId.length > 256 || /[\u0000-\u001f\u007f]/.test(share.blockId)))) return false;
+      seen.add(share.handle); return true;
+    }).map(share => ({ handle:share.handle, messageId:share.messageId, blockId:share.blockId }));
+  }
+  return rendered;
 }
 export class Connector {
   private handle = '';
   private stopped = false;
   private appearanceRevision = -1;
   private noticeRevisions: Map<string, number> = new Map();
+  private authOwners: Map<string, Server> = new Map();
   private tail: Promise<void> = Promise.resolve();
+  private trackAuth(row: Server): Server {
+    const owned: Server = { id:row.id, profile:row.profile, authEpoch:row.authEpoch, userId:row.userId, url:row.url, name:'', selected:row.selected, cleanup:row.cleanup };
+    this.authOwners.set(row.id,owned); return owned;
+  }
+  private finishAuth(owner: Server, result: number): void {
+    // Retain pending MFA until completion or a real lifecycle revocation.
+    if (result !== 1 && this.authOwners.get(owner.id) === owner) this.authOwners.delete(owner.id);
+  }
+  private async authRun(row: Server, invoke: () => Promise<number>): Promise<number> {
+    const owner = this.trackAuth(row); let result = -2;
+    try {
+      result = await invoke();
+      return this.authOwners.get(owner.id) === owner ? result : -2;
+    } finally { this.finishAuth(owner,result); }
+  }
+  async cancelInteractiveAuth(): Promise<void> {
+    const owners = Array.from(this.authOwners.values()); this.authOwners.clear();
+    await Promise.all(owners.map(row => this.cancelAuth(row).then(() => {}, () => {})));
+  }
   constructor(private bridge: Bridge, private isolation: Isolation, private binary?: SecretBridge) {}
   private exclusive<T>(run: () => Promise<T>): Promise<T> {
     const result = this.tail.then(run);
@@ -222,7 +286,7 @@ export class Connector {
     });
   }
   stop(): Promise<void> {
-    this.stopped = true;
+    this.stopped = true; this.authOwners.clear();
     return this.exclusive(async () => { const handle = this.handle; this.handle = ''; if (handle) await this.bridge.close(handle); });
   }
   acceptGlobalAppearance(policy: Policy): boolean {
@@ -256,17 +320,17 @@ export class Connector {
   }
   async signIn(row: Server, user: Uint8Array, pass: Uint8Array, live: () => boolean): Promise<number> {
     try { if (!this.binary || !live() || !await this.allocation(row) || !live()) return -2;
-      const result = this.binary.auth(this.handle,row.id,row.authEpoch,user,pass,true); user.fill(0); pass.fill(0); return await result; }
+      const result = this.authRun(row,() => this.binary!.auth(this.handle,row.id,row.authEpoch,user,pass,true)); user.fill(0); pass.fill(0); return await result; }
     finally { user.fill(0); pass.fill(0); }
   }
   async challenge(row: Server, method: number, code: Uint8Array, live: () => boolean): Promise<number> {
     try { if (!this.binary || !live() || !await this.allocation(row) || !live()) return -2;
-      const result = this.binary.mfa(this.handle,row.id,row.authEpoch,method,code,true); code.fill(0); return await result; }
+      const result = this.authRun(row,() => this.binary!.mfa(this.handle,row.id,row.authEpoch,method,code,true)); code.fill(0); return await result; }
     finally { code.fill(0); }
   }
   async resumeSession(row: Server, token: Uint8Array, live: () => boolean): Promise<number> {
     try { if (!this.binary || !live() || !await this.allocation(row) || !live()) return -2;
-      const result = this.binary.restore(this.handle,row.id,row.authEpoch,token,true); token.fill(0); return await result; }
+      const result = this.authRun(row,() => this.binary!.restore(this.handle,row.id,row.authEpoch,token,true)); token.fill(0); return await result; }
     finally { token.fill(0); }
   }
   async mountKey(row: Server, key: Uint8Array, live: () => boolean): Promise<number> {
@@ -279,6 +343,136 @@ export class Connector {
     const bytes = await this.binary.session(this.handle,row.id,row.authEpoch,true);
     try { if (!live() || !await this.bound(row) || !live()) throw new Error('STALE_SCOPE'); return bytes; }
     catch { bytes.fill(0); throw new Error('STALE_SCOPE'); }
+  }
+  async cancelAuth(row: Server): Promise<number> {
+    const owner = this.authOwners.get(row.id);
+    if (owner && owner.profile === row.profile && owner.authEpoch === row.authEpoch) this.authOwners.delete(row.id);
+    if (!this.binary?.cancelAuth || !this.handle || this.stopped || !validId(row.id) || !wireInteger(row.authEpoch)) return -1;
+    return this.binary.cancelAuth(this.handle,row.id,row.authEpoch);
+  }
+  async exportMethods(row: Server, live: () => boolean): Promise<ExportMethods> {
+    if (!this.binary?.exportMethods || !live() || !await this.verified(row) || !live()) throw new Error('EXPORT_UNAVAILABLE');
+    const reply: Reply<ExportMethods> = JSON.parse(await this.binary.exportMethods(this.handle,row.id,row.authEpoch,row.profile,true));
+    const methods = reply.data;
+    if (reply.ok !== true || !methods || typeof methods.totp !== 'boolean' || typeof methods.backupCode !== 'boolean' || typeof methods.passkey !== 'boolean' ||
+        !live() || !await this.bound(row) || !live()) throw new Error('EXPORT_METHODS_UNAVAILABLE');
+    return { totp:methods.totp, backupCode:methods.backupCode, passkey:methods.passkey };
+  }
+  private async acceptPreparedDownload(pending: Promise<string>, row: Server, handle: string, live: () => boolean): Promise<string> {
+    let job = '';
+    try {
+      job = await pending;
+      if (!/^dj-[1-9][0-9]{0,19}$/.test(job) || !live() || this.stopped || this.handle !== handle || !await this.bound(row) || !live()) throw new Error('DOWNLOAD_UNAVAILABLE');
+      return job;
+    } catch {
+      if (job && this.binary) {
+        try { await this.binary.downloadCancel?.(handle,job); } catch {}
+        try { await this.binary.downloadRelease?.(handle,job); } catch {}
+      }
+      throw new Error('DOWNLOAD_UNAVAILABLE');
+    }
+  }
+  async exportDownload(row: Server, selection: number, method: number, password: Uint8Array, code: Uint8Array, passphrase: Uint8Array,
+    fd: number, limit: number, live: () => boolean): Promise<string> {
+    try {
+      const providers = (selection & 4) !== 0;
+      if (!this.binary?.exportDownload || !Number.isSafeInteger(selection) || selection < 1 || selection > 7 || !Number.isSafeInteger(fd) || fd < 0 || !wireInteger(limit) ||
+          (providers ? ![1,2].includes(method) || !password.byteLength || password.byteLength > 4096 || !code.byteLength || code.byteLength > 128 ||
+            !passphrase.byteLength || passphrase.byteLength > 4096 : method !== 0 || password.byteLength !== 0 || code.byteLength !== 0 || passphrase.byteLength !== 0) ||
+          !live() || !await this.verified(row) || !live()) throw new Error('EXPORT_UNAVAILABLE');
+      const handle = this.handle;
+      const pending = this.binary.exportDownload(handle,row.id,row.authEpoch,row.profile,selection,method,password,code,passphrase,fd,limit,true);
+      password.fill(0); code.fill(0); passphrase.fill(0);
+      return await this.acceptPreparedDownload(pending,row,handle,live);
+    } finally { password.fill(0); code.fill(0); passphrase.fill(0); }
+  }
+  async readerShareDownload(row: Server, narrator: string, shareHandle: number, fd: number, limit: number, live: () => boolean): Promise<string> {
+    if (!this.binary?.readerShareDownload || !validNarrator(narrator) || !wireInteger(shareHandle) || !Number.isSafeInteger(fd) || fd < 0 || !wireInteger(limit) ||
+        !live() || !await this.verified(row) || !live()) throw new Error('SHARE_UNAVAILABLE');
+    const handle = this.handle;
+    return this.acceptPreparedDownload(this.binary.readerShareDownload(handle,row.id,row.authEpoch,row.profile,narrator,shareHandle,fd,limit,true),row,handle,live);
+  }
+  async account(id: string): Promise<AccountStatus> {
+    if (!validId(id)) throw new Error('INVALID_SERVER');
+    return checkedAccount(await this.ask<AccountStatus>({ op:'account.get', serverId:id }),id);
+  }
+  async configureAccount(row: Server, enabled: boolean): Promise<AccountStatus> {
+    const now = await this.row(row.id);
+    if (typeof enabled !== 'boolean' || now.cleanup || now.profile !== row.profile || now.authEpoch !== row.authEpoch) throw new Error('STALE_SCOPE');
+    return checkedAccount(await this.ask<AccountStatus>({ op:'account.configure', serverId:row.id, authEpoch:row.authEpoch,
+      startupAutoLogin:enabled }),row.id);
+  }
+  async beginStartup(row: Server, live: () => boolean): Promise<StartupAttempt> {
+    if (!this.binary?.startupRestore || !this.binary?.startupAuth || !live()) throw new Error('STARTUP_UNAVAILABLE');
+    const now = await this.row(row.id);
+    // Selection is deliberately not required: account.startup selects only the granted startup scope.
+    if (!live() || now.cleanup || now.profile !== row.profile || now.authEpoch !== row.authEpoch || now.userId !== row.userId) throw new Error('STALE_SCOPE');
+    const reply = await this.ask<StartupAttempt>({ op:'account.startup', serverId:row.id, authEpoch:row.authEpoch },true);
+    if (!reply || reply.action !== 'restoreSession' || !wireInteger(reply.attempt) || !live()) throw new Error('STARTUP_UNAVAILABLE');
+    return { attempt:reply.attempt, action:'restoreSession' };
+  }
+  async startupRestore(row: Server, attempt: number, token: Uint8Array, live: () => boolean): Promise<number> {
+    try {
+      if (!this.binary?.startupRestore || !wireInteger(attempt) || !live() || !await this.allocation(row) || !live()) return -2;
+      const pending = this.authRun(row,() => this.binary!.startupRestore!(this.handle,row.id,row.authEpoch,attempt,token)); token.fill(0);
+      return await pending;
+    } finally { token.fill(0); }
+  }
+  async startupAuth(row: Server, attempt: number, username: Uint8Array, password: Uint8Array, live: () => boolean): Promise<number> {
+    try {
+      if (!this.binary?.startupAuth || !wireInteger(attempt) || !live() || !await this.allocation(row) || !live()) return -2;
+      const pending = this.authRun(row,() => this.binary!.startupAuth!(this.handle,row.id,row.authEpoch,attempt,username,password)); username.fill(0); password.fill(0);
+      return await pending;
+    } finally { username.fill(0); password.fill(0); }
+  }
+  async recordCredentials(row: Server, saved: boolean, live: () => boolean): Promise<number> {
+    if (!this.binary?.credentialsSaved || !live()) return -2;
+    const now = await this.row(row.id);
+    if (!live() || now.cleanup || now.profile !== row.profile || now.authEpoch !== row.authEpoch || now.userId !== row.userId ||
+        (saved && !await this.verified(row)) || !live()) return -2;
+    return this.binary.credentialsSaved(this.handle,row.id,row.authEpoch,saved,saved,true);
+  }
+  async startDownload(row: Server, target: Uint8Array, fd: number, limit: number, live: () => boolean): Promise<string> {
+    let job = '';
+    const handle = this.handle;
+    try {
+      if (!this.binary?.downloadStart || !Number.isSafeInteger(fd) || fd < 0 || !wireInteger(limit) ||
+          target.byteLength < 1 || target.byteLength > 8192 || !live() || !await this.allocation(row) || !live()) throw new Error('DOWNLOAD_UNAVAILABLE');
+      const pending = this.binary.downloadStart(handle,row.id,row.authEpoch,row.profile,target,fd,limit,true); target.fill(0);
+      job = await pending;
+      if (!/^dj-[1-9][0-9]{0,19}$/.test(job)) throw new Error('BAD_DOWNLOAD_JOB');
+      if (!live() || this.handle !== handle || this.stopped || !await this.allocation(row) || !live()) throw new Error('STALE_SCOPE');
+      return job;
+    } catch {
+      if (job && this.binary) {
+        try { await this.binary.downloadCancel?.(handle,job); } catch {}
+        try { await this.binary.downloadRelease?.(handle,job); } catch {}
+      }
+      throw new Error('DOWNLOAD_UNAVAILABLE');
+    } finally { target.fill(0); }
+  }
+  async downloadStatus(job: string): Promise<DownloadSnapshot> {
+    if (!this.binary?.downloadStatus || !this.handle || this.stopped || !/^dj-[1-9][0-9]{0,19}$/.test(job)) throw new Error('DOWNLOAD_UNAVAILABLE');
+    const reply: Reply<DownloadSnapshot> = JSON.parse(await this.binary.downloadStatus(this.handle,job));
+    const value = reply.data;
+    if (reply.ok !== true || !value || !wireInteger(value.id) || !validId(value.serverId) || !validId(value.profile) || !wireInteger(value.authEpoch) ||
+        !['queued','receiving','ready','completed','failed','cancelled'].includes(value.state) || typeof value.filename !== 'string' || value.filename.length > 512 ||
+        !Number.isSafeInteger(value.received) || value.received < 0 || (value.total !== null && (!Number.isSafeInteger(value.total) || value.total < value.received)) ||
+        (value.errorCode !== null && (typeof value.errorCode !== 'string' || !/^[A-Za-z0-9_]{1,64}$/.test(value.errorCode)))) throw new Error('BAD_DOWNLOAD_STATUS');
+    return { id:value.id, serverId:value.serverId, authEpoch:value.authEpoch, profile:value.profile, state:value.state,
+      filename:value.filename, received:value.received, total:value.total, errorCode:value.errorCode };
+  }
+  async cancelDownload(job: string): Promise<number> {
+    if (!this.binary?.downloadCancel || !this.handle || this.stopped || !/^dj-[1-9][0-9]{0,19}$/.test(job)) return -1;
+    return this.binary.downloadCancel(this.handle,job);
+  }
+  async releaseDownload(job: string): Promise<number> {
+    if (!this.binary?.downloadRelease || !this.handle || this.stopped || !/^dj-[1-9][0-9]{0,19}$/.test(job)) return -1;
+    return this.binary.downloadRelease(this.handle,job);
+  }
+  async commitDownload(job: string): Promise<number> {
+    if (!this.binary?.downloadCommit || !this.handle || this.stopped || !/^dj-[1-9][0-9]{0,19}$/.test(job)) return -1;
+    return this.binary.downloadCommit(this.handle,job);
   }
   async inspectHttp(raw: string): Promise<boolean> {
     const url = raw.trim();
@@ -459,7 +653,7 @@ export class Connector {
     return displayPage(await this.ask(this.readerCommand('reader.preview',pane,before)));
   }
   async read(pane: ReaderPane, before: number | null = null): Promise<ReaderPage> {
-    return displayPage(await this.ask(this.readerCommand(before === null ? 'reader.view' : 'reader.page',pane,before)));
+    return displayPage(await this.ask(this.readerCommand(before === null ? 'reader.view' : 'reader.page',pane,before)),true);
   }
   async recentRead(id: string): Promise<RecentNarrator[]> {
     return (await this.readerDirectory(id)).items;

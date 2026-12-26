@@ -31,8 +31,9 @@ async function fixture(stage: 'subscribe' | 'recheck' | 'none') {
     async stop() { this.stops++; }
   }
   const js = new Bun.Transpiler({ loader: 'ts' }).transformSync(`class HostModel {${method(source, 'create')}}`);
-  const model = new Function('preferences', 'Connector', 'NativeBridge', 'SiteIsolation', 'nfHost', `${js}\nreturn new HostModel();`)(
-    { getPreferences: async () => ({}) }, FakeCore, class {}, class {}, {});
+  const model = new Function('preferences', 'Connector', 'NativeBridge', 'SiteIsolation', 'StartupLogin', 'OsStartupVault', 'downloads', 'nfHost',
+    `${js}\nreturn new HostModel();`)(
+    { getPreferences: async () => ({}) }, FakeCore, class {}, class {}, class {}, class {}, { configure: () => {} }, {});
   Object.assign(model, { generation: 1, beginning: Promise.resolve(), core: null, context: null,
     subscribe: async () => { if (stage === 'subscribe') { entered(); await waiting; } },
     recheck: async () => { if (stage === 'recheck') { entered(); await waiting; } }, obscure: () => {} });
@@ -73,13 +74,14 @@ async function mutationFixture(core: unknown) {
   const source = await Bun.file(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url)).text();
   const js = new Bun.Transpiler({ loader: 'ts' }).transformSync(`class IndexModel {${method(source, 'saveServer')}\n${method(source, 'wipe')}}`);
   const host = { core };
-  const panel = new Function('host', 'checkedManagementMount', 'validManagementName', `${js}\nreturn new IndexModel();`)(
-    host, checkedManagementMount, validManagementName);
+  const panel = new Function('host', 'downloads', 'checkedManagementMount', 'validManagementName', `${js}\nreturn new IndexModel();`)(
+    host, { revoke: async () => {} }, checkedManagementMount, validManagementName);
   const pending: Promise<void>[] = [];
   Object.assign(panel, { attached: true, reveal: true, busy: false, gen: 1, viewEpoch: 1, screen: 'add',
     serverId: 'a'.repeat(32), name: 'New NF', url: 'https://nf.invalid/team/', message: '',
     servers: [{ id: 'a'.repeat(32), name: 'Old NF', url: 'https://old.invalid/', profile: '1'.repeat(32),
       selected: true, authEpoch: 4, cleanup: null, userId: 'account', loginMode: 'native' }],
+    current: () => panel.servers.find(row => row.id === panel.serverId) ?? null,
     t: (zh: string) => zh, editAddress: (address: string) => { panel.url = address; },
     run: (action: (core: unknown) => Promise<void>) => { pending.push(action(core)); },
     go: (screen: string, id: string = '') => { panel.viewEpoch++; panel.screen = screen; if (id) panel.serverId = id; } });
@@ -108,7 +110,7 @@ describe('Harmony durable mutations do not reclaim a departed view', () => {
   test('a late cleanup hides the retired identity without reopening its old panel', async () => {
     let release!: () => void;
     const wait = new Promise<void>(resolve => { release = resolve; });
-    const core = { cleanup: async (_id: string, _kind: string, marked: () => void) => { await wait; marked(); } };
+    const core = { cancelAuth: async () => 0, cleanup: async (_id: string, _kind: string, marked: () => void) => { await wait; marked(); } };
     const { panel, pending } = await mutationFixture(core);
     panel.screen = 'details'; panel.wipe('remove'); panel.go('management'); release(); await pending[0];
     expect(panel.screen).toBe('management'); expect(panel.servers[0].selected).toBe(false);
@@ -116,7 +118,7 @@ describe('Harmony durable mutations do not reclaim a departed view', () => {
   });
 
   test('cleanup navigation remains valid across its own retirement transition', async () => {
-    const core = { cleanup: async (_id: string, _kind: string, marked: () => void) => { marked(); } };
+    const core = { cancelAuth: async () => 0, cleanup: async (_id: string, _kind: string, marked: () => void) => { marked(); } };
     const { panel, pending } = await mutationFixture(core);
     panel.screen = 'details'; panel.wipe('logout'); await pending[0];
     expect(panel.screen).toBe('home'); expect(panel.serverId).toBe('');

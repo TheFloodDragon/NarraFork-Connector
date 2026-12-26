@@ -52,6 +52,17 @@ class DownloadCenterContractTest {
             .forEach { assertEquals("", safeDownloadName(it)) }
     }
 
+    @Test fun ledgerAcceptsOnlyTheMatchingPrivateOrEphemeralPublicProfileShape() {
+        fun scope(profile: String, publicPage: Boolean) = FileScope(
+            serverId = "b".repeat(32), authEpoch = 3, profileName = profile,
+            mountUrl = "https://local.invalid/nf/", documentEpoch = 7, publicPage = publicPage,
+        )
+        assertTrue(validDownloadScope(scope("c".repeat(32), publicPage = false)))
+        assertFalse(validDownloadScope(scope("nf_share_" + "a".repeat(32), publicPage = false)))
+        assertTrue(validDownloadScope(scope("nf_share_" + "a".repeat(32), publicPage = true)))
+        assertFalse(validDownloadScope(scope("c".repeat(32), publicPage = true)))
+    }
+
     @Test fun fileCopyReportsMonotonicRealBytesWithoutChangingLegacyCallers() {
         val bytes = ByteArray(FileRules.BUFFER + 9)
         val seen = mutableListOf<Long>()

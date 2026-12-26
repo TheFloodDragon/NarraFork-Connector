@@ -104,15 +104,24 @@ impl Engine {
             LoginState::Mismatch
         } else if !online {
             LoginState::Offline
-        } else if s.login_mode.as_deref() == Some("web") {
-            // There is no trusted original-page /me event on legacy hosts. Never inspect its credentials.
-            LoginState::WebUnknown
-        } else if s.login_mode.as_deref() == Some("native") {
+        } else if s.native_enabled
+            || s.login_mode.as_deref() == Some("native")
+            || current.is_some_and(|v| {
+                matches!(
+                    v.login_state,
+                    LoginState::Checking | LoginState::Mfa | LoginState::Verified
+                )
+            })
+        {
+            // A web entry and a same-account native proof may coexist. Only the current
+            // service proof is authority; neither entry preference nor saved provenance is.
             match current.map(|v| v.login_state) {
                 Some(LoginState::Verified) if s.user_id.is_none() => LoginState::Unverified,
                 Some(state) => state,
                 None => LoginState::Unavailable,
             }
+        } else if s.web_enabled || s.login_mode.as_deref() == Some("web") {
+            LoginState::WebUnknown
         } else {
             match current.map(|v| v.login_state) {
                 Some(state @ (LoginState::Checking | LoginState::Unavailable)) => state,
@@ -177,6 +186,9 @@ impl Engine {
         let (state, verified_at) = self.project_login(&current, snapshot, locked, online);
         data["authEpoch"] = json!(current.auth_epoch);
         data["loginMode"] = json!(current.login_mode);
+        data["credentialSource"] = json!(current.credential_source);
+        data["webEnabled"] = json!(current.web_enabled);
+        data["nativeEnabled"] = json!(current.native_enabled);
         data["loginState"] = json!(state);
         data["verifiedAt"] = json!(verified_at);
         data["verified"] = json!(state == LoginState::Verified);
@@ -205,6 +217,9 @@ impl Engine {
     }
     pub(crate) fn select_server(&self, id: &str, select: bool) -> Result<Value> {
         let _gate = lock(&self.mutations)?;
+        if !select {
+            self.account_retire(id)?;
+        }
         let s = lock(&self.registry)?.select(id, select)?;
         if select {
             self.service_selected(id)?;
@@ -219,6 +234,7 @@ impl Engine {
     pub(crate) fn begin_cleanup(&self, id: &str, remove: bool) -> Result<Value> {
         let _gate = lock(&self.mutations)?;
         let pending = lock(&self.registry)?.begin_cleanup(id, remove)?;
+        let _ = self.account_retire(id);
         // Even if a file is temporarily busy, deliver the tombstone so hosts still destroy windows.
         // finish_cleanup must retry every operation successfully before the old partition is retired.
         let _ = self.service_disconnect(id, true);
@@ -308,6 +324,7 @@ impl Engine {
             lock(&self.policy)?.dispatch_native(&r)?
         };
         if op != "device.state" {
+            self.account_reconcile()?;
             self.service_reconcile(&r)?;
         }
         Ok(result)

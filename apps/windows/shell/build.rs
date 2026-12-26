@@ -23,6 +23,7 @@ fn stage_ui() -> Result<(), Box<dyn std::error::Error>> {
         "index.html",
         "mobile-host.js",
         "model.js",
+        "account.js",
         "network.js",
         "panes.js",
         "policy.js",
