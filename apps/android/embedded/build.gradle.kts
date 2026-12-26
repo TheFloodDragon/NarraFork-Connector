@@ -15,6 +15,8 @@ buildscript {
 }
 plugins { id("com.android.application") version "9.5.3" }
 
+apply(from = rootProject.file("app/local-manager-assets.gradle.kts"))
+
 val rustWorkspace = rootProject.projectDir.resolve("../..").canonicalFile
 val cargoOffline = gradle.startParameter.isOffline || providers.gradleProperty("nfCargoOffline").orNull == "true"
 val pinnedNdk = "30.0.16248370"
@@ -98,7 +100,7 @@ android {
         (kotlin as org.gradle.api.tasks.util.PatternFilterable).exclude("**/SystemBrowserEdition.kt")
         // Both editions use the same launcher name and icon; only engine resources are local.
         res.setSrcDirs(listOf("../app/src/main/res", "src/main/res"))
-        assets.setSrcDirs(listOf("src/main/assets"))
+        assets.setSrcDirs(listOf("src/main/assets", layout.buildDirectory.dir("generated/assets/localManager")))
         jniLibs.setSrcDirs(emptyList<String>())
     }
     buildTypes {
@@ -150,7 +152,7 @@ val verifyBundledEngine = tasks.register<VerifyBundledEngine>("verifyBundledEngi
     checker.set(layout.projectDirectory.file("verify-package.py"))
     pythonExecutable.set(python)
 }
-tasks.named("preBuild") { dependsOn(verifyBundledEngine) }
+tasks.named("preBuild") { dependsOn(verifyBundledEngine, "stageLocalManagerAssets") }
 
 abstract class StageEngineNotices : DefaultTask() {
     @get:InputFile @get:PathSensitive(PathSensitivity.NONE)

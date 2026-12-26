@@ -119,6 +119,26 @@ function Invoke-PythonJson([string[]]$Arguments, [string]$Stage) {
     }
 }
 
+function Invoke-UiAssetCheck([switch]$RequireStaged) {
+    Set-BridgeStage 'ui-assets'
+    $arguments = @('-B',(Join-Path $PSScriptRoot 'ui_assets.py'))
+    if ($RequireStaged) { $arguments += '--require-staged' } else { $arguments += '--source-only' }
+    & $script:Python @arguments
+    if ($LASTEXITCODE -ne 0) {
+        $script:FailureReport = '[ui-assets] Harmony UI manifest or staged files failed validation.'
+        throw $script:FailureReport
+    }
+}
+
+function Invoke-HarmonySourceCheck {
+    Set-BridgeStage 'harmony-source'
+    & $script:Python -B (Join-Path $PSScriptRoot 'check-host-source.py')
+    if ($LASTEXITCODE -ne 0) {
+        $script:FailureReport = '[harmony-source] Harmony production and probe source checks failed.'
+        throw $script:FailureReport
+    }
+}
+
 function Invoke-SdkProcess([string]$FilePath, [string[]]$Arguments, [string]$Stage, [int]$TimeoutSeconds = 300) {
     Set-BridgeStage $Stage
     $proc = [Diagnostics.Process]::new()
@@ -376,6 +396,10 @@ function Invoke-BuildUnsigned($Inputs) {
     Assert-WorkspacePath $rawfile 'notices'
     Assert-WorkspacePath $noticeTarget 'notices'
     if (Test-Path -LiteralPath $noticeTarget) { throw '[notices] Refusing to overwrite a pre-existing packaged notices file.' }
+    Invoke-UiAssetCheck
+    & (Join-Path $PSScriptRoot 'stage-ui.ps1')
+    Invoke-UiAssetCheck -RequireStaged
+    Invoke-HarmonySourceCheck
     $build = Invoke-InventoryBuildPreparation $Inputs
 
     $identity = Invoke-PythonJson @('prepare-test') 'prepare-test'

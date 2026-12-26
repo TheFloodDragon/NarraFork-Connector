@@ -222,7 +222,9 @@ jobs:
           $inventory = Join-Path $env:RUNNER_TEMP "nf-harmony-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           python -B tools/release/inventory.py --platform harmony --source-id $env:GITHUB_SHA --build-id "$env:GITHUB_RUN_ID.$env:GITHUB_RUN_ATTEMPT" --version $app.versionName --target $env:RUST_TARGET --cargo-manifest 'crates/connector-app/Cargo.toml' --out $inventory
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item -LiteralPath (Join-Path $inventory 'THIRD-PARTY-NOTICES.txt') -Destination 'apps/harmony/entry/src/main/resources/rawfile/THIRD-PARTY-NOTICES.txt'
+          $rawfile = 'apps/harmony/entry/src/main/resources/rawfile'
+          New-Item -ItemType Directory -Path $rawfile -Force | Out-Null
+          Copy-Item -LiteralPath (Join-Path $inventory 'THIRD-PARTY-NOTICES.txt') -Destination (Join-Path $rawfile 'THIRD-PARTY-NOTICES.txt')
           & 'apps/harmony/scripts/build-hap.ps1' -Mode Unsigned
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $base = 'apps/harmony/build/artifacts/entry-release-arm64-unsigned'

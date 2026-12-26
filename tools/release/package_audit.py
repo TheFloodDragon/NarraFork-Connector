@@ -399,10 +399,32 @@ def pe(data, total=None):
 APK_LIBS = {'libconnector_app.so', 'libnf_connector_jni.so'}
 HAP_LIBS = {'libnf_host.so'}
 RESOURCE = r'[A-Za-z0-9_.$+@~-]+'
+MANAGER_UI_FILES = (
+    'desktop-tabs.css', 'desktop-tabs.js', 'downloads.css', 'downloads.js', 'hosted.js',
+    'index.html', 'mobile-host.js', 'model.js', 'network.js', 'panes.js', 'policy.js',
+    'reader.js', 'shortcuts.css', 'shortcuts.js', 'settings.css', 'workbench.css', 'workbench.js',
+    *(f'icons/{icon}.svg' for icon in (
+        'arrow-left', 'arrow-up-right', 'archive-restore', 'between-horizontal-start',
+        'book-open', 'check', 'chevron-down', 'chevron-right', 'circle-alert', 'columns-2',
+        'contrast', 'ellipsis', 'external-link', 'folder-closed', 'globe', 'grip-vertical',
+        'hard-drive', 'inbox', 'info', 'keyboard', 'key-round', 'layers', 'layout-dashboard',
+        'log-out', 'menu', 'monitor', 'move-horizontal', 'network', 'palette', 'panel-left',
+        'panels-top-left', 'pencil', 'plug', 'plus', 'radio-tower', 'refresh-cw', 'rotate-ccw',
+        'save', 'search', 'server', 'settings-2', 'shield-check', 'sliders-horizontal', 'square',
+        'trash-2', 'unplug', 'x',
+    )),
+)
+ANDROID_MANAGER_UI = frozenset(f'assets/ui/{name}' for name in MANAGER_UI_FILES)
+HARMONY_MANAGER_UI = frozenset(f'resources/rawfile/ui/{name}' for name in MANAGER_UI_FILES)
 PNG = b'\x89PNG\r\n\x1a\n'
 
 
 def mobile_role(name, android, inner=False):
+    # Exact app-owned UI inventories may include ordinary names such as `server.svg`.
+    # Only approved files, matched byte-for-byte to the protected checkout, may run here.
+    manager_ui = ANDROID_MANAGER_UI if android else HARMONY_MANAGER_UI
+    if not inner and name in manager_ui:
+        return 'local-manager-ui'
     require(not DENIED_PATH.search(name), f'forbidden component name: {name}')
     if android:
         if name in ('AndroidManifest.xml', 'resources.arsc'):
@@ -510,6 +532,12 @@ def android_manifest(data):
 
 def verify_mobile_data(data, role, name, android):
     forbidden_bytes(data, role)
+    if role == 'local-manager-ui':
+        prefix = 'assets/ui/' if android else 'resources/rawfile/ui/'
+        require(name in (ANDROID_MANAGER_UI if android else HARMONY_MANAGER_UI), 'unknown local manager asset')
+        source = Path(__file__).resolve().parents[2] / 'apps/ui' / name.removeprefix(prefix)
+        require(data == regular(source, MAX_METADATA).read_bytes(), f'local manager asset mismatch: {name}')
+        return {}
     if role in ('manifest', 'sdk-metadata') or name.endswith(('.json', '.svg')):
         require(0 < len(data) <= MAX_METADATA, 'empty or oversized platform metadata')
     if role == 'sdk-metadata':
@@ -598,6 +626,9 @@ def mobile_archive(path, android, components, inventory):
         family = None if inner else ('android' if android else 'harmony')
         records = zip_layout(src, budget, family)
         files = {n for n, directory, _, _ in records if not directory}
+        manager_ui = ANDROID_MANAGER_UI if android else HARMONY_MANAGER_UI
+        if not inner and files & manager_ui:
+            require(manager_ui <= files, 'incomplete local manager inventory')
         for name, directory, offset, info in records:
             if directory:
                 require(not DENIED_PATH.search(name) and any(f.startswith(name+'/') for f in files), 'unapproved empty archive directory')

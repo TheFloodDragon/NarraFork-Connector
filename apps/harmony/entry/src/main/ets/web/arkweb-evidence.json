@@ -1,10 +1,20 @@
 {
   "target": "Commercial HarmonyOS 7 (26), phone/tablet, one application managing multiple NF mounts",
-  "reviewed": "2026-11-29",
+  "reviewed": "2026-12-26",
   "production": "BLOCKED_NO_VERIFIED_PERSISTENT_PROFILE",
   "commercialSdkCompileEvidence": null,
   "physicalDeviceEvidence": null,
+  "commercialToolchainAvailability": {
+    "checked": "2026-12-26",
+    "method": "Executable path lookup and checked standard local DevEco locations only; no SDK build, physical-device access or credential access.",
+    "local": "No node, ohpm, hvigor, hvigorw or hdc was found by PATH lookup; no matching hvigorw/ohpm tool was found under checked standard locations (/opt, /usr/local, ~/Applications, ~/DevEcoStudio).",
+    "remote": "Separate where.exe lookups found no node, ohpm, hvigorw or hdc on the existing Windows remote PATH.",
+    "result": "No commercial toolchain was discoverable in the checked locations; no compile/version evidence was available."
+  },
   "findings": [
+    {"level":"Huawei public reference","source":"https://developer.huawei.com/consumer/en/doc/harmonyos-references/arkts-basic-components-web-i/","result":"The Web component reference documents WebOptions, controller behavior and incognito mode; it does not establish a per-server durable profile selector or scoped profile-erasure API."},
+    {"level":"Huawei public reference","source":"https://developer.huawei.com/consumer/en/doc/harmonyos-references/arkts-apis-webview-webstorage/","result":"WebStorage is shared by Web components in one app and its storage operations are origin-scoped. Same-origin NF mounts therefore have no documented path-keyed durable partition or path-scoped cleanup."},
+    {"level":"Huawei public reference","source":"https://developer.huawei.com/consumer/en/doc/harmonyos-references/arkts-apis-webview-webcookiemanager/","result":"The app WebCookieManager is shared by Web components; the public API does not document a durable per-server cookie profile/eraser. Incognito mode is not a durable partition."},
     {"level":"Huawei public reference","source":"https://developer.huawei.com/consumer/cn/doc/HarmonyOS-References/arkts-basic-components-web-i#weboptions","result":"Web construction documents a controller and optional private mode, not a verified persistent per-instance profile selector. A controller/webTag is not a storage namespace."},
     {"level":"Huawei public reference","source":"https://developer.huawei.com/consumer/en/doc/harmonyos-references/arkts-apis-webview-webstorage","result":"The WebStorage object is shared by all Web components of the app. Storage deletion by origin or globally does not retire an independent profile of a path-mounted NF."},
     {"level":"Huawei public reference","source":"https://developer.huawei.com/consumer/cn/doc/harmonyos-references/arkts-apis-webview-webcookiemanager","result":"Web components in one app share WebCookieManager. Neither private mode nor partitioned cookies isolate the entirety of an NF's persistent website data."},

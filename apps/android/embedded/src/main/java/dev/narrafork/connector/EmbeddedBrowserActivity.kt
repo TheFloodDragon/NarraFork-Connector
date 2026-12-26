@@ -23,10 +23,14 @@ import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
 
 /** A window onto one exact generation. An Activity intent never recreates a managed document. */
-class EmbeddedBrowserActivity : Activity() {
+open class EmbeddedBrowserActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private var owner: EmbeddedPageOwner? = null
     private var token: String? = null
+    private var pendingNewTab = false
+    private var pendingTarget: String? = null
+    private var pendingTabId: String? = null
+    private var preservedTransfer = false
     private var resumed = false
     private var deadline = 0L
     private var ui: NativeUi? = null
@@ -49,8 +53,10 @@ class EmbeddedBrowserActivity : Activity() {
     private var alert: AlertDialog? = null
     private var toast: Toast? = null
     private val files = lazy {
-        HostFiles(this, { scope -> owner?.ownsFile(this, scope) == true },
-            { message -> if (resumed) notice(message, message) }, { false }, ui = requireNotNull(ui))
+        val pageOwner = requireNotNull(owner)
+        HostFiles(this, { scope -> pageOwner.ownsFile(this, scope) },
+            { message -> if (resumed) notice(message, message) }, { false }, ui = requireNotNull(ui),
+            transferCurrent = { scope -> pageOwner.ownsTransfer(scope) })
     }
     private var selection: Triple<Int, Int, Intent?>? = null
     internal val pickingFile get() = files.isInitialized() && files.value.isPicking
@@ -65,19 +71,22 @@ class EmbeddedBrowserActivity : Activity() {
         // Never restore an old GeckoView or navigate from an Android saved-state Bundle.
         super.onCreate(null)
         if (!EmbeddedProfiles.inBrowserProcess(this)) { finish(); return }
-        val requested = EmbeddedLaunch.presentation(this, intent)
-        val launch = if (requested == null) runCatching { EmbeddedLaunch.fromIntent(this, intent) }.getOrNull() else null
+        val requested = EmbeddedLaunch.presentation(this, intent, javaClass)
+        val launch = if (requested == null) runCatching { EmbeddedLaunch.fromIntent(this, intent, javaClass) }.getOrNull() else null
         if (!EmbeddedPageOwner.unlocked(this)) {
             protectWindow()
             EmbeddedBrowserProcess.owner?.closeBrowser()
-            if (requested != null) EmbeddedPageBinding.end(this, requested)
+            if (requested != null) EmbeddedPageBinding.end(this, requested.token)
             if (launch != null) runCatching { EmbeddedProfiles.cancelPending(this, launch.server.profile, launch.nonce) }
             finish()
-            EmbeddedProfiles.retireIdle(applicationContext, requested)
+            EmbeddedProfiles.retireIdle(applicationContext, requested?.token)
             return
         }
         if (requested != null) {
-            token = requested
+            token = requested.token
+            pendingNewTab = requested.newTab
+            pendingTarget = requested.target
+            pendingTabId = requested.tabId
         } else {
             val current = EmbeddedBrowserProcess.owner
             // Cold Android task restoration must not replay a previously claimed launch.
@@ -102,16 +111,19 @@ class EmbeddedBrowserActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        val requested = EmbeddedLaunch.presentation(this, intent) ?: return
-        if (requested != token) {
+        val requested = EmbeddedLaunch.presentation(this, intent, javaClass) ?: return
+        if (requested.token != token) {
             // A cancelled, still-empty presenter may receive the new PRESENT via singleTop. A
             // stale envelope can never replace an attached window or bootstrap a new generation.
-            if (owner != null || !EmbeddedPageBinding.isLive(requested) ||
-                EmbeddedBrowserProcess.owner?.let { it.token != requested || it.closing } == true) return
-            token = requested
-            setIntent(intent)
+            if (owner != null || !EmbeddedPageBinding.isLive(requested.token) ||
+                EmbeddedBrowserProcess.owner?.let { it.token != requested.token || it.closing } == true) return
+            token = requested.token
             deadline = SystemClock.elapsedRealtime() + 3000
         }
+        pendingNewTab = requested.newTab
+        pendingTarget = requested.target
+        pendingTabId = requested.tabId
+        setIntent(intent)
         if (resumed) connectWindow()
     }
 
@@ -145,6 +157,7 @@ class EmbeddedBrowserActivity : Activity() {
         try {
             if (view == null) createUi(current.launch)
             if (!current.attach(this)) finish()
+            else consumePendingAction()
         } catch (_: Exception) {
             current.closeBrowser()
             finish()
@@ -170,6 +183,11 @@ class EmbeddedBrowserActivity : Activity() {
         }
         val bar = native.toolbar()
         bar.addView(native.icon(android.R.drawable.ic_menu_revert, native.t("后退", "Back")) { back() })
+        bar.addView(native.icon(android.R.drawable.ic_menu_view, native.t("管理页", "Management")) {
+            // Returning to the existing manager window only detaches this view. The owner, sessions,
+            // profile lease and page binding remain alive for this server.
+            finish()
+        })
         bar.addView(native.text(launch.server.name, 17, true).apply {
             native.stretch(this)
             maxLines = 1
@@ -218,7 +236,6 @@ class EmbeddedBrowserActivity : Activity() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         root.addView(status)
-        native.transportWarning(launch.server)?.let(root::addView)
         native.rule(root)
 
         val content = FrameLayout(this)
@@ -474,7 +491,7 @@ class EmbeddedBrowserActivity : Activity() {
         val title = if (publicShare) native.t("打开公开分享？", "Open public share?")
             else native.t("在外部应用中打开？", "Open in another app?")
         val message = if (publicShare) native.t("分享页使用独立临时分区，不带当前身份。", "A temporary profile opens without your sign-in.")
-            else "https://${target.rawAuthority}\n" + native.t("外部应用使用自己的网络与登录设置。", "The other app uses its own network and sign-in settings.")
+            else "${target.scheme}://${target.rawAuthority}\n" + native.t("外部应用使用自己的网络与登录设置。", "The other app uses its own network and sign-in settings.")
         alert = native.confirm(title, message, native.t("打开", "Open")) {
             if (showingPage() && !isFinishing && !isDestroyed && EmbeddedPageOwner.unlocked(this)) open()
         }
@@ -485,7 +502,12 @@ class EmbeddedBrowserActivity : Activity() {
         alert = null
         toast?.cancel()
         toast = null
-        if (!pickingFile) cancelFiles()
+        if (!pickingFile) {
+            if (isFinishing && files.isInitialized()) {
+                preservedTransfer = files.value.closeWindow(preserveAcceptedDownload = true)
+                if (preservedTransfer) owner?.retainTransfer(files.value)
+            } else cancelFiles()
+        }
         // Preserve the actual frame for Android's app switcher. Do not release the surface, hide
         // the view, switch tabs or reload on Home. Input/focus and media are controlled separately.
         view?.clearFocus()
@@ -497,7 +519,7 @@ class EmbeddedBrowserActivity : Activity() {
 
     internal fun releaseDisplay() {
         pauseDisplay()
-        cancelFiles()
+        if (!preservedTransfer) cancelFiles()
         if (view?.session != null) view?.releaseSession()
         overviewVisible = false
         overviewPanel?.visibility = View.GONE
@@ -519,10 +541,26 @@ class EmbeddedBrowserActivity : Activity() {
     internal fun interactive(session: GeckoSession) = showingPage() && view?.session === session &&
         view?.isShown == true && hasWindowFocus() && !pickingFile && EmbeddedPageOwner.unlocked(this)
 
+    private fun consumePendingAction() {
+        if (!resumed || !hasWindowFocus() || isFinishing || isDestroyed) return
+        val current = owner ?: return
+        val createTab = pendingNewTab
+        val target = pendingTarget
+        val tabId = pendingTabId
+        if (!createTab && target == null && tabId == null) return
+        pendingNewTab = false
+        pendingTarget = null
+        pendingTabId = null
+        current.presentAction(this, createTab, target, tabId)
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (resumed) {
-            if (hasFocus) completeSelection()
+            if (hasFocus) {
+                consumePendingAction()
+                completeSelection()
+            }
             owner?.renderPolicyChanged()
         }
     }
@@ -570,7 +608,7 @@ class EmbeddedBrowserActivity : Activity() {
     override fun onDestroy() {
         main.removeCallbacks(waitForStage)
         runCatching { releaseDisplay() }
-        if (files.isInitialized()) files.value.close()
+        if (files.isInitialized() && !preservedTransfer) files.value.close()
         owner?.forgetWindow(this)
         owner = null
         super.onDestroy()
@@ -590,7 +628,7 @@ class EmbeddedBrowserActivity : Activity() {
             val selected = owner?.currentTabId
             if (selected != null && owner?.selectTab(selected) == true) return
         }
-        if (owner?.back(this) != true) closeRequested()
+        if (owner?.back(this) != true) finish()
     }
 
     private fun closeRequested() {
@@ -601,3 +639,7 @@ class EmbeddedBrowserActivity : Activity() {
         finish()
     }
 }
+
+
+/** Each manifest component owns one independent Android process slot. */
+class EmbeddedBrowserActivity1 : EmbeddedBrowserActivity()

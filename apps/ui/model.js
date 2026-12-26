@@ -12,6 +12,7 @@
     edition: [], 'hosted.status': [], 'hosted.install': ['source'], 'hosted.cancel': [], 'hosted.configure': ['host','port'],
     'hosted.start': [], 'hosted.stop': [], 'hosted.restart': [],
     list: [], panes: [], paneGeometry: [], takeNotice: [], 'diagnostics.export': [], add: ['url','name'], rename: ['serverId','name'], connect: ['serverId'], disconnect: ['serverId'],
+    'mobile.navigate': ['page','serverId'],
     logout: ['serverId'], remove: ['serverId'], open: ['serverId','slot','mode'], closePane: ['paneId'], focusPane: ['paneId'],
     focusManager: [], attachTab:['paneId'], 'downloads.list':[], 'downloads.clear':[], 'downloads.cancel':['id'], 'downloads.reveal':['id'],
     'sound.preview':['kind','serverId'],
@@ -31,7 +32,13 @@
   function fail(code) { return Object.assign(new Error(code), {code}); }
   function trustedInvoke(w) {
     try {
-      if (w.self !== w.top || !w.location || !['https://tauri.localhost/', 'https://tauri.localhost/index.html'].includes(w.location.href)) return null;
+      if (w.self !== w.top || !w.location) return null;
+      const mobile = w.NFMobileHost;
+      if (typeof mobile?.invoke === 'function' && [
+        'https://appassets.androidplatform.net/assets/ui/index.html',
+        'resource://rawfile/ui/index.html'
+      ].includes(w.location.href)) return mobile.invoke.bind(mobile);
+      if (!['https://tauri.localhost/', 'https://tauri.localhost/index.html'].includes(w.location.href)) return null;
       const bridge = w.__TAURI__?.core;
       return typeof bridge?.invoke === 'function' ? bridge.invoke.bind(bridge) : null;
     } catch { return null; }
@@ -57,6 +64,11 @@
       if (Object.hasOwn(args,'ratio') && !(Number.isInteger(args.ratio) && args.ratio >= 20 && args.ratio <= 80)) throw fail('invalidRequest');
       if (Object.hasOwn(args,'method') && !['totp','backup'].includes(args.method)) throw fail('invalidRequest');
       if ((Object.hasOwn(args,'revision') && !number(args.revision)) || (Object.hasOwn(args,'expectedRevision') && !number(args.expectedRevision))) throw fail('invalidRequest');
+      if (op === 'mobile.navigate') {
+        if (typeof args.page !== 'string') throw fail('invalidRequest');
+        if (!['home','settings','auth','inbox','reader','management'].includes(args.page)) throw fail('operationNotAllowed');
+        if (args.page === 'home' && Object.hasOwn(args,'serverId') || !['home','settings'].includes(args.page) && !id(args.serverId)) throw fail('invalidRequest');
+      }
       if (op === 'network.inspect') mount(args.url); // Validate, but preserve the original host spelling for Rust.
       if (op === 'network.set') {
         const route = proxy(args.proxy);
@@ -80,7 +92,13 @@
   }
   function edition(data) {
     if (!plain(data) || typeof data.standalone !== 'boolean') throw fail('invalidCoreReply');
-    return {standalone:data.standalone};
+    if (!Object.hasOwn(data,'mobile')) return {standalone:data.standalone};
+    const mobile=data.mobile, required=['platform','web','tabs','downloads'], optional=['nativeNavigation'];
+    if (data.standalone || !plain(mobile) || required.some(key=>!Object.hasOwn(mobile,key)) ||
+        Object.keys(mobile).some(key=>!required.includes(key)&&!optional.includes(key)) ||
+        !['android','harmony'].includes(mobile.platform) || !required.slice(1).every(key=>typeof mobile[key]==='boolean') ||
+        Object.hasOwn(mobile,'nativeNavigation')&&typeof mobile.nativeNavigation!=='boolean') throw fail('invalidCoreReply');
+    return {standalone:data.standalone,mobile:{platform:mobile.platform,web:mobile.web,tabs:mobile.tabs,downloads:mobile.downloads,nativeNavigation:mobile.nativeNavigation===true}};
   }
   function hostedConfiguration(data) {
     try {

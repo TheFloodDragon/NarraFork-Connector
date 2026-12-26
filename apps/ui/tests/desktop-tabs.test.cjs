@@ -24,7 +24,7 @@ function fixture(panes){
 }
 test('trusted tab row projects only main native panes and preserves manager, focus and close commands',async()=>{
   const h=fixture([pane(2,{active:true}),pane(3),pane(4,{detached:true,mainTab:false}),pane(5,{mainTab:false})]);
-  assert.equal(h.pick(k(2)).attrs['aria-selected'],'true');assert.equal(h.pick(k(3)).textContent,'Demo (2)');assert.equal(h.pick(k(4)),undefined);
+  assert.equal(h.pick(k(2)).attrs['aria-selected'],'true');assert.equal(h.pick(k(2)).textContent,'Demo (1/2)');assert.equal(h.pick(k(3)).textContent,'Demo (2/2)');assert.equal(h.pick(k(4)),undefined);
   await h.pick(k(3)).fire('click');await h.pick('detach').fire('click');await h.pick('close').fire('click');await h.pick('manager').fire('click');
   assert.deepEqual(h.calls,[['focusPane',{paneId:k(3)}],['detachPane',{paneId:k(2)}],['closePane',{paneId:k(2)}],['focusManager',{}]]);
   assert.equal(h.root.getAttribute('data-remote'),'true');h.pick('manager').fire('keydown',{key:'End'});assert.equal(h.doc.activeElement,h.pick(k(3)));

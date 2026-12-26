@@ -39,6 +39,7 @@ class Api28SmokeInstrumentation : Instrumentation() {
     private var activity: Activity? = null
     private var profileCapability = "not_checked"
     private var serviceChecked = false
+    private var homeKind = "not_checked"
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -90,6 +91,7 @@ class Api28SmokeInstrumentation : Instrumentation() {
                 putInt("nf_api", Build.VERSION.SDK_INT)
                 putString("nf_target_package", targetContext.packageName)
                 putString("nf_multi_profile", profileCapability)
+                putString("nf_manager", homeKind)
                 putString("nf_original_page_isolation", "not_tested")
                 if (failed == null) {
                     if (serviceChecked) putString("nf_native_sync", "passed")
@@ -257,7 +259,18 @@ class Api28SmokeInstrumentation : Instrumentation() {
         }
         val launched = activity ?: throw SmokeFailure("activity_missing")
         step("activity.home_rendered") {
-            await(15_000, "home_render_timeout") { homeState(launched).ready }
+            // Exercise the packaged workbench if the trusted bridge loaded, then
+            // continue the API28 form regression through its explicit native route.
+            var switched = false
+            var nativeHomeReady = false
+            await(20_000, "home_render_timeout") {
+                if (!switched) switched = openNativeManager()
+                nativeHomeReady = homeState(launched).ready
+                nativeHomeReady || switched
+            }
+            if (switched) await(10_000, "native_home_not_rendered") { homeState(launched).ready }
+            else requireSmoke(nativeHomeReady, "native_home_not_rendered")
+            homeKind = if (switched) "shared_to_native" else "native_fallback"
         }
         step("activity.capability_ui") {
             val supported = onMain {
@@ -282,16 +295,56 @@ class Api28SmokeInstrumentation : Instrumentation() {
             waitForIdleSync()
             requireSmoke(homeState(launched).ready, "home_not_alive_after_idle")
         }
+        step("downloads.sqlite_lifecycle") {
+            // This runs on the instrumentation worker against Android SQLite, never a real
+            // endpoint or SAF tree. Do not touch an installation with any existing history.
+            val center = DownloadCenter
+            requireSmoke(center.items().isEmpty(), "fresh_download_ledger_required")
+            val one = FileScope("a".repeat(32), 1, "1".repeat(32), "https://a.invalid/", 3)
+            val two = FileScope("b".repeat(32), 2, "2".repeat(32), "https://b.invalid/", 4)
+            val first = requireNotNull(center.begin(one, "fixture-one.pdf"))
+            val second = requireNotNull(center.begin(two, "fixture-two.md"))
+            requireSmoke(center.update(first, "receiving", 7, 16, setTotal = true), "download_progress_missing")
+            requireSmoke(!center.update(first.copy(scope = two), "receiving", 14), "download_scope_changed")
+            requireSmoke(center.cancel(first.id), "download_cancel_missing")
+            val canceling = center.items().single { it.id == first.id }
+            requireSmoke(canceling.status == "canceling" && canceling.received == 7L && canceling.total == 16L,
+                "download_cancel_wrong_task")
+            requireSmoke(center.update(first, "canceled"), "download_cancel_unsettled")
+            center.clearFinished()
+            requireSmoke(center.items().single().id == second.id, "download_clear_removed_active")
+            requireSmoke(center.update(second, "receiving", 9) && center.update(second, "checking") &&
+                center.update(second, "completed"), "download_completion_missing")
+            requireSmoke(!center.items().single().publicJson().getBoolean("canReveal"), "download_reveal_without_grant")
+            center.clearFinished()
+            requireSmoke(center.items().isEmpty(), "download_clear_missing")
+        }
         step("activity.native_sync") { NativeSyncCheck(this).runOnFreshActivity(launched) }
         serviceChecked = true
         checkSettingsNavigation(launched)
         step("activity.android9_back") {
             sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
-            await(5_000, "legacy_back_not_handled") { onMain { launched.isDestroyed } }
-            activity = null
+            await(5_000, "legacy_back_not_handled") {
+                onMain { !launched.hasWindowFocus() && launched.window.decorView.windowVisibility != View.VISIBLE }
+            }
+            requireSmoke(onMain { !launched.isFinishing && !launched.isDestroyed }, "back_terminated_workspace")
         }
     }
 
+    private fun openNativeManager(): Boolean {
+        val root = uiAutomation.rootInActiveWindow ?: return false
+        if (root.packageName?.toString() != targetContext.packageName) return false
+        for (label in listOf("原生管理", "Native manager")) {
+            for (node in root.findAccessibilityNodeInfosByText(label)) {
+                if (node.text?.toString() != label && node.contentDescription?.toString() != label) continue
+                var button: android.view.accessibility.AccessibilityNodeInfo? = node
+                while (button != null && !button.isClickable) button = button.parent
+                if (button != null && button.isVisibleToUser && button.isEnabled &&
+                    button.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) return true
+            }
+        }
+        return false
+    }
     private fun checkSettingsNavigation(launched: Activity) {
         // Exercise the same accessible rows as a user. Never call Activity navigation directly.
         fun control(vararg labels: String, click: Boolean = false): Boolean = onMain {

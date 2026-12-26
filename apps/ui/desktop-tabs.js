@@ -18,11 +18,14 @@
     state.native = native;
     const panes = native && Array.isArray(ctx.panes) ? ctx.panes.filter(p => p?.mainTab === true && !p.detached && id(p.paneId)) : [];
     const servers = new Map((ctx.servers || []).map(s => [s.id,s]));
-    const names = new Map(), records = panes.map(p => {
+    const counts=new Map(),positions=new Map();
+    for(const pane of panes)counts.set(pane.serverId,(counts.get(pane.serverId)||0)+1);
+    const records = panes.map(p => {
       const s = servers.get(p.serverId), owned = s?.selected === true && !s.cleanup && s.id === p.serverId && p.authEpoch > 0 && p.authEpoch === s.authEpoch;
       const base = (owned && s.name) || t('业务页','NF page');
-      const n = (names.get(base) || 0) + 1; names.set(base,n);
-      return {id:p.paneId, name:n === 1 ? base : `${base} (${n})`, owned, active:p.active === true, ready:p.ready === true, failed:p.failed === true || Boolean(p.error)};
+      const n=(positions.get(p.serverId)||0)+1;positions.set(p.serverId,n);
+      const count=counts.get(p.serverId)||1;
+      return {id:p.paneId, name:count>1?`${base} (${n}/${count})`:base, owned, active:p.active === true, ready:p.ready === true, failed:p.failed === true || Boolean(p.error)};
     });
     const selected = records.find(r => r.active);
     const label = t('管理','Manager');

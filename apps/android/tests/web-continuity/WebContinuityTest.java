@@ -1,6 +1,7 @@
 package dev.narrafork.connector;
 
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
@@ -64,6 +65,10 @@ public class WebContinuityTest {
 
     @Before public void launch() {
         reset();
+        Context app=connectedDevice();
+        launchActivity(new Intent(app,MainActivity.class));
+    }
+    static Context connectedDevice() {
         Context app=RuntimeEnvironment.getApplication();
         Shadows.shadowOf(app.getSystemService(android.os.UserManager.class)).setUserUnlocked(true);
         ConnectivityManager cm=app.getSystemService(ConnectivityManager.class);
@@ -74,7 +79,7 @@ public class WebContinuityTest {
         NetworkCapabilities caps=ShadowNetworkCapabilities.newInstance();
         Shadows.shadowOf(caps).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
         net.setNetworkCapabilities(network,caps);
-        launchActivity(new Intent(app,MainActivity.class));
+        return app;
     }
     private void launchActivity(Intent intent) {
         controller=Robolectric.buildActivity(MainActivity.class,intent);
@@ -140,7 +145,7 @@ public class WebContinuityTest {
         Shadows.shadowOf(web).getWebViewClient().onPageFinished(web,URL);idle();
     }
     private Server addSecondServer() throws Exception {
-        Server server=Server.Companion.parse(record2());activity.getServers$main().put(ID2,server);return server;
+        Server server=Server.Companion.parse(record2(), false);activity.getServers$main().put(ID2,server);return server;
     }
     private void openNewTabFromOverview(String expectedDescription) throws Exception {
         AlertDialog dialog=showOverview();
@@ -266,6 +271,158 @@ public class WebContinuityTest {
         app.getSharedPreferences("pane-layout-v1",Context.MODE_PRIVATE).edit().putString("layout",
                 "{\"version\":1,\"panes\":[{\"id\":\""+ID+"\",\"epoch\":"+epoch+"}]}").apply();
         launchActivity(new Intent(app,MainActivity.class).setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER));
+    }
+    @Test public void missingTrustedMessageFeatureKeepsNativeManagerAvailable() {
+        click(findDescription(root(),"Local manager"),"local workbench");
+        Dialog prompt=ShadowDialog.getLatestDialog();
+        assertTrue(prompt instanceof AlertDialog && prompt.isShowing());
+        assertNull(find(prompt.getWindow().getDecorView(),v->v instanceof WebView));
+        prompt.dismiss();idle();
+        assertEquals("home",activity.getScreen$main());
+        assertNotNull(findDescription(root(),"Add server"));
+        click(findDescription(root(),"Global settings"),"native fallback settings");
+        assertEquals("settings",activity.getScreen$main());
+    }
+    @Test public void localMessagesAreFlatBoundedAndUnambiguous() {
+        MobileManagerContract contract=MobileManagerContract.INSTANCE;
+        String prefix="{\"id\":\"1\",\"command\":\"connector\",\"request\":";
+        assertNotNull(contract.parse(prefix+"{\"op\":\"list\"}}"));
+        for(String malformed:new String[]{prefix+"{\"op\":\"list\",\"op\":\"remove\"}}",prefix+"{\"op\":\"list\"}}{}",
+            prefix+"{\"op\":\"list\"},\"id\":\"2\"}",prefix+"{\"op\":\"list\"},\"other\":null}",prefix+"{\"op\":\""+"x".repeat(16384)+"\"}}"}) {
+            assertNull(contract.parse(malformed));
+        }
+        assertNotNull(contract.validate(contract.parse(prefix+"{\"op\":\"add\",\"url\":{}}}").getRequest()));
+    }
+
+    private void restartWorkspace(boolean enabled, boolean second) {
+        controller.pause().stop().destroy();idle();reset();
+        WebStartupGate gate=org.robolectric.util.ReflectionHelpers.getStaticField(MainActivity.class,"startup");
+        org.robolectric.util.ReflectionHelpers.setField(gate,"created",false);
+        restoreLayout=enabled;includeSecond=second;
+        Context app=RuntimeEnvironment.getApplication();
+        launchActivity(new Intent(app,MainActivity.class).setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER));
+    }
+    private String workspace() {
+        return activity.getSharedPreferences("pane-layout-v1",Context.MODE_PRIVATE).getString("layout",null);
+    }
+    private void enableLayout() {
+        restoreLayout=true;activity.policyChanged$main(false,activity.getPolicyGeneration$main());idle();
+    }
+    private boolean link(WebView view,String url,boolean gesture,boolean redirect) {
+        return Shadows.shadowOf(view).getWebViewClient().shouldOverrideUrlLoading(view,new android.webkit.WebResourceRequest(){
+            public android.net.Uri getUrl(){return android.net.Uri.parse(url);}
+            public boolean isForMainFrame(){return true;}
+            public boolean isRedirect(){return redirect;}
+            public boolean hasGesture(){return gesture;}
+            public String getMethod(){return "GET";}
+            public java.util.Map<String,String> getRequestHeaders(){return java.util.Collections.emptyMap();}
+        });
+    }
+    private void commit(WebView view,String url) {
+        Shadows.shadowOf(view).getWebViewClient().onPageCommitVisible(view,url);idle();
+    }
+    @Test public void rootBackParksAndOpeningAgainCreatesAnIndependentTab() throws Exception {
+        loadFirstTab(); WebView first=loads.get(0); String tab=activity.getSelectedTabId$main();
+        activity.onBackPressed();idle();assertEquals("home",activity.getScreen$main());
+        assertFalse(Shadows.shadowOf(first).wasDestroyCalled());assertNoHiddenUi(first);
+        button("Open site");releaseOpen();idle();WebView second=loads.get(1);
+        assertNotEquals(tab,activity.getSelectedTabId$main());assertNotSame(first,second);
+        assertEquals(profiles.get(first).getName(),profiles.get(second).getName());
+        click(findDescription(root(),NAME+", Opened"),"parked tab");assertShown(first);
+        assertEquals(tab,activity.getSelectedTabId$main());assertEquals(2,loads.size());
+        assertFalse(Shadows.shadowOf(second).wasDestroyCalled());
+    }
+    @Test public void coldStartRestoresOrderAndFocusButNeverTheClosedSiblingOrPrivateRoute() throws Exception {
+        enableLayout();addSecondServer();loadFirstTab();WebView first=loads.get(0);String a=activity.getSelectedTabId$main();
+        commit(first,URL);
+        String target=URL2+"narrators/run?view=details#message";
+        assertTrue(link(first,target,true,false));assertEquals(ID2,pendingOpenRecord.getString("id"));
+        releaseOpen();idle();String b=activity.getSelectedTabId$main();assertShown(loads.get(1));
+        assertEquals(List.of(URL,target),locations);assertEquals(PROFILE2,profiles.get(loads.get(1)).getName());
+        openNewTabFromOverview("New tab on "+NAME2);String closed=activity.getSelectedTabId$main();
+        assertTrue(workspace().contains(closed));
+        Object tasks=pageProperty(activity,"pageTasks");assertTrue((Boolean)callRegistry(tasks,"closeTab",closed));idle();
+        callRegistry(tasks,"activate",a,false);idle();assertShown(first);
+        String saved=workspace();assertTrue(saved.contains(a));assertTrue(saved.contains(b));assertFalse(saved.contains(closed));
+        assertFalse(saved.contains("narrators"));assertFalse(saved.contains("https:"));
+        restartWorkspace(true,true);releaseOpen();idle();releaseOpen();idle();
+        assertEquals(List.of(URL,URL2),locations);assertShown(loads.get(0));assertEquals(a,activity.getSelectedTabId$main());
+        assertFalse(operations.contains("open"));assertEquals(2,opens);
+        click(findDescription(root(),"Servers and sources"),"home");
+        restartWorkspace(true,true);releaseOpen();idle();releaseOpen();idle();
+        assertEquals("home",activity.getScreen$main());assertEquals(2,loads.size());
+        for(WebView page:loads) assertFalse(page.isAttachedToWindow());
+        restartWorkspace(false,true);assertEquals(0,opens);assertNull(workspace());
+    }
+    @Test public void settingsAndUnrelatedRegistryChangesKeepLivePagesWhileNestedChangesRevokeTheirParent() throws Exception {
+        loadFirstTab();WebView first=loads.get(0);activity.onBackPressed();idle();
+        click(findDescription(root(),"Global settings"),"settings");activity.onBackPressed();idle();
+        includeSecond=true;leave();resume();assertFalse(Shadows.shadowOf(first).wasDestroyCalled());
+        click(findDescription(root(),"Open site, "+NAME2),"new server");releaseOpen();idle();WebView second=loads.get(1);
+        assertShown(second);assertEquals(PROFILE2,profiles.get(second).getName());
+        includeNested=true;leave();resume();assertShown(second);
+        assertTrue(Shadows.shadowOf(first).wasDestroyCalled());assertEquals(2,loads.size());
+        includeNested=false;leave();resume();assertShown(second);assertEquals(2,opens);
+    }
+    @Test public void linksRequireExplicitGestureAndChooseRegisteredProfilesOrExternalBrowser() throws Exception {
+        addSecondServer();loadFirstTab();WebView first=loads.get(0);commit(first,URL);
+        assertTrue(link(first,URL2+"page",false,false));assertTrue(link(first,URL2+"page",true,true));
+        assertTrue(link(first,URL2+"api/download?ticket=x",true,false));assertNull(pendingOpen);
+        assertFalse(link(first,URL+"#same",true,false));assertFalse(link(first,URL+"login",true,false));
+        assertFalse(link(first,URL+"route",false,false));assertEquals(0,liveDialogs());
+        assertTrue(link(first,"http://outside.invalid/help",true,false));confirm();
+        Intent browser=Shadows.shadowOf(activity.getApplication()).getNextStartedActivity();
+        assertNotNull(browser);assertEquals(Intent.ACTION_VIEW,browser.getAction());assertTrue(browser.hasCategory(Intent.CATEGORY_BROWSABLE));
+        assertEquals("http://outside.invalid/help",browser.getDataString());assertNull(browser.getExtras());
+        assertTrue(link(first,URL+"narrators/session",true,false));releaseOpen();idle();
+        assertEquals(List.of(URL,URL+"narrators/session"),locations);assertShown(loads.get(1));
+        assertEquals(PROFILE,profiles.get(loads.get(1)).getName());assertFalse(Shadows.shadowOf(first).wasDestroyCalled());
+    }
+    @org.robolectric.annotation.SQLiteMode(org.robolectric.annotation.SQLiteMode.Mode.LEGACY)
+    @Test public void ledgerCancelsOnlyTheChosenTransferAndClearsOnlyFinishedRows() throws Exception {
+        // Robolectric 4.13 bundles sqlite4java only for x86 Linux hosts, not Linux arm64.
+        String arch=System.getProperty("os.arch","");
+        if (System.getProperty("os.name","").startsWith("Linux") && (arch.equals("aarch64") || arch.equals("arm64"))) {
+            System.out.println("SKIP SQLite ledger: Robolectric 4.13 does not bundle a Linux arm64 SQLite runtime");
+            org.junit.Assume.assumeTrue("SQLite native library unavailable on Linux arm64",false);
+        }
+        DownloadCenter center=DownloadCenter.INSTANCE;
+        FileScope a=new FileScope(ID,7L,PROFILE,URL,3L), b=new FileScope(ID2,7L,PROFILE2,URL2,4L);
+        DownloadTaskRef first=center.begin$main(a,"first.bin"), second=center.begin$main(b,"second.md");
+        assertNotNull(first);assertNotNull(second);assertNotEquals(first.getId(),second.getId());
+        assertTrue(center.update$main(first,"receiving",9L,30L,true,null,null,false));
+        assertFalse(center.update$main(new DownloadTaskRef(first.getId(),first.getOwner(),b),"receiving",20L,null,false,null,null,false));
+        assertTrue(center.cancel$main(first.getId()));center.clearFinished$main();
+        assertEquals(2,center.items$main().size());
+        DownloadLedgerEntry row=center.items$main().stream().filter(r->r.getId().equals(first.getId())).findFirst().get();
+        assertEquals("canceling",row.getStatus());assertEquals(9L,row.getReceived());assertEquals(Long.valueOf(30),row.getTotal());
+        assertFalse(row.publicJson().toString().contains(PROFILE));assertFalse(row.publicJson().getBoolean("canReveal"));
+        assertFalse(center.update$main(first,"receiving",11L,null,false,null,null,false));
+        assertTrue(center.update$main(first,"canceled",null,null,false,null,null,false));center.clearFinished$main();
+        assertEquals(1,center.items$main().size());assertEquals(second.getId(),center.items$main().get(0).getId());
+        assertTrue(center.update$main(second,"receiving",30L,null,false,null,null,false));
+        assertTrue(center.update$main(second,"checking",30L,null,false,null,null,false));
+        assertTrue(center.update$main(second,"completed",30L,null,false,null,null,false));
+        assertFalse(center.update$main(second,"receiving",31L,null,false,null,null,false));
+        center.clearFinished$main();assertTrue(center.items$main().isEmpty());
+    }
+    @Config(shadows={ManagerLoader.class})
+    @Test public void trustedManagerIsTheDefaultAndRejectsOtherFramesAndStaleDocuments() throws Exception {
+        managerBridge=true;leave();resume();
+        assertNotNull(manager);assertNotNull(receiver);
+        assertSame(manager,find(root(),v->v instanceof WebView));assertTrue(profiles.isEmpty());assertTrue(loads.isEmpty());
+        WebView local=manager;androidx.webkit.WebViewCompat.WebMessageListener listener=receiver;
+        android.net.Uri origin=android.net.Uri.parse("https://appassets.androidplatform.net");
+        androidx.webkit.WebMessageCompat msg=new androidx.webkit.WebMessageCompat("{\"id\":\"1\",\"command\":\"connector\",\"request\":{\"op\":\"open\",\"serverId\":\""+ID+"\",\"mode\":\"tab\"}}");
+        listener.onPostMessage(local,msg,android.net.Uri.parse(URL),true,null);
+        listener.onPostMessage(local,msg,origin,false,null);idle();assertNull(pendingOpen);
+        listener.onPostMessage(local,msg,origin,true,null);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(510,java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertNotNull(pendingOpen);releaseOpen();idle();assertShown(loads.get(0));
+        assertTrue(Shadows.shadowOf(local).wasDestroyCalled());assertNull(receiver);
+        listener.onPostMessage(local,msg,origin,true,null);idle();assertNull(pendingOpen);
+        activity.onBackPressed();idle();assertNotNull(manager);assertNotSame(local,manager);assertEquals(1,opens);
+        assertFalse(Shadows.shadowOf(loads.get(0)).wasDestroyCalled());
     }
     @Test public void coldLayoutRestoresExistingWebBindingOnlyOnce() throws Exception {
         coldLaunchWithLayout(7);
@@ -514,9 +671,13 @@ public class WebContinuityTest {
     }
     private void tapPermissionCard(boolean approve, boolean enabled) throws Exception {
         nativeAccount = true; allowApprove = enabled;
-        leave();
-        Server server = Server.Companion.parse(record());
+        // Install the opted-in account before posting. Switching identities on return
+        // deliberately withdraws the previous account's pending notification.
+        leave();resume();
+        Server server = activity.getServers$main().get(ID);
+        assertEquals("verified",server.getLoginState());
         HostNotifications host = activity.getNotifications$main();
+        leave();
         org.json.JSONObject item = new org.json.JSONObject().put("actionId",ID2).put("kind","waiting")
             .put("detail","permission").put("requestLabel","Read #11234567").put("canDecide",true);
         assertTrue(host.post$main(server,item));

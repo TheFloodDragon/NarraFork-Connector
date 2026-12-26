@@ -7,6 +7,7 @@ import android.content.Context
 internal object BrowserEdition {
     const val bundled = false
     const val label = "NarraFork Connector"
+    const val MAX_SERVERS = 8
 
     fun claim(): Long = WebViewNetwork.claim()
     fun release(owner: Long) = WebViewNetwork.release(owner)
@@ -16,13 +17,19 @@ internal object BrowserEdition {
     fun available(): Boolean = SitePane.available()
     fun sweep(context: Context) = SitePane.sweepTemporary()
     fun beginPage(activity: Activity, token: String, mode: WebBackgroundMode, warm: Boolean,
-                  onReady: () -> Unit, onEnded: () -> Unit, onDenied: () -> Unit) = onDenied()
+                  onReady: () -> Unit, onEnded: () -> Unit, onDenied: () -> Unit,
+                  profile: String? = null, onRegisteredPage: (String) -> Unit = {},
+                  onTabs: (List<String>, String?) -> Unit = { _, _ -> }) = onDenied()
     fun holdsPageGrant(token: String): Boolean = false
     fun pageEngineIdle(context: Context): Boolean = true
     fun updatePage(token: String, mode: WebBackgroundMode, warm: Boolean) = Unit
     fun open(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy): Boolean = false
-    fun stage(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy, token: String) = false
-    fun present(activity: Activity, token: String) = false
+    fun stage(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy, token: String,
+              target: String? = null, restoreTabs: List<String> = emptyList(), selected: String? = null) = false
+    fun present(activity: Activity, token: String, newTab: Boolean = false, target: String? = null,
+                tabId: String? = null) = false
+    fun closeTab(activity: Activity, token: String, tabId: String) = false
+    fun updateMounts(activity: Activity, token: String, servers: List<Server>) = false
     fun stopTask(context: Context, token: String) = Unit
     fun observeTask(context: Context, token: String, listener: (Boolean) -> Unit): () -> Unit = {}
     fun clear(context: Context, profile: String, done: (Boolean) -> Unit) =

@@ -39,6 +39,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 data class FileScope(val serverId: String, val authEpoch: Long, val profileName: String,
                      val mountUrl: String, val documentEpoch: Long)
@@ -151,18 +152,25 @@ internal object FileRules {
         return ResponseFile("$base.$ext", length)
     }
 
-    fun copy(input: InputStream, output: OutputStream, limit: Long, live: () -> Boolean): Long {
+    fun copy(input: InputStream, output: OutputStream, limit: Long, live: () -> Boolean): Long =
+        copy(input, output, limit, live, {})
+
+    fun copy(input: InputStream, output: OutputStream, limit: Long, live: () -> Boolean,
+             progress: (Long) -> Unit): Long {
         val buffer = ByteArray(BUFFER)
         var total = 0L
         try {
             while (live()) {
                 val n = input.read(buffer)
                 if (n < 0) { check(live()); return total }
-                if (n == 0 || n > limit - total || !live()) throw IOException("File limit or cancellation")
+                if (n == 0) throw IOException("Empty read")
+                if (n > limit - total) throw DownloadFailure("DOWNLOAD_SIZE_LIMIT")
+                if (!live()) throw DownloadFailure("DOWNLOAD_INTERRUPTED")
                 output.write(buffer, 0, n)
                 total += n
+                progress(total)
             }
-            throw IOException("Transfer canceled")
+            throw DownloadFailure("DOWNLOAD_INTERRUPTED")
         } finally { buffer.fill(0) }
     }
 
@@ -183,16 +191,19 @@ private class Scratch private constructor(private val master: ParcelFileDescript
     private fun open(mode: Int) = ParcelFileDescriptor.open(File("/proc/self/fd/${master.fd}"), mode)
     fun reader() = open(ParcelFileDescriptor.MODE_READ_ONLY)
     fun writer() = open(ParcelFileDescriptor.MODE_WRITE_ONLY)
+    fun size() = master.statSize.coerceAtLeast(0L)
     fun input() = ParcelFileDescriptor.AutoCloseInputStream(reader())
     fun output() = ParcelFileDescriptor.AutoCloseOutputStream(open(ParcelFileDescriptor.MODE_WRITE_ONLY))
     override fun close() {
         try { master.close() } finally { engineFile?.let { it.delete(); it.parentFile?.delete() } }
     }
     companion object {
-        fun create(context: Context, engineName: String? = null): Scratch {
-            val folder = if (engineName == null) null else File(context.cacheDir, "nf-gecko-${token()}").also { check(it.mkdir()) }
-            val f = if (folder == null) File.createTempFile("nf-host-file-", ".tmp", context.cacheDir) else
-                File(folder, requireNotNull(engineName)).also { check(it.parentFile == folder && it.createNewFile()) }
+        fun create(context: Context, engineName: String? = null, engineProfile: String? = null): Scratch {
+            val f = if (engineName == null) {
+                check(engineProfile == null)
+                File.createTempFile("nf-host-file-", ".tmp", context.cacheDir)
+            } else EngineUploadCache.create(context.cacheDir, requireNotNull(engineProfile), engineName)
+            val folder = if (engineName == null) null else f.parentFile
             try {
                 val fd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_WRITE)
                 if (folder == null && !f.delete()) { fd.close(); throw IOException("Cannot isolate temporary file") }
@@ -202,16 +213,46 @@ private class Scratch private constructor(private val master: ParcelFileDescript
     }
 }
 
-/** Called under the exclusive browser process lease before opening any Gecko session. Clean up
- * only our private, one-level cache entries from a previous process killed without onDestroy. */
-internal fun sweepEngineUploads(context: Context) {
-    val cache = context.cacheDir.canonicalFile
-    cache.listFiles()?.forEach { dir ->
-        if (!dir.name.matches(Regex("nf-gecko-[0-9a-f]{32}")) || dir.canonicalFile != dir) return@forEach
-        dir.listFiles()?.forEach { file -> if (file.canonicalFile == file && file.isFile) file.delete() }
-        dir.delete()
+/** Named uploads belong to one exclusively leased profile. Keep them under cacheDir/profile so
+ * the existing profile cleanup removes abandoned copies without touching another browser slot. */
+internal object EngineUploadCache {
+    private const val ROOT = "nf-gecko-uploads"
+    private val entry = Regex("[0-9a-f]{32}")
+
+    fun create(cacheDir: File, profile: String, name: String): File {
+        require(opaqueId.matches(profile))
+        require(name.isNotEmpty() && name !in setOf(".", "..") &&
+            name.none { it == '/' || it == '\\' || it.isISOControl() })
+        val cache = cacheDir.canonicalFile
+        val owner = File(cache, profile)
+        check((owner.isDirectory || owner.mkdir()) && owner.canonicalFile == owner)
+        val root = File(owner, ROOT)
+        check((root.isDirectory || root.mkdir()) && root.canonicalFile == root)
+        val folder = File(root, token()).also { check(it.mkdir()) }
+        val file = File(folder, name)
+        try {
+            check(file.parentFile == folder && file.canonicalFile == file && file.createNewFile())
+            return file
+        } catch (error: Exception) { folder.delete(); throw error }
+    }
+
+    fun sweep(cacheDir: File, profile: String) {
+        require(opaqueId.matches(profile))
+        val owner = File(cacheDir.canonicalFile, profile)
+        if (!owner.isDirectory || owner.canonicalFile != owner) return
+        val root = File(owner, ROOT)
+        if (!root.isDirectory || root.canonicalFile != root) return
+        root.listFiles()?.forEach { dir ->
+            if (!entry.matches(dir.name) || !dir.isDirectory || dir.canonicalFile != dir) return@forEach
+            dir.listFiles()?.forEach { file -> if (file.canonicalFile == file && file.isFile) file.delete() }
+            dir.delete()
+        }
+        // Do not sweep legacy nf-gecko-* directories: no profile proves ownership of those files.
     }
 }
+
+/** Called under this profile's browser lease before opening its first Gecko session. */
+internal fun sweepEngineUploads(context: Context, profile: String) = EngineUploadCache.sweep(context.cacheDir, profile)
 
 /** Process-local, one-shot claim. Only digests are retained, never page data or raw tickets. */
 internal class TicketRedemptions(private val capacity: Int = 4096) {
@@ -224,12 +265,80 @@ internal class TicketRedemptions(private val capacity: Int = 4096) {
 }
 private val redeemed = TicketRedemptions()
 
+internal class DownloadFailure(val reason: String) : IOException(reason)
+
+internal data class DownloadOutcome(val status: String, val name: String? = null, val reason: String? = null)
+
+/** UI cancellation never settles a queued/running worker, including a blocking filesystem commit. */
+internal class DownloadFinalization(private val live: AtomicBoolean) {
+    private var awaitingWorker = false
+    private var cancelRequested = false
+    private var cancelReason: String? = null
+    private var commitAdmitted = false
+    private var committedName: String? = null
+    private var outcome: DownloadOutcome? = null
+
+    @Synchronized fun beginWorker() {
+        check(!awaitingWorker && outcome == null && !cancelRequested && live.get())
+        awaitingWorker = true
+    }
+
+    @Synchronized fun requestCancel(reason: String? = null): Boolean {
+        if (outcome != null) return false
+        val first = !cancelRequested
+        if (first) { cancelRequested = true; cancelReason = reason }
+        live.set(false)
+        return first
+    }
+
+    fun commit(name: String, rename: () -> Unit) {
+        synchronized(this) {
+            check(awaitingWorker && outcome == null && !commitAdmitted && !cancelRequested && live.get())
+            commitAdmitted = true
+        }
+        // Never hold the state monitor across a provider call. A cancel after admission must
+        // await this worker's result, rather than claim that an in-flight rename did not happen.
+        rename()
+        synchronized(this) { committedName = name }
+    }
+
+    @Synchronized fun cancelOutcome(): DownloadOutcome? {
+        outcome?.let { return it }
+        if (awaitingWorker || !cancelRequested) return null
+        return DownloadOutcome("canceled", reason = cancelReason).also { outcome = it }
+    }
+
+    @Synchronized fun finishWorker(failure: String? = null): DownloadOutcome {
+        outcome?.let { return it }
+        check(awaitingWorker)
+        awaitingWorker = false
+        return when {
+            committedName != null -> DownloadOutcome("completed", name = committedName)
+            failure == "DOWNLOAD_CLEANUP_FAILED" -> DownloadOutcome("failed", reason = failure)
+            cancelRequested || !live.get() -> DownloadOutcome("canceled", reason = cancelReason)
+            else -> DownloadOutcome("failed", reason = failure ?: "DOWNLOAD_INTERRUPTED")
+        }.also { outcome = it }
+    }
+}
+
 private class Job(val code: Int, val scope: FileScope, val view: WebView?) {
+    @Volatile var ledger: DownloadTaskRef? = null
     val live = AtomicBoolean(true)
+    val finalization = DownloadFinalization(live)
+    var canceling = false // UI Looper; suppress repeated cancel teardown while the worker settles.
+    val received = AtomicLong(0)
+    @Volatile var progressSource: (() -> Long)? = null
+    @Volatile var transferring = false
+    @Volatile var destinationSelected = false
+    @Volatile var transferStarted = false
+    @Volatile var preserveAfterClose = false
+    @Volatile var stopWatching: (() -> Unit)? = null
+    fun report(bytes: Long) { received.set(bytes.coerceAtLeast(0L)) }
     var ticket = false
     var downloadName: String? = null
     var finished: (() -> Unit)? = null
     fun finish() { val done = finished; finished = null; done?.invoke() }
+    fun progress() = runCatching { progressSource?.invoke() }.getOrNull()?.takeIf { it >= 0 } ?: received.get()
     val signal = CancellationSignal()
     @Volatile var interrupt: (() -> Unit)? = null
     var reply: ValueCallback<Array<Uri>>? = null
@@ -299,17 +408,26 @@ private val stopping = Executors.newSingleThreadExecutor()
  * cancels on navigation, lock, network loss, logout and destruction. URI grants are not persisted. */
 internal class HostFiles(private val activity: Activity, private val isCurrent: (FileScope) -> Boolean,
                          private val notice: (String) -> Unit, private val downloadRouteAllowed: () -> Boolean,
-                         private val ui: NativeUi = NativeUi(activity)) {
+                         private val ui: NativeUi = NativeUi(activity),
+                         private val transferCurrent: (FileScope) -> Boolean = isCurrent) {
     private fun t(cn: String, en: String) = ui.t(cn, en)
     private val main = Handler(Looper.getMainLooper())
     private var current: Job? = null
     private var granted: Job? = null
     private var closed = false
     val isPicking: Boolean get() = current?.picker == true
+    fun isTransferring(scope: FileScope): Boolean = current?.let {
+        it.ledger != null && it.scope == scope && it.transferring && it.live.get()
+    } == true
+
+    init { DownloadCenter.install(activity) }
 
     private fun matches(view: WebView?, scope: FileScope) = try {
-        !closed && !activity.isFinishing && !activity.isDestroyed && scope.authEpoch >= 0 && scope.documentEpoch >= 0 &&
-            opaqueId.matches(scope.serverId) && opaqueId.matches(scope.profileName) && isCurrent(scope) &&
+        val detached = current?.takeIf { it.scope == scope && it.preserveAfterClose && it.transferring &&
+            it.destinationSelected && it.transferStarted && it.response != null && it.live.get() }
+        (!closed || detached != null) && ((!activity.isFinishing && !activity.isDestroyed) || detached != null) &&
+            scope.authEpoch >= 0 && scope.documentEpoch >= 0 && opaqueId.matches(scope.serverId) &&
+            opaqueId.matches(scope.profileName) && (if (detached == null) isCurrent(scope) else transferCurrent(scope)) &&
             (view == null || (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) &&
                 WebViewCompat.getProfile(view).name == scope.profileName &&
                 MountPolicy.parse(scope.mountUrl)?.classify(view.url.orEmpty()) == LinkKind.OWN))
@@ -365,20 +483,24 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
             }
             FileRules.responseFile(url, status, headers, redirected)
         }.getOrNull()
-        val job = if (file != null) create(scope, null) else null
+        val job = if (file != null) create(scope, null, file.name,
+            configure = { task ->
+                task.finished = finished
+                task.body = input
+                task.response = file
+                task.interrupt = { runCatching { input.close() } }
+            },
+            ready = { task ->
+                confirm(task, t("保存文件？", "Save file?"), "${scope.mountUrl}\n${file.name}\n\n" + t(
+                    "仅保存本次响应，最大 64 MiB。请选择本机文件夹。", "Save only this response, up to 64 MiB. Select a local folder."),
+                    t("选择文件夹", "Choose folder"), Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(Intent.EXTRA_LOCAL_ONLY, true))
+            }) else null
         if (job == null || file == null) {
             stopping.execute { runCatching { input.close() } }
             finished()
             notice(t("下载已过期、发生重定向或文件类型不受支持。", "Expired, redirected or unsupported download. Nothing was saved."))
             return
         }
-        job.finished = finished
-        job.body = input
-        job.response = file
-        job.interrupt = { runCatching { input.close() } }
-        confirm(job, t("保存文件？", "Save file?"), "${scope.mountUrl}\n${file.name}\n\n" + t(
-            "仅保存本次响应，最大 64 MiB。请选择本机文件夹。", "Save only this response, up to 64 MiB. Select a local folder."),
-            t("选择文件夹", "Choose folder"), Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(Intent.EXTRA_LOCAL_ONLY, true))
     }
 
     private fun confirm(job: Job, title: String, message: String, positive: String, intent: Intent) {
@@ -407,24 +529,72 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
             notice(t("当前代理不支持单独下载；不会绕过代理。", "A separate download cannot use this proxy. It will not be bypassed."))
             return false
         }
-        val job = create(scope, view) ?: return false
         // The wire accepts only the registry's canonical authority, including default-port aliases.
-        job.target = URI(scope.mountUrl).resolve(uri.rawPath)
-        confirm(job, t("保存公开文件？", "Save public file?"), "${uri.toASCIIString()}\n\n" + t(
-            "仅限公开、可重复读取的文件。不带登录信息，不跟随重定向。选择本机文件夹后开始。",
-            "For repeatable public files only. The request sends no sign-in information and follows no redirects. Choose a local folder to start."),
-            t("选择文件夹", "Choose folder"), Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(Intent.EXTRA_LOCAL_ONLY, true))
+        create(scope, view, uri.rawPath.substringAfterLast('/')) { task ->
+            task.target = URI(scope.mountUrl).resolve(uri.rawPath)
+            confirm(task, t("保存公开文件？", "Save public file?"), "${uri.toASCIIString()}\n\n" + t(
+                "仅限公开、可重复读取的文件。不带登录信息，不跟随重定向。选择本机文件夹后开始。",
+                "For repeatable public files only. The request sends no sign-in information and follows no redirects. Choose a local folder to start."),
+                t("选择文件夹", "Choose folder"), Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(Intent.EXTRA_LOCAL_ONLY, true))
+        } ?: return false
         return true
     }
 
     internal fun acceptsResult(code: Int) = current?.let { it.code == code && it.picker } == true
 
-    private fun create(scope: FileScope, view: WebView?): Job? {
+    private fun jobScopeCurrent(job: Job): Boolean {
+        val gate = CountDownLatch(1)
+        val live = AtomicBoolean(false)
+        main.post {
+            // A system directory picker temporarily hides the page. It grants no bytes:
+            // the result still has to pass matches() in the resumed Activity. Navigation,
+            // locking, timeout or detaching the picker always cancels the job separately.
+            live.set(current === job && job.live.get() &&
+                (job.picker && !closed && !activity.isFinishing && !activity.isDestroyed || matches(job.view, job.scope)))
+            gate.countDown()
+        }
+        return runCatching { gate.await(5, TimeUnit.SECONDS) && live.get() }.getOrDefault(false)
+    }
+
+    private fun create(scope: FileScope, view: WebView?, downloadName: String? = null,
+                       configure: (Job) -> Unit = {}, ready: (Job) -> Unit = {}): Job? {
         val code = nextCode.getAndIncrement()
         if (code !in FIRST..LAST) { notice(t("当前文件选择次数已达上限，请重启应用。", "File selection limit reached. Restart the app.")); return null }
         val job = Job(code, scope, view)
         current = job
-        job.timeout = Runnable { if (current === job) cancelCurrent() }.also { main.postDelayed(it, 3 * 60_000L) }
+        configure(job)
+        job.timeout = Runnable { if (current === job) cancelCurrent("DOWNLOAD_TIMEOUT") }
+            .also { main.postDelayed(it, 3 * 60_000L) }
+        if (downloadName == null) { ready(job); return job }
+        fileIo.execute {
+            val ledger = runCatching { DownloadCenter.begin(scope, downloadName) }.getOrNull()
+            main.post {
+                if (current !== job) {
+                    if (ledger != null) fileIo.execute { runCatching {
+                        DownloadCenter.update(ledger, status = "canceled", reason = "DOWNLOAD_SOURCE_CLOSED", setReason = true)
+                    } }
+                    return@post
+                }
+                if (ledger == null) {
+                    cancelCurrent()
+                    notice(t("下载任务过多或状态存储不可用。", "Too many downloads or the task ledger is unavailable."))
+                    return@post
+                }
+                job.ledger = ledger
+                job.stopWatching = DownloadCenter.watch(ledger, job::progress, { jobScopeCurrent(job) }) { reason ->
+                    if (job.finalization.requestCancel(reason)) {
+                        stopping.execute(job::abortIo)
+                        main.post { if (current === job) cancelCurrent(reason) }
+                    }
+                }
+                if (!job.live.get() || !matches(job.view, job.scope) || !activity.hasWindowFocus() ||
+                    (job.view != null && !job.view.hasWindowFocus())) {
+                    cancelCurrent("DOWNLOAD_SOURCE_CLOSED")
+                    return@post
+                }
+                ready(job)
+            }
+        }
         return job
     }
 
@@ -436,13 +606,14 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
             notice(t("无法确认下载链接、页面或代理，未发送请求。", "Could not verify the link, page or route. No request was sent."))
             return
         }
-        val job = create(scope, view) ?: return
-        job.target = uri
-        job.ticket = true
-        confirm(job, t("保存服务器附件？", "Save server attachment?"), "${scope.mountUrl}\n\n" + t(
-            "选择本机文件夹后只下载一次。上限 64 MiB，过期或中断后请回原页重新发起。",
-            "Choose a local folder for a single download, up to 64 MiB. An expired or interrupted download needs a new link from the page."),
-            t("选择文件夹", "Choose folder"), Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(Intent.EXTRA_LOCAL_ONLY, true))
+        create(scope, view, "") { job ->
+            job.target = uri
+            job.ticket = true
+            confirm(job, t("保存服务器附件？", "Save server attachment?"), "${scope.mountUrl}\n\n" + t(
+                "选择本机文件夹后只下载一次。上限 64 MiB，过期或中断后请回原页重新发起。",
+                "Choose a local folder for a single download, up to 64 MiB. An expired or interrupted download needs a new link from the page."),
+                t("选择文件夹", "Choose folder"), Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(Intent.EXTRA_LOCAL_ONLY, true))
+        }
     }
 
     private fun launch(job: Job, intent: Intent) {
@@ -503,7 +674,8 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
                         row.getString(0).orEmpty().filter { it.isLetterOrDigit() || it in ".-_ " }.take(96).ifBlank { "document" }
                     } ?: throw IOException()
                     val safeName = name.trim(' ', '.').take(80).ifBlank { "document" }
-                    val file = Scratch.create(activity, if (job.view == null) safeName else null)
+                    val file = Scratch.create(activity, engineName = if (job.view == null) safeName else null,
+                        engineProfile = if (job.view == null) job.scope.profileName else null)
                     try {
                         val fd = resolver.openFileDescriptor(uri, "r", job.signal) ?: throw IOException()
                         val size = ParcelFileDescriptor.AutoCloseInputStream(fd).use { input ->
@@ -550,42 +722,69 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
     }
 
     private fun download(job: Job, tree: Uri) {
+        job.finalization.beginWorker() // Reserve before dispatch: cancellation may arrive while IO is queued.
         fileIo.execute {
+            var failure: String? = null
             try {
                 val response = job.response
                 check(job.live.get())
                 grantedDocument(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION, true)
                 val dir = Docs.buildDocumentUriUsingTree(tree, Docs.getTreeDocumentId(tree))
                 check(flags(dir, job, directory = true) and Docs.Document.FLAG_DIR_SUPPORTS_CREATE != 0)
-                Scratch.create(activity).use { stage ->
-                    revalidate(job)
-                    if (response != null) {
-                        val size = requireNotNull(job.body).use { input ->
-                            stage.output().use { FileRules.copy(input, it, FileRules.MAX_DOWNLOAD, job.live::get) }
-                        }
-                        job.interrupt = null
-                        check(response.length == null || response.length == size)
-                    } else {
-                        val target = requireNotNull(job.target)
-                        if (job.ticket) check(redeemed.claim(target.toASCIIString()))
-                        val hint = stage.writer().use { fd ->
-                            (activity as MainActivity).core.saveAttachment(job.scope, target.toASCIIString(), job.ticket, fd.fd, job.live)
-                        }
-                        job.downloadName = if (job.ticket) FileRules.attachmentName(hint) else target.rawPath.substringAfterLast('/')
-                    }
-                    check(job.live.get())
-                    stage.input().use { check(!FileRules.looksLikeMarkup(it)) }
-                    revalidate(job)
-                    publish(job, tree, dir, stage)
+                job.destinationSelected = true
+                job.transferring = true
+                val ledger = job.ledger
+                if (ledger != null && !DownloadCenter.update(ledger, status = "receiving", received = 0,
+                        total = response?.length, setTotal = true)) {
+                    job.live.set(false)
+                    throw DownloadFailure("DOWNLOAD_INTERRUPTED")
                 }
-                main.post { if (current === job) {
-                    current = null
-                    job.timeout?.let(main::removeCallbacks)
-                    job.finish()
-                    if (matches(job.view, job.scope)) notice(t("文件已保存。", "File saved."))
-                } }
-            } catch (_: Exception) { failed(job) }
-            catch (_: LinkageError) { failed(job) } // No fallback to a different network stack.
+                Scratch.create(activity).use { stage ->
+                    job.progressSource = stage::size
+                    try {
+                        revalidate(job)
+                        if (response != null) {
+                            job.transferStarted = true
+                            val size = requireNotNull(job.body).use { input ->
+                                stage.output().use { output ->
+                                    FileRules.copy(input, output, FileRules.MAX_DOWNLOAD, job.live::get, job::report)
+                                }
+                            }
+                            job.interrupt = null
+                            if (response.length != null && response.length != size)
+                                throw DownloadFailure("DOWNLOAD_SIZE_MISMATCH")
+                            job.report(size)
+                        } else {
+                            val target = requireNotNull(job.target)
+                            if (job.ticket) check(redeemed.claim(target.toASCIIString()))
+                            job.transferStarted = true
+                            val hint = stage.writer().use { fd ->
+                                (activity as MainActivity).core.saveAttachment(job.scope, target.toASCIIString(), job.ticket, fd.fd, job.live)
+                            }
+                            job.downloadName = if (job.ticket) FileRules.attachmentName(hint) else target.rawPath.substringAfterLast('/')
+                            job.report(stage.size())
+                        }
+                        check(job.live.get())
+                        if (ledger != null && !DownloadCenter.update(ledger, status = "checking", received = job.progress())) {
+                            job.live.set(false)
+                            throw DownloadFailure("DOWNLOAD_INTERRUPTED")
+                        }
+                        stage.input().use {
+                            if (FileRules.looksLikeMarkup(it)) throw DownloadFailure("DOWNLOAD_NOT_ATTACHMENT")
+                        }
+                        revalidate(job)
+                        job.downloadName = publish(job, tree, dir, stage)
+                    } finally { job.progressSource = null }
+                }
+            } catch (error: Exception) {
+                failure = (error as? DownloadFailure)?.reason ?: "DOWNLOAD_INTERRUPTED"
+            } catch (_: LinkageError) {
+                failure = "DOWNLOAD_INTERRUPTED" // No fallback to a different network stack.
+            } finally {
+                // publish() has either committed or finished its partial-file cleanup at this point.
+                val outcome = job.finalization.finishWorker(failure)
+                main.post { finishDownload(job, outcome) }
+            }
         }
     }
 
@@ -597,7 +796,7 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
         } ?: throw IOException()
     }
 
-    private fun publish(job: Job, tree: Uri, dir: Uri, stage: Scratch) {
+    private fun publish(job: Job, tree: Uri, dir: Uri, stage: Scratch): String {
         val resolver = activity.contentResolver
         val targetName = job.response?.name ?: requireNotNull(job.downloadName)
         val newId = token()
@@ -627,21 +826,69 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
             }
             revalidate(job)
             check(job.live.get() && owned())
-            checkNotNull(Docs.renameDocument(resolver, part, finalName))
+            job.finalization.commit(finalName) { checkNotNull(Docs.renameDocument(resolver, part, finalName)) }
             committed = true
         } finally {
             if (!committed && !runCatching { owned() && Docs.deleteDocument(resolver, part) }.getOrDefault(false)) {
                 main.post { if (!closed && matches(job.view, job.scope)) notice(t("请检查目标文件夹中未能移除的 .partial 临时文件。",
                     "Check the destination folder for a .partial file that could not be removed.")) }
+                throw DownloadFailure("DOWNLOAD_CLEANUP_FAILED")
             }
+        }
+        return finalName
+    }
+
+    private fun recordDownloadState(job: Job, status: String, received: Long, name: String? = null, reason: String? = null) {
+        val ledger = job.ledger ?: return
+        fileIo.execute { runCatching {
+            DownloadCenter.update(ledger, status = status, received = received, name = name,
+                reason = reason, setReason = true)
+        } }
+    }
+
+    /** UI delivery occurs only after the worker's final filesystem outcome is known. */
+    private fun finishDownload(job: Job, outcome: DownloadOutcome) {
+        if (current !== job) return
+        val visible = matches(job.view, job.scope)
+        val received = job.progress()
+        current = null; job.picker = false; job.transferring = false
+        job.stopWatching?.invoke(); job.stopWatching = null
+        job.progressSource = null
+        revoke(job)
+        recordDownloadState(job, outcome.status, received, outcome.name, outcome.reason)
+        job.dialog?.dismiss(); job.dialog = null
+        val callback = job.reply; job.reply = null
+        if (outcome.status != "completed") stopping.execute(job::abortIo)
+        job.finish()
+        runCatching { callback?.onReceiveValue(null) }
+        if (visible) when (outcome.status) {
+            "completed" -> notice(t("文件已保存。", "File saved."))
+            "failed" -> notice(t("文件操作未完成。请检查类型、大小、权限与网络；一次性链接请重新获取。",
+                "File operation failed. Check the type, size, permissions and network. Request a new link for a one-time download."))
         }
     }
 
-    private fun failed(job: Job) { main.post {
+    private fun failed(job: Job, error: Throwable = IOException()) { main.post {
         if (current === job) {
             val visible = matches(job.view, job.scope)
-            cancelCurrent()
-            if (visible) notice(t("文件操作未完成。请检查类型、大小、权限与网络；一次性链接请重新获取。",
+            val canceled = !job.live.get()
+            if (canceled) cancelCurrent()
+            else {
+                val reason = (error as? DownloadFailure)?.reason ?: "DOWNLOAD_INTERRUPTED"
+                val received = job.progress()
+                job.transferring = false
+                current = null
+                job.timeout?.let(main::removeCallbacks)
+                job.stopWatching?.invoke(); job.stopWatching = null
+                job.progressSource = null
+                revoke(job)
+                recordDownloadState(job, "failed", received, reason = reason)
+                job.dialog?.dismiss(); job.dialog = null
+                val callback = job.reply; job.reply = null
+                runCatching { callback?.onReceiveValue(null) }
+                job.finish()
+            }
+            if (visible && !canceled) notice(t("文件操作未完成。请检查类型、大小、权限与网络；一次性链接请重新获取。",
                 "File operation failed. Check the type, size, permissions and network. Request a new link for a one-time download."))
         }
     } }
@@ -657,28 +904,48 @@ internal class HostFiles(private val activity: Activity, private val isCurrent: 
     /** Navigation/close invalidates only this pane. Another server's active transfer survives. */
     fun invalidateView(view: WebView) {
         granted?.takeIf { it.view === view }?.let(::revoke)
-        if (current?.view === view) cancelCurrent()
+        if (current?.view === view) cancelCurrent("DOWNLOAD_SOURCE_CLOSED")
     }
 
     fun cancelServer(id: String) {
         granted?.takeIf { it.scope.serverId == id }?.let(::revoke)
-        if (current?.scope?.serverId == id) cancelCurrent()
+        if (current?.scope?.serverId == id) cancelCurrent("DOWNLOAD_SOURCE_CLOSED")
     }
 
-    fun cancel() { granted?.let(::revoke); cancelCurrent() }
+    fun cancel() { granted?.let(::revoke); cancelCurrent("DOWNLOAD_SOURCE_CLOSED") }
 
-    private fun cancelCurrent() {
+    private fun cancelCurrent(reason: String? = null) {
         val job = current ?: return
-        current = null; job.picker = false
+        job.finalization.requestCancel(reason)
+        val outcome = job.finalization.cancelOutcome()
+        if (outcome != null) { finishDownload(job, outcome); return }
+        if (job.canceling) return
+        job.canceling = true; job.picker = false
+        job.stopWatching?.invoke(); job.stopWatching = null
         revoke(job)
-        job.dialog?.dismiss(); job.dialog = null
+        recordDownloadState(job, "canceling", job.progress(), reason = reason)
+        val prompt = job.dialog; job.dialog = null
+        prompt?.dismiss()
         val callback = job.reply; job.reply = null
         stopping.execute(job::abortIo)
-        job.finish()
         runCatching { callback?.onReceiveValue(null) }
+        // Keep current and finished until IO confirms commit or partial-file cleanup. Never wait on UI.
     }
 
-    fun close() { closed = true; cancel() }
+    /** Preserve only an already-authorized raw response with a validated destination and live transfer. */
+    fun closeWindow(preserveAcceptedDownload: Boolean = false): Boolean {
+        val job = current
+        val preserve = preserveAcceptedDownload && job != null && job.ledger != null && job.response != null &&
+            job.destinationSelected && job.transferStarted && job.transferring && job.live.get() &&
+            runCatching { transferCurrent(job.scope) }.getOrDefault(false)
+        if (preserve) job?.preserveAfterClose = true
+        closed = true
+        granted?.let(::revoke)
+        if (!preserve) cancelCurrent("DOWNLOAD_SOURCE_CLOSED")
+        return preserve
+    }
+
+    fun close() { closeWindow(preserveAcceptedDownload = false) }
 
     private companion object {
         const val FIRST = 0x4100

@@ -29,13 +29,21 @@
         <service android:name=".NativeSyncJob" android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
         <service android:name=".EmbeddedPageBindingService" android:exported="false"
-            android:process=":embeddedbrowser" android:permission="${applicationId}.permission.ENGINE_CONTROL" />
+            android:process=":embeddedbrowser0" android:permission="${applicationId}.permission.ENGINE_CONTROL" />
+        <service android:name=".EmbeddedPageBindingService1" android:exported="false"
+            android:process=":embeddedbrowser1" android:permission="${applicationId}.permission.ENGINE_CONTROL" />
         <activity android:name=".EmbeddedBrowserActivity" android:exported="false" android:launchMode="singleTop"
-            android:process=":embeddedbrowser" android:permission="${applicationId}.permission.ENGINE_CONTROL"
+            android:process=":embeddedbrowser0" android:permission="${applicationId}.permission.ENGINE_CONTROL"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout"
+            android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".EmbeddedBrowserActivity1" android:exported="false" android:launchMode="singleTop"
+            android:process=":embeddedbrowser1" android:permission="${applicationId}.permission.ENGINE_CONTROL"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout"
             android:windowSoftInputMode="adjustResize" />
         <receiver android:name=".EmbeddedBrowserControlReceiver" android:exported="false"
-            android:process=":embeddedbrowser" android:permission="${applicationId}.permission.ENGINE_CONTROL" />
+            android:process=":embeddedbrowser0" android:permission="${applicationId}.permission.ENGINE_CONTROL" />
+        <receiver android:name=".EmbeddedBrowserControlReceiver1" android:exported="false"
+            android:process=":embeddedbrowser1" android:permission="${applicationId}.permission.ENGINE_CONTROL" />
         <activity android:name=".NotificationOpenActivity" android:exported="false"
             android:noHistory="true" android:excludeFromRecents="true" />
         <receiver android:name=".NotificationDismissReceiver" android:exported="false" />

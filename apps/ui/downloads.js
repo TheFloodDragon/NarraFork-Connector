@@ -26,22 +26,22 @@
     list.setAttribute('aria-label',t('文件下载','File downloads'));note.setAttribute('role','status');root.append(region);
     if(!ctx.native){region.append(el('p','status-note',t('下载记录仅在桌面 Connector 中可用。','Download history is available in the desktop Connector.')));return;}
     let retired=false,timer,serial=0,loading=false,busy=false,rows=[];
-    const live=()=>!retired&&ctx.current()&&!doc.hidden,dom=new Map(),samples=new Map();
+    const live=()=>!retired&&ctx.current()&&!doc.hidden,dom=new Map(),samples=new Map(),canReveal=r=>!ctx.mobile&&r.canReveal;
     const clear=button(t('清除已结束记录','Clear finished records'),'trash-2',()=>act('downloads.clear'));
     const reload=button(t('刷新下载','Refresh downloads'),'refresh-cw',()=>read(),true);
     toolbar.append(counter,clear,reload);region.append(toolbar,note,list);
     const servers=new Map((ctx.servers||[]).map(s=>[s.id,s.name]));
     function message(text,error=false){note.textContent=text;note.hidden=!text;note.setAttribute('role',error?'alert':'status');}
-    function controls(){clear.disabled=busy||!rows.some(r=>terminal(r.status));reload.disabled=busy||loading;for(const r of rows){const entry=dom.get(r.id);if(entry)entry.action.disabled=busy||(!r.canReveal&&(terminal(r.status)||r.status==='canceling'));}}
+    function controls(){clear.disabled=busy||!rows.some(r=>terminal(r.status));reload.disabled=busy||loading;for(const r of rows){const entry=dom.get(r.id);if(entry)entry.action.disabled=busy||(!canReveal(r)&&(terminal(r.status)||r.status==='canceling'));}}
     async function act(op,task){
-      if(!live()||busy)return;if(task&&!rows.some(r=>r.id===task&&(op==='downloads.reveal'?r.canReveal:!terminal(r.status))))return;
+      if(!live()||busy||ctx.mobile&&op==='downloads.reveal')return;if(task&&!rows.some(r=>r.id===task&&(op==='downloads.reveal'?canReveal(r):!terminal(r.status))))return;
       if(op==='downloads.clear'&&!rows.some(r=>terminal(r.status)))return;
       busy=true;++serial;clearTimeout(timer);controls();
       try{await ctx.call(op,task?{id:task}:{});if(live())await read();}catch(e){if(live()){message(ctx.error(e),true);schedule();}}finally{busy=false;if(live())controls();}
     }
     function createRow(r){
       const li=el('li','download-row'),name=el('strong','download-name'),status=el('span','download-state'),meta=el('div','download-meta'),progress=el('progress','download-progress'),detail=el('small','download-detail');
-      const action=button(t('取消下载','Cancel download'),'x',()=>{const now=rows.find(it=>it.id===r.id);if(now)act(now.canReveal?'downloads.reveal':'downloads.cancel',r.id);},true);
+      const action=button(t('取消下载','Cancel download'),'x',()=>{const now=rows.find(it=>it.id===r.id);if(now)act(canReveal(now)?'downloads.reveal':'downloads.cancel',r.id);},true);
       li.append(name,status,action,meta,progress,detail);list.append(li);return {li,name,status,meta,progress,detail,action};
     }
     function render(next){
@@ -62,8 +62,8 @@
         if(r.total>0){n.progress.max=r.total;n.progress.value=Math.min(r.received,r.total);}else{n.progress.removeAttribute('value');}
         const reason=r.reason&&reasons[r.reason];n.detail.hidden=!reason&&r.status!=='failed';
         n.detail.textContent=reason?t(...reason):r.status==='failed'?t('请检查保存位置并从来源页重试。','Check the destination and retry from the source.') : '';
-        n.action.hidden=!r.canReveal&&terminal(r.status);n.action.firstChild.src='icons/'+(r.canReveal?'folder-closed':'x')+'.svg';
-        n.action.title=r.canReveal?t('打开所在目录','Open containing folder'):t('取消下载','Cancel download');n.action.setAttribute('aria-label',n.action.title+'：'+n.name.textContent);
+        const reveal=canReveal(r);n.action.hidden=!reveal&&terminal(r.status);n.action.firstChild.src='icons/'+(reveal?'folder-closed':'x')+'.svg';
+        n.action.title=reveal?t('打开所在目录','Open containing folder'):t('取消下载','Cancel download');n.action.setAttribute('aria-label',n.action.title+'：'+n.name.textContent);
       }controls();
     }
     function schedule(){clearTimeout(timer);if(live())timer=setTimeout(read,rows.some(r=>!terminal(r.status))?650:2400);}

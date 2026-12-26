@@ -4,6 +4,7 @@
 .sdk/
 .arkui-x/
 build/
+entry/src/main/resources/rawfile/ui/
 oh_modules/
 node_modules/
 local.properties

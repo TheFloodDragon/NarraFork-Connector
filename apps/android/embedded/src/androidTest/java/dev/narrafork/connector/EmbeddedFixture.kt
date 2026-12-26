@@ -194,6 +194,11 @@ internal class EmbeddedFixture(private val script: String) : Closeable {
             proxyFailureProbe, restrictedDomainProbe, wire).also { activate(listOf(it)) }
     }
 
+    fun beginServerPair(): List<Stage> = listOf(
+        newStage("/nf-a/", writeMarker = "wire-a", wire = Wire(trustedReturn = true)),
+        newStage("/nf-b/", writeMarker = "wire-b", wire = Wire(trustedReturn = true)),
+    ).also(::activate)
+
     fun beginTabWorkspace(mount: String, firstPath: String, secondPath: String): List<Stage> {
         require(mount.startsWith('/') && mount.endsWith('/') &&
             firstPath.startsWith(mount) && secondPath.startsWith(mount) && firstPath != secondPath)

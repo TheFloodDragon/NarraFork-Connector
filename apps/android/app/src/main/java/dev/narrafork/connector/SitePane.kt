@@ -24,9 +24,9 @@ internal fun android.view.KeyEvent.isActivation() = action == android.view.KeyEv
     keyCode in setOf(android.view.KeyEvent.KEYCODE_ENTER, android.view.KeyEvent.KEYCODE_DPAD_CENTER,
         android.view.KeyEvent.KEYCODE_NUMPAD_ENTER, android.view.KeyEvent.KEYCODE_SPACE)
 
-/** Called only after native confirmation. Never forward the source Intent, headers, cookies or grants. */
+/** User-initiated browser handoff only. Never forward headers, cookies, Intent extras or grants. */
 internal fun openBrowserLink(activity: Activity, uri: java.net.URI): Boolean = runCatching {
-    require(!activity.isFinishing && !activity.isDestroyed && MountPolicy.secureUri(uri.toString()) == uri)
+    require(!activity.isFinishing && !activity.isDestroyed && MountPolicy.networkUri(uri.toString()) == uri)
     activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(uri.toASCIIString()))
         .addCategory(android.content.Intent.CATEGORY_BROWSABLE))
     true
@@ -88,7 +88,7 @@ private constructor(
     val publicPage: Boolean,
     val web: WebView,
     private val mount: MountPolicy,
-    private val neighbours: List<MountPolicy>,
+    @Volatile private var neighbours: List<MountPolicy>,
     private val host: Events,
     private val networkOwner: Long,
     private var silentPreload: Boolean,
@@ -108,6 +108,8 @@ private constructor(
         fun downloadPublicMarkdown(parent: SitePane, url: String)
 
         fun external(parent: SitePane, url: String)
+
+        fun siteLink(parent: SitePane, url: String)
 
         fun close(pane: SitePane)
 
@@ -156,6 +158,15 @@ private constructor(
         canShowUi() && web.hasWindowFocus() && fileScope != null && idpOrigin == null && !loadError &&
         mount.classify(web.url.orEmpty(), neighbours) == LinkKind.OWN
 
+    fun updateMounts(servers: Collection<Server>) {
+        neighbours = servers.filter { it.id != server.id }.mapNotNull { MountPolicy.parse(it.url) }
+    }
+
+    /** No input permission: this only rechecks the scope of an already authorized transfer. */
+    fun ownsTransfer(scope: FileScope) = !closed && !suspended && !publicPage && committed && !loadError &&
+        !atIdentityProvider && idpOrigin == null && WebViewNetwork.ready(networkOwner) && grant() &&
+        scope == FileScope(server.id, server.epoch, profileName, server.url, doc.get()) &&
+        mount.classify(web.url.orEmpty(), neighbours) == LinkKind.OWN
     fun openExternal(url: String) {
         if (!canShowUi() || !committed || publicPage || atIdentityProvider || idpOrigin != null) return
         val target = mount.externalBrowserUrl(url, neighbours)
@@ -337,8 +348,16 @@ private constructor(
                         (popup != null || if (ticket) consumeFileGesture(exactTicket = true) else request.hasGesture())
                     val download = userGet && (ticket || FileRules.target(server.url, url) != null && (kind == LinkKind.PUBLIC ||
                         kind == LinkKind.OWN && url.substringAfterLast('.').lowercase() in setOf("md", "zip", "bin", "csv")))
-                    if (!download && allowed(url, true)) return false
-                    if (!userGet || (!download && kind != LinkKind.PUBLIC && kind != LinkKind.EXTERNAL)) {
+                    // Renderer redirects, in-page anchors, identity callbacks, subresources and
+                    // downloads retain their own handling. A gesture on another NF must use its profile.
+                    val mounts = (host as? MainActivity)?.servers?.values?.map { it.url }.orEmpty()
+                    val destination = if (userGet && !download) MountPolicy.registeredMount(url, mounts) else null
+                    val newSite = destination != null && MountPolicy.siteLink(destination, url, mounts) &&
+                        (destination != server.url || popup == null && committed &&
+                            web.url?.substringBefore('#') != url.substringBefore('#'))
+                    if (!download && !newSite && allowed(url, true)) return false
+                    if (!userGet || (!download && !newSite && kind != LinkKind.PUBLIC && kind != LinkKind.EXTERNAL)) {
+                        if (popup != null) web.post { if (!closed && waitingForTarget) host.close(this@SitePane) }
                         noticeBlocked()
                         return true
                     }
@@ -348,8 +367,9 @@ private constructor(
                         // Decide before the first request, not from an ambiguous DownloadListener.
                         if (ticket) (owner.web.context as MainActivity).files.saveTicket(owner.web, scope, url)
                         else if (download) host.downloadPublicMarkdown(owner, url)
+                        else if (newSite) host.siteLink(owner, url)
                         else if (kind == LinkKind.PUBLIC) host.share(owner, url)
-                        else if (MountPolicy.secureUri(url) != null) host.external(owner, url)
+                        else if (MountPolicy.networkUri(url) != null) host.external(owner, url)
                         else owner.noticeBlocked()
                     }
                     if (popup == null) handOff(this@SitePane) else web.post {

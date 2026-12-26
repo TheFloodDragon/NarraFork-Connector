@@ -9,14 +9,19 @@ import { host } from '../host/SessionHost';
 import { ServerWebPane } from '../web/ServerWebPane';
 import { ReadPanel } from './ReadPanel';
 import { PreferencePanel } from './PreferencePanel';
+import { ManagementPage } from './ManagementPage';
+import { checkedManagementMount, validManagementName } from '../host/ManagementBridge';
 
 @Entry
 @Component
 struct Index {
   @State private servers: Server[] = [];
   @State private serverId: string = '';
-  @State private screen: string = 'home';
+  @State private screen: string = 'management';
+  @State private managerAvailable: boolean = true;
   @State private widthVp: number = 0;
+  private managementBack: (() => void) | null = null;
+  private returnToManagement: boolean = false;
   @State private settingsCategory: string = '';
   @State private phase: string = 'loading';
   @State private busy: boolean = false;
@@ -55,9 +60,17 @@ struct Index {
     if (!this.attached || !this.reveal || this.phase !== 'ready') return;
     this.statusTimer = setTimeout(() => { this.statusTimer = -1; this.refreshBinding(); },15000);
   }
-  onBackPress(): boolean { if (this.screen === 'home') return false; this.back(); return true; }
+  onBackPress(): boolean {
+    if (this.screen === 'home') return false;
+    if (this.screen === 'management') {
+      if (this.managementBack) this.managementBack(); else this.go('home');
+      return true;
+    }
+    this.back(); return true;
+  }
   private back(): void {
     if (this.widthVp < 720 && ['global','policy'].includes(this.screen) && this.settingsCategory) { this.settingsCategory=''; return; }
+    if (this.returnToManagement) { this.returnToManagement = false; this.go('management'); return; }
     if (['auth','read','policy','inbox','web'].includes(this.screen) && this.current()) this.go('details',this.serverId);
     else this.go('home');
   }
@@ -163,11 +176,45 @@ struct Index {
     if (this.screen === 'web') this.screen = 'details';
   }
   private go(screen: string,id: string = ''): void {
-    this.hideWeb(); this.confirmation = ''; this.narrator = ''; this.pendingReaderIntent = null; this.message = ''; this.settingsCategory = ''; this.screen = screen;
+    this.hideWeb(); this.confirmation = ''; this.narrator = ''; this.pendingReaderIntent = null; this.message = ''; this.settingsCategory = '';
+    if (screen === 'home' || screen === 'management') this.returnToManagement = false;
+    this.screen = screen;
     if (id) this.serverId = id;
     if (screen === 'add') { this.editAddress(''); this.name = ''; }
     if (screen === 'details' && this.current()) this.name = this.current()!.name;
     this.syncPresented();
+  }
+  private async mobileNavigate(page: string, id: string): Promise<void> {
+    const core = host.core, visit = this.viewEpoch, generation = this.gen;
+    const live = (): boolean => this.attached && this.reveal && this.screen === 'management' &&
+      this.viewEpoch === visit && this.gen === generation && host.core === core;
+    if (!core || !live()) return;
+    if (page === 'home') { this.returnToManagement = false; this.go('home'); return; }
+    // The shared page may have just added, renamed or selected a server. Do not open
+    // an ArkUI panel with the previous periodic snapshot or a missing profile.
+    if (id) {
+      let rows: Server[];
+      try { rows = await core.list(); } catch { if (live()) this.fallbackManagement(); return; }
+      if (!live()) return;
+      const row = rows.find((s: Server) => s.id === id);
+      if (!row || (row.cleanup && page !== 'management') || (!row.selected && ['auth','inbox','reader'].includes(page))) return;
+      this.statusSerial++;
+      this.servers = rows;
+      this.scheduleStatus();
+    } else if (page !== 'settings') return;
+    this.returnToManagement = true;
+    if (page === 'settings') this.go(id ? 'policy' : 'global',id);
+    else if (page === 'auth') this.go('auth',id);
+    else if (page === 'inbox') this.go('inbox',id);
+    else if (page === 'reader') this.go('read',id);
+    else if (page === 'management') this.go('details',id);
+  }
+  private fallbackManagement(): void {
+    if (this.screen !== 'management') return;
+    this.managerAvailable = false;
+    this.go('home');
+    this.refreshBinding();
+    this.message = this.t('工作台暂不可用，已切换到原生管理页。','Workbench unavailable. Switched to the native manager.');
   }
   private error(code: string): string {
     const normalized = code.toUpperCase();
@@ -199,17 +246,38 @@ struct Index {
     if (row.selected && this.online?.id === row.id) this.hideWeb();
     this.run(async (core: Connector) => { await core.select(row.id,!row.selected); });
   }
+  private saveServer(): void {
+    if (!this.attached || !this.reveal || this.screen !== 'add' || this.busy) return;
+    const name = this.name.trim();
+    let mount: string;
+    try { mount = checkedManagementMount(this.url.trim()); }
+    catch { this.message = this.t('地址格式无效。请输入不含账号、查询或片段的 HTTP / HTTPS 挂载地址。','Invalid address. Enter an HTTP / HTTPS mount without credentials, query or fragment.'); return; }
+    if (!validManagementName(name,true)) { this.message = this.t('显示名称无效。','Invalid display name.'); return; }
+    this.editAddress(mount);
+    const view = this.viewEpoch, generation = this.gen;
+    this.run(async (core: Connector) => {
+      const row = await core.add(mount,name);
+      // Saving is durable even after Back. Only the initiating view may move to the new record.
+      if (!this.attached || !this.reveal || this.screen !== 'add' || this.viewEpoch !== view ||
+          this.gen !== generation || host.core !== core) return;
+      this.go('details',row.id); this.name = row.name;
+    });
+  }
   private wipe(kind: 'logout' | 'remove' | 'retry'): void {
-    const id = this.serverId;
+    const id = this.serverId, generation = this.gen;
+    let view = this.viewEpoch, screen = this.screen;
+    const current = (core: Connector): boolean => this.attached && this.reveal && host.core === core &&
+      this.gen === generation && this.viewEpoch === view && this.screen === screen && this.serverId === id;
     this.run(async (core: Connector) => {
       await core.cleanup(id,kind,() => {
-        // Durable intent has already disabled the identity. Hide it before waiting for OS/vault erasure.
+        // Durable intent has already disabled the identity. A departed view must not be reopened.
+        if (this.gen !== generation || host.core !== core) return;
         this.servers=this.servers.map((row:Server):Server=>row.id===id?{id:row.id,name:row.name,url:row.url,profile:row.profile,
           authEpoch:row.authEpoch,selected:false,userId:null,loginMode:row.loginMode,loginState:'cleanup',verifiedAt:null,
-          cleanup:kind==='remove'?'remove':'logout'}:row);
-        if (this.serverId === id) this.go('details',id);
+          cleanup:kind==='retry'?(row.cleanup ?? 'logout'):kind}:row);
+        if (current(core)) { this.go('details',id); view = this.viewEpoch; screen = this.screen; }
       });
-      if (this.serverId === id) { this.go('home'); this.serverId = ''; }
+      if (current(core)) { this.go('home'); this.serverId = ''; }
     });
   }
   private state(row: Server): string {
@@ -262,10 +330,10 @@ struct Index {
   @Builder
   serverList() {
     Column({ space: 12 }) {
-      Row({ space: 8 }) {
-        Text(this.t('服务器','Servers')).fontSize(24).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).layoutWeight(1)
+      Text(this.t('服务器','Servers')).fontSize(24).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).width('100%')
+      Flex({ wrap: FlexWrap.Wrap }) {
         this.action(this.t('刷新状态','Refresh status'), () => this.refreshBinding(),false,this.reveal)
-        this.action(this.t('添加','Add'), () => this.go('add'),true)
+        this.action(this.t('添加服务器','Add server'), () => this.go('add'),true)
       }.width('100%')
       if (!this.servers.length) {
         Text(this.t('尚未添加服务器','No servers yet')).fontSize(17).fontColor($r('app.color.ink'))
@@ -292,7 +360,8 @@ if (this.reveal) { Text(row.url).fontSize(14).fontColor($r('app.color.muted')).m
     Column({ space: 15 }) {
       Text(this.reveal ? row.name : this.t('服务器','Server')).fontSize(25).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
       if (this.reveal) {
-        Text(row.url).fontSize(15).fontColor($r('app.color.muted')).copyOption(CopyOptions.InApp)
+        Text(this.t('挂载地址','Mount address')).fontSize(14).fontColor($r('app.color.muted'))
+        Text(row.url).fontSize(15).fontColor($r('app.color.muted')).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis }).copyOption(CopyOptions.InApp).width('100%')
         if (showHttpWarning(row.url,row.warnHttp)) { Text(this.t('HTTP 明文连接：登录信息和内容不会加密传输。','Plaintext HTTP connection: sign-in information and content are sent without encryption.')).fontSize(14).fontColor($r('app.color.caution')) }
       }
       Text(this.state(row)).fontColor(row.cleanup ? $r('app.color.caution') : $r('app.color.signal'))
@@ -313,7 +382,9 @@ if (this.reveal) { Text(row.url).fontSize(14).fontColor($r('app.color.muted')).m
         }
         Flex({ wrap: FlexWrap.Wrap }) {
           this.action(row.selected ? this.t('断开此服','Disconnect') : this.t('选择连接','Select server'), () => this.toggle(row),!row.selected)
-          this.action(this.t('打开在线原页','Open original site'), () => this.openSite(),row.selected,row.selected && this.reveal && (host.core?.supports(row) === true))
+          if (this.reveal && host.core?.supports(row) === true) {
+            this.action(this.t('打开在线原页','Open original site'), () => this.openSite(),row.selected,row.selected)
+          }
         }
         if (host.core?.supports(row) !== true) { Text(this.t('此设备未验证按服持久分区。在线原页和原页登录已停用。','Per-server persistent storage is unverified. Site access and sign-in are disabled.')).fontSize(14).fontColor($r('app.color.caution')) }
         Divider().color($r('app.color.rule'))
@@ -323,8 +394,14 @@ if (this.reveal) { Text(row.url).fontSize(14).fontColor($r('app.color.muted')).m
           this.action(this.t('只读阅读','Reader'),() => this.go('read',row.id))
           this.action(this.t('收件箱','Inbox'),() => this.go('inbox',row.id))
         }
-        TextInput({ text: this.name, placeholder: this.t('显示名','Display name') }).maxLength(128).accessibilityText(this.t('显示名','Display name')).onChange((v: string) => { this.name = v; })
-        this.action(this.t('保存显示名','Save name'),() => this.run(async (core: Connector) => { await core.rename(row.id,this.name); }),false,!!this.name.trim() && this.name.trim() !== row.name)
+        Text(this.t('显示名称','Display name')).fontSize(14).fontColor($r('app.color.muted'))
+        TextInput({ text: this.name, placeholder: this.t('显示名称','Display name') }).maxLength(192).width('100%')
+          .accessibilityText(this.t('显示名称','Display name')).onChange((v: string) => { this.name = v; })
+        this.action(this.t('保存显示名称','Save name'),() => {
+          const name = this.name.trim();
+          if (!validManagementName(name,false)) { this.message = this.t('显示名称无效。','Invalid display name.'); return; }
+          this.run(async (core: Connector) => { await core.rename(row.id,name); });
+        },false,validManagementName(this.name.trim(),false) && this.name.trim() !== row.name)
         Divider().color($r('app.color.rule'))
         Flex({ wrap: FlexWrap.Wrap }) {
           this.action(this.t('退出本服登录','Sign out'),() => { this.confirmation = 'logout'; })
@@ -345,11 +422,15 @@ if (this.reveal) { Text(row.url).fontSize(14).fontColor($r('app.color.muted')).m
     if (this.screen === 'add') {
       Column({ space: 12 }) {
         Text(this.t('添加服务器','Add server')).fontSize(24).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-        TextInput({ text:this.url, placeholder:'https://nf.example/team/' }).accessibilityText(this.t('服务地址','Service address')).maxLength(2048).onChange((v:string) => { this.editAddress(v); })
+        Text(this.t('挂载地址','Mount address')).fontSize(14).fontColor($r('app.color.muted'))
+        TextInput({ text:this.url, placeholder:'https://nf.example/team/' }).accessibilityText(this.t('挂载地址','Mount address'))
+          .maxLength(2048).width('100%').onChange((v:string) => { this.editAddress(v); })
         Text(this.t('支持 HTTP / HTTPS 服务地址。','HTTP / HTTPS service addresses are supported.')).fontSize(14).fontColor($r('app.color.muted'))
         if (this.draftWarning) { Text(this.t('HTTP 明文连接：登录信息和内容不会加密传输。','Plaintext HTTP connection: sign-in information and content are sent without encryption.')).fontSize(14).fontColor($r('app.color.caution')) }
-        TextInput({ text:this.name, placeholder:this.t('显示名（可选）','Display name (optional)') }).maxLength(128).onChange((v:string) => { this.name = v; })
-        this.action(this.t('保存地址','Save address'), () => this.run(async (core:Connector) => { const s = await core.add(this.url,this.name); this.go('details',s.id); this.name = s.name; }),true,!!this.url.trim())
+        Text(this.t('显示名称（可选）','Display name (optional)')).fontSize(14).fontColor($r('app.color.muted'))
+        TextInput({ text:this.name, placeholder:this.t('显示名称（可选）','Display name (optional)') }).maxLength(192).width('100%')
+          .accessibilityText(this.t('显示名称（可选）','Display name (optional)')).onChange((v:string) => { this.name = v; })
+        this.action(this.t('保存地址','Save address'), () => this.saveServer(),true,!!this.url.trim())
       }.alignItems(HorizontalAlign.Start).width('100%')
     } else if (this.screen === 'inboxes') {
       Column({space:12}) {
@@ -377,20 +458,27 @@ if (this.reveal) { Text(row.url).fontSize(14).fontColor($r('app.color.muted')).m
   }
   build() {
     Column() {
-      Row({ space: 12 }) {
-        Text('NarraFork').fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)
-        if (this.screen !== 'home') {
-          this.action(this.screen === 'web' ? this.t('关闭原页','Close site') : this.t('返回','Back'),() => this.back())
-        }
-        if (this.screen !== 'global') this.action(this.t('设置','Settings'), () => this.go('global'),false,this.phase === 'ready')
-      }.backgroundColor($r('app.color.surface')).width('100%').padding(14)
-      Divider().color($r('app.color.rule'))
+      if (this.screen !== 'management' || this.phase !== 'ready') {
+        Row({ space: 12 }) {
+          Text('NarraFork').fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)
+          if (this.screen !== 'home') {
+            this.action(this.screen === 'web' ? this.t('关闭原页','Close site') : this.t('返回','Back'),() => this.back())
+          }
+          if (this.screen === 'home' && this.managerAvailable) this.action(this.t('工作台','Workbench'), () => this.go('management'),true,this.phase === 'ready')
+          if (this.screen !== 'global') this.action(this.t('设置','Settings'), () => this.go('global'),false,this.phase === 'ready')
+        }.backgroundColor($r('app.color.surface')).width('100%').padding(14)
+        Divider().color($r('app.color.rule'))
+      }
       if (this.message) { Text(this.message).fontSize(14).fontColor($r('app.color.caution')).padding(10) }
       if (this.phase !== 'ready') {
         Column({space:16}) {
           Text(this.phase === 'loading' ? this.t('正在读取本机配置…','Opening local settings…') : this.t('本机数据未打开，未连接任何服务器。','Local data could not be opened. No server was connected.')).fontColor($r('app.color.muted'))
           if (this.phase === 'failed') { this.action(this.t('重试','Retry'),() => this.initialize()) }
         }.padding(24)
+      } else if (this.screen === 'management' && this.managerAvailable) {
+        ManagementPage({ onNavigate: (page: string, id: string): void => { this.mobileNavigate(page,id); },
+          onFallback: (): void => this.fallbackManagement(), onBackHome: (): void => this.go('home'),
+          onRegisterBack: (handler: (() => void) | null): void => { this.managementBack = handler; } })
       } else if (this.screen === 'web' && this.online && this.reveal) {
         ServerWebPane({ serverId:this.online.id,profile:this.online.profile,mountUrl:this.online.url,connected:this.online.selected })
       } else {

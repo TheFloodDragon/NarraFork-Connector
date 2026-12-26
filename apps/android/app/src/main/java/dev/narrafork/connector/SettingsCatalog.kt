@@ -19,7 +19,7 @@ internal data class SettingsCapabilities(
             nativeMessageBackground = true,
             nativeMessageNotifications = true,
             keyboardShortcuts = false,
-            restoreLayout = !bundledBrowser,
+            restoreLayout = true,
             parallelPanes = !bundledBrowser && wideLayout,
         )
     }
@@ -69,7 +69,7 @@ internal object SettingsCatalog {
             device("restoreSelected", "启动时恢复已选服务器", "Restore selected servers on startup"),
         ),
         SettingsGroup.WORKSPACE to listOf(
-            device("restoreLayout", "启动时恢复窗口布局", "Restore window layout on startup"),
+            device("restoreLayout", "重启时恢复网页标签页", "Restore site tabs on startup"),
             device("maxPanes", "同时可见的并排窗格上限", "Maximum simultaneously visible side-by-side panes", Display.PANES),
             device("shortcutMode", "键盘快捷键", "Keyboard shortcuts", Display.SHORTCUT),
             device("preloadWebPage", "预加载网页", "Preload web pages"),

@@ -168,6 +168,25 @@ class EmbeddedAuditTests(unittest.TestCase):
                     declarations.append((module, name.text))
         self.assertEqual(declarations, [("app", "NarraFork Connector")])
 
+    def test_embedded_engine_has_two_non_exported_profile_slots(self):
+        android = "{http://schemas.android.com/apk/res/android}"
+        app = ElementTree.parse(MODULE / "src/main/AndroidManifest.xml").find("application")
+        declarations = {node.get(android + "name"): node for node in app if node.tag in {"activity", "service", "receiver"}}
+        expected = {
+            "activity": (".EmbeddedBrowserActivity", ".EmbeddedBrowserActivity1"),
+            "service": (".EmbeddedPageBindingService", ".EmbeddedPageBindingService1"),
+            "receiver": (".EmbeddedBrowserControlReceiver", ".EmbeddedBrowserControlReceiver1"),
+        }
+        for kind, names in expected.items():
+            for slot, name in enumerate(names):
+                node = declarations[name]
+                self.assertEqual(node.tag, kind)
+                self.assertEqual(node.get(android + "exported"), "false")
+                self.assertEqual(node.get(android + "process"), f":embeddedbrowser{slot}")
+                self.assertEqual(node.get(android + "permission"), "${applicationId}.permission.ENGINE_CONTROL")
+        edition = (MODULE / "src/main/java/dev/narrafork/connector/BundledBrowserEdition.kt").read_text(encoding="utf-8")
+        self.assertIn("const val MAX_SERVERS = EmbeddedBrowserSlots.COUNT", edition)
+
     def test_baseline_reuses_the_ordinary_application_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "package.txt"

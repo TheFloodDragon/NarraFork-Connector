@@ -14,6 +14,7 @@ fn release_origin_contains_only_known_manager_assets() {
     }
     let allowed: std::collections::BTreeSet<String> = [
         "index.html",
+        "mobile-host.js",
         "model.js",
         "network.js",
         "panes.js",

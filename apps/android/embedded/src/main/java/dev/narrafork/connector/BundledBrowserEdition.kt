@@ -12,6 +12,7 @@ import android.widget.ScrollView
 internal object BrowserEdition {
     const val bundled = true
     const val label = "NarraFork Connector"
+    const val MAX_SERVERS = EmbeddedBrowserSlots.COUNT
     private var nextOwner = 0L
     private var owner = 0L
     private var prepared: HostProxy? = null
@@ -38,20 +39,34 @@ internal object BrowserEdition {
         activity.hasWindowFocus() && EmbeddedPageOwner.unlocked(activity)
 
     fun beginPage(activity: Activity, token: String, mode: WebBackgroundMode, warm: Boolean,
-                  onReady: () -> Unit, onEnded: () -> Unit, onDenied: () -> Unit) =
-        EmbeddedPageBinding.begin(activity, token, mode, warm, onReady, onEnded, onDenied)
+                  onReady: () -> Unit, onEnded: () -> Unit, onDenied: () -> Unit,
+                  profile: String? = null, onRegisteredPage: (String) -> Unit = {},
+                  onTabs: (List<String>, String?) -> Unit = { _, _ -> }) =
+        EmbeddedPageBinding.begin(activity, token, mode, warm, onReady, onEnded, onDenied, profile, onRegisteredPage, onTabs)
     fun holdsPageGrant(token: String): Boolean = EmbeddedPageBinding.holdsGrant(token)
-    fun pageEngineIdle(context: Context): Boolean = EmbeddedBrowserHost.isIdle(context)
+    fun pageEngineIdle(context: Context): Boolean = EmbeddedProfiles.hasAvailableSlot(context)
     fun updatePage(token: String, mode: WebBackgroundMode, warm: Boolean) = EmbeddedPageBinding.update(token, mode, warm)
     fun open(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy): Boolean =
         prepared == proxy && visible(activity) && EmbeddedBrowserHost.open(activity, server, servers, proxy)
 
-    fun stage(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy, token: String): Boolean =
+    fun stage(activity: Activity, server: Server, servers: List<Server>, proxy: HostProxy, token: String,
+              target: String? = null, restoreTabs: List<String> = emptyList(), selected: String? = null): Boolean =
         prepared == proxy && !activity.isDestroyed && !activity.isFinishing && EmbeddedPageOwner.unlocked(activity) &&
-            EmbeddedBrowserHost.stage(activity, server, servers, proxy, token)
+            EmbeddedBrowserHost.stage(activity, server, servers, proxy, token, target, restoreTabs, selected)
 
-    fun present(activity: Activity, token: String): Boolean =
-        visible(activity) && EmbeddedBrowserHost.present(activity, token)
+    fun present(activity: Activity, token: String, newTab: Boolean = false, target: String? = null,
+                tabId: String? = null): Boolean =
+        visible(activity) && EmbeddedBrowserHost.present(activity, token, newTab, target, tabId)
+
+    fun closeTab(activity: Activity, token: String, tabId: String): Boolean =
+        activity is MainActivity && activity.canRequestWeb && !activity.isDestroyed && !activity.isFinishing &&
+            EmbeddedPageOwner.unlocked(activity) && EmbeddedPageBinding.holdsGrant(token) &&
+            EmbeddedPageBinding.closeTab(token, tabId)
+
+    fun updateMounts(activity: Activity, token: String, servers: List<Server>): Boolean =
+        activity is MainActivity && !activity.isDestroyed && !activity.isFinishing &&
+            EmbeddedPageOwner.unlocked(activity) && EmbeddedPageBinding.holdsGrant(token) &&
+            EmbeddedPageBinding.updateMounts(token, servers)
 
     fun stopTask(context: Context, token: String) = EmbeddedBrowserHost.stopTask(context, token)
 

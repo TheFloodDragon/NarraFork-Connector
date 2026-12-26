@@ -12,6 +12,18 @@ test('only the exact bundled top-level document may acquire the native client',(
   for(const url of ['http://tauri.localhost/','https://tauri.localhost/app','https://tauri.localhost/?ticket','https://tauri.localhost/#state','file:///index.html','https://nf.invalid/index.html','https://tauri.localhost:81/'])assert.equal(m.trustedInvoke(host(url)),null);
   assert.equal(m.trustedInvoke(host('https://tauri.localhost/',false)),null);
 });
+test('mobile edition capabilities, home routing and native navigation stay explicit and scoped',async()=>{
+  const requests=[],client=m.client(async(_,args)=>{requests.push(args.request);return {ok:true,data:args.request.op==='edition'?{standalone:false,mobile:{platform:'android',web:true,tabs:true,downloads:true,nativeNavigation:true}}:null};});
+  assert.deepEqual(await client('edition'),{standalone:false,mobile:{platform:'android',web:true,tabs:true,downloads:true,nativeNavigation:true}});
+  await client('mobile.navigate',{page:'home'});await client('mobile.navigate',{page:'settings'});await client('mobile.navigate',{page:'auth',serverId:A});
+  assert.deepEqual(requests.slice(1),[{op:'mobile.navigate',page:'home'},{op:'mobile.navigate',page:'settings'},{op:'mobile.navigate',page:'auth',serverId:A}]);
+  for(const args of [{},{page:7},{page:'reader'},{page:'home',serverId:A},{page:'settings',serverId:'bad'},{page:'management',serverId:A,hostPath:'/tmp'}])
+    await assert.rejects(client('mobile.navigate',args));
+  await assert.rejects(client('mobile.navigate',{page:'other'}),{code:'operationNotAllowed'});
+  assert.deepEqual(m.edition({standalone:false,mobile:{platform:'harmony',web:false,tabs:false,downloads:false,nativeNavigation:true}}),
+    {standalone:false,mobile:{platform:'harmony',web:false,tabs:false,downloads:false,nativeNavigation:true}});
+  assert.throws(()=>m.edition({standalone:false,mobile:{platform:'android',web:true,tabs:false,downloads:false,nativeNavigation:'true'}}),{code:'invalidCoreReply'});
+});
 test('native DTO stays nested, no arbitrary bridge, secrets or native lifecycle/cleanup',async()=>{
   const calls=[];const f=m.client(async(cmd,args)=>{calls.push({cmd,args});return {ok:true,data:[]};});
   assert.deepEqual(await f('panes'),[]);assert.deepEqual(calls,[{cmd:'connector',args:{request:{op:'panes'}}}]);

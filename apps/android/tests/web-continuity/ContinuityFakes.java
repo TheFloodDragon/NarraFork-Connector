@@ -49,11 +49,18 @@ public final class ContinuityFakes {
     static final Map<WebView, Boolean> audioMuted = new IdentityHashMap<>();
     static final Set<WebView> renderingPaused = Collections.newSetFromMap(new IdentityHashMap<>());
     static boolean restoreLayout;
+    static boolean includeSecond, includeNested, managerBridge;
+    static WebView manager;
+    static WebViewCompat.WebMessageListener receiver;
+    static final String MANAGER = "https://appassets.androidplatform.net/assets/ui/index.html";
+    static final List<String> locations = new ArrayList<>();
     static int paneLimit;
     static final List<String> operations = new ArrayList<>();
 
     static void reset() {
         restoreLayout = false; paneLimit = 2;
+        includeSecond = includeNested = managerBridge = false;
+        manager = null; receiver = null; locations.clear();
         multi = selected = true; deferList = deferNetwork = preloadEnabled = false; backgroundMode = null;
         pendingOpen = pendingList = pendingNetwork = null; pendingOpenRecord = null;
         opens = disconnects = logouts = 0;
@@ -65,7 +72,10 @@ public final class ContinuityFakes {
     static JSONObject record2() throws Exception { return record(ID2, PROFILE2, NAME2, URL2); }
     static JSONObject record(String id, String profile, String name, String url) throws Exception {
         return new JSONObject().put("id", id).put("profile", profile).put("name", name).put("url", url)
-                .put("authEpoch", 7).put("selected", selected).put("userId", nativeAccount ? "fixture-user" : JSONObject.NULL).put("cleanup", JSONObject.NULL);
+                .put("authEpoch", 7).put("selected", selected).put("userId", nativeAccount ? "fixture-user" : JSONObject.NULL).put("cleanup", JSONObject.NULL)
+                .put("loginMode", nativeAccount ? "native" : "web")
+                .put("loginState", !selected ? "disconnected" : nativeAccount ? "verified" : "webUnknown")
+                .put("verifiedAt", nativeAccount ? 1700000000000L : JSONObject.NULL);
     }
     static JSONObject ok(Object value) throws Exception { return new JSONObject().put("ok", true).put("data", value); }
     static void releaseOpen() throws Exception {
@@ -76,7 +86,13 @@ public final class ContinuityFakes {
     static void releaseList() throws Exception {
         assertNotNull("resume should be waiting for list revalidation", pendingList);
         Function1<JSONObject,Unit> list = pendingList; pendingList = null; deferList = false;
-        list.invoke(ok(new JSONArray().put(record())));
+        list.invoke(ok(records()));
+    }
+    private static JSONArray records() throws Exception {
+        JSONArray values = new JSONArray().put(record());
+        if (includeSecond) values.put(record2());
+        if (includeNested) values.put(record("3123456789abcdef0123456789abcdef", "cbcdef0123456789abcdef0123456789", "Nested", URL+"child/"));
+        return values;
     }
     static void releaseNetwork() throws Exception {
         assertNotNull("resume should be waiting for network revalidation", pendingNetwork);
@@ -91,6 +107,7 @@ public final class ContinuityFakes {
         JSONObject settings = new JSONObject();
         if (backgroundMode != null) settings.put("backgroundWebRendering", new JSONObject().put("value", backgroundMode));
         if (preloadEnabled) settings.put("preloadWebPage", new JSONObject().put("value", true));
+        settings.put("systemNotifications", new JSONObject().put("value", nativeAccount));
         settings.put("restoreLayout", new JSONObject().put("value", restoreLayout));
         settings.put("maxPanes", new JSONObject().put("value", paneLimit));
         for (String key : List.of("theme", "language")) {
@@ -109,7 +126,12 @@ public final class ContinuityFakes {
             assertNotEquals("service.decision",req.getString("op"));
             respond(req, done);
         }
-        @Implementation protected void nativeRequest(JSONObject req, Function1<JSONObject,Unit> done) throws Exception { respond(req, done); }
+        @Implementation protected void nativeRequest(JSONObject req, kotlin.jvm.functions.Function0<Boolean> maySubmit,
+                Function1<JSONObject,Unit> done) throws Exception {
+            if (maySubmit != null && !maySubmit.invoke()) {
+                done.invoke(new JSONObject().put("ok",false).put("error","decisionCancelled"));
+            } else respond(req, done);
+        }
         private void respond(JSONObject req, Function1<JSONObject,Unit> done) throws Exception {
             String op = req.getString("op"); operations.add(op);
             switch(op) {
@@ -120,7 +142,7 @@ public final class ContinuityFakes {
                     pendingOpenRecord = ID.equals(id) ? record() : record2(); return;
                 case "list":
                     if (deferList) { assertNull(pendingList); pendingList = done; }
-                    else done.invoke(ok(new JSONArray().put(record()))); return;
+                    else done.invoke(ok(records())); return;
                 case "network.get":
                     if (deferNetwork) { assertNull(pendingNetwork); pendingNetwork = done; }
                     else done.invoke(networkReply()); return;
@@ -154,7 +176,7 @@ public final class ContinuityFakes {
     public static class Features {
         @Implementation protected static boolean isFeatureSupported(String key) {
             return WebViewFeature.PROXY_OVERRIDE.equals(key) || WebViewFeature.MUTE_AUDIO.equals(key) ||
-                    (multi && WebViewFeature.MULTI_PROFILE.equals(key));
+                    (managerBridge && WebViewFeature.WEB_MESSAGE_LISTENER.equals(key)) || (multi && WebViewFeature.MULTI_PROFILE.equals(key));
         }
     }
     @Implements(value=ProxyController.class, isInAndroidSdk=false)
@@ -166,8 +188,29 @@ public final class ContinuityFakes {
             };
         }
     }
+    // The offline WebKit jar has no AndroidX Core Pair. Verify registration but do not
+    // resolve or claim to load APK assets in the framework-only bridge test.
+    @Implements(value=androidx.webkit.WebViewAssetLoader.Builder.class, isInAndroidSdk=false)
+    public static class ManagerLoader {
+        @RealObject androidx.webkit.WebViewAssetLoader.Builder builder;
+        @Implementation protected androidx.webkit.WebViewAssetLoader.Builder addPathHandler(String path,
+                androidx.webkit.WebViewAssetLoader.PathHandler handler) {
+            assertEquals("/assets/",path);
+            assertTrue(handler instanceof androidx.webkit.WebViewAssetLoader.AssetsPathHandler);
+            return builder;
+        }
+    }
     @Implements(value=WebViewCompat.class, isInAndroidSdk=false)
     public static class Profiles {
+        @Implementation protected static void addWebMessageListener(WebView view, String name, Set<String> origins,
+                WebViewCompat.WebMessageListener listener) {
+            assertTrue(managerBridge); assertEquals("NFMobileTransport", name);
+            assertEquals(Set.of("https://appassets.androidplatform.net"), origins);
+            assertFalse(profiles.containsKey(view)); manager = view; receiver = listener;
+        }
+        @Implementation protected static void removeWebMessageListener(WebView view, String name) {
+            if (view == manager) { manager = null; receiver = null; }
+        }
         @Implementation protected static void setProfile(WebView view, String name) {
             assertTrue(multi); assertTrue(PROFILE.equals(name) || PROFILE2.equals(name) || name.matches("nf_share_[0-9a-f]{32}"));
             assertFalse(profiles.containsKey(view));
@@ -210,10 +253,14 @@ public final class ContinuityFakes {
         @Implementation public void onPause() { renderingPaused.add(web); }
         @Implementation public void onResume() { renderingPaused.remove(web); }
         @Implementation @Override protected void loadUrl(String url, Map<String,String> headers) {
-            assertTrue(URL.equals(url) || URL2.equals(url));
+            if (MANAGER.equals(url)) {
+                assertSame(manager, web); assertNotNull(receiver); super.loadUrl(url, headers); return;
+            }
+            assertTrue(url, url.startsWith(URL) || url.startsWith(URL2));
+            locations.add(url);
             Profile profile = profiles.get(web);
             assertNotNull("navigation without an isolated profile", profile);
-            assertEquals(URL.equals(url) ? PROFILE : PROFILE2, profile.getName());
+            assertEquals(url.startsWith(URL) ? PROFILE : PROFILE2, profile.getName());
             MainActivity activity = (MainActivity)web.getContext();
             assertTrue("navigation without a validated WebView route", activity.getWebNetworkReady$main());
             loads.add(web); loadWhileBackground.add(!activity.getReady$main());

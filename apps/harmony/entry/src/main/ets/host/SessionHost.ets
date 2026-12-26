@@ -101,7 +101,11 @@ class SessionHost {
       this.core = core;
       this.context = ctx;
       await this.subscribe(generation);
-      try { await this.recheck(); } catch { this.obscure(); }
+      if (generation !== this.generation || this.core !== core) throw new Error('HOST_CLOSED');
+      try { await this.recheck(); } catch {
+        if (generation === this.generation && this.core === core) this.obscure();
+      }
+      if (generation !== this.generation || this.core !== core) throw new Error('HOST_CLOSED');
       return core;
     } catch (err) { if (this.core === core) this.core = null; await core.stop(); throw new Error('HOST_UNAVAILABLE'); }
   }

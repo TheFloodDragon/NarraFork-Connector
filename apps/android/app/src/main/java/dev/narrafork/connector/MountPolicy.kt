@@ -28,10 +28,10 @@ internal class MountPolicy private constructor(private val root: URI) {
 
     /** A confirmed hand-off must never hand the current or another configured account to Android. */
     fun externalBrowserUrl(target: String, neighbours: Collection<MountPolicy>): URI? {
-        val uri = secureUri(target) ?: return null
+        val uri = networkUri(target) ?: return null
         if (classify(target, neighbours) != LinkKind.EXTERNAL || neighbours.any { it.sameOrigin(uri) }) return null
         // A native sign-in continuation may contain these, but it stays inside its original partition.
-        if (listOf(uri.query, uri.fragment).any { value -> value != null && privateParameter.containsMatchIn(value) }) return null
+        if (sensitive(uri) || identityRoute(uri)) return null
         return uri
     }
 
@@ -47,6 +47,40 @@ internal class MountPolicy private constructor(private val root: URI) {
         private val ambiguous = Regex("%(?:2f|5c|2e|25|00|3b|3f|23)", RegexOption.IGNORE_CASE)
         private val privateParameter = Regex("(?:^|[?&;])(?:code|state|ticket|token|access_token|id_token|refresh_token|authorization|password|secret|session|api_key)=", RegexOption.IGNORE_CASE)
 
+        private fun sensitive(uri: URI) = listOfNotNull(uri.query, uri.fragment).any {
+            privateParameter.containsMatchIn(it) || '%' in it && Regex("%[a-fA-F0-9]{2}").containsMatchIn(it)
+        }
+        private fun identityRoute(uri: URI) = identityRoute(uri.path.lowercase(Locale.ROOT))
+        private fun identityRoute(path: String) = path.split('/').any {
+            it in setOf("oauth", "oauth2", "authorize", "login", "logout", "signin", "sso", "callback", "auth")
+        }
+
+        /** A registered target is never external, even if its server is disconnected. */
+        fun registeredMount(target: String, mounts: Collection<String>): String? {
+            val uri = networkUri(target) ?: return null
+            return mounts.mapNotNull { raw ->
+                val candidate = parse(raw) ?: return@mapNotNull null
+                if (candidate.sameOrigin(uri) && candidate.contains(uri)) raw to candidate.prefix.length else null
+            }.maxByOrNull { it.second }?.first
+        }
+
+        /** Only ordinary first-party documents may cross to a new site binding. */
+        fun siteLink(mount: String, target: String, mounts: Collection<String>): Boolean {
+            val uri = networkUri(target) ?: return false
+            val owner = parse(mount) ?: return false
+            if (registeredMount(target, mounts) != mount || owner.classify(target) != LinkKind.OWN || sensitive(uri)) return false
+            val path = uri.path.removePrefix(owner.prefix).lowercase(Locale.ROOT)
+            return path.substringBefore('/') !in setOf("api", "assets", "static", "download") && !identityRoute(path)
+        }
+
+        /** An unrelated host or sibling path cannot change what the current document owns. */
+        fun nestedMounts(mount: String, mounts: Collection<String>): Set<String> {
+            val owner = parse(mount) ?: return emptySet()
+            return mounts.filterTo(mutableSetOf()) { other ->
+                val candidate = parse(other) ?: return@filterTo false
+                candidate.prefix.length > owner.prefix.length && owner.sameOrigin(candidate.root) && owner.contains(candidate.root)
+            }
+        }
         /** External identity providers remain HTTPS-only. */
         fun secureUri(s: String): URI? = networkUri(s)?.takeIf { it.scheme.equals("https", true) }
 

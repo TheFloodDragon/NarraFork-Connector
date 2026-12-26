@@ -21,6 +21,7 @@ fn stage_ui() -> Result<(), Box<dyn std::error::Error>> {
     };
     for name in [
         "index.html",
+        "mobile-host.js",
         "model.js",
         "network.js",
         "panes.js",

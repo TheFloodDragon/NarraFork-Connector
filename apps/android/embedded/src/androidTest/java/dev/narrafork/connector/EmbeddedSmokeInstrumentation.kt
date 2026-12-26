@@ -21,7 +21,7 @@ import org.json.JSONObject
 
 /**
  * Real installed-app tests on API 28. The test/manager process serves synthetic documents while each
- * Gecko runtime lives in a newly started :embeddedbrowser process. No GeckoSession, evaluateJS,
+ * Gecko runtime lives in an independently started embeddedbrowser slot process. No GeckoSession, evaluateJS,
  * injected script, or native page bridge is present in this test APK. Every required case is fatal
  * on failure; the final marker is emitted only after all cases and cleanup have passed.
  */
@@ -284,11 +284,14 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
                 result = callback.poll()
                 result != null
             }
-            requireSmoke(result == false, "clear_b_did_not_refuse_active_other_profile")
-            requireSmoke(profileDirectory(b.profile).isDirectory, "clear_b_deleted_while_a_owned_runtime")
+            requireSmoke(result == true && !profileDirectory(b.profile).exists(), "inactive_b_profile_not_cleared")
+            requireSmoke(profileDirectory(a.profile).isDirectory, "clear_b_deleted_active_a")
         }
         completed.add("clear_other_live")
         step("lifecycle.close_old_a_generation") { closeBrowser() }
+        // B was just cleared while A retained its runtime. Verify the empty profile and
+        // seed it again so clearing A below still has to preserve B's persistent login.
+        runStorage("lifecycle.b_empty_after_clear", b, "/nf-b/", null, "marker-b", "cache-b", "cache-b", 1, proxy)
         step("lifecycle.old_nonce_cannot_close_new_a_generation") {
             val stage = requireNotNull(fixture).begin("/nf-a/", storage = true)
             launch(a, proxy)
@@ -298,7 +301,8 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
             validatePage(stage, page)
             validateStorage(page.getJSONObject("storage").getJSONObject("before"), "marker-active")
             validateStorage(page.getJSONObject("storage").getJSONObject("after"), "marker-active")
-            val stale = Intent(targetContext, EmbeddedBrowserControlReceiver::class.java)
+            val slot = requireNotNull(EmbeddedProfiles.slotFor(targetContext, next.server.profile, next.nonce))
+            val stale = Intent(targetContext, EmbeddedBrowserSlots.receiver(slot))
                 .setAction(targetContext.packageName + ".embedded.CLOSE")
                 .putExtra("profile", oldLaunch.server.profile).putExtra("nonce", oldLaunch.nonce)
             onMain { targetContext.sendBroadcast(stale, targetContext.packageName + ".permission.ENGINE_CONTROL") }
@@ -620,7 +624,9 @@ class EmbeddedSmokeInstrumentation : Instrumentation() {
     private fun browserProcesses(): List<ActivityManager.RunningAppProcessInfo> {
         val manager = targetContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         return manager.runningAppProcesses.orEmpty().filter {
-            it.uid == Process.myUid() && it.processName == targetContext.packageName + ":embeddedbrowser"
+            it.uid == Process.myUid() && it.processName in (0 until EmbeddedBrowserSlots.COUNT).map { slot ->
+                EmbeddedBrowserSlots.processName(targetContext, slot)
+            }
         }
     }
     private fun managerHasNoRuntime() {

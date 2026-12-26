@@ -6,9 +6,27 @@
 )
 . (Join-Path $PSScriptRoot 'build-native-tools.ps1')
 . (Join-Path $PSScriptRoot 'build-hap-verify.ps1')
+function Get-SourceCheckPython {
+    foreach ($name in @('python.exe','python3.exe','python','python3')) {
+        $command = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($command) { return $command.Source }
+    }
+    throw '[source] Python 3 is required for Harmony source and UI asset checks.'
+}
+function Invoke-HarmonySourceChecker {
+    $python = Get-SourceCheckPython
+    & $python -B (Join-Path $PSScriptRoot 'check-host-source.py')
+    if ($LASTEXITCODE -ne 0) { throw '[source] Harmony source checker failed.' }
+}
+function Invoke-UiAssetSourceCheck {
+    $python = Get-SourceCheckPython
+    & $python -B (Join-Path $PSScriptRoot 'ui_assets.py') --source-only
+    if ($LASTEXITCODE -ne 0) { throw '[ui-assets] Harmony UI asset source check failed.' }
+}
 Push-Location $Harmony
 $lock = $null
 try {
+    Invoke-UiAssetSourceCheck
     $output = Join-Path $Harmony 'build/artifacts'; $flavor = $Mode.ToLowerInvariant()
     $base = Join-Path $output "entry-release-arm64-$flavor"
     if ($Mode -ne 'Preflight') {
@@ -30,7 +48,13 @@ try {
     $notice = Join-Path $Harmony 'entry/src/main/resources/rawfile/THIRD-PARTY-NOTICES.txt'
     if ($Mode -ne 'Preflight' -and (-not (Test-Path -LiteralPath $notice -PathType Leaf) -or (Get-Item -LiteralPath $notice).Length -eq 0)) { $blocks += '[notices] Supply the generated, reviewed THIRD-PARTY-NOTICES.txt before building a release.' }
     if ($blocks.Count) { throw ($blocks -join [Environment]::NewLine) }
-    if ($Mode -eq 'Preflight') { Write-Host '[preflight] Build prerequisites present. No HAP, signing or installation checked.'; return }
+    if ($Mode -eq 'Preflight') {
+        Invoke-HarmonySourceChecker
+        Write-Host '[preflight] Build prerequisites present. No HAP, signing or installation checked.'
+        return
+    }
+    & (Join-Path $PSScriptRoot 'stage-ui.ps1')
+    Invoke-HarmonySourceChecker
     & (Join-Path $PSScriptRoot 'build-native.ps1') -Mode Build
     # No credentials or signing options are passed. Only the already configured external signer is used by Hvigor.
     $locked = (Get-FileHash -LiteralPath $ohLock -Algorithm SHA256).Hash

@@ -503,7 +503,7 @@ def main():
             # A successful test must leave no engine process or lock owner behind.
             processes = adb_command('shell', 'ps', '-A').stdout
             (out / 'processes-after.txt').write_text(processes, encoding='utf-8')
-            if PACKAGE + ':embeddedbrowser' in processes:
+            if any(PACKAGE + f':embeddedbrowser{slot}' in processes for slot in range(2)):
                 raise RuntimeError('Browser process survived successful instrumentation cleanup')
             crashes = adb_command('logcat', '-b', 'crash', '-d', check=False).stdout
             (out / 'crash.txt').write_text(crashes, encoding='utf-8')

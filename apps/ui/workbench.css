@@ -100,7 +100,7 @@ h2,h3,h4,p {overflow-wrap:anywhere}
 .empty-directory strong {color:var(--ink);font-weight:590}.empty-directory p {margin:0;font-size:.83rem}
 .tag {display:inline-flex;align-items:center;gap:.3rem;padding:.1rem .42rem;border-radius:4px;background:var(--inset);color:var(--muted);font-size:.77rem;line-height:1.55;overflow-wrap:anywhere}
 .tag.selected {background:var(--selected-soft);color:var(--selected)}.tag.pending {background:var(--warn-soft);color:var(--warn)}
-.overview-stats {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:0 0 1.1rem;border:1px solid var(--line);border-radius:9px;background:var(--surface);padding:.53rem .48rem}
+.overview-stats {display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);margin:0 0 1.1rem;border:1px solid var(--line);border-radius:9px;background:var(--surface);padding:.53rem .48rem}
 .overview-stat {display:flex;flex-direction:row-reverse;align-items:baseline;justify-content:flex-end;gap:.55rem;padding:.28rem .85rem;min-width:0}
 .overview-stat+.overview-stat {border-inline-start:1px solid var(--line)}.overview-stat dd {margin:0;font-weight:660;font-size:1.55rem;font-variant-numeric:tabular-nums}.overview-stat dt {font-size:.8rem;color:var(--muted);overflow-wrap:anywhere}
 .workbench-grid {display:grid;grid-template-columns:minmax(0,1.85fr) minmax(13rem,1fr);gap:1rem;align-items:start;margin-top:1.1rem}.workbench-grid>.section {margin:0}
@@ -181,4 +181,47 @@ button[data-moving=true] {opacity:.6}.changing #page-body {animation:swap var(--
   :root[data-edition=standalone] .mobile-nav {grid-template-columns:repeat(3,minmax(0,1fr))}
   .hosted-service {padding:.75rem}.hosted-bindings {grid-template-columns:minmax(0,1fr)}
   .hosted-url-row {flex-wrap:wrap}.hosted-url-row>.subtle {flex-basis:100%}.hosted-url-row input {font-size:.78rem}
+}
+
+/* Mobile editions use compact cards and an explicit tab manager instead of a squeezed table. */
+.mobile-directory,.mobile-tab-manager {margin-top:1rem}
+.mobile-directory>.section-head {align-items:flex-start}
+.mobile-directory-search {flex:none}
+.mobile-server-cards {display:grid;grid-template-columns:minmax(0,1fr);gap:.65rem}
+.mobile-server-card {display:grid;align-content:start;gap:.54rem;padding:.82rem;min-width:0}
+.mobile-server-head {display:flex;align-items:flex-start;justify-content:space-between;gap:.55rem;min-width:0}
+.mobile-server-identity {min-width:0;flex:1}
+.mobile-server-title {display:inline-flex;align-items:center;gap:.48rem;max-width:100%;min-height:2rem;font-size:1rem;font-weight:660;text-align:start;overflow-wrap:anywhere}
+.mobile-server-title:hover {color:var(--teal)}
+.mobile-server-url,.mobile-server-login-mode {display:block;color:var(--muted);font-size:.78rem;overflow-wrap:anywhere;word-break:break-word}
+.mobile-server-account {display:flex;align-items:flex-start;gap:.45rem;font-size:.87rem;overflow-wrap:anywhere}
+.mobile-server-account .icon {margin-top:.16rem;width:.96rem;height:.96rem}
+.mobile-server-actions {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));margin-top:.18rem}
+.mobile-server-actions .btn {min-width:0;overflow-wrap:anywhere}
+.mobile-server-actions .btn.primary {grid-column:1/-1}
+.mobile-tab-list {display:grid;gap:.5rem}
+.mobile-tab-row {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:.65rem;padding:.68rem .72rem;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);min-width:0}
+.mobile-tab-summary {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:.3rem .55rem;min-width:0}
+.mobile-tab-name {min-width:0;font-size:.91rem;font-weight:620;overflow-wrap:anywhere}
+.mobile-tab-url {grid-column:1/-1;color:var(--muted);font-size:.77rem;overflow-wrap:anywhere;word-break:break-word}
+.mobile-tab-actions {flex:none}
+.mobile-tab-actions .btn {min-height:2.1rem;padding:.34rem .56rem;font-size:.8rem}
+.mobile-tab-hint {margin:.7rem 0 0}
+@media (min-width:48rem) {
+  .mobile-server-cards {grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem}
+  .mobile-server-card {padding:.9rem}
+}
+@media (min-width:82rem) {
+  .mobile-server-cards {grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media (max-width:30rem) {
+  .mobile-tab-row {grid-template-columns:minmax(0,1fr);gap:.45rem}
+  .mobile-tab-actions {justify-content:flex-start}
+  .mobile-server-actions {grid-template-columns:minmax(0,1fr)}
+  .mobile-server-actions .btn.primary {grid-column:auto}
+  .mobile-directory-search {width:100%}
+}
+
+@media (min-width:30.01rem) {
+  .mobile-server-actions .btn:last-child {grid-column:1/-1}
 }

@@ -1,6 +1,7 @@
-"""Offline API 28 ordinary-edition web continuity regression; no SDK or engine traffic.
+"""Offline API 28 web continuity and bundled manager regressions; no SDK or engine traffic.
 
 Usage: python apps/android/tests/web-continuity/run.py --jdk JDK17 --libs COMPILE_ONLY --robo-libs ROBO_LIBS
+For the Gecko manager contract, add --bundled --host-jar PATH_TO_EMBEDDED_HOST_TESTS_JAR.
 Defaults use the local app/build/compile-only and app/build/ui-sandbox/libs caches. --libs is
 as in ../check-host.py plus android-test.jar (Robolectric's API 34 compile resources). --robo-libs
 contains the flattened public org.robolectric:robolectric:4.13 runtime dependencies, including
@@ -27,8 +28,11 @@ def main():
     p.add_argument('--jdk', type=Path, help='JDK 17 home; defaults to JAVA_HOME or cached JDK')
     p.add_argument('--libs', type=Path, default=APP / 'build/compile-only')
     p.add_argument('--robo-libs', type=Path, default=APP / 'build/ui-sandbox/libs')
-    p.add_argument('--host-jar', type=Path, help='use a precompiled ordinary-edition host instead of compiling current sources')
+    p.add_argument('--host-jar', type=Path, help='use an edition-specific host built by check-host.py')
+    p.add_argument('--bundled', action='store_true', help='exercise the bundled manager using a shadow browser process')
     args = p.parse_args()
+    if args.bundled and not args.host_jar:
+        p.error('--bundled requires --host-jar from check-host.py --edition embedded')
     libs, robo = args.libs.resolve(), args.robo_libs.resolve()
     homes = sorted(libs.glob('jdk-17*'))
     jdk = args.jdk or (Path(os.environ['JAVA_HOME']) if os.environ.get('JAVA_HOME') else next(iter(homes), None))
@@ -50,7 +54,7 @@ def main():
         p.error('missing input: ' + ', '.join(missing))
     out = APP / 'build/web-continuity'
     out.mkdir(parents=True, exist_ok=True)
-    report = out / 'last-run.log'
+    report = out / ('last-bundled-run.log' if args.bundled else 'last-run.log')
     cp = lambda paths: os.pathsep.join(map(str, paths))
     # Robolectric's offline dependency properties resolve paths relative to the file, even on Windows.
     with tempfile.TemporaryDirectory(dir=out, prefix='run-') as name, report.open('w', encoding='utf-8') as log:
@@ -77,10 +81,12 @@ def main():
         print(identity); log.write(identity+'\n')
         deps = sorted(x for x in robo.glob('*.jar') if not x.name.startswith('android-all'))
         path = cp([classes, host, *runtime, *deps])
-        run([javac, '-J-Duser.language=en', '-J-Duser.country=US', '-J-Dfile.encoding=UTF-8', '-encoding', 'UTF-8', '-cp', path, '-d', classes, *sorted(HERE.glob('*.java'))], 45)
+        fixtures = sorted(f for f in HERE.glob('*.java') if args.bundled or f.name != 'BundledManagerTest.java')
+        run([javac, '-J-Duser.language=en', '-J-Duser.country=US', '-J-Dfile.encoding=UTF-8', '-encoding', 'UTF-8', '-cp', path, '-d', classes, *fixtures], 45)
+        suite = 'BundledManagerTest' if args.bundled else 'WebContinuityTest'
         run([java, '-Xmx768m', '-Dfile.encoding=UTF-8', '-Djava.io.tmpdir='+str(tmp), '-Duser.home='+str(work),
              '-Drobolectric.offline=true', '-Drobolectric-deps.properties='+str(props), '-cp', path,
-             'org.junit.runner.JUnitCore', 'dev.narrafork.connector.WebContinuityTest'], 150)
+             'org.junit.runner.JUnitCore', 'dev.narrafork.connector.' + suite], 150)
     print('Receipt:', report)
 
 

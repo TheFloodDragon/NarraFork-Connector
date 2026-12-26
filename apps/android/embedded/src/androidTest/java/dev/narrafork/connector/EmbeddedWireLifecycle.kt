@@ -197,7 +197,9 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         if (relay != null) check(docs == 1 && proxied!!.challenges.get() == 2 && proxied.reports.get() == 2 &&
             proxied.scripts.get() == 1 && relay.fault.get() == null) { "preload_bypassed_proxy" }
         check(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
-        stopped(active); bringManager()
+        waitFor("back_did_not_park_document") { managerVisible() && ownerLive(active) && !browserInTasks() }
+        main { BrowserEdition.stopTask(ctx, active.token) }
+        stopped(active)
         if (automatic) setGlobalPolicy(JSONObject().put("preloadWebPage", false))
         return JSONObject().put("start", start).put("openSiteClick", openSiteClick).put("home", homeAt).put("documentRelease", documentRelease)
             .put("documentAt", stage.firstDocumentAt.get()).put("firstRequest", firstGate.requestedAt.get())
@@ -300,19 +302,77 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             .put("fixtureEvidence", fixtureEvidence(active.pid, listOf(stage)))
     }
 
+    /** Two same-origin NF mounts, two live Gecko owners. Neither a process ID nor a
+     * tab count alone proves the document and the server's storage stayed intact. */
+    private fun twoLiveServers() {
+        request(cmd("connect", "serverId" to b.id))
+        val refreshed = ArrayBlockingQueue<Boolean>(1)
+        main { manager.reload { refreshed.offer(true) } }
+        check(refreshed.poll(30, TimeUnit.SECONDS) == true)
+        b = main { manager.servers.getValue(b.id) }
+        val (first, second) = origin.beginServerPair()
+        events.clear()
+        fun open(site: Server, stage: EmbeddedFixture.Stage, marker: String): Pair<Event, String> {
+            main { manager.open(site) }
+            val live = ready(site)
+            val gates = requireNotNull(stage.wire).gates
+            waitFor("paired_server_not_loaded") { browserVisible() && gates.getValue("hidden").requestedAt.get() > 0 }
+            gates.getValue("hidden").release()
+            val report = readReport(stage, "hidden", ::browserVisible)
+            for (key in listOf("cookie", "local", "indexed")) {
+                check(report.getJSONObject("prior").getString(key) == marker)
+                check(report.getJSONObject("saved").getString(key) == marker)
+            }
+            waitFor("paired_server_not_ready_for_switch") { gates.getValue("shown").requestedAt.get() > 0 }
+            check(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+            waitFor("paired_server_not_retained") { managerVisible() && ownerLive(live) && !browserInTasks() }
+            return live to report.getString("memory")
+        }
+        fun resume(site: Server, stage: EmbeddedFixture.Stage, live: Event, memory: String) {
+            val chip = main { site.name + ", " + manager.t("当前 · 已打开", "Current · Opened") }
+            val plain = main { site.name + ", " + manager.t("已打开", "Opened") }
+            waitFor("paired_tab_chip_not_found") {
+                main {
+                    val matches = ArrayList<View>()
+                    manager.window.decorView.findViewsWithText(matches, site.name, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+                    matches.singleOrNull { it.contentDescription?.toString() in setOf(chip, plain) }?.performClick() == true
+                }
+            }
+            waitFor("paired_tab_not_resumed") { browserVisible() && ownerLive(live) }
+            val shown = confirmShown(stage, ::browserVisible).second
+            check(shown.getString("memory") == memory && stage.count("document") == 1 && stage.count("blocked") == 0)
+            check(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+            waitFor("paired_tab_manager_return_failed") { managerVisible() && ownerLive(live) }
+        }
+        val (left, leftMemory) = open(a, first, "wire-a")
+        val (right, rightMemory) = open(b, second, "wire-b")
+        check(left.pid != right.pid && leftMemory != rightMemory && ownerLive(left) && ownerLive(right))
+        resume(a, first, left, leftMemory)
+        check(ownerLive(right))
+        clickText(main { manager.t("管理 ", "Manage ") + a.name })
+        clickText(main { manager.t("断开连接", "Disconnect") })
+        waitFor("a_disconnect_damaged_b") {
+            check(ownerLive(right))
+            processes().none { it.pid == left.pid } && main { manager.servers[a.id]?.selected == false }
+        }
+        resume(b, second, right, rightMemory)
+        main { BrowserEdition.stopTask(ctx, right.token) }
+        stopped(right)
+        selected = b
+        select(a)
+    }
+
     private fun multiTabClose(site: Server): JSONObject {
         val pair = openTabPair(site)
-        // Back on a newly opened root page closes that tab, not both live documents.
+        // Only an explicit close may remove a root tab.
         val rootsBefore = pair.root.count("document")
         clickResource("embedded_new_tab")
         waitFor("third_tab_root_missing") { pair.root.count("document") == rootsBefore + 1 && browserVisible() }
         waitForTabProgress(3, loading = false)
-        selectOverviewTab(3)
-        check(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
-        waitFor("back_closed_sibling_tabs") {
-            browserVisible() && ownerLive(pair.active) && visibleNodes("embedded_tab_select").none { isTab(it, 3) }
+        closeOverviewTab(3)
+        waitFor("explicit_close_left_wrong_tabs") {
+            overviewOpen() && ownerLive(pair.active) && overviewRows().size == 2
         }
-        ensureOverviewOpen()
         check(overviewRows().size == 2 && pair.first.count("document") == 1 && pair.second.count("document") == 1)
         selectOverviewTab(1)
         val beforeCloseA = pair.first.requests.get()
@@ -381,7 +441,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         val beforeDeniedA = pair.first.requests.get()
         val beforeDeniedB = pair.second.requests.get()
         val bindingInfo = ctx.packageManager.getServiceInfo(ComponentName(ctx, EmbeddedPageBindingService::class.java), 0)
-        check(!bindingInfo.exported && bindingInfo.processName.endsWith(":embeddedbrowser") && bindingInfo.permission == permission) {
+        check(!bindingInfo.exported && bindingInfo.processName.endsWith(":embeddedbrowser0") && bindingInfo.permission == permission) {
             "service_export_boundary_missing"
         }
         // UiAutomation.executeShellCommand on API 28 returns stdout only. Match the two
@@ -915,7 +975,11 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         }
         check(events.none { it.phase == "shutdown-timeout" && it.pid == active.pid }) { "forced_wire_shutdown" }
     }
-    private fun processes() = am.runningAppProcesses.orEmpty().filter { it.uid == Process.myUid() && it.processName == ctx.packageName + ":embeddedbrowser" }
+    private fun processes() = am.runningAppProcesses.orEmpty().filter { process ->
+        process.uid == Process.myUid() && (0 until EmbeddedBrowserSlots.COUNT).any { slot ->
+            process.processName == EmbeddedBrowserSlots.processName(ctx, slot)
+        }
+    }
     private fun livePid(event: Event) = processes().single { it.pid == event.pid }.pid
     private fun notification() = nm.activeNotifications.filter {
         it.packageName == ctx.packageName && it.notification.flags and Notification.FLAG_FOREGROUND_SERVICE != 0
@@ -999,6 +1063,9 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
     private fun newManager() {
         manager = runner.startActivitySync(managerIntent()) as MainActivity
         waitFor("manager_not_ready") { main { manager.canRequestWeb && manager.hasWindowFocus() && manager.webNetworkReady } }
+        // This suite exercises the accessible native fallback controls without depending
+        // on a particular system WebView. The shared entry has its own API 28 smoke step.
+        main { manager.useNativeHome() }
     }
     private fun managerIntent() = Intent.makeMainActivity(ComponentName(ctx, MainActivity::class.java))
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1015,7 +1082,10 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
     }
     private fun managerVisible() = automation.rootInActiveWindow?.packageName?.toString() == ctx.packageName &&
         main { manager.canRequestWeb && manager.hasWindowFocus() }
-    private fun browserInTasks() = am.appTasks.any { it.taskInfo?.topActivity?.className == EmbeddedBrowserActivity::class.java.name }
+    private fun browserClass(name: CharSequence?) = (0 until EmbeddedBrowserSlots.COUNT).any {
+        name?.toString() == EmbeddedBrowserSlots.activity(it).name
+    }
+    private fun browserInTasks() = am.appTasks.any { browserClass(it.taskInfo?.topActivity?.className) }
     private fun browserVisible() = automation.rootInActiveWindow?.packageName?.toString() == ctx.packageName &&
         browserInTasks() && main { !manager.hasWindowFocus() }
     // Gecko's virtual page contents need not be searchable through UiAutomation on API 28.
@@ -1038,6 +1108,12 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             stage.firstDocumentAt.get() > 0L
         }
         check(stage.count("document") == 1 && stage.boundRequests.get() > 0)
+        // A user-selected NF document must be a new tab, not an in-place navigation.
+        // Explicitly retire only the index, then check the renumbered document's progress.
+        ensureOverviewOpen()
+        waitFor("index_was_replaced_not_retained") { overviewRows().size == number + 1 }
+        closeOverviewTab(number)
+        waitFor("index_close_removed_document") { overviewRows().size == number }
     }
 
     private fun tapDocument(xFraction: Float = 0.5f) {
@@ -1083,7 +1159,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
         ctx.registerReceiver(receiver, IntentFilter(ctx.packageName + ".embedded.STATE"), permission, Handler(Looper.getMainLooper()))
         automation.setOnAccessibilityEventListener { event ->
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && event.packageName == ctx.packageName &&
-                event.className == EmbeddedBrowserActivity::class.java.name) browserWindows.incrementAndGet()
+                browserClass(event.className)) browserWindows.incrementAndGet()
         }
         fun scenario(name: String, run: () -> JSONObject) = execute(name) {
             val mode = main { manager.webBackgroundMode }
@@ -1115,6 +1191,7 @@ internal class EmbeddedWireLifecycle(private val runner: Instrumentation, privat
             }
             configure(HostProxy.input("direct")); select(a)
             setBackground(WebBackgroundMode.ALL)
+            twoLiveServers()
             scenario("multi_tab_close") { multiTabClose(a) }
             scenario("multi_tab_revoke") { multiTabRevoke(a) }
             for (name in listOf("background_close", "lock_revoke", "process_loss", "pending_cancel", "background_clear")) {

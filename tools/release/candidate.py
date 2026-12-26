@@ -337,7 +337,9 @@ class Build:
         app = load(project / 'AppScope/app.json5')['app']
         must(app['bundleName'] == 'org.narrafork.connector' and app['versionName'] == self.version, 'wrong commercial application or version')
         self.inventory()
-        shutil.copyfile(self.notices, project / 'entry/src/main/resources/rawfile' / NOTICES)
+        rawfile = project / 'entry/src/main/resources/rawfile'
+        rawfile.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(self.notices, rawfile / NOTICES)
         os.environ['NF_RELEASE_PROFILE_SHA256'] = checked(self.policy['profile_sha256'])
         os.environ['NF_HARMONY_CERT_SHA256'] = self.signer
         run('powershell.exe','-NoProfile','-NonInteractive','-File',project / 'scripts/build-hap.ps1','-Mode','Signed')

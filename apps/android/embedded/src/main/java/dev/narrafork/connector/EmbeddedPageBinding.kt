@@ -30,33 +30,79 @@ internal object EmbeddedPageBinding {
     private const val POLICY = 1
     private const val ACK = 2
     private const val END = 3
+    private const val REGISTERED_PAGE = 4
+    private const val TABS = 5
+    private const val CLOSE_TAB = 6
+    private const val MOUNTS = 7
     private val main = Handler(Looper.getMainLooper())
     private val onMain get() = Looper.myLooper() == main.looper
 
-    private var client: Client? = null // manager main Looper
-    @Volatile private var slot: Slot? = null // browser main Looper writes; readers may only inspect a snapshot
+    private val clients = linkedMapOf<String, Client>() // manager main Looper, one exact token per profile Work
+    @Volatile private var slot: Slot? = null // each browser process is one independent slot
+    private var lastTabs = emptyList<String>()
+    private var lastSelected: String? = null
 
     fun begin(activity: Activity, token: String, mode: WebBackgroundMode, warm: Boolean,
-              onReady: () -> Unit, onEnded: () -> Unit, onDenied: () -> Unit) {
+              onReady: () -> Unit, onEnded: () -> Unit, onDenied: () -> Unit,
+              profile: String? = null, onRegisteredPage: (String) -> Unit = {},
+              onTabs: (List<String>, String?) -> Unit = { _, _ -> }) {
         if (!onMain) { main.post { onDenied() }; return }
-        if (client != null || !opaqueId.matches(token) || !managerVisible(activity)) { onDenied(); return }
-        // This is an application binding: hiding either Activity must not release an accepted page.
-        Client(activity.applicationContext, token, Policy(mode, warm), onReady, onEnded, onDenied).also {
-            client = it
+        if (!opaqueId.matches(token) || !managerVisible(activity) || clients.containsKey(token)) { onDenied(); return }
+        val selectedProfile = profile ?: token
+        if (!opaqueId.matches(selectedProfile)) { onDenied(); return }
+        val processSlot = EmbeddedProfiles.assignSlot(activity.applicationContext, selectedProfile, token)
+        if (processSlot == null) { onDenied(); return }
+        // This is an application binding: hiding either Activity does not release an accepted page.
+        Client(activity.applicationContext, token, selectedProfile, processSlot, Policy(mode, warm), onReady, onEnded, onDenied,
+            onRegisteredPage, onTabs).also {
+            clients[token] = it
             it.connect()
         }
     }
 
     fun update(token: String, mode: WebBackgroundMode, warm: Boolean) {
         if (!onMain) { main.post { update(token, mode, warm) }; return }
-        client?.takeIf { it.token == token }?.update(Policy(mode, warm))
+        clients[token]?.update(Policy(mode, warm))
     }
 
-    fun holdsGrant(token: String): Boolean = onMain && client?.let { it.token == token && it.live() } == true
+    fun updateMounts(token: String, servers: List<Server>): Boolean {
+        if (!onMain) return false
+        val mounts = runCatching {
+            require(servers.size in 1..256 && servers.map { it.profile }.distinct().size == servers.size)
+            servers.map { server ->
+                require(opaqueId.matches(server.profile))
+                require(server.url.length <= 8192 && MountPolicy.parse(server.url) != null)
+                server.url
+            }
+        }.getOrNull() ?: return false
+        return clients[token]?.updateMounts(mounts) == true
+    }
+
+    fun holdsGrant(token: String): Boolean = onMain && clients[token]?.live() == true
     fun isLive(token: String): Boolean = livePolicy(token) != null
     fun hasHandoffs(): Boolean = slot != null
     fun mode(token: String): WebBackgroundMode = livePolicy(token)?.mode ?: WebBackgroundMode.OFF
     fun canWarm(token: String): Boolean = livePolicy(token)?.warm == true
+
+    fun requestRegisteredPage(token: String, target: String): Boolean {
+        val current = slot?.takeIf { it.token == token && it.committed != null } ?: return false
+        if (target.length !in 1..8192 || !current.usable()) return false
+        return send(current.caller, current.pipe, REGISTERED_PAGE, token,
+            extras = Bundle().apply { putString("target", target) })
+    }
+
+    fun publishTabs(token: String, tabIds: List<String>, selected: String?): Boolean {
+        val current = slot?.takeIf { it.token == token && it.committed != null } ?: return false
+        if (!validNormalTabSnapshot(tabIds, selected) || !current.usable()) return false
+        if (lastTabs == tabIds && lastSelected == selected) return true
+        val sent = send(current.caller, current.pipe, TABS, token, extras = Bundle().apply {
+            putStringArrayList("tabIds", ArrayList(tabIds)); if (selected != null) putString("selected", selected)
+        })
+        if (sent) { lastTabs = tabIds.toList(); lastSelected = selected }
+        return sent
+    }
+
+    fun closeTab(token: String, tabId: String): Boolean = onMain && opaqueId.matches(tabId) && clients[token]?.closeTab(tabId) == true
 
     /** Revoke locally or tell an existing peer; never bind or start a service in order to stop it. */
     fun end(context: Context, token: String) {
@@ -67,7 +113,7 @@ internal object EmbeddedPageBinding {
             return
         }
         slot?.takeIf { it.token == token }?.finish()
-        client?.takeIf { it.token == token }?.finish(explicit = true)
+        clients[token]?.finish(explicit = true)
     }
 
     private fun managerVisible(activity: Activity): Boolean = runCatching {
@@ -102,25 +148,28 @@ internal object EmbeddedPageBinding {
         }
     }
 
-    private fun send(to: Messenger, from: Messenger, what: Int, token: String, change: Change? = null): Boolean =
-        runCatching {
-            to.send(Message.obtain(null, what).apply {
-                replyTo = from
-                data = Bundle().apply {
-                    putString(TOKEN, token)
-                    if (change != null) putLong(REVISION, change.revision)
-                }
-                if (change != null) {
-                    arg1 = change.policy.mode.ordinal
-                    arg2 = if (change.policy.warm) 1 else 0
-                }
-            })
-        }.isSuccess
+    private fun send(to: Messenger, from: Messenger, what: Int, token: String, change: Change? = null,
+                     extras: Bundle? = null): Boolean = runCatching {
+        to.send(Message.obtain(null, what).apply {
+            replyTo = from
+            data = Bundle().apply {
+                putString(TOKEN, token)
+                if (change != null) putLong(REVISION, change.revision)
+                extras?.let(::putAll)
+            }
+            if (change != null) {
+                arg1 = change.policy.mode.ordinal
+                arg2 = if (change.policy.warm) 1 else 0
+            }
+        })
+    }.isSuccess
 
-    private class Client(private val app: Context, val token: String, private var desired: Policy,
-                         private var onReady: (() -> Unit)?, private var onEnded: (() -> Unit)?,
-                         private var onDenied: (() -> Unit)?) : ServiceConnection {
-        private val component = ComponentName(app, EmbeddedPageBindingService::class.java)
+    private class Client(private val app: Context, val token: String, private val profile: String,
+                         private val processSlot: Int, private var desired: Policy, private var onReady: (() -> Unit)?,
+                         private var onEnded: (() -> Unit)?, private var onDenied: (() -> Unit)?,
+                         private var onRegisteredPage: ((String) -> Unit)?,
+                         private var onTabs: ((List<String>, String?) -> Unit)?) : ServiceConnection {
+        private val component = ComponentName(app, EmbeddedBrowserSlots.bindingService(processSlot))
         private val deadline = SystemClock.elapsedRealtime() + TIMEOUT_MS
         private val pipe = Messenger(Handler(main.looper) { receive(it); true })
         private val death = IBinder.DeathRecipient { main.post { finish() } }
@@ -143,7 +192,7 @@ internal object EmbeddedPageBinding {
         }
 
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            if (client !== this) return
+            if (clients[token] !== this) return
             if (name != component || peer != null || SystemClock.elapsedRealtime() >= deadline ||
                 !EmbeddedPageOwner.unlocked(app) || !binder.isBinderAlive) { finish(); return }
             peer = Messenger(binder)
@@ -174,10 +223,38 @@ internal object EmbeddedPageBinding {
             if (!send(remote, pipe, POLICY, token, change)) finish()
         }
 
+        fun closeTab(tabId: String): Boolean {
+            if (!live() || !opaqueId.matches(tabId)) return false
+            val remote = peer ?: return false
+            return send(remote, pipe, CLOSE_TAB, token, extras = Bundle().apply { putString("tabId", tabId) })
+        }
+
+        fun updateMounts(mounts: List<String>): Boolean {
+            if (!live()) return false
+            val remote = peer ?: return false
+            return send(remote, pipe, MOUNTS, token, extras = Bundle().apply { putStringArrayList("mounts", ArrayList(mounts)) })
+        }
+
         private fun receive(message: Message) {
-            if (client !== this || !matchesSender(message, peer)) return
+            if (clients[token] !== this || !matchesSender(message, peer)) return
             if (!matchesToken(message, token)) { finish(); return }
             if (message.what == END) { finish(notifyPeer = false); return }
+            if (message.what == REGISTERED_PAGE) {
+                val target = runCatching { message.peekData()?.getString("target") }.getOrNull()
+                if (!ready || target == null || target.length !in 1..8192 || peer?.binder?.isBinderAlive != true ||
+                    !EmbeddedPageOwner.unlocked(app)) { finish(); return }
+                onRegisteredPage?.invoke(target)
+                return
+            }
+            if (message.what == TABS) {
+                val data = message.peekData()
+                val ids = runCatching { data?.getStringArrayList("tabIds") }.getOrNull()
+                val selected = runCatching { data?.getString("selected") }.getOrNull()
+                if (!ready || ids == null || !validNormalTabSnapshot(ids, selected) ||
+                    peer?.binder?.isBinderAlive != true) { finish(); return }
+                onTabs?.invoke(ids.toList(), selected)
+                return
+            }
             val expected = pending
             if (message.what != ACK || expected == null || Change.read(message) != expected ||
                 (!ready && SystemClock.elapsedRealtime() >= deadline) ||
@@ -201,8 +278,8 @@ internal object EmbeddedPageBinding {
         }
 
         fun finish(explicit: Boolean = false, notifyPeer: Boolean = true) {
-            if (client !== this) return
-            client = null
+            if (clients[token] !== this) return
+            clients.remove(token)
             main.removeCallbacks(timeout)
             peer?.let {
                 if (notifyPeer) send(it, pipe, END, token)
@@ -210,8 +287,10 @@ internal object EmbeddedPageBinding {
             }
             peer = null
             runCatching { app.unbindService(this) }
+            runCatching { EmbeddedProfiles.cancelPending(app, profile, token) }
             val callback = if (ready || explicit) onEnded else onDenied
             onReady = null; onEnded = null; onDenied = null
+            onRegisteredPage = null; onTabs = null
             callback?.invoke()
         }
     }
@@ -220,7 +299,7 @@ internal object EmbeddedPageBinding {
         if (slot != null || !EmbeddedProfiles.inBrowserProcess(service) || !canOffer(service)) return null
         val action = intent.action ?: return null
         val prefix = bindAction(service)
-        if (intent.component != ComponentName(service, EmbeddedPageBindingService::class.java) ||
+        if (intent.component != ComponentName(service, service.javaClass) ||
             intent.`package` != service.packageName || !action.startsWith(prefix) ||
             !opaqueId.matches(action.removePrefix(prefix))) return null
         val next = runCatching {
@@ -247,7 +326,7 @@ internal object EmbeddedPageBinding {
         EmbeddedBrowserProcess.owner == null && EmbeddedPageOwner.unlocked(context)
 
     private class Slot(val service: EmbeddedPageBindingService, val action: String, val token: String,
-                       private val caller: Messenger, private val deadline: Long) {
+                       val caller: Messenger, private val deadline: Long) {
         private val app = service.applicationContext
         val pipe = Messenger(Handler(main.looper) { receive(it); true })
         @Volatile var committed: Change? = null
@@ -275,10 +354,24 @@ internal object EmbeddedPageBinding {
 
         private fun receive(message: Message) {
             if (slot !== this || !matchesSender(message, caller)) return
-            if (!matchesToken(message, token) || message.what == END) { finish(); return }
+            if (!matchesToken(message, token)) { finish(); return }
+            if (message.what == END) { finish(); return }
+            if (!usable()) { finish(); return }
+            if (message.what == CLOSE_TAB) {
+                val id = runCatching { message.peekData()?.getString("tabId") }.getOrNull()
+                if (id == null || !opaqueId.matches(id)) { finish(); return }
+                EmbeddedBrowserProcess.owner?.takeIf { it.token == token && it.bound }?.closeTab(id)
+                return
+            }
+            if (message.what == MOUNTS) {
+                val mounts = runCatching { message.peekData()?.getStringArrayList("mounts")?.toList() }.getOrNull()
+                val owner = EmbeddedBrowserProcess.owner?.takeIf { it.token == token && it.bound }
+                if (mounts == null || owner == null || !owner.updateMounts(mounts)) owner?.closeBrowser()
+                return
+            }
             val next = if (message.what == POLICY) Change.read(message) else null
             val previous = committed
-            if (next == null || next.revision != (previous?.revision ?: 0L) + 1 || !usable() ||
+            if (next == null || next.revision != (previous?.revision ?: 0L) + 1 ||
                 (previous == null && (SystemClock.elapsedRealtime() >= deadline || !canOffer(app)))) {
                 finish()
                 return
@@ -307,7 +400,7 @@ internal object EmbeddedPageBinding {
 }
 
 /** Android owns the lifetime of this ordinary binding. */
-class EmbeddedPageBindingService : Service() {
+open class EmbeddedPageBindingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // A stray same-app start is not a grant and must not extend the bound lifetime.
         stopSelfResult(startId)
@@ -323,3 +416,6 @@ class EmbeddedPageBindingService : Service() {
         super.onDestroy()
     }
 }
+
+
+class EmbeddedPageBindingService1 : EmbeddedPageBindingService()

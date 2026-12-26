@@ -171,6 +171,24 @@ class AuditTests(unittest.TestCase):
                 self.assertEqual(result['components']['libnf_host.so']['machine'], 'AArch64')
                 self.assertEqual(result['top10'], a.top(result['top10']))
 
+    def test_android_accepts_only_the_exact_local_manager_asset_inventory(self):
+        source = Path(__file__).resolve().parents[2]/'apps/ui'
+        rows = {name: (source/name.removeprefix('assets/ui/')).read_bytes() for name in a.ANDROID_MANAGER_UI}
+        result = self.android(apk(rows))
+        self.assertEqual(result['entry_count'], len(a.ANDROID_MANAGER_UI) + 5)
+        for name in ('assets/ui/unreviewed.js', 'assets/ui/icons/extra.svg', 'assets/not-ui/index.html'):
+            with self.subTest(name=name):
+                self.android(apk({name: b'unreviewed'}), False)
+
+    def test_manager_rejects_partial_or_modified_privileged_content(self):
+        source = Path(__file__).resolve().parents[2] / 'apps/ui'
+        for check, package, prefix in [(self.android, apk, 'assets/ui/'), (self.harmony, hap, 'resources/rawfile/ui/')]:
+            rows = {prefix + name: (source / name).read_bytes() for name in a.MANAGER_UI_FILES}
+            for file in ('icons/server.svg', 'mobile-host.js', 'index.html'):
+                key = prefix + file
+                self.assertIn('mismatch', check(package({**rows, key: rows[key] + b' '}), False)['error'])
+            self.assertIn('incomplete', check(package({**rows, prefix + 'model.js': None}), False)['error'])
+
     def test_wrong_android_arch_alignment_release_identity_or_missing_bridge(self):
         n = 'lib/arm64-v8a/libnf_connector_jni.so'
         for change in ({n: elf(16384, 62)}, {n: elf(4096)}, {n: pe()}, {n: None}, {NOTICE_A: None},
@@ -211,8 +229,19 @@ class AuditTests(unittest.TestCase):
         self.android(apk({'META-INF/androidx.webkit_webkit.version':b'not version metadata'}), False)
         self.harmony(hap({'resources/base/media/connector_icon.svg': b'<svg><script/></svg>'}), False)
 
+    def test_harmony_accepts_only_the_exact_local_manager_asset_manifest(self):
+        source = Path(__file__).resolve().parents[2]/'apps/ui'
+        rows = {name: (source/name.removeprefix('resources/rawfile/ui/')).read_bytes() for name in a.HARMONY_MANAGER_UI}
+        result = self.harmony(hap(rows))
+        self.assertEqual(result['entry_count'], len(a.HARMONY_MANAGER_UI) + 4)
+        for name in ('resources/rawfile/ui/unreviewed.js', 'resources/rawfile/ui/icons/extra.svg',
+                     'resources/rawfile/THIRD-PARTY-NOTICES.txt.bak'):
+            with self.subTest(name=name):
+                self.harmony(hap({name: b'unreviewed'}), False)
+
     def test_hidden_keys_sdk_server_runtime_and_renamed_archives(self):
         for name, data in [('server/main.js', b'not a server'), ('resources/rawfile/shell/index.html', b'shell'),
+                           ('resources/rawfile/ui/unreviewed.js', b'not an approved UI asset'),
                            ('resources/base/media/executor.png', b'no'), ('test/service', b'no'), ('libs/arm64-v8a/libnode.so', elf()),
                            ('assets/id_rsa', b'text'), (NOTICE_H, b'-----BEGIN PRIVATE KEY-----\nfixture'),
                            ('resources.index', archive({'x': b'x'})), ('resources/base/media/asset.png', a.PNG+archive({'x': b'x'})),

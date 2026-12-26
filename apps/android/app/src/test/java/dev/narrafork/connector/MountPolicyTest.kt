@@ -81,6 +81,23 @@ class MountPolicyTest {
         assertNull(MountPolicy.parse("http://example.test/nf/?token=private"))
     }
 
+    @Test fun explicitLinksResolveTheLongestRegisteredMountBeforeHandoff() {
+        val root = "https://example.test/nf/"
+        val child = root + "other/"
+        val mounts = listOf(root, child, "http://remote.test/")
+        val target = "https://EXAMPLE.test:443/nf/other/narrators/one?view=run#msg"
+        assertEquals(child, MountPolicy.registeredMount(target, mounts))
+        assertTrue(MountPolicy.siteLink(child, target, mounts))
+        assertFalse(MountPolicy.siteLink(root, target, mounts))
+        assertTrue(MountPolicy.siteLink(root, root, mounts))
+        assertNull(MountPolicy.registeredMount("https://other.example.test/nf/", mounts))
+        for (item in listOf("api/fs/download?ticket=t", "share/abc", "auth/login", "login", "oauth/callback", "nested/oauth/return", "?%74oken=x", "#access_token=x", "%2e%2e/escape")) {
+            assertFalse(item, MountPolicy.siteLink(child, child + item, mounts))
+        }
+        assertEquals(setOf(child), MountPolicy.nestedMounts(root, mounts + "https://example.test/nf-two/"))
+        assertEquals(emptySet<String>(), MountPolicy.nestedMounts(child, mounts))
+    }
+
     @Test
     fun savedEntryRejectsSensitiveQueryAndFragment() {
         assertNull(MountPolicy.parse("https://example.test/nf/?ticket=example"))

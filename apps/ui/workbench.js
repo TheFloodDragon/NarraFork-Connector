@@ -6,11 +6,12 @@
   const previewKey='nf.connector.preview.appearance.v1';
   let prefs=M.appearance({}), language='en';
   if (!native) { try { prefs=M.appearance(JSON.parse(localStorage.getItem(previewKey) || '{}')); } catch { /* File previews may reject storage. */ } }
-  const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], query:'', known:false, panesKnown:false, loadError:null, paneError:null, ratio:50, focus:null, view:0, load:0, disposers:[], settingsView:{},
-    editionKnown:!native,standalone:false,editionError:null,hosted:null,hostedError:null,hostedActionError:null,hostedBusy:null};
+  const state={screen:'home', tab:'details', selected:null, servers:[], panes:[], query:'', known:false, panesKnown:false, loadError:null, paneError:null, ratio:50, focus:null, view:0, load:0, refreshing:0, disposers:[], settingsView:{},mobileHistory:[],
+    editionKnown:!native,standalone:false,mobile:null,editionError:null,hosted:null,hostedError:null,hostedActionError:null,hostedBusy:null};
   let announcement, redrawQueued=false, actionBusy=false, dialogResolve=null, dialogOrigin=null, modalEpoch=0;
   const hostedWatchers=new Set();
   let editionRead=null,hostedTimer,hostedReading=null,hostedSerial=0,hostedSync=null,hostedSyncAgain=false,hostedSyncAt=0,hostedRegistryKey=null,hostedRail=null;
+  let mobileRefreshRead=null,mobileRefreshQueued=false,mobileServersPending=false,mobileTabsPending=false,mobileComposing=false;
   const t=(zh,en)=>language === 'zh-CN' ? zh : en;
   function applyPrefs(v) {
     prefs=M.appearance(v); language=M.lang(prefs.language,navigator.language);
@@ -159,6 +160,7 @@
       currentApprovalServer:()=>state.standalone&&state.servers.length===1?state.servers[0]:null,registryKnown:state.known,servers:state.servers,panes:state.panes,ratio:state.ratio,maxPanes:prefs.maxPanes,restoreEnabled:prefs.restoreLayout,
       hostedState:()=>({status:state.hosted,error:state.hostedError,actionError:state.hostedActionError,busy:state.hostedBusy}),
       watchHosted,localVisible,readHosted:()=>readHosted(true),hostedAction,managedReady,openManaged:()=>openOriginal(managedServer()),
+      mobile:state.mobile,
       focusedPane:state.focus,focusPaneId:id=>{state.focus=id;},setRatio:r=>{state.ratio=r;},goLayout:()=>navigate('layout'),
       t,notify,error,confirm:ask,model:M,refresh:()=>refresh(),openOriginal:()=>openOriginal(server),
       call:(op,args)=>call(op,args),onDispose:f=>{if(typeof f==='function'&&state.view===ticket)state.disposers.push(f);},current,
@@ -193,13 +195,47 @@
   function section(title) {const s=el('section','section'),h=el('div','section-head');h.append(el('h2','section-title',title));s.append(h);return s;}
   function note(text,other='') {return el('p','status-note '+other,text);}
   function offlineStrip() {const strip=el('div','preview-strip');strip.append(icon('info'),el('p',null,t('浏览器预览：未连接本机宿主，无法读取服务器或打开原页。','Browser preview: no native host is attached. Server records and original pages are unavailable.')));return strip;}
+  function navigateNative(page,serverId=null) {
+    if(!state.mobile?.nativeNavigation || document.hidden || actionBusy)return;
+    if(serverId && !state.servers.some(s=>s.id===serverId))return;
+    actionBusy=true;
+    call('mobile.navigate',serverId?{page,serverId}:{page})
+      .catch(e=>{if(!document.hidden)warn(e);}).finally(()=>{actionBusy=false;queueMobileRefresh();});
+  }
+  function validMobileHistory(entry){
+    if(!state.mobile||!entry||typeof entry!=='object'||Array.isArray(entry)||entry.tab!=='details')return false;
+    if(entry.screen==='server')return M.id(entry.selected)&&state.known&&state.servers.some(s=>s.id===entry.selected);
+    if(!Object.hasOwn(pages,entry.screen)||entry.selected!==null||entry.screen==='settings')return false;
+    return !(entry.screen==='layout'&&!state.mobile.tabs||entry.screen==='downloads'&&!state.mobile.downloads||
+      entry.screen==='inbox'&&!state.mobile.nativeNavigation);
+  }
+  function pruneMobileHistory(){
+    if(state.mobile)state.mobileHistory=state.mobileHistory.filter(validMobileHistory);
+  }
   function navigate(screen, id=null, tab='details', noticeNarrator=null) {
+    if(native&&!state.editionKnown)return;
+    if(state.mobile) {
+      if(screen==='layout'&&!state.mobile.tabs || screen==='downloads'&&!state.mobile.downloads)return;
+      if(screen==='settings')return navigateNative('settings',id);
+      if(screen==='server' && tab!=='details') {
+        const row=state.servers.find(s=>s.id===id);
+        if(!row || row.cleanup || !row.selected && tab!=='settings')return;
+        if(['inbox','reader','settings'].includes(tab))navigateNative(tab,id);
+        return;
+      }
+    }
     if (state.standalone && (screen==='settings' || screen==='server' && tab==='settings')) {screen='settings';id=null;tab='details';}
     if (!Object.hasOwn(pages,screen) && screen!=='server') return;
     if (screen==='server' && tab==='settings') {screen='settings';tab='details';}
     if ((screen==='server' || screen==='settings' && id!==null) && !state.servers.some(s=>s.id===id)) return;
     if ($('dialog').open) closeDialog(false);
     const from=state.screen;
+    if(state.mobile&&!noticeNarrator){
+      pruneMobileHistory();
+      const previous={screen:from,tab:state.tab,selected:state.selected};
+      if(screen==='home')state.mobileHistory=[];
+      else if((from!==screen||state.selected!==id||state.tab!==tab)&&validMobileHistory(previous))state.mobileHistory.push(previous);
+    }
     if (screen !== 'server' || tab !== 'reader' || id !== state.selected || noticeNarrator) state.resumeTarget = null;
     state.screen=screen;state.tab=Object.hasOwn(tabs,tab)?tab:'details';state.selected=screen==='server'||screen==='settings'?id:null;
     draw(noticeNarrator);const main=$('workspace');main.scrollTop=0;
@@ -210,8 +246,14 @@
     if(state.editionKnown)return true;
     if(editionRead)return editionRead;
     editionRead=(async()=>{
-      try {const data=await call('edition');state.standalone=data.standalone;state.editionKnown=true;state.editionError=null;}
-      catch(e){if(e.code==='operationNotAllowed'){state.standalone=false;state.editionKnown=true;state.editionError=null;}else state.editionError=e;}
+      try {
+        const data=await call('edition');
+        if(window.NFMobileHost && !data.mobile)throw M.fail('invalidCoreReply');
+        state.standalone=data.standalone;state.mobile=data.mobile??null;state.editionKnown=true;state.editionError=null;
+      } catch(e) {
+        if(!window.NFMobileHost&&e.code==='operationNotAllowed'){state.standalone=false;state.editionKnown=true;state.editionError=null;}
+        else state.editionError=e;
+      }
       return state.editionKnown;
     })();
     try{return await editionRead;}finally{editionRead=null;}
@@ -228,7 +270,9 @@
     if(wasRemote&&localVisible())await readHosted();
   }
   function renderDesktopTabs() {
-    globalThis.NFDesktopTabs?.render({root:$('desktop-tabs'),t,panes:state.panes,servers:state.servers,native,call,refresh:refreshTabs,onError:warn});
+    const strip=$('desktop-tabs');
+    if(!state.editionKnown||state.mobile){strip.replaceChildren();strip.hidden=true;return;}
+    globalThis.NFDesktopTabs?.render({root:strip,t,panes:state.panes,servers:state.servers,native,call,refresh:refreshTabs,onError:warn});
   }
   function updateHostedChrome() {
     if(!state.standalone)return;
@@ -304,9 +348,11 @@
     }catch(e){state.hostedActionError=e;publishHosted();if(!document.hidden)warn(e);return false;}
     finally{actionBusy=false;state.hostedBusy=null;publishHosted();scheduleHosted();}
   }
-  async function refresh({appearance=false}={}) {
+  async function refresh({appearance=false,mobileAutomatic=false}={}) {
+    const mobileView=state.view;
     if (!native || document.hidden) { if(!native)draw(); return; }
     if(!await ensureEdition()){draw();return;}
+    if(mobileAutomatic&&(!mobileAutoReady()||!mobileServersScreen()))return false;
     // The page-level refresh must preserve the same drafts as the service-card refresh.
     if(state.standalone&&$('hosted-phase')&&(state.hosted||state.hostedError)){
       const [,pref]=await Promise.allSettled([readHosted(true),appearance?call('policy.get',{scope:'global'}):null]);
@@ -315,12 +361,22 @@
       return;
     }
     const ticket=++state.load,hostedTicket=state.standalone?++hostedSerial:0;clearTimeout(hostedTimer);
-    const [ss,pp,pref,geometry,hosted]=await Promise.allSettled([call('list').then(serverSnapshot),call('panes').then(M.panes),appearance?call('policy.get',{scope:'global'}):Promise.resolve(null),call('paneGeometry'),state.standalone?call('hosted.status'):Promise.resolve(null)]);
-    if (ticket!==state.load || document.hidden) return;
+    const readPanes=!state.mobile||state.mobile.tabs;let snapshots;
+    state.refreshing++;
+    try{
+      snapshots=await Promise.allSettled([
+        call('list').then(serverSnapshot),readPanes?call('panes').then(M.panes):[],
+        appearance?call('policy.get',{scope:'global'}):null,readPanes?call('paneGeometry'):null,
+        state.standalone?call('hosted.status'):null
+      ]);
+    }finally{state.refreshing=Math.max(0,state.refreshing-1);queueMobileRefresh();}
+    const [ss,pp,pref,geometry,hosted]=snapshots;
+    if (ticket!==state.load || document.hidden || mobileAutomatic&&(mobileView!==state.view||!mobileAutoReady()||!mobileServersScreen())) return false;
     // Release interests under their original identity, before replacing the authoritative records.
     dispose();
     if(pref.status==='fulfilled' && pref.value)acceptGlobalPolicy(pref.value);
     state.loadError=ss.status==='rejected'?ss.reason:null;state.known=ss.status==='fulfilled';state.servers=state.known?ss.value:[];
+    if(state.mobile&&state.known)pruneMobileHistory();
     // Native panes and registry are separate snapshots. Never drop a live pane to make them agree.
     state.paneError=pp.status==='rejected'?pp.reason:null;state.panesKnown=pp.status==='fulfilled';
     state.panes=state.panesKnown?pp.value:state.standalone?state.panes:[];
@@ -338,10 +394,72 @@
     }
     draw();scheduleHosted();
     if(appearance)consumeNotice();
+    return true;
+  }
+  function mobileInputBusy(){
+    const active=document.activeElement,body=$('page-body'),tabs=body.querySelector('.mobile-tab-manager');
+    return Boolean(mobileComposing||$('dialog').open||active?.isContentEditable||
+      active?.matches?.('input,textarea,select,[contenteditable="true"]')||active?.closest?.('form')||tabs?.contains(active)||
+      active?.matches?.('button,a[href],summary')||
+      window.visualViewport&&window.visualViewport.height<window.innerHeight*.72);
+  }
+  const mobileServersScreen=()=>['home','servers','server'].includes(state.screen)&&(state.screen!=='server'||state.tab==='details');
+  const mobileTabsScreen=()=>state.mobile?.tabs&&['home','layout'].includes(state.screen);
+  const mobileAutoReady=()=>native&&state.editionKnown&&state.mobile&&!document.hidden&&!actionBusy&&!state.refreshing&&!redrawQueued&&!mobileInputBusy();
+  function queueMobileRefresh(){
+    if(!native||!state.mobile||document.hidden||mobileRefreshQueued||mobileRefreshRead||!mobileServersPending&&!mobileTabsPending)return;
+    mobileRefreshQueued=true;
+    queueMicrotask(()=>{mobileRefreshQueued=false;drainMobileRefresh().catch(e=>{if(!document.hidden)warn(e);});});
+  }
+  async function drainMobileRefresh(){
+    if(mobileRefreshRead)return mobileRefreshRead;
+    if(!mobileAutoReady())return;
+    const servers=mobileServersPending&&mobileServersScreen(),tabs=mobileTabsPending&&mobileTabsScreen();
+    if(!servers&&!tabs)return;
+    const coversTabs=servers&&state.mobile.tabs&&mobileTabsPending;
+    if(servers){mobileServersPending=false;if(state.mobile.tabs)mobileTabsPending=false;}else mobileTabsPending=false;
+    mobileRefreshRead=(async()=>{
+      const committed=await (servers?refresh({mobileAutomatic:true}):readMobileTabs());
+      // A late input, focus change or navigation defers the event, not just this stale reply.
+      if(!committed){if(servers)mobileServersPending=true;if(tabs||coversTabs)mobileTabsPending=true;}
+    })();
+    try{await mobileRefreshRead;}finally{mobileRefreshRead=null;queueMobileRefresh();}
+  }
+  function refreshMobileServers(){
+    if(!native||!state.mobile)return;
+    mobileServersPending=true;return drainMobileRefresh();
+  }
+  function refreshMobileTabs(){
+    if(!native||!state.mobile?.tabs)return;
+    mobileTabsPending=true;return drainMobileRefresh();
+  }
+  async function readMobileTabs(){
+    const view=state.view,load=state.load;
+    const [panes,geometry]=await Promise.allSettled([call('panes').then(M.panes),call('paneGeometry')]);
+    if(view!==state.view||load!==state.load||!mobileAutoReady()||!mobileTabsScreen())return false;
+    state.paneError=panes.status==='rejected'?panes.reason:null;state.panesKnown=panes.status==='fulfilled';
+    state.panes=panes.status==='fulfilled'?panes.value:[];
+    state.ratio=geometry.status==='fulfilled'&&Number.isInteger(geometry.value?.ratio)&&geometry.value.ratio>=20&&geometry.value.ratio<=80?geometry.value.ratio:50;
+    state.focus=geometry.status==='fulfilled'&&state.panes.some(p=>p.paneId===geometry.value?.focusedPane)?geometry.value.focusedPane:null;
+    chrome();
+    const existing=$('page-body').querySelector('.mobile-tab-manager');
+    if(existing){const holder=el('div');drawMobileTabs(holder,state.screen==='layout');existing.replaceWith(holder.firstElementChild);}
+    return true;
+  }
+  if(native){
+    document.addEventListener('compositionstart',()=>{if(state.mobile)mobileComposing=true;},true);
+    document.addEventListener('compositionend',()=>{mobileComposing=false;queueMobileRefresh();},true);
+    document.addEventListener('focusout',()=>{mobileComposing=false;queueMobileRefresh();},true);
+    for(const event of ['input','change'])document.addEventListener(event,queueMobileRefresh,true);
+    $('dialog').addEventListener('close',queueMobileRefresh);
+    window.addEventListener('focus',queueMobileRefresh);
+    window.visualViewport?.addEventListener?.('resize',queueMobileRefresh);
+    document.addEventListener('visibilitychange',()=>{if(document.hidden)mobileComposing=false;else queueMobileRefresh();});
+    window.addEventListener('pagehide',()=>{mobileComposing=false;});
   }
   let takingNotice=false, rerunNotice=false;
   async function consumeNotice(){
-    if(!native || !state.known || document.hidden)return;
+    if(!native || state.mobile || !state.known || document.hidden)return;
     if($('dialog').open){rerunNotice=true;return;}
     if(takingNotice){rerunNotice=true;return;}takingNotice=true;rerunNotice=false;
     const ticket=state.view, load=state.load;
@@ -394,19 +512,30 @@ function drawNavigation(nav,compact){
   nav.replaceChildren();nav.setAttribute('aria-label',t('本机工作台','Local workspace'));
   const active=state.screen==='server'?(state.tab==='inbox'?'inbox':'servers'):state.standalone&&state.screen==='home'?'servers':state.screen;
   for(const [key,image,label] of navigation){
-    if(state.standalone&&key==='home'||compact && (key==='layout'||key==='downloads'))continue;
-    const b=button(state.standalone&&key==='servers'?t('服务状态','Service status'):nameOf(label||pages[key]),image,()=>navigate(key),'rail-link');b.id=`${compact?'mobile':'nav'}-${key}`;
+    if(native&&!state.editionKnown)continue;
+    if(state.standalone&&key==='home')continue;
+    if(state.mobile && (key==='layout'&&!state.mobile.tabs || key==='downloads'&&!state.mobile.downloads ||
+        (key==='settings'||key==='inbox')&&!state.mobile.nativeNavigation))continue;
+    if(compact&&!state.mobile&&(key==='layout'||key==='downloads'))continue;
+    const mobileLabels={home:['首页','Home'],layout:['标签','Tabs'],downloads:['下载','Files']};
+    const accessible=nameOf(label||pages[key]);
+    const caption=compact&&state.mobile&&mobileLabels[key]?nameOf(mobileLabels[key]):accessible;
+    const b=button(state.standalone&&key==='servers'?t('服务状态','Service status'):caption,image,()=>navigate(key),'rail-link');b.id=`${compact?'mobile':'nav'}-${key}`;
+    if(compact&&state.mobile&&mobileLabels[key]){b.title=accessible;b.setAttribute('aria-label',accessible);}
     if(active===key)b.setAttribute('aria-current','page');nav.append(b);
   }
+  if(compact&&state.mobile)nav.style.gridTemplateColumns=`repeat(${nav.childElementCount},minmax(0,1fr))`;
 }
 function chrome(){
   renderDesktopTabs();
     document.documentElement.dataset.screen=state.screen;document.documentElement.dataset.edition=state.standalone?'standalone':state.editionKnown?'standard':'unknown';
+    document.documentElement.dataset.mobile=state.mobile?.platform||'none';
     $('skip').textContent=t('跳至工作区','Skip to workspace');$('skip').onclick=()=>$('workspace').focus();
     $('brand-home').onclick=()=>navigate(state.standalone?'servers':'home');
     $('brand-home').setAttribute('aria-label',t('NarraFork Connector 工作台','NarraFork Connector workbench'));
     $('host-label').replaceChildren(icon(native?'monitor':'globe'),document.createTextNode(native?state.standalone?t('独立服务版','Standalone'):t('本机管理','Local manager'):preview()));
     fillButton($('downloads-top'),nameOf(pages.downloads),'archive-restore',openDownloads,true);
+    $('downloads-top').hidden=!state.editionKnown||Boolean(state.mobile&&!state.mobile.downloads);
 $('rail-heading').textContent=t('本机工作台','Local workspace');
 $('rail-title').textContent=state.standalone?t('受管服务','Managed service'):t('已保存的服务器','Saved servers');$('rail').setAttribute('aria-label',t('本机工作台','Local workspace'));
 $('server-list').setAttribute('aria-label',state.standalone?t('唯一受管服务','Single managed service'):t('已保存的服务器','Saved servers'));$('crumbs').setAttribute('aria-label',t('位置','Location'));
@@ -414,13 +543,25 @@ $('rail-footer').replaceChildren(icon('shield-check'),el('span',null,state.stand
 railList();drawNavigation($('rail-nav'),false);drawNavigation($('mobile-nav'),true);
 $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!native?preview():t('本机工作台','Local workspace')));
     $('status-count').textContent=!native?t('未接入宿主','No native host'):!state.panesKnown?t('状态未读取','Status unavailable'):state.known?t(`${state.servers.length} 台服务器 · ${state.panes.length} 个活窗格`,`${state.servers.length} servers · ${state.panes.length} live panes`):t(`清单不可用 · ${state.panes.length} 个活窗格`,`Directory unavailable · ${state.panes.length} live panes`);
+    if(state.mobile){
+      const tabs=state.mobile.tabs&&state.panesKnown?state.panes.filter(p=>p.mainTab&&!p.detached).length:null;
+      $('status-count').textContent=!state.known?'':state.mobile.tabs?
+        tabs===null?t(`${state.servers.length} 台服务器 · 标签状态未知`,`${state.servers.length} servers · tabs unavailable`):
+          t(`${state.servers.length} 台服务器 · ${tabs} 个网页标签`,`${state.servers.length} servers · ${tabs} site tabs`):
+        t(`${state.servers.length} 台服务器`,`${state.servers.length} servers`);
+    }
     if(state.standalone)updateHostedChrome();
   }
   function setPageNote(text){const subtitle=$('page-note');subtitle.textContent=text;subtitle.hidden=!text;}
   function draw(noticeNarrator=null){
-    dispose();chrome();const root=$('page-body'),s=selected(),screen=state.screen;
+    dispose();chrome();queueMobileRefresh();const root=$('page-body'),s=selected(),screen=state.screen;
     for(const id of ['page-body','page-tools','head-actions','tabs'])$(id).replaceChildren();
     $('tabs').hidden=true;setPageNote('');
+    if(state.mobile?.nativeNavigation){
+      const manager=button(t('原生管理','Manager'),'arrow-left',()=>navigateNative('home'),'btn');
+      manager.id='mobile-native-home';manager.title=t('返回原生管理','Return to native manager');
+      manager.setAttribute('aria-label',t('原生管理','Native manager'));$('head-actions').append(manager);
+    }
     const crumbs=$('crumbs');crumbs.replaceChildren();
     const label=screen==='server'?s?.name||pageName('servers'):pageName(screen);
     if(screen!=='home'){
@@ -434,9 +575,14 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     if(screen==='home'||screen==='servers'){
       drawDirectory(root,screen==='home');
     }else if(screen==='layout'){
-      setPageNote(t('管理标签、分栏与独立窗口。','Manage tabs, split panes and separate windows.'));
-      if(!native)root.append(offlineStrip());
-      drawPanes(root,true);
+      if(state.mobile){
+        setPageNote(t('查看、切换或关闭已打开的 NF 标签。','Review, switch or close open NF tabs.'));
+        drawMobileTabs(root,true);
+      }else{
+        setPageNote(t('管理标签、分栏与独立窗口。','Manage tabs, split panes and separate windows.'));
+        if(!native)root.append(offlineStrip());
+        drawPanes(root,true);
+      }
     }else if(screen==='downloads')delegate(globalThis.NFDownloads?.mount,root,null);
     else if(screen==='inbox')drawInboxDirectory(root);
     else if(screen==='settings'){
@@ -453,9 +599,17 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
       setPageNote(`${s.url} · ${account(s)}`);const controls=$('tabs');controls.hidden=false;controls.setAttribute('aria-label',t('服务器工作区','Server workspace'));
       for(const [k,pair] of Object.entries(tabs)){
         if(state.standalone&&k==='settings')continue;
-        const b=button(nameOf(pair),null,()=>{const target=state.standalone?managedServer():s;if(target)navigate('server',target.id,k);},'tab');if(k===state.tab)b.setAttribute('aria-current','page');controls.append(b);
+        if(state.mobile&&(k==='assets'||k!=='details'&&(!state.mobile.nativeNavigation||s.cleanup)))continue;
+        const b=button(nameOf(pair),null,()=>{const target=state.standalone?managedServer():s;if(target)navigate('server',target.id,k);},'tab');
+        if(state.mobile&&!s.selected&&['reader','inbox'].includes(k))b.disabled=true;
+        if(k===state.tab)b.setAttribute('aria-current','page');controls.append(b);
       }
-      if(s.cleanup){if(state.standalone&&state.tab==='details')drawManaged(root);else root.append(note(t('本站分区待清理。完成前不会挂载旧页面或显示私有数据。','This site is pending cleanup. Its old partition and private data are unavailable.'),'warning'));return;}
+      if(s.cleanup){
+        if(state.standalone&&state.tab==='details')drawManaged(root);
+        else root.append(note(t('本站分区待清理。完成前不会挂载旧页面或显示私有数据。','This site is pending cleanup. Its old partition and private data are unavailable.'),'warning'));
+        if(state.mobile?.nativeNavigation)root.append(button(t('继续清理','Continue cleanup'),'trash-2',()=>navigateNative('management',s.id)));
+        return;
+      }
       if(state.tab==='details'){if(state.standalone)drawManaged(root);else drawServer(root,s);}
       if(state.tab==='inbox')delegate(globalThis.NFPolicy?.renderInbox,root,s);
       if(state.tab==='reader') {
@@ -504,7 +658,7 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
         const mount=r.insertCell();mount.className='mount-col';mount.textContent=s.url;
         r.insertCell().append(stateTag(s));const identity=r.insertCell();identity.className='account-col';identity.append(el('div',null,account(s)),el('small','subtle',loginMode(s)));if(s.verifiedAt)identity.append(el('small','subtle',t('上次核验：','Last verified: ')+verifiedTime(s)));
         const action=r.insertCell();
-        if(!s.cleanup){
+        if(!s.cleanup&&(!state.mobile||state.mobile.nativeNavigation)){
           const settings=button(t('实例设置','Instance settings'),'chevron-right',()=>navigate('settings',s.id),'table-action');
           settings.setAttribute('aria-label',t(`${s.name} 的设置`, `Settings for ${s.name}`));action.append(settings);
         }
@@ -521,6 +675,82 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
       controls.append(icon('search'),field);dir.firstChild.append(controls);
     }
     rows();wrap.append(table);dir.append(wrap);return dir;
+  }
+  function drawMobileDirectory(){
+    const dir=section(t('已保存的 NF','Saved NF'));dir.classList.add('mobile-directory');
+    const all=M.filterServers(state.servers,state.query),field=el('input');
+    field.id='filter';field.type='search';field.maxLength=128;field.autocomplete='off';field.spellcheck=false;field.value=state.query;
+    field.placeholder=t('搜索名称或挂载地址','Search name or mount address');field.setAttribute('aria-label',t('筛选服务器','Filter servers'));
+    field.addEventListener('input',()=>{
+      state.query=field.value;
+      const cards=dir.querySelector('.mobile-server-cards'),empty=dir.querySelector('.mobile-directory-empty');
+      const filtered=M.filterServers(state.servers,state.query),noMatch=()=>emptyDirectory({title:t('没有匹配的 NF','No matching NF servers'),hint:t('试试服务器名称或挂载地址。','Try a server name or mount address.'),image:'search'});
+      if(cards)cards.replaceChildren(...(filtered.length?filtered.map(serverCard):[noMatch()]));
+      else if(filtered.length){empty?.remove();dir.append(renderMobileCards(filtered));}
+      else if(empty)empty.replaceChildren(noMatch());
+    });
+    field.addEventListener('keydown',e=>{if(e.key==='Escape'&&field.value){e.preventDefault();e.stopPropagation();field.value='';field.dispatchEvent(new Event('input',{bubbles:true}));}});
+    const controls=el('label','search-box directory-search mobile-directory-search');controls.append(icon('search'),field);dir.firstChild.append(controls);
+    if(!state.servers.length){const empty=directoryStatus();empty.classList.add('mobile-directory-empty');dir.append(empty);return dir;}
+    if(!all.length){const empty=emptyDirectory({title:t('没有匹配的 NF','No matching NF servers'),hint:t('试试服务器名称或挂载地址。','Try a server name or mount address.'),image:'search'});empty.classList.add('mobile-directory-empty');dir.append(empty);return dir;}
+    dir.append(renderMobileCards(all));return dir;
+  }
+  function serverCard(s){
+    const card=el('article','mobile-server-card surface-card');card.dataset.serverId=s.id;
+    const head=el('div','mobile-server-head'),identity=el('div','mobile-server-identity');
+    const openDetails=button(s.name,'server',()=>navigate('server',s.id),'mobile-server-title');
+    openDetails.setAttribute('aria-label',t(`查看服务器：${s.name}`,`View server: ${s.name}`));
+    identity.append(openDetails,el('small','mobile-server-url',s.url));head.append(identity,stateTag(s));card.append(head);
+    const accountLine=el('div','mobile-server-account');
+    accountLine.append(icon(s.loginState==='verified'?'shield-check':'key-round'),el('span',null,account(s)));
+    card.append(accountLine,el('small','mobile-server-login-mode',loginMode(s)));
+    const actions=el('div','actions mobile-server-actions'),canWeb=Boolean(state.mobile?.web&&state.mobile?.tabs),canManage=Boolean(state.mobile?.nativeNavigation);
+    const primaryLabel=!s.selected?t(canWeb?'连接并打开 NF':'连接并管理 NF',canWeb?'Connect & open NF':'Connect & manage NF'):
+      canWeb?t('打开 NF 标签','Open NF tab'):t('管理 NF','Manage NF');
+    const primary=button(primaryLabel,s.selected?'arrow-up-right':'plug',()=>openOriginal(s),'btn primary');
+    primary.disabled=Boolean(s.cleanup||!canManage&&!canWeb);actions.append(primary);
+    if(state.mobile?.nativeNavigation){
+      const settings=button(t('实例设置','Instance settings'),'settings-2',()=>navigateNative('settings',s.id),'btn');
+      const rename=button(t('重命名','Rename'),'pencil',()=>serverDialog(s),'btn');
+      settings.disabled=rename.disabled=Boolean(s.cleanup);
+      actions.append(settings,rename,button(t('原生管理','Native management'),'ellipsis',()=>navigateNative('management',s.id),'btn'));
+    }
+    card.append(actions);return card;
+  }
+  function renderMobileCards(rows){const cards=el('div','mobile-server-cards');for(const s of rows)cards.append(serverCard(s));return cards;}
+  async function mobilePaneAction(op,paneId){
+    if(!state.mobile?.tabs||actionBusy||document.hidden||!state.panes.some(p=>p.paneId===paneId&&p.mainTab&&!p.detached))return;
+    actionBusy=true;
+    try{await call(op,{paneId});}
+    catch(e){if(!document.hidden)warn(e);}
+    finally{actionBusy=false;if(!document.hidden)await refresh();}
+  }
+  function drawMobileTabs(root,layout=false){
+    const region=section(t('已打开的 NF 标签','Open NF tabs'));region.classList.add('mobile-tab-manager','surface-card');root.append(region);
+    if(!state.panesKnown){region.append(note(state.paneError?error(state.paneError):t('正在读取标签…','Reading tabs…'),state.paneError?'error':''));return;}
+    const panes=state.panes.filter(p=>p.mainTab&&!p.detached);
+    if(!panes.length){region.append(emptyDirectory({title:t('暂无打开的 NF 标签','No open NF tabs'),hint:t('打开 NF 后可在这里切换或关闭标签。','Open an NF site to switch or close its tab here.'),image:'panels-top-left'}));return;}
+    if(!panes.some(p=>p.active))region.append(note(t('管理页当前位于前台。','The manager is currently in front.')));
+    const counts=new Map(),positions=new Map();
+    for(const pane of panes)counts.set(pane.serverId,(counts.get(pane.serverId)||0)+1);
+    const list=el('div','mobile-tab-list');list.setAttribute('role','list');list.setAttribute('aria-label',t('可管理的 NF 标签','Manageable NF tabs'));
+    for(const pane of panes){
+      const index=(positions.get(pane.serverId)||0)+1;positions.set(pane.serverId,index);
+      const server=state.servers.find(s=>s.id===pane.serverId),owned=M.paneMatchesServer(pane,server);
+      const base=owned?server.name:t('NF 标签','NF tab'),count=counts.get(pane.serverId)||1;
+      const item=el('article','mobile-tab-row');item.dataset.paneId=pane.paneId;item.setAttribute('role','listitem');
+      const summary=el('div','mobile-tab-summary'),title=el('strong','mobile-tab-name',count>1?`${base} · ${index}/${count}`:base);
+      const statusText=pane.active?t('当前标签','Current tab'):pane.failed?t('页面未载入','Page unavailable'):pane.ready?t('已打开','Open'):t('正在载入','Loading');
+      summary.append(title,tag(statusText,pane.active?'selected':pane.failed?'pending':''));
+      if(owned)summary.append(el('small','mobile-tab-url',server.url));
+      if(pane.paneId===state.focus)summary.append(tag(t('上次聚焦','Last focused'),'selected'));
+      const actions=el('div','actions mobile-tab-actions');
+      actions.append(button(t('切换到此标签','Switch to this tab'),'monitor',()=>mobilePaneAction('focusPane',pane.paneId),'btn'));
+      actions.append(button(t('关闭标签','Close tab'),'x',()=>mobilePaneAction('closePane',pane.paneId),'btn'));
+      item.append(summary,actions);list.append(item);
+    }
+    region.append(list);
+    if(layout)region.append(el('p','subtle mobile-tab-hint',t('手机工作区仅管理主窗口 NF 标签；不会创建分栏、独立窗口或布局预设。','The mobile workspace manages main-window NF tabs only; it does not create splits, separate windows or layout presets.')));
   }
   function drawPanes(root,layout){
     const region=el('div','section');root.append(region);
@@ -550,12 +780,20 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     if(!native)root.append(offlineStrip());
     if(home){
       const stats=el('dl','overview-stats');stats.setAttribute('aria-label',t('本机工作台概况','Local workspace overview'));
-      for(const [label,value] of [[t('已保存服务器','Saved servers'),state.known?state.servers.length:null],[t('已选连接','Selected for connection'),state.known?state.servers.filter(s=>s.selected&&!s.cleanup).length:null],[t('打开的窗格','Open panes'),state.panesKnown?state.panes.length:null]]){
+      const metrics=[[t('已保存服务器','Saved servers'),state.known?state.servers.length:null],
+        [t('已选连接','Selected for connection'),state.known?state.servers.filter(s=>s.selected&&!s.cleanup).length:null]];
+      if(!state.mobile||state.mobile.tabs)metrics.push([state.mobile?t('网页标签','Site tabs'):t('打开的窗格','Open panes'),state.panesKnown?state.panes.length:null]);
+      for(const [label,value] of metrics){
         const item=el('div','overview-stat');item.append(el('dt',null,label),el('dd',null,value===null?'—':String(value)));stats.append(item);
       }
       root.append(stats);
     }
-    root.append(directoryTable());if(!home)return;
+    root.append(state.mobile?drawMobileDirectory():directoryTable());if(!home)return;
+    if(state.mobile){
+      if(state.mobile.tabs)drawMobileTabs(root);
+      if(!state.mobile.web)root.append(note(t('此设备暂不支持隔离的服务器网页，仍可使用原生登录和阅读功能。','Isolated site storage is unavailable. Native sign-in and reading are still available.')));
+      return;
+    }
     const grid=el('div','workbench-grid'),region=el('div','pane-overview surface-card');grid.append(region);root.append(grid);
     if(native&&!state.panesKnown){const heading=el('div','section-head');heading.append(el('h2','section-title',nameOf(pages.layout)),button(t('管理布局','Manage layout'),'columns-2',()=>navigate('layout')));
       region.append(heading,note(state.paneError?error(state.paneError):t('正在读取窗格。','Reading panes.')));
@@ -580,7 +818,7 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     for(const s of state.servers){
       const row=el('div','inbox-target'),text=el('div','identity');text.append(el('strong',null,s.name),el('small',null,s.url));
       const open=button(t('打开收件箱','Open inbox'),'inbox',()=>navigate('server',s.id,'inbox'));
-      open.setAttribute('aria-label',t(`打开 ${s.name} 的收件箱`,`Open inbox for ${s.name}`));open.disabled=Boolean(s.cleanup);
+      open.setAttribute('aria-label',t(`打开 ${s.name} 的收件箱`,`Open inbox for ${s.name}`));open.disabled=Boolean(s.cleanup||state.mobile&&!s.selected);
       row.append(text,stateTag(s),open);group.append(row);
     }
   }
@@ -601,8 +839,14 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     const controls=[],track=b=>{controls.push(b);return b;};
     if(!state.standalone){
       const head=$('head-actions');
-      head.append(s.selected?button(t('打开原页','Open site'),'globe',()=>openOriginal(s),'btn primary'):
-        button(t('选择连接','Select for connection'),'plug',()=>serverAction('connect',s),'btn primary'));
+      if(state.mobile){
+        const label=!s.selected?t('连接并打开 NF','Connect & open NF'):
+          state.mobile.web&&state.mobile.tabs?t('打开 NF 标签','Open NF tab'):t('管理 NF','Manage NF');
+        const enabled=Boolean(state.mobile.nativeNavigation||state.mobile.web&&state.mobile.tabs);
+        const action=button(label,s.selected?'arrow-up-right':'plug',()=>openOriginal(s),'btn primary');
+        action.disabled=Boolean(s.cleanup||!enabled);head.append(action);
+      }else if(!s.selected)head.append(button(t('选择连接','Select for connection'),'plug',()=>serverAction('connect',s),'btn primary'));
+      else head.append(button(t('打开原页','Open site'),'globe',()=>openOriginal(s),'btn primary'));
     }
     const grid=el('div','server-overview-grid');root.append(grid);
     const details=section(t('连接信息','Connection details'));details.classList.add('surface-card');
@@ -615,24 +859,29 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     if(s.warnHttp)details.append(note(t('HTTP 服务：未加密，仅用于可信网络。','HTTP service: unencrypted; use only on trusted networks.'),'warning'));
     grid.append(details);
     const web=section(t('原站工作区','Original site'));web.classList.add('surface-card');
-    web.append(el('p','subtle',t('关闭原页不会退出账号或清除网站数据。','Closing the original page keeps its account and site data.')));
+    if(!state.mobile || state.mobile.web)web.append(el('p','subtle',t('关闭原页不会退出账号或清除网站数据。','Closing the original page keeps its account and site data.')));
     if(state.standalone)web.append(track(button(t('打开原页','Open site'),'globe',()=>openOriginal(s),'btn primary')));
-    const modes=el('details','open-modes');
-    modes.append(el('summary',null,t('选择其他打开方式','Other ways to open')));
-    const actions=el('div','actions');
-    for(const [mode,label,image] of [['tab',t('直接打开（主窗口）','Open in main window'),'panels-top-left'],['window',t('在独立窗口打开','Open in separate window'),'external-link'],['left',t('在左窗格打开','Open in left pane'),'columns-2'],['right',t('在右窗格打开','Open in right pane'),'columns-2']]){
-      const b=track(button(label,image,()=>openOriginal(s,mode)));b.disabled=!s.selected;actions.append(b);
-    }
-    modes.append(actions);web.append(modes);
-    if(!s.selected)web.append(note(state.standalone?t('服务就绪后，宿主会自动连接工作页。','The host connects the work page automatically when the service is ready.'):t('先选择连接，才可以打开原页。','Select this server for connection before opening its site.')));
+    if(!state.mobile){
+      const modes=el('details','open-modes');
+      modes.append(el('summary',null,t('选择其他打开方式','Other ways to open')));
+      const actions=el('div','actions');
+      for(const [mode,label,image] of [['tab',t('直接打开（主窗口）','Open in main window'),'panels-top-left'],['window',t('在独立窗口打开','Open in separate window'),'external-link'],['left',t('在左窗格打开','Open in left pane'),'columns-2'],['right',t('在右窗格打开','Open in right pane'),'columns-2']]){
+        actions.append(track(button(label,image,()=>openOriginal(s,mode))));
+      }
+      modes.append(actions);web.append(modes);
+    }else if(!state.mobile.web)web.append(note(t('此设备尚未验证服务器网页的独立数据隔离。','Per-server website data isolation is not verified on this device.')));
+    if(!s.selected&&(!state.mobile||state.mobile.web))web.append(note(state.standalone?t('服务就绪后，宿主会自动连接工作页。','The host connects the work page automatically when the service is ready.'):t('先选择连接，才可以打开原页。','Select this server for connection before opening its site.')));
     grid.append(web);
     const auth=section(t('账号与验证','Account and verification'));auth.classList.add('surface-card');
     auth.append(el('p','status-note',account(s)),el('p','subtle',t('密码和验证码仅在原生窗口或原站输入。','Enter passwords and verification codes only in the native dialog or on the original site.')));
-    if(s.loginMode==='web')auth.append(note(t('当前宿主无法可靠核验原页登录状态。请打开原页查看；不会读取或复制页面凭据。','This host cannot reliably verify the original page’s sign-in state. Check the original site; page credentials are not read or copied.')));
+    if(s.loginMode==='web'&&(!state.mobile||state.mobile.web))auth.append(note(t('当前宿主无法可靠核验原页登录状态。请打开原页查看；不会读取或复制页面凭据。','This host cannot reliably verify the original page’s sign-in state. Check the original site; page credentials are not read or copied.')));
     if(s.loginState==='expired')auth.append(note(t('本机核验或验证码挑战已失效，不代表服务端凭据自然到期。请由本人重新验证。','The local verification or MFA challenge has expired; this does not prove natural server-token expiry. Verify again explicitly.')));
     const accountActions=el('div','actions');
-    for(const [op,img,label] of [['nativeLogin','key-round',t('登录','Sign in')],['nativeRestore','shield-check',t('验证已存会话','Verify saved session')]]){
-      const b=track(button(label,img,()=>authAction(op,s)));b.disabled=!s.selected;accountActions.append(b);
+    if(state.mobile?.nativeNavigation) {
+      accountActions.append(track(button(t('登录与验证','Sign in and verify'),'key-round',()=>navigateNative('auth',s.id))));
+    } else if(!state.mobile) {
+      for(const [op,img,label] of [['nativeLogin','key-round',t('登录','Sign in')],['nativeRestore','shield-check',t('验证已存会话','Verify saved session')]])
+        accountActions.append(track(button(label,img,()=>authAction(op,s))));
     }
     auth.append(accountActions);grid.append(auth);
     const signOut=button(t('退出此账号','Sign out of this account'),'log-out',()=>serverAction('logout',s),'btn danger');
@@ -642,7 +891,8 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
       manage.append(el('p','subtle',t('断开只结束本次连接，不退出账号。退出账号或移除前，请核对受影响的服务器。','Disconnecting does not sign you out. Check which server is affected before signing out or removing it.')));
       const managementActions=el('div','actions');
       if(s.selected)managementActions.append(button(t('断开连接','Disconnect'),'unplug',()=>serverAction('disconnect',s)));
-      managementActions.append(signOut,button(t('移除服务器','Remove server'),'trash-2',()=>serverAction('remove',s),'btn danger'));
+      if(state.mobile?.nativeNavigation)managementActions.append(button(t('管理账号与服务器','Manage account and server'),'ellipsis',()=>navigateNative('management',s.id)));
+      else if(!state.mobile)managementActions.append(signOut,button(t('移除服务器','Remove server'),'trash-2',()=>serverAction('remove',s),'btn danger'));
       manage.append(managementActions);grid.append(manage);
     }
     const update=()=>{for(const b of controls)b.disabled=!s.selected||state.standalone&&(!managedReady(s)||Boolean(state.hostedBusy));};
@@ -653,9 +903,35 @@ $('status-local').replaceChildren(icon('monitor'),document.createTextNode(!nativ
     if(actionBusy){warn(M.fail('busy'));return;}actionBusy=true;
     try {await call(op,{serverId:s.id,...extra});}catch(e){if(!document.hidden)warn(e);}finally{actionBusy=false;if(state.standalone)await syncHostedRegistry(true);else await refresh();}
   }
-  async function openOriginal(s,mode){if(!s?.selected||s.cleanup)return;if(state.standalone&&!managedReady(s)){warn(M.fail('hostedNotReady'));return;}return serverAction('open',s,mode==='left'||mode==='right'?{slot:mode}:mode?{mode}:{});}
+  async function openMobileServer(s){
+    if(!native||!state.mobile||!s||s.cleanup||actionBusy)return;
+    let current=state.servers.find(row=>row.id===s.id);
+    if(!current||current.cleanup)return;
+    if(!current.selected){
+      actionBusy=true;
+      try{await call('connect',{serverId:current.id});}
+      catch(e){if(!document.hidden)warn(e);return;}
+      finally{actionBusy=false;queueMobileRefresh();}
+      await refresh();current=state.servers.find(row=>row.id===s.id);
+      if(!current?.selected||current.cleanup)return;
+    }
+    if(state.mobile.web&&state.mobile.tabs){
+      actionBusy=true;
+      try{await call('open',{serverId:current.id,mode:'tab'});}
+      catch(e){if(!document.hidden)warn(e);}
+      finally{actionBusy=false;if(!document.hidden)await refresh();}
+    }else if(state.mobile.nativeNavigation)navigateNative('management',current.id);
+  }
+  async function openOriginal(s,mode){
+    if(state.mobile)return openMobileServer(s);
+    if(!s?.selected||s.cleanup)return;
+    if(state.standalone&&!managedReady(s)){warn(M.fail('hostedNotReady'));return;}
+    return serverAction('open',s,mode==='left'||mode==='right'?{slot:mode}:mode?{mode}:{});
+  }
   async function openDownloads(){
-    if(native){try{await call('focusManager');}catch(e){warn(e);return;}if(document.hidden)return;}
+    if(native&&!state.editionKnown&&!await ensureEdition())return;
+    if(state.mobile&&!state.mobile.downloads){notify('此版本尚未提供下载中心。','Downloads are not available in this edition.');return;}
+    if(native&&!state.mobile){try{await call('focusManager');}catch(e){warn(e);return;}if(document.hidden)return;}
     navigate('downloads');
   }
   function applyBindings(settings){
@@ -697,6 +973,16 @@ if(state.screen!=='settings'||state.selected!==null)return;
   }
   function modal(title){closeDialog(false);++modalEpoch;dialogOrigin=document.activeElement;const inner=el('div','dialog-inner'),h=el('div','dialog-head'),name=el('h2',null,title);name.id='dialog-title';h.append(name,button(t('关闭','Close'),'x',()=>closeDialog(false),'icon-btn',true));inner.append(h);$('dialog-body').replaceChildren(inner);$('dialog').showModal();return inner;}
   function closeDialog(value){const d=$('dialog');if(d.open)d.close();++modalEpoch;const resolve=dialogResolve;dialogResolve=null;if(resolve)resolve(value);if(dialogOrigin?.isConnected)dialogOrigin.focus({preventScroll:true});dialogOrigin=null;$('dialog-body').replaceChildren();}
+  function mobileBack(){
+    if(!state.mobile)return false;
+    if($('dialog').open){closeDialog(false);return true;}
+    pruneMobileHistory();
+    if(state.screen==='home'&&!state.mobileHistory.length)return false;
+    const previous=state.mobileHistory.pop()||{screen:'home',tab:'details',selected:null};
+    state.screen=previous.screen;state.tab=previous.tab;state.selected=previous.selected;state.resumeTarget=null;
+    draw();$('workspace').scrollTop=0;$('page-title').focus({preventScroll:true});return true;
+  }
+  window.NFMobileBack=mobileBack;
   function ask(zh,en){const inner=modal(t('确认操作','Confirm action'));inner.append(el('p',null,t(zh,en)));const row=el('div','dialog-actions'),cancel=button(t('取消','Cancel'),null,()=>closeDialog(false));cancel.id='dialog-cancel';row.append(cancel,button(t('确认','Confirm'),'check',()=>closeDialog(true),'btn primary'));inner.append(row);cancel.focus();return new Promise(r=>{dialogResolve=r;});}
   function mfaDialog(s){const inner=modal(t('额外身份验证','Additional verification'));inner.append(el('p',null,t('选择原生输入窗口的验证方式。','Choose a verification method for the native input dialog.')));const row=el('div','dialog-actions');for(const [method,l] of [['totp',t('验证码','Authenticator code')],['backup',t('恢复码','Recovery code')]])row.append(button(l,'key-round',()=>{closeDialog(false);authAction('nativeMfa',s,method);}));inner.append(row);}
   function field(label,id,type,placeholder,max){const l=el('label','field'),i=el('input');l.htmlFor=id;i.type=type;i.id=id;i.maxLength=max;i.placeholder=placeholder;i.autocomplete='off';i.spellcheck=false;l.append(el('span',null,label),i);return [l,i];}
@@ -728,7 +1014,8 @@ if(state.screen!=='settings'||state.selected!==null)return;
     form.addEventListener('submit',async e=>{e.preventDefault();if(submit.disabled)return;err.hidden=true;
       try{let canonical;const label=name.value.trim();if(label && !M.cleanText(label,96) || s&&!label)throw M.fail('invalidName');if(!s)canonical=M.mount(url.value.trim());
         if(!native){err.className='status-note';err.textContent=t('地址格式有效。预览未保存或连接此服务器。','Valid address format. This preview did not save or connect to the server.');err.hidden=false;return;}
-        submit.disabled=true;if(s && (!selected()||selected().id!==s.id||selected().authEpoch!==s.authEpoch))throw M.fail('unknownServer');
+        submit.disabled=true;
+        if(s){const current=state.servers.find(row=>row.id===s.id);if(!current||current.authEpoch!==s.authEpoch||current.cleanup)throw M.fail('unknownServer');}
         const raw=s?await call('rename',{serverId:s.id,name:label}):await call('add',{url:canonical,...(label?{name:label}:{})});const saved=M.serverView(raw);if(instance!==modalEpoch)return;
         closeDialog(true);await refresh();if(state.servers.some(a=>a.id===saved.id))navigate('server',saved.id);
       }catch(e){if(instance===modalEpoch){err.className='error';err.textContent=error(e);err.hidden=false;}}finally{submit.disabled=false;}});
@@ -783,6 +1070,8 @@ if(prefs.shortcutMode!=='disabled'&&e.isTrusted&&!e.isComposing&&e.keyCode!==229
     const action=M.shellShortcut(e,prefs.shortcutMode);if(!action||action==='add'&&(state.standalone||native&&!state.editionKnown))return;e.preventDefault();if(action==='add')serverDialog(null);else navigate(action);
   });
   window.addEventListener('connector:open-downloads',openDownloads);
+  window.addEventListener('connector:tabs-changed',refreshMobileTabs);
+  window.addEventListener('connector:servers-changed',refreshMobileServers);
   window.addEventListener('connector:download-started',()=>{if(document.hidden)return;const b=$('downloads-top');b.classList.remove('download-arrival');void b.offsetWidth;b.classList.add('download-arrival');});
   window.addEventListener('connector:shortcut-unavailable',()=>notify('此页面未提供该操作。','This page does not expose that action.'));
   // Focus can move to a native child view without the manager window leaving the screen.

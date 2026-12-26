@@ -272,7 +272,7 @@ assertEquals(listOf("notifyServer","notifyOutline","notifyPlan","notifyDone","no
         }
         val workspace = SettingsCatalog.detailSelection(SettingsGroup.WORKSPACE, "", false, false, rows, capabilities)
         assertEquals(listOf("preloadWebPage", "backgroundWebRendering"), workspace.basic)
-        assertEquals(if (bundled) emptyList() else if (wide) listOf("restoreLayout", "maxPanes") else listOf("restoreLayout"), workspace.advanced)
+        assertEquals(if (!bundled && wide) listOf("restoreLayout", "maxPanes") else listOf("restoreLayout"), workspace.advanced)
         assertEquals(listOf("cacheMessages", "offlineLeaseMinutes"),
             SettingsCatalog.detailSelection(SettingsGroup.STORAGE, "", false, false, rows, capabilities).basic)
     }
@@ -484,7 +484,7 @@ for (hidden in (if(server)emptyList()else NotificationPolicy.quickKeys.toList())
         assertTrue(capabilities.nativeMessageBackground)
         assertTrue(capabilities.nativeMessageNotifications)
         assertFalse(capabilities.keyboardShortcuts)
-        assertEquals(!bundled, capabilities.restoreLayout)
+        assertTrue(capabilities.restoreLayout)
         assertEquals(!bundled && wide, capabilities.parallelPanes)
     }
 
@@ -493,13 +493,14 @@ for (hidden in (if(server)emptyList()else NotificationPolicy.quickKeys.toList())
         val rows = rows(all + retired + "unrecognisedFutureKey")
         // A policy value, inactive row or inconsistent server fact cannot grant a host capability.
         for (key in all) rows.getJSONObject(key).put("value", true).put("active", false).put("eligible", true)
-        val layoutHidden = if (bundled) listOf("restoreLayout", "maxPanes") else if (!wide) listOf("maxPanes") else emptyList()
-val hidden = listOf("shortcutMode") + layoutHidden
-assertEquals((all-hidden.toSet()-NotificationPolicy.quickKeys).sorted(),visible(false,rows,capabilities).sorted())
-assertEquals(if(bundled)33 else if(wide)35 else 34,visible(false,rows,capabilities).size)
-assertEquals(shared.sorted(),visible(true,rows,capabilities).sorted())
-assertEquals(23,visible(true,rows,capabilities).size)
-assertEquals(serverGroups,catalogGroups(true,rows,capabilities))
+        val layoutHidden = if (bundled || !wide) listOf("maxPanes") else emptyList()
+        val hidden = listOf("shortcutMode") + layoutHidden
+        assertEquals((all - hidden.toSet() - NotificationPolicy.quickKeys).sorted(), visible(false, rows, capabilities).sorted())
+        assertEquals(if (!bundled && wide) 35 else 34, visible(false, rows, capabilities).size)
+        assertTrue("restoreLayout" in catalogKeys(SettingsGroup.WORKSPACE, false, rows, capabilities))
+        assertEquals(shared.sorted(), visible(true, rows, capabilities).sorted())
+        assertEquals(23, visible(true, rows, capabilities).size)
+        assertEquals(serverGroups, catalogGroups(true, rows, capabilities))
         assertTrue(SettingsGroup.WORKSPACE in catalogGroups(false, rows, capabilities))
         assertEquals(listOf("preloadWebPage", "backgroundWebRendering"), catalogKeys(SettingsGroup.WORKSPACE, false, rows, capabilities).takeLast(2))
         assertTrue(catalogKeys(SettingsGroup.WORKSPACE, true, rows, capabilities).isEmpty())
@@ -553,7 +554,7 @@ assertEquals(serverGroups,catalogGroups(true,rows,capabilities))
             for (query in listOf("shortcutMode", "键盘快捷键", "Keyboard shortcuts"))
                 assertFalse(query, groups.any { catalogMatches(it, query, server, rows, capabilities) })
             for (key in automaticTracking) assertTrue(catalogMatches(SettingsGroup.SYNC, key, server, rows, capabilities))
-            assertEquals(!server && !bundled, catalogMatches(SettingsGroup.WORKSPACE, "restoreLayout", server, rows, capabilities))
+            assertEquals(!server, catalogMatches(SettingsGroup.WORKSPACE, "restoreLayout", server, rows, capabilities))
             assertEquals(!server && !bundled && wide, catalogMatches(SettingsGroup.WORKSPACE, "maxPanes", server, rows, capabilities))
             assertEquals(!server, catalogMatches(SettingsGroup.NOTIFICATIONS, "系统通知权限", server, rows, capabilities))
         }

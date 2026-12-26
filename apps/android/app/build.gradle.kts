@@ -5,6 +5,9 @@ import java.util.Properties
 
 plugins { id("com.android.application") version "9.5.3" }
 
+apply(from = rootProject.file("app/local-manager-assets.gradle.kts"))
+tasks.named("preBuild") { dependsOn("stageLocalManagerAssets") }
+
 val rustWorkspace = rootProject.projectDir.resolve("../..").canonicalFile
 val cargoOffline = gradle.startParameter.isOffline || providers.gradleProperty("nfCargoOffline").orNull == "true"
 val pinnedNdk = "30.0.16248370"
@@ -59,7 +62,7 @@ android {
     packaging { jniLibs.useLegacyPackaging = false }
     sourceSets.getByName("main") {
         java.setSrcDirs(listOf("src/main/java/dev/narrafork/connector"))
-        assets.setSrcDirs(emptyList<String>()) // Only the generated notices; no probe fixtures.
+        assets.setSrcDirs(listOf(layout.buildDirectory.dir("generated/assets/localManager"))) // No probe fixtures.
         jniLibs.setSrcDirs(emptyList<String>()) // Only linked CMake targets; no dropped-in binaries.
     }
     buildTypes {

@@ -30,9 +30,10 @@ class BrowserCapabilityTest {
         assertFalse(gesture.consume(8, 60021, exactTicket = true))
     }
 
-    @Test fun onlyAnUnrelatedHttpsSiteCanBeOfferedToAndroid() {
+    @Test fun onlyUnrelatedHttpOrHttpsSitesCanBeOfferedToAndroid() {
         assertNotNull(mount.externalBrowserUrl("https://docs.test/help?q=faq#part", neighbours))
-        for (blocked in listOf(ticket, "https://server.test/outside", "https://peer.test/nf/", "http://docs.test/",
+        assertNotNull(mount.externalBrowserUrl("http://docs.test/", neighbours))
+        for (blocked in listOf(ticket, "https://server.test/outside", "https://peer.test/nf/", "http://docs.test/?ticket=x", "https://idp.test/oauth/authorize",
                 "https://user@docs.test/", "https://docs.test:/", "https://docs.test/#access_token=x",
                 "https://docs.test/?%74icket=one", "https://docs.test/?code=one", "intent://test/#Intent;end",
                 "file:///private", "content://test", "javascript:alert(1)")) {

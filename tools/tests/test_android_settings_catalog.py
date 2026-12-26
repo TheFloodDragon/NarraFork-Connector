@@ -235,7 +235,7 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         factory = re.search(r'fun android\(.*?^        \)', android, re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(factory)
         for fact in ('nativeMessageBackground = true', 'nativeMessageNotifications = true',
-                     'keyboardShortcuts = false', 'restoreLayout = !bundledBrowser',
+                     'keyboardShortcuts = false', 'restoreLayout = true',
                      'parallelPanes = !bundledBrowser && wideLayout'):
             self.assertIn(fact, factory.group(0))
         for guessed in ('JSONObject', 'optBoolean', 'policy', 'eligible', 'server'):
@@ -324,7 +324,11 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
         for stale in ('同时打开的窗口上限', 'Maximum live panes', '工作区与快捷键', 'Workspace and shortcuts'):
             self.assertNotIn(stale, android)
         self.assertIn('if (wide) minOf(maxPanes, PageRegistry.MAX_VISIBLE_TABLET)', activity)
-        self.assertIn('if (BrowserEdition.bundled) return // A bundled runtime is opened by an explicit server action.', activity)
+        restore = kotlin_function(activity, 'maybeRestoreLayout')
+        self.assertIn('savedLayout() ?: return', restore)
+        self.assertIn('if (BrowserEdition.bundled) saved.tabs.groupBy { it.server.id }', restore)
+        self.assertIn('present = false, existingOnly = true', restore)
+        self.assertIn('if (!BrowserEdition.bundled && visiblePaneLimit > 1', restore)
         self.assertIn('global("preloadWebPage", Bool(false))', rust)
         self.assertRegex(rust, r'global\(\s*"backgroundWebRendering",\s*Choice\("off", &\["off", "current", "all"\]\)')
         self.assertIn('device("preloadWebPage"', android)
@@ -477,8 +481,9 @@ class AndroidSettingsCatalogTest(unittest.TestCase):
                      'androidResetStillRejectsMalformedReturnedHiddenRowsAndInventory'):
             self.assertIn(f'@Test fun {name}()', jvm)
         self.assertIn('for (server in listOf(false, true))', jvm)
-        self.assertIn('assertEquals(if(bundled)33 else if(wide)35 else 34', jvm)
-        self.assertIn('assertEquals(23,visible(true,rows,capabilities).size)', jvm)
+        self.assertIn('assertEquals(if (!bundled && wide) 35 else 34', jvm)
+        self.assertIn('assertTrue("restoreLayout" in catalogKeys(SettingsGroup.WORKSPACE', jvm)
+        self.assertIn('assertEquals(23, visible(true, rows, capabilities).size)', jvm)
 
 
 
