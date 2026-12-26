@@ -401,7 +401,7 @@ fn private_route(path: &str) -> bool {
         [
             "" | "login" | "narrators" | "knowledge" | "projects" | "scheduled-tasks" | "routines"
             | "admin" | "messages" | "settings" | "windows" | "search" | "tutorial" | "learn"
-            | "licenses" | "changelog" | "outline",
+            | "licenses" | "changelog" | "outline" | "artifacts",
         ] => true,
         [
             "narrators" | "chapters" | "knowledge" | "projects" | "scheduled-tasks" | "tutorial"
@@ -410,14 +410,16 @@ fn private_route(path: &str) -> bool {
         ] => true,
         ["routines", "tool-permissions"] | ["windows", "panel"] | ["oauth", "authorize"] => true,
         ["narrators", "workspace", _] | ["windows", "workspaces", _] | ["outline", _, _] => true,
-        ["projects", _, "teams", _] => true,
+        ["projects", _, "teams", _] | ["projects", _, "settings" | "knowledge"] => true,
         [
             "settings",
             "users" | "usage" | "terminals" | "storage" | "server" | "security" | "search"
             | "runtime" | "proxy" | "providers" | "profile" | "plugins" | "oauth-apps"
             | "notifications" | "models" | "integrations" | "grammars" | "gateway"
             | "execution-log" | "devices" | "connected-apps" | "chapters" | "authentication"
-            | "appearance" | "agent" | "about" | "outline-import" | "remote-access" | "workspace",
+            | "appearance" | "agent" | "about" | "outline-import" | "remote-access" | "workspace"
+            | "account" | "address" | "conversation" | "data" | "environment" | "general"
+            | "maintenance",
         ] => true,
         [
             "admin",
@@ -498,6 +500,49 @@ mod tests {
                         !template.starts_with("/shared/") && template != "/dev-vlist-harness";
                     assert_eq!(mount.document(&url), allowed, "{template} at {base}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn nf_0_11_private_routes_survive_desktop_settings_redirects_and_submounts() {
+        // v0.11.0 (bdc1daaa): the desktop index replaces /settings with /settings/account.
+        // The two locked inventories predate the split of the settings and project pages.
+        for base in [
+            "http://fixture.invalid/",
+            "http://fixture.invalid:7778/team/",
+            "https://fixture.invalid/",
+            "https://fixture.invalid/team/",
+        ] {
+            let mount = Mount::new(&Url::parse(base).unwrap()).unwrap();
+            for path in [
+                "settings",
+                "settings/account",
+                "settings/account/#connected-apps",
+                "settings/address",
+                "settings/conversation",
+                "settings/data",
+                "settings/environment",
+                "settings/general",
+                "settings/maintenance#request-evidence",
+                "projects/p/settings",
+                "projects/p/knowledge?path=a%2Fb&view=map",
+                "artifacts?open=fixture",
+            ] {
+                assert!(mount.document(&format!("{base}{path}")), "{base}{path}");
+            }
+            for path in [
+                "settings/account/extra",
+                "settings/not-reviewed",
+                "settings%2Faccount",
+                "projects/p/other",
+                "projects/p/knowledge/extra",
+                "artifacts/fixture",
+                "shared/artifacts/fixture",
+                "shared/narrators/fixture",
+                "api/settings",
+            ] {
+                assert!(!mount.document(&format!("{base}{path}")), "{base}{path}");
             }
         }
     }

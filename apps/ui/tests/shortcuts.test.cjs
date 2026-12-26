@@ -151,6 +151,10 @@ test('native receipts keep protected editors, credentials, composition and untru
   }
   const password = receiptFixture(); const input = password.node('password', 'input', password.main); input.type = 'password';
   password.doc.activeElement = input; password.press(); assert.equal(password.take(), 0);
+  for (const path of ['settings/account', 'settings/account/#connected-apps', 'settings/security']) {
+    const h = receiptFixture(path); h.doc.activeElement = h.node('identity', 'input', h.main);
+    h.press(); assert.equal(h.take(), 0); assert.deepEqual(h.used, []);
+  }
   const composing = receiptFixture(); composing.fire('compositionstart', {}); composing.press(); assert.equal(composing.take(), 0);
   for (const path of ['login?next=settings', 'oauth/authorize', 'settings/providers/tokendance/callback#return']) {
     assert.equal(receiptFixture(path).installed, 0);

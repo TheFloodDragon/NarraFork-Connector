@@ -91,7 +91,7 @@ impl Fixture {
                 if uri.starts_with("blob:") {return Ok(());}
                 let url=Url::parse(&uri).map_err(|_|E_POINTER)?;
                 let (body,mime):(&[u8],&str)=match url.path() {
-                    "/test/"|"/test/outline"|"/test/outline/fixture/page"|"/test/projects/p/teams/t"|"/test/settings/outline-import"|"/test/settings/remote-access"|"/test/settings/workspace"=>(HTML,"text/html; charset=utf-8"),
+                    "/test/"|"/test/outline"|"/test/outline/fixture/page"|"/test/projects/p/teams/t"|"/test/settings/account"|"/test/settings/outline-import"|"/test/settings/remote-access"|"/test/settings/workspace"=>(HTML,"text/html; charset=utf-8"),
                     "/test/compat.js"=>(script,"text/javascript"),
                     "/test/api/plugins/fixture.html"=>(FRAME,"text/html; charset=utf-8"),
                     "/test/worker.js"=>(b"postMessage('classic');","text/javascript"),
@@ -219,11 +219,32 @@ fn original_sandbox_frames_workers_and_reviewed_routes_load_without_host_ipc() {
         "outline",
         "outline/fixture/page",
         "projects/p/teams/t",
+        "settings/account",
         "settings/outline-import",
         "settings/remote-access",
         "settings/workspace",
     ] {
         fixture.visit(&pane, path, "compat:route:ok");
+    }
+    // Desktop NF 0.11 first pushes the settings index, then replaces it with Account.
+    // These same-document transitions hit SourceChanged without a document request.
+    {
+        let core = unsafe { pane.0.current().unwrap().CoreWebView2().unwrap() };
+        for (method, path) in [
+            ("pushState", "settings"),
+            ("replaceState", "settings/account"),
+        ] {
+            let url = format!("{ENTRY}{path}");
+            fixture_gesture(&core, &format!("history.{method}({{}}, '', {url:?}); 1"));
+            pump_until(|| {
+                pane.0.closed.get()
+                    || platform::string(|p| unsafe { core.Source(p) }).is_ok_and(|s| s == url)
+            });
+            assert!(
+                !pane.0.closed.get(),
+                "SPA navigation closed the pane: {path}"
+            );
+        }
     }
     assert_eq!(fixture.messages.get(), 0);
     drop(pane);
