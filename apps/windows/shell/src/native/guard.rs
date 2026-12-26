@@ -275,8 +275,32 @@ pub(super) fn install(
         resources(owner, core, env)?;
     }
     super::shortcuts::install(owner, c, core)?;
-    // The receipt is checked and surfaced; missing picker/Blob adapters are not cancellation.
-    super::save::install_intent(owner, core)?;
+    // Install document adapters only on the secured, mounted top document. A warm
+    // page can be promoted without another navigation, so bind before first use.
+    let weak = Rc::downgrade(owner);
+    unsafe {
+        core.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(
+            &DOMContentLoadedEventHandler::create(Box::new(move |view, _| {
+                if let (Some(t), Some(view)) = (weak.upgrade(), view)
+                    && t.allowed.get()
+                    && t.secured.get()
+                    && t.navigated.get()
+                    && !t.closed.get()
+                    && string(|p| view.Source(p)).is_ok_and(|s| t.mount.document(&s))
+                {
+                    super::save::install_intent(&t, &view);
+                    let drag = format!(
+                        "{}({})",
+                        include_str!("dock_drag.js"),
+                        serde_json::json!(t.mount.entry())
+                    );
+                    let _ = super::platform::evaluate_without_gesture(&view, &drag, |_| {});
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+    }
     super::session::install(owner, core)?;
     // A zoom readout is optional and never changes bounds or owns a controller reference.
     let weak = Rc::downgrade(owner);

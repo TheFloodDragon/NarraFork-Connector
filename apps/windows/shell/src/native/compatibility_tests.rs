@@ -274,14 +274,20 @@ fetch('api/fs/download?ticket=fixture_warm_123456').then(response=>{
 "#;
 
 fn fixture_gesture(core: &ICoreWebView2, expression: &str) {
-    let params =
-        serde_json::json!({"expression":expression,"userGesture":true,"returnByValue":true});
+    fixture_command(
+        core,
+        w!("Runtime.evaluate"),
+        serde_json::json!({"expression":expression,"userGesture":true,"returnByValue":true}),
+    );
+}
+
+fn fixture_command(core: &ICoreWebView2, method: PCWSTR, params: serde_json::Value) {
     let wide: Vec<_> = params.to_string().encode_utf16().chain(Some(0)).collect();
     let done = Rc::new(Cell::new(None));
     let result = done.clone();
     unsafe {
         core.CallDevToolsProtocolMethod(
-            w!("Runtime.evaluate"),
+            method,
             PCWSTR(wide.as_ptr()),
             &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| {
                 result.set(Some(
@@ -296,6 +302,71 @@ fn fixture_gesture(core: &ICoreWebView2, expression: &str) {
     }
     pump_until(|| done.get().is_some());
     assert_eq!(done.get(), Some(true));
+}
+
+// Target just this renderer, never the desktop mouse. Do not inject the adapter
+// from the test: the production DOMContentLoaded handler must install it.
+#[test]
+#[ignore = "requires the Windows WebView2 Runtime and an interactive desktop"]
+fn dock_tab_moves_in_page_without_a_windows_drop_target() {
+    const DRAG: &[u8] = br#"
+      const root = document.createElement('div');
+      root.setAttribute('data-dockview-surface', 'workspace:fixture');
+      root.innerHTML = '<div class="dv-tab" draggable="true">Panel</div><div class="dv-render-overlay"></div>';
+      document.body.append(root);
+      const [tab, target] = root.children;
+      tab.style.height = '36px';
+      target.style.height = '100px';
+      let transfer;
+      tab.ondragstart = e => { transfer = e.dataTransfer; };
+      target.ondragover = e => { e.preventDefault(); };
+      target.ondrop = e => {
+        if (transfer && transfer === e.dataTransfer && e.clientX === 120) target.append(tab);
+      };
+      tab.ondragend = () => { document.title = target.contains(tab) ? 'moved' : 'drag:failed'; };
+      document.title = 'ready';
+    "#;
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+    let root = run_directory();
+    let profile = root.join("drag");
+    fs::create_dir(&profile).unwrap();
+    let hwnd = test_window();
+    let (pane, events) = open(hwnd, &profile);
+    pane.set_bounds(0, 0, 700, 400).unwrap();
+    ready(&[(&pane, &events)]);
+    let fixture = Fixture::install_script(&pane, DRAG);
+    fixture.visit(&pane, "", "ready");
+    let controller = pane.0.current().unwrap();
+    guard::set_drop_target(&controller, false).unwrap();
+    let view = unsafe { controller.CoreWebView2().unwrap() };
+    fixture_command(
+        &view,
+        w!("Emulation.setFocusEmulationEnabled"),
+        serde_json::json!({"enabled":true}),
+    );
+    for (kind, x, y, buttons) in [
+        ("mousePressed", 20, 20, 1),
+        ("mouseMoved", 65, 60, 1),
+        ("mouseMoved", 120, 80, 1),
+        ("mouseReleased", 120, 80, 0),
+    ] {
+        fixture_command(
+            &view,
+            w!("Input.dispatchMouseEvent"),
+            serde_json::json!({"type":kind,"x":x,"y":y,"button":"left","buttons":buttons,"clickCount":1}),
+        );
+    }
+    let title = || platform::string(|p| unsafe { view.DocumentTitle(p) }).unwrap();
+    pump_until(|| title() != "ready");
+    assert_eq!(title(), "moved");
+    assert_eq!(fixture.messages.get(), 0);
+    drop((view, controller, pane));
+    pump_until(|| exited(&events));
+    unsafe {
+        DestroyWindow(hwnd).unwrap();
+        CoUninitialize();
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
