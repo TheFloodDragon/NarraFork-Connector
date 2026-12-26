@@ -28,9 +28,9 @@ pub(crate) fn desktop_unlocked() -> bool {
 }
 pub use device::device_facts;
 pub use notifications::{
-    NotificationRuntime, ToastSubmission, notification_audio_allowed, notification_facts,
-    notification_installer_mode, play_notification_cue, withdraw_all_notifications,
-    withdraw_notification,
+    NotificationRuntime, ToastSubmission, notification_audio_allowed, notification_diagnostics,
+    notification_facts, notification_installer_mode, open_notification_settings,
+    play_notification_cue, withdraw_all_notifications, withdraw_notification,
 };
 pub(crate) use notifications::{
     ToastActivation, ToastButtons, ToastCard, ToastCategory, notification_language,

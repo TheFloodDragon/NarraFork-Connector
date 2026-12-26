@@ -426,6 +426,91 @@
     return info;
   }
 
+  // Describe the Windows channel only. Preferences and per-account approval are separate gates.
+  function windowsNotificationStatus(t, facts, policyBlocked) {
+    const unknown = () => [t('无法读取状态','Status unavailable'),
+      t('暂时无法确认 Windows 通知状态。请重新检测。','Could not verify Windows notification status. Check again.')];
+    if (facts.elevated === true) return [t('正以管理员身份运行','Running as administrator'),
+      t('请从托盘完全退出，再以普通权限启动 Connector。','Exit Connector from the tray, then start it again without administrator privileges.')];
+    if (facts.elevated !== false) return unknown();
+    if (facts.identityValid === false) return [t('通知注册未通过验证','Notification registration not verified'),
+      t('请从开始菜单以普通权限启动已安装的版本。若直接运行了单独的 EXE，或快捷方式已损坏，请用对应版本的安装器安装或修复。',
+        'Launch the installed app from Start without administrator privileges. If you ran the EXE without installing it or the shortcut is broken, use the matching installer to install or repair the app.')];
+    if (facts.identityValid !== true) return unknown();
+    if (facts.coldActivationRegistered === false) return [t('通知服务尚未就绪','Notification handler not ready'),
+      t('安装信息已验证。请稍后重新检测；如果仍未就绪，请完全退出并重启 Connector。',
+        'The installation was verified. Check again shortly. If still unavailable, quit and restart Connector.')];
+    switch (facts.permissionState) {
+      case 'disabledForApplication': return [t('已关闭此应用的通知','App notifications off'),
+        t('在 Windows 通知设置中，允许当前版本的 Connector 发送通知。','Allow this edition of Connector to send notifications in Windows settings.')];
+      case 'disabledForUser': return [t('已关闭系统通知','System notifications off'),
+        t('在 Windows 通知设置中，打开当前用户的通知总开关。','Turn on notifications for the current Windows user.')];
+      case 'disabledByGroupPolicy': return [t('组策略已禁用通知','Disabled by Group Policy'),
+        t('请联系系统管理员检查通知策略。','Ask your administrator to review the notification policy.')];
+      case 'disabledByManifest': return [t('应用清单未启用通知','Disabled by the app manifest'),
+        t('请使用对应版本的安装器修复或更新 Connector。','Repair or update Connector with the installer for this edition.')];
+      case 'enabled':
+        if (!facts.nativeDeliveryEnabled) return unknown();
+        if (policyBlocked === null) return [t('待确认应用状态','Connector status unknown'),
+          t('Windows 已允许通知，但无法核实 Connector 的当前设置。请重新检测。',
+            'Windows allows notifications, but Connector settings could not be verified. Check again.')];
+        if (policyBlocked) return [t('应用仍受限','Still restricted in Connector'),
+          t('Windows 已允许通知，但 Connector 仍暂停投递。请稍后重新检测，若仍未恢复请完全退出并重启。',
+            'Windows allows notifications, but Connector still pauses delivery. Check again shortly, then quit and restart if needed.')];
+        if (facts.systemInterruptible === false) return [t('暂不弹窗','Pop-ups paused'),
+          t('Windows 已允许通知，但当前不宜打扰。退出全屏或演示模式后可重新检测。',
+            'Notifications are allowed, but Windows advises against interruptions. Check again after leaving full-screen or presentation mode.')];
+        return [t('已允许','Allowed'), facts.systemInterruptible === true
+          ? t('Windows 允许此应用发送通知。实际提醒仍取决于本机和服务器设置。','Windows allows notifications. Device and server preferences still apply.')
+          : t('Windows 允许通知，但暂时无法确认是否可以弹窗。','Windows allows notifications, but pop-up availability is unknown.')];
+      default: return unknown();
+    }
+  }
+
+  function windowsNotificationPanel(p, checkPolicy) {
+    const { ctx, node, t, button, current, body } = p;
+    const panel = node('section','settings-section settings-entry'), row = node('div','setting-row');
+    const info = node('div','setting-info'), title = node('div','actions'), status = node('span','tag');
+    const hint = node('p','subtle'), actions = node('div','actions');
+    const error = node('p','error');
+    info.setAttribute('role','status');info.setAttribute('aria-atomic','true');
+    error.hidden = true;error.setAttribute('role','alert');
+    title.append(node('strong','',t('本机 Windows 通知','Windows notifications on this device')),status);
+    info.append(title,hint,error);row.append(info,actions);panel.append(row);
+    const live = () => current() && body.contains(panel);
+    let serial = 0;
+    async function check() {
+      if (!live()) return;
+      const ticket = ++serial;
+      recheck.disabled = true;
+      status.className = 'tag';status.textContent = t('正在检测…','Checking…');hint.textContent = '';
+      let facts = null, policyBlocked = null;
+      try {
+        facts = await ctx.call('notificationFacts');
+        if (ticket === serial && live() && facts.nativeDeliveryEnabled) policyBlocked = await checkPolicy();
+      } catch { /* Keep a verified Windows result even if policy readback failed. */ }
+      if (ticket !== serial || !live()) return;
+      recheck.disabled = false;
+      const [label, detail] = windowsNotificationStatus(t, facts || {}, policyBlocked);
+      const available = facts?.nativeDeliveryEnabled && policyBlocked === false && facts.systemInterruptible === true;
+      status.className = available ? 'tag selected' : 'tag pending';
+      status.textContent = label;hint.textContent = detail;
+    }
+    const recheck = button(t('重新检测','Check again'), check, 'refresh-cw');
+    const open = button(t('打开 Windows 通知设置','Open Windows notification settings'), async () => {
+      open.disabled = true;error.hidden = true;error.textContent = '';
+      try { await ctx.call('openNotificationSettings'); }
+      catch {
+        if (!live()) return;
+        error.textContent = t('无法打开系统设置。请手动前往 Windows 设置 → 系统 → 通知。',
+          'Could not open Settings. Go to Windows Settings → System → Notifications.');
+        error.hidden = false;
+      } finally { if (live()) open.disabled = false; }
+    }, 'settings-2');
+    actions.append(recheck,open);
+    return { panel, check };
+  }
+
   // Standalone keeps one settings surface, but approval consent is still account/server-local.
   function singleConsent(p) {
     const {ctx,node,button,message,t}=p, server=ctx.approvalServer;
@@ -480,6 +565,22 @@
     if (view.group==='webLoading') view.group='workspace';
     if (view.group==='account') view.group='storage';
     let model=null, editing=null, busy=false, failure=null;
+    const windowsNotifications = ctx.windowsNotifications === true && ctx.native && !ctx.mobile;
+    let notificationPanel = null;
+    async function notificationPolicyBlocked() {
+      const blocked = data => [...data.rows.values()].some(row => row.blockedReasons.includes('notificationPermissionDenied'));
+      if (!model || !blocked(model)) return false;
+      // A settings snapshot can predate a permission change. Verify a mismatch without replacing drafts.
+      const fresh = settingsSnapshot(await ctx.call('policy.get',scope));
+      if (fresh.revision < model.revision) throw invalidReply();
+      return blocked(fresh);
+    }
+    if (windowsNotifications && ctx.onDispose) {
+      const win = body.ownerDocument.defaultView;
+      const onFocus = () => notificationPanel?.check();
+      win?.addEventListener?.('focus',onFocus);
+      ctx.onDispose(() => { notificationPanel = null;win?.removeEventListener?.('focus',onFocus); });
+    }
     let network=null, advancedOpen=Boolean(view.advancedOpen), footer=null, scopeStatus=null, restrictionNote=null, feedback=null, feedbackNote=null;
     const rendered=new Map(), owner=JSON.stringify([scope.scope,scope.serverId??null,server?.profile??null,server?.authEpoch??null,server?.userId??null,server?.selected??null,server?.cleanup??null,server?.url??null,server?.loginMode??null,server?.loginState??null,server?.verifiedAt??null]);
     if(view.owner!==undefined&&view.owner!==owner)for(const key of ['group','query','advancedOpen','onlyOverrides','mobileDetail','returnKey','directoryTop','scrollTop','focusId','focusCategory'])delete view[key];
@@ -722,7 +823,7 @@
       if(feedback?.code==='saved'&&confirmation!==animatedConfirmation){animatedConfirmation=confirmation;settingsMotion(entry?feedbackNote:scopeStatus,'confirmed');}
     }
     function disableControls() {
-      const held=[];const walk=host=>{if(network?.panel===host)return;for(const child of Array.from(host.children)){
+      const held=[];const walk=host=>{if(network?.panel===host||notificationPanel?.panel===host)return;for(const child of Array.from(host.children)){
         if(['BUTTON','INPUT','SELECT'].includes(child.tagName)){held.push([child,child.disabled]);child.disabled=true;}walk(child);
       }};walk(body);detail.setAttribute('aria-busy','true');
       return ()=>{for(const [control,disabled]of held)if(body.contains(control))control.disabled=disabled;detail.setAttribute('aria-busy','false');};
@@ -767,8 +868,12 @@ const r=rowFor(key), editable=keyEditable(key,r), [zhLabel,enLabel]=settingLabel
       if (sync.has(key)) {
         const state=r.active?t('策略允许','Allowed by policy'):r.value===true?t('策略暂停','Paused by policy'):t('策略关闭','Off by policy');
         info.append(node('p','subtle',r.blockedReasons.length?`${state}: ${reasonText(t,r.blockedReasons)}`:state));
-      } else if (r.blockedReasons.length || (!r.active && r.value!==false)) {
-        info.append(node('p','subtle',t('当前受限','Restricted')+(r.blockedReasons.length?': '+reasonText(t,r.blockedReasons):'')));
+      } else {
+        // The desktop card explains this device-wide restriction once, even when the probe fails.
+        const limits = notificationPanel ? r.blockedReasons.filter(code => code !== 'notificationPermissionDenied') : r.blockedReasons;
+        if (limits.length || (!r.blockedReasons.length && !r.active && r.value !== false)) {
+          info.append(node('p','subtle',t('当前受限','Restricted')+(limits.length?': '+reasonText(t,limits):'')));
+        }
       }
       if (key==='hotLimit'||key==='activityLimit') info.append(node('p','subtle',trackingHint(t,model.rows)));
       if (key==='privateBudgetMiB'||key==='messageBudgetMiB') info.append(node('p','subtle',t('配额是上限，不会预分配空间；单服缓存也受本机私有缓存总上限约束。','Quotas are ceilings, not preallocated space. Per-server caches also obey the device private-cache limit.')));
@@ -848,6 +953,7 @@ const r=rowFor(key), editable=keyEditable(key,r), [zhLabel,enLabel]=settingLabel
       onlyOverrides.hidden=!model;onlyOverrides.disabled=busy;onlyOverrides.setAttribute('aria-pressed',String(Boolean(view.onlyOverrides)));
       navigation(options,found?null:selected,query);
       if (selected?.id!=='network' || found) stopNetwork();
+      if (selected?.id!=='notifications' || found) notificationPanel = null;
       const back=button(t('返回分类','Back to categories'),returnToDirectory,'arrow-left');back.id='settings-back';back.setAttribute('class','btn settings-back');
       const heading=node('h2','settings-detail-title',selected&&!found?t(...selected.name):t('搜索设置','Search settings'));
       heading.tabIndex=-1;
@@ -863,9 +969,18 @@ const r=rowFor(key), editable=keyEditable(key,r), [zhLabel,enLabel]=settingLabel
         if (selected.id==='workspace'&&!server) content.push(node('p','subtle',t(
           '连接后可预加载已有网页登录授权、尚未打开的原页，不开启通知或音效。关闭后台渲染不会关闭已打开的网页。',
           'Preload unopened pages for connected servers with website sign-in, without enabling notifications or audio. Turning off background rendering does not close open pages.')));
-        if (selected.id==='notifications') content.push(node('p','subtle',t(
-          '系统通知是本机总开关；事件偏好不会绕过它。快捷大纲与计划仅在单个 NF 的已验证身份下可开启。',
-          'System notifications are controlled by the device-wide switch. Event preferences cannot bypass it. Quick outline and plan actions can only be enabled for a single server with a verified identity.')));
+        if (selected.id==='notifications') {
+          if (windowsNotifications && model) {
+            if (!notificationPanel) {
+              notificationPanel = windowsNotificationPanel(p, notificationPolicyBlocked);
+              queueMicrotask(notificationPanel.check);
+            }
+            content.push(notificationPanel.panel);
+          }
+          content.push(node('p','subtle',t(
+            '系统通知是本机总开关；事件偏好不会绕过它。快捷大纲与计划仅在单个 NF 的已验证身份下可开启。',
+            'System notifications are controlled by the device-wide switch. Event preferences cannot bypass it. Quick outline and plan actions can only be enabled for a single server with a verified identity.')));
+        }
         if (selected.id==='network'&&!server) showNetwork(content);
         if (!ctx.native) {
           if (selected.id==='appearance') {

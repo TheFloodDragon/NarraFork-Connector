@@ -156,6 +156,7 @@
       state.disposers.push(()=>{root.removeEventListener('focusin',rememberFocus);rememberSettingsPresentation(root,settingsView);});
     }
     return {root,server,native,standalone:state.standalone,
+      windowsNotifications:native && state.editionKnown && !state.mobile && !window.NFMobileHost && typeof window.__TAURI__?.core?.invoke==='function',
       approvalServer:state.standalone&&state.servers.length===1?state.servers[0]:null,
       currentApprovalServer:()=>state.standalone&&state.servers.length===1?state.servers[0]:null,registryKnown:state.known,servers:state.servers,panes:state.panes,ratio:state.ratio,maxPanes:prefs.maxPanes,restoreEnabled:prefs.restoreLayout,
       hostedState:()=>({status:state.hosted,error:state.hostedError,actionError:state.hostedActionError,busy:state.hostedBusy}),
