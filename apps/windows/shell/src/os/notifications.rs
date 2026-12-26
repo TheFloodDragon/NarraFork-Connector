@@ -16,6 +16,8 @@ use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::WinRT::{
     RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize,
 };
+use windows::Win32::UI::Shell::ShellExecuteW as shell_execute_uri;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{GUID, HSTRING};
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -108,28 +110,54 @@ fn system_advice() -> Option<bool> {
 fn notifier() -> io::Result<ToastNotifier> {
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID)).map_err(platform)
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NotificationPermission {
+    Enabled,
+    DisabledForApplication,
+    DisabledForUser,
+    DisabledByGroupPolicy,
+    DisabledByManifest,
+}
+impl NotificationPermission {
+    fn allowed(self) -> bool {
+        self == Self::Enabled
+    }
+}
 fn permission(n: &ToastNotifier) -> Option<bool> {
     setting(n.Setting().ok()?)
 }
-fn setting(value: NotificationSetting) -> Option<bool> {
+fn permission_setting(value: NotificationSetting) -> Option<NotificationPermission> {
     match value {
-        NotificationSetting::Enabled => Some(true),
-        NotificationSetting::DisabledForApplication
-        | NotificationSetting::DisabledForUser
-        | NotificationSetting::DisabledByGroupPolicy
-        | NotificationSetting::DisabledByManifest => Some(false),
+        NotificationSetting::Enabled => Some(NotificationPermission::Enabled),
+        NotificationSetting::DisabledForApplication => {
+            Some(NotificationPermission::DisabledForApplication)
+        }
+        NotificationSetting::DisabledForUser => Some(NotificationPermission::DisabledForUser),
+        NotificationSetting::DisabledByGroupPolicy => {
+            Some(NotificationPermission::DisabledByGroupPolicy)
+        }
+        NotificationSetting::DisabledByManifest => Some(NotificationPermission::DisabledByManifest),
         _ => None,
     }
+}
+fn setting(value: NotificationSetting) -> Option<bool> {
+    permission_setting(value).map(NotificationPermission::allowed)
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationFacts {
     pub elevated: Option<bool>,
+    /// The installed Start menu shortcut, AUMID and COM activator match this executable.
+    pub identity_valid: Option<bool>,
     /// Shell interruption advice, not the per-app notification permission or DND setting.
     pub system_interruptible: Option<bool>,
     pub app_permission: Option<bool>,
+    /// Present only when the permission query ran; each disabled state retains its OS reason.
+    pub permission_state: Option<NotificationPermission>,
     pub native_delivery_enabled: bool,
+    /// The in-process COM activation runtime, distinct from the installed application identity.
     pub cold_activation_registered: bool,
 }
 
@@ -173,27 +201,62 @@ fn shell_advice(hr: i32, state: QUERY_USER_NOTIFICATION_STATE) -> Option<bool> {
 }
 
 pub fn notification_facts() -> NotificationFacts {
+    snapshot(false)
+}
+
+/// Check the installed identity even if activation failed, but only on an explicit diagnostic read.
+pub fn notification_diagnostics() -> NotificationFacts {
+    snapshot(true)
+}
+
+fn snapshot(inspect_install: bool) -> NotificationFacts {
     let elevated = elevated();
-    let (registered, app_permission) =
-        if READY.load(Ordering::Acquire) == 2 && elevated == Some(false) {
-            RtApartment::enter()
+    let ready = READY.load(Ordering::Acquire) == 2;
+    let mut identity_valid = None;
+    let mut permission_state = None;
+    if elevated == Some(false)
+        && (ready || inspect_install)
+        && let Ok(_rt) = RtApartment::enter()
+    {
+        identity_valid = Some(identity::verify(false).is_ok());
+        if ready && identity_valid == Some(true) {
+            permission_state = notifier()
                 .ok()
-                .filter(|_| identity::verify(false).is_ok())
-                .map_or((false, None), |_rt| {
-                    (true, notifier().ok().and_then(|n| permission(&n)))
-                })
-        } else {
-            (false, None)
-        };
+                .and_then(|n| n.Setting().ok())
+                .and_then(permission_setting);
+        }
+    }
+    let registered = ready && identity_valid == Some(true);
+    let app_permission = permission_state.map(NotificationPermission::allowed);
     NotificationFacts {
         elevated,
+        identity_valid,
         system_interruptible: system_advice(),
         app_permission,
-        native_delivery_enabled: registered
-            && elevated == Some(false)
-            && app_permission == Some(true),
+        permission_state,
+        native_delivery_enabled: registered && app_permission == Some(true),
         cold_activation_registered: registered,
     }
+}
+
+/// Opens only Windows' built-in notification settings page. No caller-provided URI is accepted.
+pub fn open_notification_settings() -> io::Result<()> {
+    let opened = unsafe {
+        shell_execute_uri(
+            None,
+            windows::core::w!("open"),
+            windows::core::w!("ms-settings:notifications"),
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if opened.0 as usize <= 32 {
+        return Err(io::Error::other(
+            "Windows notification settings unavailable",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

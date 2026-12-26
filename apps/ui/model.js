@@ -11,6 +11,7 @@
   const fields = Object.freeze({
     edition: [], 'hosted.status': [], 'hosted.install': ['source'], 'hosted.cancel': [], 'hosted.configure': ['host','port'],
     'hosted.start': [], 'hosted.stop': [], 'hosted.restart': [],
+    notificationFacts: [], openNotificationSettings: [],
     list: [], panes: [], paneGeometry: [], takeNotice: [], 'diagnostics.export': [], add: ['url','name'], rename: ['serverId','name'], connect: ['serverId'], disconnect: ['serverId'],
     'mobile.navigate': ['page','serverId'],
     logout: ['serverId'], remove: ['serverId'], open: ['serverId','slot','mode'], closePane: ['paneId'], focusPane: ['paneId'],
@@ -92,6 +93,8 @@
       }
       if (!Object.hasOwn(out, 'data')) throw fail('invalidCoreReply');
       if (op === 'edition') return edition(out.data);
+      if (op === 'notificationFacts') return notificationFacts(out.data);
+      if (op === 'openNotificationSettings' && out.data !== null) throw fail('invalidCoreReply');
       if (op.startsWith('hosted.')) return hostedStatus(out.data);
       if (op === 'account.get' || op === 'account.configure') {
         const metadata = accountMetadata(out.data);
@@ -110,6 +113,27 @@
         !['android','harmony'].includes(mobile.platform) || !required.slice(1).every(key=>typeof mobile[key]==='boolean') ||
         Object.hasOwn(mobile,'nativeNavigation')&&typeof mobile.nativeNavigation!=='boolean') throw fail('invalidCoreReply');
     return {standalone:data.standalone,mobile:{platform:mobile.platform,web:mobile.web,tabs:mobile.tabs,downloads:mobile.downloads,nativeNavigation:mobile.nativeNavigation===true}};
+  }
+  const notificationPermissionStates = new Set([
+    'enabled', 'disabledForApplication', 'disabledForUser', 'disabledByGroupPolicy', 'disabledByManifest'
+  ]);
+  function notificationFacts(data) {
+    const required = ['elevated','identityValid','systemInterruptible','appPermission','permissionState',
+      'nativeDeliveryEnabled','coldActivationRegistered'];
+    const nullableBoolean = value => value === null || typeof value === 'boolean';
+    if (!plain(data) || Object.keys(data).length !== required.length || required.some(key => !Object.hasOwn(data,key)) ||
+        !nullableBoolean(data.elevated) || !nullableBoolean(data.identityValid) ||
+        !nullableBoolean(data.systemInterruptible) || !nullableBoolean(data.appPermission) ||
+        (data.permissionState !== null && !notificationPermissionStates.has(data.permissionState)) ||
+        typeof data.nativeDeliveryEnabled !== 'boolean' || typeof data.coldActivationRegistered !== 'boolean')
+      throw fail('invalidCoreReply');
+    const allowed = data.permissionState === null ? null : data.permissionState === 'enabled';
+    if (data.appPermission !== allowed || (data.elevated !== false && data.identityValid !== null) ||
+        (data.coldActivationRegistered && data.identityValid !== true) ||
+        (data.permissionState !== null && !data.coldActivationRegistered) ||
+        data.nativeDeliveryEnabled !== (data.coldActivationRegistered && allowed === true))
+      throw fail('invalidCoreReply');
+    return data;
   }
   function hostedConfiguration(data) {
     try {
@@ -332,7 +356,7 @@ return {id:x.id,name:x.name,url,warnHttp:url.startsWith('http:')&&x.warnHttp!==f
     if (e.target?.closest?.('input,textarea,select,[contenteditable=true],dialog')) return null;
     return {KeyN:'add', KeyL:'layout', KeyS:'servers'}[e.code] || null;
   }
-const api={id, number, cleanText, fail, trustedInvoke, client, edition, hostedConfiguration, hostedStatus, mount, proxy, proxyCredentials, network, accountMetadata, serverView, servers, verifiedIdentity, panes, paneMatchesServer, noticeInbox, noticeReader, noticeDecision, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
+const api={id, number, cleanText, fail, trustedInvoke, client, edition, notificationFacts, hostedConfiguration, hostedStatus, mount, proxy, proxyCredentials, network, accountMetadata, serverView, servers, verifiedIdentity, panes, paneMatchesServer, noticeInbox, noticeReader, noticeDecision, defaults, appearance, policyAppearance, lang, filterServers, layoutFromPanes, countSaved, shellShortcut};
   if (typeof module === 'object' && module.exports) module.exports = Object.freeze(api);
   else globalThis.NFModel = Object.freeze(api);
 })();

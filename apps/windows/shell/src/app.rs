@@ -265,9 +265,10 @@ fn validate(q: &Value) -> Result<&str, &'static str> {
     let op = q["op"].as_str().ok_or("invalidRequest")?;
     let fields: &[&str] = match op {
         "edition" | "hosted.status" | "hosted.cancel" | "hosted.start" | "hosted.stop"
-        | "hosted.restart" | "list" | "panes" | "paneGeometry" | "notificationFacts"
-        | "takeNotice" | "layout.get" | "diagnostics.export" | "network.get" | "focusManager"
-        | "downloads.list" | "downloads.clear" => &[],
+        | "hosted.restart" | "list" | "panes" | "paneGeometry" | "takeNotice" | "layout.get"
+        | "diagnostics.export" | "network.get" | "focusManager" | "downloads.list"
+        | "downloads.clear" => &[],
+        "notificationFacts" | "openNotificationSettings" => &[],
         "hosted.install" => &["source"],
         "hosted.configure" => &["host", "port"],
         "downloads.cancel" | "downloads.reveal" => &["id"],
@@ -1196,7 +1197,19 @@ impl Worker {
                 ui(&self.app, workspace::focus_manager)??;
                 Ok(Value::Null)
             }
-            "notificationFacts" => Ok(json!(os::notification_facts())),
+            "notificationFacts" => Ok(json!(os::notification_diagnostics())),
+            "openNotificationSettings" => {
+                let host = self.host.clone();
+                ui(&self.app, move || -> Reply {
+                    if !host.manager_call_active(generation, false) || !os::notification_unlocked()
+                    {
+                        return Err("managerUnavailable".into());
+                    }
+                    os::open_notification_settings()
+                        .map_err(|_| "notificationSettingsUnavailable")?;
+                    Ok(Value::Null)
+                })?
+            }
             "sound.preview" => {
                 let kind = q["kind"]
                     .as_str()
